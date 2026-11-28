@@ -14240,6 +14240,7 @@ describe('shop identity on message rows', () => {
       });
       await store.updateZapReceiptGift('receipt', { payerAccountId: 'giver' });
       await store.closeCredit(id, new Date('2099-11-11T12:00:00.000Z'));
+      expect((await store.getById(id))?.goalDebtFrozen).toBe(true);
       const [payer] = await store.listCreditPayers(id);
       expect(payer?.[currency.toLowerCase() as 'usd' | 'chf' | 'eur' | 'php']).toBe(
         currency === 'USD'
