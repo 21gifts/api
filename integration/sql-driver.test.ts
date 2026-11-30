@@ -3370,6 +3370,212 @@ describe('PostgresFxSpotStore', () => {
   });
 });
 
+describe('PostgresWalletTransferStore re-read of an unchanged observation', () => {
+  test('writes no row and no db_change row; a status change writes exactly one UPDATE', async () => {
+    const { client, sql } = createBunSqlClient(databaseUrl, { max: 1 });
+    const accountId = crypto.randomUUID();
+    const hex64 = (): string =>
+      `${crypto.randomUUID().replaceAll('-', '')}${crypto.randomUUID().replaceAll('-', '')}`;
+    const walletKey = `02${hex64()}`;
+    const counterpartyKey = `03${hex64()}`;
+    const transferId = crypto.randomUUID();
+    const tokenHash = hex64();
+    type ChangeRow = {
+      op: string;
+      before: Record<string, unknown> | null;
+      after: Record<string, unknown> | null;
+    };
+    const changes = (table: string, keyColumn: string, key: string): Promise<ChangeRow[]> =>
+      client.query(
+        `SELECT op, before, after FROM db_change
+         WHERE table_name = $1 AND COALESCE(after, before) ->> $2 = $3
+         ORDER BY id`,
+        [table, keyColumn, key],
+      );
+    try {
+      await migrateAuthSchema(client);
+      await migrateMessageSchema(client);
+      await migrateWalletSchema(client);
+      await migrateDbChangeSchema(client);
+      await new PostgresAuthStore(client).createAccount({
+        id: accountId,
+        linkingKey: null,
+        role: 'verified',
+        name: null,
+        username: `seen_${accountId.slice(0, 8)}`,
+        location: null,
+        forumLawsDismissed: false,
+        viewKey: hex64(),
+        createdAt: Date.now(),
+        rulesAgreedAt: null,
+        walletRequired: true,
+      });
+      const store = new PostgresWalletTransferStore(client);
+      const transfer = {
+        accountId,
+        walletPubkey: walletKey,
+        transferId,
+        direction: 'in' as const,
+        type: 'transfer' as const,
+        status: 'pending' as const,
+        amountSats: 21,
+        counterpartyPubkey: counterpartyKey,
+        counterpartyPubkeys: [counterpartyKey],
+        sparkInvoice: null,
+        transferCreatedAt: new Date('2026-11-28T12:00:00.000Z'),
+        transferUpdatedAt: new Date('2026-11-28T12:00:01.000Z'),
+        seenAt: new Date('2026-11-28T12:01:00.000Z'),
+      };
+      const transferState = (): Promise<{ status: string; last_seen_at: Date }[]> =>
+        client.query(
+          `SELECT status, last_seen_at FROM wallet_transfer
+           WHERE account_id = $1 AND wallet_pubkey = $2 AND transfer_id = $3`,
+          [accountId, walletKey, transferId],
+        );
+
+      await expect(store.upsertTransfer(transfer)).resolves.toEqual({
+        inserted: true,
+        updated: false,
+        shopPaymentBecameCompleted: false,
+      });
+      // Re-read by later passes: the same facts, then the same facts without an operator time.
+      await expect(
+        store.upsertTransfer({ ...transfer, seenAt: new Date('2026-11-28T12:02:00.000Z') }),
+      ).resolves.toEqual({ inserted: false, updated: false, shopPaymentBecameCompleted: false });
+      await expect(
+        store.upsertTransfer({
+          ...transfer,
+          transferUpdatedAt: null,
+          seenAt: new Date('2026-11-28T12:03:00.000Z'),
+        }),
+      ).resolves.toEqual({ inserted: false, updated: false, shopPaymentBecameCompleted: false });
+      const transferInsert = await changes('wallet_transfer', 'transfer_id', transferId);
+      expect(transferInsert.map((r) => r.op)).toEqual(['INSERT']);
+      await expect(transferState()).resolves.toEqual([
+        { status: 'pending', last_seen_at: new Date('2026-11-28T12:01:00.000Z') },
+      ]);
+
+      // A status change writes the row once, with the seen time of that observation.
+      await expect(
+        store.upsertTransfer({
+          ...transfer,
+          status: 'completed',
+          transferUpdatedAt: new Date('2026-11-28T12:05:00.000Z'),
+          seenAt: new Date('2026-11-28T12:06:00.000Z'),
+        }),
+      ).resolves.toEqual({ inserted: false, updated: true, shopPaymentBecameCompleted: false });
+      const transferChanges = await changes('wallet_transfer', 'transfer_id', transferId);
+      expect(transferChanges.map((r) => r.op)).toEqual(['INSERT', 'UPDATE']);
+      expect(transferChanges[1]?.before?.['status']).toBe('pending');
+      expect(transferChanges[1]?.after?.['status']).toBe('completed');
+      await expect(transferState()).resolves.toEqual([
+        { status: 'completed', last_seen_at: new Date('2026-11-28T12:06:00.000Z') },
+      ]);
+
+      // The trigger itself skips an UPDATE whose old and new row are identical.
+      await client.execute(
+        `UPDATE wallet_transfer SET status = status
+         WHERE account_id = $1 AND wallet_pubkey = $2 AND transfer_id = $3`,
+        [accountId, walletKey, transferId],
+      );
+      expect(await changes('wallet_transfer', 'transfer_id', transferId)).toHaveLength(2);
+
+      const token = {
+        accountId,
+        walletPubkey: walletKey,
+        transactionHash: tokenHash,
+        tokenIdentifier: 'cd'.repeat(32),
+        direction: 'in' as const,
+        amount: '21',
+        counterpartyPubkeys: [counterpartyKey],
+        inputCount: 1,
+        resolvedInputCount: 1,
+        sparkInvoices: [],
+        type: 'transfer' as const,
+        status: 'started' as const,
+        transactionCreatedAt: new Date('2026-11-28T12:00:00.000Z'),
+        transactionExpiryAt: null,
+        seenAt: new Date('2026-11-28T12:01:00.000Z'),
+      };
+      const tokenState = (): Promise<{ status: string; last_seen_at: Date }[]> =>
+        client.query(
+          `SELECT status, last_seen_at FROM wallet_token_transaction
+           WHERE account_id = $1 AND wallet_pubkey = $2 AND transaction_hash = $3`,
+          [accountId, walletKey, tokenHash],
+        );
+      await store.upsertTokenTransaction(token);
+      await store.upsertTokenTransaction({
+        ...token,
+        seenAt: new Date('2026-11-28T12:02:00.000Z'),
+      });
+      const tokenChanges = (): Promise<ChangeRow[]> =>
+        changes('wallet_token_transaction', 'transaction_hash', tokenHash);
+      expect((await tokenChanges()).map((r) => r.op)).toEqual(['INSERT']);
+      await expect(tokenState()).resolves.toEqual([
+        { status: 'started', last_seen_at: new Date('2026-11-28T12:01:00.000Z') },
+      ]);
+      await store.upsertTokenTransaction({
+        ...token,
+        status: 'finalized',
+        seenAt: new Date('2026-11-28T12:06:00.000Z'),
+      });
+      const tokenUpdate = await tokenChanges();
+      expect(tokenUpdate.map((r) => r.op)).toEqual(['INSERT', 'UPDATE']);
+      expect(tokenUpdate[1]?.before?.['status']).toBe('started');
+      expect(tokenUpdate[1]?.after?.['status']).toBe('finalized');
+      await expect(tokenState()).resolves.toEqual([
+        { status: 'finalized', last_seen_at: new Date('2026-11-28T12:06:00.000Z') },
+      ]);
+
+      // An unchanged 12:10 re-read keeps the 12:06 watermark.
+      await store.upsertTokenTransaction({
+        ...token,
+        status: 'finalized',
+        seenAt: new Date('2026-11-28T12:10:00.000Z'),
+      });
+      expect((await tokenChanges()).map((r) => r.op)).toEqual(['INSERT', 'UPDATE']);
+      await expect(tokenState()).resolves.toEqual([
+        { status: 'finalized', last_seen_at: new Date('2026-11-28T12:06:00.000Z') },
+      ]);
+      // Known, accepted limit: a late-written observation seen at 12:08, between the
+      // last change (12:06) and the unchanged re-read (12:10), is not older than the
+      // watermark, so it is written and shows in db_change.
+      await store.upsertTokenTransaction({
+        ...token,
+        status: 'started',
+        seenAt: new Date('2026-11-28T12:08:00.000Z'),
+      });
+      const lateChange = await tokenChanges();
+      expect(lateChange.map((r) => r.op)).toEqual(['INSERT', 'UPDATE', 'UPDATE']);
+      expect(lateChange[2]?.before?.['status']).toBe('finalized');
+      expect(lateChange[2]?.after?.['status']).toBe('started');
+      await expect(tokenState()).resolves.toEqual([
+        { status: 'started', last_seen_at: new Date('2026-11-28T12:08:00.000Z') },
+      ]);
+      // The next poll corrects it.
+      await store.upsertTokenTransaction({
+        ...token,
+        status: 'finalized',
+        seenAt: new Date('2026-11-28T12:12:00.000Z'),
+      });
+      const corrected = await tokenChanges();
+      expect(corrected.map((r) => r.op)).toEqual(['INSERT', 'UPDATE', 'UPDATE', 'UPDATE']);
+      expect(corrected[3]?.before?.['status']).toBe('started');
+      expect(corrected[3]?.after?.['status']).toBe('finalized');
+      await expect(tokenState()).resolves.toEqual([
+        { status: 'finalized', last_seen_at: new Date('2026-11-28T12:12:00.000Z') },
+      ]);
+    } finally {
+      await client.execute('DELETE FROM wallet_token_transaction WHERE account_id = $1', [
+        accountId,
+      ]);
+      await client.execute('DELETE FROM wallet_transfer WHERE account_id = $1', [accountId]);
+      await client.execute('DELETE FROM account WHERE id = $1', [accountId]);
+      await closeIfPossible(sql);
+    }
+  });
+});
+
 describe('PostgresWalletTransferStore UTC shop window', () => {
   test('is independent of the session TimeZone at the last UTC hour of D and D-2', async () => {
     const { client, sql } = createBunSqlClient(databaseUrl, { max: 1 });
@@ -3537,7 +3743,9 @@ describe('PostgresWalletTransferStore UTC shop window', () => {
         seenAt: new Date('2026-11-12T22:00:00.000Z'),
       });
       // A transfer time is compared only with another transfer time, never
-      // with the later poll clock stored in last_seen_at.
+      // with the later poll clock stored in last_seen_at. The last observation
+      // changes no stored fact (it keeps the operator time and the final status),
+      // so it writes nothing and last_seen_at stays at the 22:01 change.
       await store.upsertTransfer({
         ...transfer(missingTimeTransferId, '2026-11-12T20:00:00.000Z'),
         status: 'completed',
@@ -3560,7 +3768,7 @@ describe('PostgresWalletTransferStore UTC shop window', () => {
         {
           status: 'completed',
           transfer_updated_at: new Date('2026-11-12T21:00:00.000Z'),
-          last_seen_at: new Date('2026-11-12T23:00:00.000Z'),
+          last_seen_at: new Date('2026-11-12T22:01:00.000Z'),
         },
       ]);
 
@@ -3658,7 +3866,8 @@ describe('PostgresWalletTransferStore UTC shop window', () => {
           counterparty_pubkeys: [shopKey],
           input_count: 1,
           resolved_input_count: 1,
-          last_seen_at: new Date('2026-11-12T23:00:00.000Z'),
+          // The worse-resolved 23:00 observation changed no stored fact, so it wrote nothing.
+          last_seen_at: new Date('2026-11-12T22:00:00.000Z'),
         },
       ]);
       const unresolvedTokenHash = hex64();
@@ -8834,6 +9043,25 @@ describe('mergeAccounts and the shop payment rows', () => {
     return id;
   }
 
+  /**
+   * The database clock in epoch milliseconds.
+   *
+   * `mergeAccounts` judges a charge's expiry with Postgres `now()`
+   * (`src/lib/account-merge.ts`), so the timestamps of these tests are taken
+   * from the same clock. A test clock (`Date.now()`) that runs ahead of the
+   * database clock would otherwise leave `now - 1` in the database's future.
+   */
+  async function databaseNow(client: SqlClient): Promise<number> {
+    const rows = await client.query<{ ms: string | number }>(
+      `SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint::text AS ms`,
+    );
+    const ms = Number(rows[0]?.ms);
+    if (!Number.isSafeInteger(ms)) {
+      throw new Error('database clock unavailable');
+    }
+    return ms;
+  }
+
   function pendingCharge(
     accountId: string,
     now: number,
@@ -8865,7 +9093,7 @@ describe('mergeAccounts and the shop payment rows', () => {
       const pos = new PostgresPosStore(client, mergeDb);
       const from = await newAccount(auth);
       const into = await newAccount(auth);
-      const now = Date.now();
+      const now = await databaseNow(client);
       const fromCharge = pendingCharge(from, now);
       await pos.create(fromCharge);
       await pos.create(pendingCharge(into, now));
@@ -8925,7 +9153,7 @@ describe('mergeAccounts and the shop payment rows', () => {
       const shop = new PostgresShopPaymentStore(client, mergeDb);
       const from = await newAccount(auth);
       const into = await newAccount(auth);
-      const now = Date.now();
+      const now = await databaseNow(client);
       const charge = pendingCharge(from, now);
       await pos.create(charge);
       const open = {
@@ -8979,7 +9207,7 @@ describe('mergeAccounts and the shop payment rows', () => {
       const shop = new PostgresShopPaymentStore(client, mergeDb);
       const from = await newAccount(auth);
       const into = await newAccount(auth);
-      const now = Date.now();
+      const now = await databaseNow(client);
       const fromCharge = pendingCharge(from, now);
       await pos.create(fromCharge);
       const intoCharge = pendingCharge(into, now);
@@ -9029,7 +9257,7 @@ describe('mergeAccounts and the shop payment rows', () => {
       const shop = new PostgresShopPaymentStore(client, mergeDb);
       const from = await newAccount(auth);
       const into = await newAccount(auth);
-      const now = Date.now();
+      const now = await databaseNow(client);
       // The survivor has no pending charge, so the merged account's pending
       // charge is not deleted but moved by the catalog update.
       const fromCharge = pendingCharge(from, now);
@@ -9124,7 +9352,7 @@ describe('mergeAccounts and the shop payment rows', () => {
       const shop = new PostgresShopPaymentStore(client, mergeDb);
       const from = await newAccount(auth);
       const into = await newAccount(auth);
-      const now = Date.now();
+      const now = await databaseNow(client);
       const fromCharge = pendingCharge(from, now);
       await pos.create(fromCharge);
       const intoCharge = pendingCharge(into, now);

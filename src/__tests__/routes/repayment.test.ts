@@ -2073,38 +2073,46 @@ describe('repayment from the in-app wallet', () => {
   });
 
   it('closes a collecting loan idempotently and reports the collected amount', async () => {
-    const { app, messages } = await readyCredit({
-      fundedAt: null,
-      goalCurrency: 'USD',
-      goalAmount: '2.10',
-      rate: true,
-    });
-    const first = await app.request(`/messages/${CREDIT}/repayment/close`, {
-      method: 'POST',
-      headers: { authorization: 'Bearer acc' },
-    });
-    expect(first.status).toBe(200);
-    const body = (await first.json()) as {
-      fundedAt: string;
-      closedAt: string;
-      collectedSats: number;
-      collectedAmount: string | null;
-    };
-    expect(body.collectedSats).toBe(21);
-    expect(body.collectedAmount).toBe('0.21');
-    expect(body.fundedAt).toBe(body.closedAt);
-    expect(await (await app.request(`/messages/${CREDIT}/repayment`)).json()).toMatchObject({
-      closedAt: body.closedAt,
-    });
-    const again = await app.request(`/messages/${CREDIT}/repayment/close`, {
-      method: 'POST',
-      headers: { authorization: 'Bearer acc' },
-    });
-    expect(again.status).toBe(200);
-    expect(await again.json()).toEqual(body);
-    expect((await messages.getById(CREDIT))?.goalClosedAt).toBeInstanceOf(Date);
-    const noAuth = await app.request(`/messages/${CREDIT}/repayment/close`, { method: 'POST' });
-    expect(noAuth.status).toBe(401);
+    // The store stamps receipts with the system clock and the close counts only
+    // receipts recorded through the route clock `now()`; both read one clock.
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(now()));
+    try {
+      const { app, messages } = await readyCredit({
+        fundedAt: null,
+        goalCurrency: 'USD',
+        goalAmount: '2.10',
+        rate: true,
+      });
+      const first = await app.request(`/messages/${CREDIT}/repayment/close`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer acc' },
+      });
+      expect(first.status).toBe(200);
+      const body = (await first.json()) as {
+        fundedAt: string;
+        closedAt: string;
+        collectedSats: number;
+        collectedAmount: string | null;
+      };
+      expect(body.collectedSats).toBe(21);
+      expect(body.collectedAmount).toBe('0.21');
+      expect(body.fundedAt).toBe(body.closedAt);
+      expect(await (await app.request(`/messages/${CREDIT}/repayment`)).json()).toMatchObject({
+        closedAt: body.closedAt,
+      });
+      const again = await app.request(`/messages/${CREDIT}/repayment/close`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer acc' },
+      });
+      expect(again.status).toBe(200);
+      expect(await again.json()).toEqual(body);
+      expect((await messages.getById(CREDIT))?.goalClosedAt).toBeInstanceOf(Date);
+      const noAuth = await app.request(`/messages/${CREDIT}/repayment/close`, { method: 'POST' });
+      expect(noAuth.status).toBe(401);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('keeps the close receipt fixed when an existing gift invoice settles later', async () => {
@@ -2152,71 +2160,83 @@ describe('repayment from the in-app wallet', () => {
   });
 
   it('takes the message lock before collecting the close response snapshot', async () => {
-    const { app, messages } = await readyCredit({ fundedAt: null });
-    const preview = vi.spyOn(messages, 'previewCreditPayerSnapshot');
-    const unassigned = vi.spyOn(messages, 'sumUnassignedCreditSats');
-    const withMessageLock = messages.withMessageLock.bind(messages);
-    let injected = false;
-    vi.spyOn(messages, 'withMessageLock').mockImplementation(async (messageId, run) => {
-      if (!injected) {
-        injected = true;
-        await messages.recordZapReceipt('r-between-snapshot-and-close', CREDIT, 5, null);
-      }
-      return withMessageLock(messageId, run);
-    });
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(now()));
+    try {
+      const { app, messages } = await readyCredit({ fundedAt: null });
+      const preview = vi.spyOn(messages, 'previewCreditPayerSnapshot');
+      const unassigned = vi.spyOn(messages, 'sumUnassignedCreditSats');
+      const withMessageLock = messages.withMessageLock.bind(messages);
+      let injected = false;
+      vi.spyOn(messages, 'withMessageLock').mockImplementation(async (messageId, run) => {
+        if (!injected) {
+          injected = true;
+          await messages.recordZapReceipt('r-between-snapshot-and-close', CREDIT, 5, null);
+        }
+        return withMessageLock(messageId, run);
+      });
 
-    const response = await app.request(`/messages/${CREDIT}/repayment/close`, {
-      method: 'POST',
-      headers: { authorization: 'Bearer acc' },
-    });
+      const response = await app.request(`/messages/${CREDIT}/repayment/close`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer acc' },
+      });
 
-    expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({ collectedSats: 26 });
-    expect(preview).toHaveBeenCalledWith(CREDIT, 'USD', 'closed', false);
-    expect(unassigned).toHaveBeenCalledWith(CREDIT, true, 'closed');
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ collectedSats: 26 });
+      expect(preview).toHaveBeenCalledWith(CREDIT, 'USD', 'closed', false);
+      expect(unassigned).toHaveBeenCalledWith(CREDIT, true, 'closed');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('reports named and anonymous fiat received through close after natural funding', async () => {
-    const { app, messages } = await readyCredit({ goalCurrency: 'USD', rate: true });
-    await messages.recordZapReceipt('r-after-funding', CREDIT, 5, {
-      usd: '0.05',
-      chf: null,
-      eur: null,
-      php: null,
-    });
-    await messages.updateZapReceiptGift('r-after-funding', { payerAccountId: GIVER });
-    await messages.recordZapReceipt('r-anonymous-after-funding', CREDIT, 4, {
-      usd: '0.04',
-      chf: null,
-      eur: null,
-      php: null,
-    });
-    vi.spyOn(messages, 'listCreditPayers').mockResolvedValue([
-      {
-        accountId: GIVER,
-        sats: 21,
-        usd: '0.21',
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(now()));
+    try {
+      const { app, messages } = await readyCredit({ goalCurrency: 'USD', rate: true });
+      await messages.recordZapReceipt('r-after-funding', CREDIT, 5, {
+        usd: '0.05',
         chf: null,
         eur: null,
         php: null,
-      },
-    ]);
+      });
+      await messages.updateZapReceiptGift('r-after-funding', { payerAccountId: GIVER });
+      await messages.recordZapReceipt('r-anonymous-after-funding', CREDIT, 4, {
+        usd: '0.04',
+        chf: null,
+        eur: null,
+        php: null,
+      });
+      vi.spyOn(messages, 'listCreditPayers').mockResolvedValue([
+        {
+          accountId: GIVER,
+          sats: 21,
+          usd: '0.21',
+          chf: null,
+          eur: null,
+          php: null,
+        },
+      ]);
 
-    const response = await app.request(`/messages/${CREDIT}/repayment/close`, {
-      method: 'POST',
-      headers: { authorization: 'Bearer acc' },
-    });
+      const response = await app.request(`/messages/${CREDIT}/repayment/close`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer acc' },
+      });
 
-    expect(response.status).toBe(200);
-    const body = await response.json();
-    expect(body).toMatchObject({ collectedSats: 30, collectedAmount: '0.30' });
+      expect(response.status).toBe(200);
+      const body = await response.json();
+      expect(body).toMatchObject({ collectedSats: 30, collectedAmount: '0.30' });
 
-    const repeated = await app.request(`/messages/${CREDIT}/repayment/close`, {
-      method: 'POST',
-      headers: { authorization: 'Bearer acc' },
-    });
-    expect(repeated.status).toBe(200);
-    expect(await repeated.json()).toEqual(body);
+      const repeated = await app.request(`/messages/${CREDIT}/repayment/close`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer acc' },
+      });
+      expect(repeated.status).toBe(200);
+      expect(await repeated.json()).toEqual(body);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('treats an empty frozen fiat snapshot as zero debt on every loan route', async () => {
