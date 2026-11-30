@@ -4873,11 +4873,24 @@ record of the value-movement facts those two sources observe or report.
   observation times. Raw SDK rows, signatures, secret keys, commitments,
   and revocation secrets are never stored in this table or `db_change`.
   Its current row changes only when the incoming server observation is not older
-  than `last_seen_at` and changes a stored fact (every column except
-  `last_seen_at`, compared with `IS DISTINCT FROM` after the resolution rule
-  below); a re-read of an unchanged token transaction writes nothing and leaves
-  no `db_change` row, so `last_seen_at`, the ordering watermark, is the seen time
-  of the last change. A later observation with fewer resolved inputs may update
+  than `last_seen_at`, does not replace a stored final status (`finalized` or
+  `cancelled`) with a non-final one (`started`, `signed`, `revealed`, or
+  `unknown`), and changes a stored fact (every column except `last_seen_at`,
+  compared with `IS DISTINCT FROM` after the resolution rule below); otherwise
+  the whole observation is ignored. A re-read of an unchanged token transaction
+  writes nothing and leaves no `db_change` row, so `last_seen_at`, the seen-time
+  watermark, is the seen time of the last change; the final-status rule rejects
+  a stale non-final observation that is older than a later unchanged re-read
+  but newer than that change. One final status may still replace the other.
+
+  | Stored status                           | Incoming status                         | Incoming seen time vs `last_seen_at` | Result                           |
+  | --------------------------------------- | --------------------------------------- | ------------------------------------ | -------------------------------- |
+  | any                                     | any                                     | older                                | ignored                          |
+  | `finalized`/`cancelled`                 | `started`/`signed`/`revealed`/`unknown` | not older                            | ignored                          |
+  | `finalized`/`cancelled`                 | `finalized`/`cancelled`                 | not older                            | written if a stored fact changes |
+  | `started`/`signed`/`revealed`/`unknown` | any                                     | not older                            | written if a stored fact changes |
+
+  A later observation with fewer resolved inputs may update
   its other facts and `last_seen_at`, but cannot replace direction, amount,
   counterparties, or the better resolution counts. Pre-migration rows have null counts; an incomplete
   observation cannot replace their projection, while a fully resolved one can.
@@ -4889,6 +4902,7 @@ record of the value-movement facts those two sources observe or report.
   earliest first observation and latest non-projection facts, but choose
   direction, amount, counterparties, and resolution counts from the
   better-resolved row (latest observation breaks an equal-quality tie).
+
 - `wallet_transfer_sync`: the durable per-account/per-wallet time of the last
   complete history pass. An account-merge duplicate keeps the maximum time.
   It drives the daily full reread and is operational

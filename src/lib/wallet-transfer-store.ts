@@ -389,6 +389,22 @@ function tokenFactsEqual(
   );
 }
 
+/**
+ * Whether an incoming token status would replace a stored final one (`finalized` or
+ * `cancelled`, the statuses that leave the pending cursor) with a non-final one.
+ * Operator token statuses only move forward, so such an observation is stale.
+ */
+function tokenStatusRegresses(
+  stored: WalletTokenTransactionStatus,
+  incoming: WalletTokenTransactionStatus,
+): boolean {
+  return (
+    (stored === 'finalized' || stored === 'cancelled') &&
+    incoming !== 'finalized' &&
+    incoming !== 'cancelled'
+  );
+}
+
 function dayOf(row: WalletTransferRecord): string | null {
   const at = row.transferUpdatedAt ?? row.transferCreatedAt;
   return at === null ? null : utcDayKey(at.getTime());
@@ -554,7 +570,13 @@ export class InMemoryWalletTransferStore
   upsertTokenTransaction(row: WalletTokenTransactionRecord): Promise<void> {
     const key = `${row.accountId}\u0000${row.walletPubkey}\u0000${row.transactionHash}`;
     const existing = this.#tokens.get(key);
-    if (existing !== undefined && row.seenAt.getTime() < existing.seenAt.getTime()) {
+    // Like the SQL guard: an older observation, or one that would turn a stored
+    // final status back into a non-final one, is ignored.
+    if (
+      existing !== undefined &&
+      (row.seenAt.getTime() < existing.seenAt.getTime() ||
+        tokenStatusRegresses(existing.status, row.status))
+    ) {
       return Promise.resolve();
     }
     const next = {
@@ -776,6 +798,15 @@ const TOKEN_RESOLVED_INPUT_COUNT_NEXT = `CASE
            ELSE GREATEST(EXCLUDED.resolved_input_count,
                          wallet_token_transaction.resolved_input_count)
          END`;
+
+/**
+ * Whether the conflict update keeps a stored final token status (`finalized` or
+ * `cancelled`): such a row never takes a non-final incoming status. Because an
+ * unchanged re-read does not advance `last_seen_at`, the seen-time watermark alone
+ * cannot reject a stale observation that is newer than the last change.
+ */
+const TOKEN_FINAL_STATUS_KEPT = `NOT (wallet_token_transaction.status IN ('finalized', 'cancelled')
+              AND EXCLUDED.status NOT IN ('finalized', 'cancelled'))`;
 
 /**
  * Whether the conflict update changes any stored fact of `wallet_token_transaction`
@@ -1008,6 +1039,7 @@ export class PostgresWalletTransferStore
          transaction_expiry_at = EXCLUDED.transaction_expiry_at,
          last_seen_at = EXCLUDED.last_seen_at
        WHERE EXCLUDED.last_seen_at >= wallet_token_transaction.last_seen_at
+         AND ${TOKEN_FINAL_STATUS_KEPT}
          AND ${TOKEN_VALUES_CHANGE}`,
       [
         row.accountId,
