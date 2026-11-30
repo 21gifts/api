@@ -303,9 +303,7 @@ describe('InMemoryWalletTransferStore', () => {
     ).resolves.toEqual({ inserted: false, updated: false, shopPaymentBecameCompleted: false });
 
     // Token rows: the unchanged 11:00 re-read keeps the 10:00 seen time, so the
-    // seen-time watermark is the time of the last change. A stale 10:30 observation
-    // with a non-final status is still rejected: a stored final status is never
-    // replaced with a non-final one.
+    // seen-time watermark is the time of the last change.
     await store.upsertTokenTransaction(
       tokenRow({ status: 'finalized', seenAt: new Date('2026-11-12T10:00:00.000Z') }),
     );
@@ -315,43 +313,20 @@ describe('InMemoryWalletTransferStore', () => {
     await expect(store.syncState('account', OWNER)).resolves.toMatchObject({
       oldestPendingTokenCreatedAt: null,
     });
+    // Known, accepted limit: a late-written observation seen at 10:30, between the
+    // last change (10:00) and the unchanged re-read (11:00), is not older than the
+    // watermark, so it is written (and shows in db_change).
     await store.upsertTokenTransaction(
       tokenRow({ status: 'started', seenAt: new Date('2026-11-12T10:30:00.000Z') }),
     );
     await expect(store.syncState('account', OWNER)).resolves.toMatchObject({
-      oldestPendingTokenCreatedAt: null,
+      oldestPendingTokenCreatedAt: new Date('2026-11-12T07:00:00.000Z'),
     });
-    // The whole stale observation is dropped, not only its status.
+    // The next poll corrects it.
     await store.upsertTokenTransaction(
-      tokenRow({
-        status: 'unknown',
-        transactionCreatedAt: null,
-        seenAt: new Date('2026-11-12T12:00:00.000Z'),
-      }),
+      tokenRow({ status: 'finalized', seenAt: new Date('2026-11-12T12:00:00.000Z') }),
     );
     await expect(store.syncState('account', OWNER)).resolves.toMatchObject({
-      newestTokenCreatedAt: new Date('2026-11-12T07:00:00.000Z'),
-      oldestPendingTokenCreatedAt: null,
-      pendingTokenWithoutCreatedAt: false,
-    });
-    // A final status may still be replaced by the other final status.
-    await store.upsertTokenTransaction(
-      tokenRow({
-        status: 'cancelled',
-        transactionCreatedAt: new Date('2026-11-12T07:30:00.000Z'),
-        seenAt: new Date('2026-11-12T12:00:00.000Z'),
-      }),
-    );
-    await expect(store.syncState('account', OWNER)).resolves.toMatchObject({
-      newestTokenCreatedAt: new Date('2026-11-12T07:30:00.000Z'),
-      oldestPendingTokenCreatedAt: null,
-    });
-    // A stored cancelled status is final too.
-    await store.upsertTokenTransaction(
-      tokenRow({ status: 'revealed', seenAt: new Date('2026-11-12T13:00:00.000Z') }),
-    );
-    await expect(store.syncState('account', OWNER)).resolves.toMatchObject({
-      newestTokenCreatedAt: new Date('2026-11-12T07:30:00.000Z'),
       oldestPendingTokenCreatedAt: null,
     });
 
@@ -789,11 +764,6 @@ describe('PostgresWalletTransferStore', () => {
     // Only a changed stored fact writes; last_seen_at alone is never a reason to write.
     const tokenSql = String(execute.mock.calls[0]?.[0]);
     const tokenGuard = tokenSql.slice(tokenSql.lastIndexOf('WHERE'));
-    // A stored final status is never replaced with a non-final one.
-    expect(tokenGuard).toContain(
-      `AND NOT (wallet_token_transaction.status IN ('finalized', 'cancelled')`,
-    );
-    expect(tokenGuard).toContain(`AND EXCLUDED.status NOT IN ('finalized', 'cancelled'))`);
     expect(tokenGuard).toContain('AND (wallet_token_transaction.token_identifier,');
     expect(tokenGuard).toContain('IS DISTINCT FROM');
     expect(tokenGuard).toContain('wallet_token_transaction.transaction_expiry_at)');

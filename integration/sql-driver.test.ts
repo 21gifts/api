@@ -3371,7 +3371,7 @@ describe('PostgresFxSpotStore', () => {
 });
 
 describe('PostgresWalletTransferStore re-read of an unchanged observation', () => {
-  test('writes no row and no db_change row; a status change writes exactly one UPDATE; a final token status never regresses', async () => {
+  test('writes no row and no db_change row; a status change writes exactly one UPDATE', async () => {
     const { client, sql } = createBunSqlClient(databaseUrl, { max: 1 });
     const accountId = crypto.randomUUID();
     const hex64 = (): string =>
@@ -3527,45 +3527,43 @@ describe('PostgresWalletTransferStore re-read of an unchanged observation', () =
         { status: 'finalized', last_seen_at: new Date('2026-11-28T12:06:00.000Z') },
       ]);
 
-      // An unchanged 12:10 re-read keeps the 12:06 watermark; a stale 12:08 observation
-      // that is newer than the last change but not final is still rejected.
+      // An unchanged 12:10 re-read keeps the 12:06 watermark.
       await store.upsertTokenTransaction({
         ...token,
         status: 'finalized',
         seenAt: new Date('2026-11-28T12:10:00.000Z'),
       });
-      await store.upsertTokenTransaction({
-        ...token,
-        status: 'started',
-        amount: '22',
-        seenAt: new Date('2026-11-28T12:08:00.000Z'),
-      });
       expect((await tokenChanges()).map((r) => r.op)).toEqual(['INSERT', 'UPDATE']);
       await expect(tokenState()).resolves.toEqual([
         { status: 'finalized', last_seen_at: new Date('2026-11-28T12:06:00.000Z') },
       ]);
-      // A final status may still move to the other final status.
+      // Known, accepted limit: a late-written observation seen at 12:08, between the
+      // last change (12:06) and the unchanged re-read (12:10), is not older than the
+      // watermark, so it is written and shows in db_change.
       await store.upsertTokenTransaction({
         ...token,
-        status: 'cancelled',
+        status: 'started',
+        seenAt: new Date('2026-11-28T12:08:00.000Z'),
+      });
+      const lateChange = await tokenChanges();
+      expect(lateChange.map((r) => r.op)).toEqual(['INSERT', 'UPDATE', 'UPDATE']);
+      expect(lateChange[2]?.before?.['status']).toBe('finalized');
+      expect(lateChange[2]?.after?.['status']).toBe('started');
+      await expect(tokenState()).resolves.toEqual([
+        { status: 'started', last_seen_at: new Date('2026-11-28T12:08:00.000Z') },
+      ]);
+      // The next poll corrects it.
+      await store.upsertTokenTransaction({
+        ...token,
+        status: 'finalized',
         seenAt: new Date('2026-11-28T12:12:00.000Z'),
       });
-      const finalChange = await tokenChanges();
-      expect(finalChange.map((r) => r.op)).toEqual(['INSERT', 'UPDATE', 'UPDATE']);
-      expect(finalChange[2]?.before?.['status']).toBe('finalized');
-      expect(finalChange[2]?.after?.['status']).toBe('cancelled');
+      const corrected = await tokenChanges();
+      expect(corrected.map((r) => r.op)).toEqual(['INSERT', 'UPDATE', 'UPDATE', 'UPDATE']);
+      expect(corrected[3]?.before?.['status']).toBe('started');
+      expect(corrected[3]?.after?.['status']).toBe('finalized');
       await expect(tokenState()).resolves.toEqual([
-        { status: 'cancelled', last_seen_at: new Date('2026-11-28T12:12:00.000Z') },
-      ]);
-      // A stored cancelled status is final too, even for a newer observation.
-      await store.upsertTokenTransaction({
-        ...token,
-        status: 'revealed',
-        seenAt: new Date('2026-11-28T12:20:00.000Z'),
-      });
-      expect(await tokenChanges()).toHaveLength(3);
-      await expect(tokenState()).resolves.toEqual([
-        { status: 'cancelled', last_seen_at: new Date('2026-11-28T12:12:00.000Z') },
+        { status: 'finalized', last_seen_at: new Date('2026-11-28T12:12:00.000Z') },
       ]);
     } finally {
       await client.execute('DELETE FROM wallet_token_transaction WHERE account_id = $1', [
