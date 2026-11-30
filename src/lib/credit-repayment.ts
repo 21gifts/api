@@ -504,14 +504,12 @@ type FiatCode = keyof typeof FIAT_CENTS;
  * Whole units each giver is owed.
  *
  * Bitcoin asks use the sats they paid. Fiat asks use the cents recorded in
- * the goal currency, including a 1-cent gift. When at least one named giver
- * has a recorded amount, a named giver without one is owed 0 cents, as an
- * early close freezes it, so a gift without an amount never changes what
- * another giver is owed (`docs/fiat-amounts.md`: a missing amount is not
- * filled from another row). Only when no named giver has a recorded amount
- * is the typed amount split by sat weight. Sats with no account are weight
- * on that split and are then dropped, so they are not repaid to someone
- * else. An empty account does not erase a recorded snapshot.
+ * the goal currency, including a 1-cent gift, when every named giver has a
+ * recorded amount. When any named giver has none (null or unparsable), the
+ * typed amount is split by sat weight across all givers instead; no missing
+ * amount is filled in. Sats with no account are weight on that split and are
+ * then dropped, so they are not repaid to someone else. An empty account does
+ * not erase a recorded snapshot.
  *
  * @param goalCurrency - Ask currency, or null.
  * @param goalAmount - Typed fiat amount, used only when a snapshot is missing.
@@ -533,8 +531,8 @@ export function payerDebtUnits(
         units: typeof amount === 'string' ? fiatAmountToCents(amount) : null,
       };
     });
-    if (priced.some((payer) => payer.units !== null)) {
-      return priced.map((payer) => ({ accountId: payer.accountId, units: payer.units ?? 0n }));
+    if (named.length > 0 && priced.every((payer) => payer.units !== null)) {
+      return priced.map((payer) => ({ accountId: payer.accountId, units: payer.units as bigint }));
     }
     if (goalAmount === null || goalAmount === undefined) {
       return 'unavailable';

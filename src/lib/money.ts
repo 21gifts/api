@@ -495,6 +495,36 @@ export function checkShownFiatAgainstSpot(
 }
 
 /**
+ * Price invoice sats at the stored spot quote, for a gift whose amounts the
+ * server pins itself because the payer sent none.
+ *
+ * Each currency is the exact spot value of `sats` in cents, rounded down
+ * (`floor(sats × fiatPerBtc × 100 / 10^8)`), so it never favours the payer
+ * and always passes {@link checkShownFiatAgainstSpot} at the same rates. A
+ * currency without a usable rate is null. Integer math only.
+ *
+ * @param sats - Invoice sats (non-negative whole number).
+ * @param rates - Fiat per 1 BTC from a fresh stored spot quote.
+ * @returns The four amounts as two-decimal strings, or null per currency.
+ */
+export function spotFiatFromSats(
+  sats: number,
+  rates: Partial<Record<'USD' | 'CHF' | 'EUR' | 'PHP', string>>,
+): FiatAmounts {
+  const price = (code: 'USD' | 'CHF' | 'EUR' | 'PHP'): string | null => {
+    const rate = rates[code];
+    const parts = rate === undefined ? null : decimalParts(rate);
+    if (parts === null || parts.numerator <= 0n) {
+      return null;
+    }
+    const value = BigInt(sats) * parts.numerator * 100n;
+    const cents = value / (BigInt(SATS_PER_BTC) * 10n ** BigInt(parts.scale));
+    return `${String(cents / 100n)}.${String(cents % 100n).padStart(2, '0')}`;
+  };
+  return { usd: price('USD'), chf: price('CHF'), eur: price('EUR'), php: price('PHP') };
+}
+
+/**
  * Convert one quote, or `null` when that cross is missing.
  *
  * @param usdCents - Integer USD cents.

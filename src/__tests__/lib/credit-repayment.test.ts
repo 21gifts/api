@@ -509,20 +509,27 @@ describe('credit repayment', () => {
     expect(payerDebtUnits('USD', '1.00', [{ accountId: '', sats: 0 }])).toEqual([]);
   });
 
-  it('owes a giver without a recorded amount 0 cents beside one who has it', () => {
-    // Goal 100.00 USD. A shows 100.00 for 200k sats; B gave 200k sats with no
-    // USD amount. A keeps the full 100.00 instead of half by sat weight.
+  it('splits the typed amount by sat weight when any named giver lacks a recorded amount', () => {
+    // Goal 1.00 USD. A shows 0.50 for 500 sats; B gave 500 sats with no USD
+    // amount. All or nothing: the typed 1.00 is split, so each is owed 0.50.
     expect(
-      payerDebtUnits('USD', '100.00', [
-        { accountId: 'b', sats: 200_000, usd: null },
-        { accountId: 'a', sats: 200_000, usd: '100.00' },
-        { accountId: 'c', sats: 5, usd: 'nope' },
-        { accountId: '', sats: 9 },
+      payerDebtUnits('USD', '1.00', [
+        { accountId: 'a', sats: 500, usd: '0.50' },
+        { accountId: 'b', sats: 500, usd: null },
       ]),
     ).toEqual([
-      { accountId: 'b', units: 0n },
-      { accountId: 'a', units: 10_000n },
-      { accountId: 'c', units: 0n },
+      { accountId: 'a', units: 50n },
+      { accountId: 'b', units: 50n },
+    ]);
+    // An unparsable amount is missing too.
+    expect(
+      payerDebtUnits('USD', '1.00', [
+        { accountId: 'a', sats: 300, usd: '0.10' },
+        { accountId: 'c', sats: 100, usd: 'nope' },
+      ]),
+    ).toEqual([
+      { accountId: 'a', units: 75n },
+      { accountId: 'c', units: 25n },
     ]);
   });
 });

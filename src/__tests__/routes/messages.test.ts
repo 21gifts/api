@@ -5957,8 +5957,9 @@ describe('POST /messages/:id/invoice', () => {
       expect(member.res.status).toBe(400);
       expect(member.attempt).toMatchObject({ result: 'bad_body', authorAccountId: 'bob' });
 
-      // With the USD amount, without amount keys, once funded, on a bitcoin
-      // credit, or on a plain ask, the gift goes on to the author checks.
+      // With the USD amount, without amount keys (the server pins the spot
+      // value), once funded, on a bitcoin credit, or on a plain ask, the gift
+      // goes on to the author checks.
       for (const [id, body] of [
         [ids.external, { sats: 1000, amountUsd: '0.50' }],
         [ids.external, { sats: 1000, amountUsd: '0.00' }],
@@ -5970,6 +5971,213 @@ describe('POST /messages/:id/invoice', () => {
         const passed = await pay(id, body);
         expect(passed.attempt?.result).toBe('no_author');
       }
+    });
+
+    it('pins the spot value of an unpinned gift to a collecting fiat credit, or mints nothing', async () => {
+      const ids = {
+        usd: '36363636-3636-4363-8363-363636363636',
+        chf: '37373737-3737-4373-8373-373737373737',
+        funded: '38383838-3838-4383-8383-383838383838',
+        bitcoin: '39393939-3939-4393-8393-393939393939',
+        plain: '3a3a3a3a-3a3a-43a3-83a3-3a3a3a3a3a3a',
+      };
+      type Pay = (
+        id: string,
+        body: Record<string, unknown>,
+      ) => Promise<{ res: Response; attempt: MessageInvoiceAttempt | undefined }>;
+      const setup = async (fxSpot: MessagesRouteDeps['fxSpot']): Promise<Pay> => {
+        const messageStore = new InMemoryMessageStore();
+        const app = mount(
+          await namedStore('Ada'),
+          messageStore,
+          fxSpot === undefined ? {} : { fxSpot },
+        );
+        const ask = async (id: string, over: Partial<MessageRow>): Promise<void> => {
+          await messageStore.create({
+            id,
+            accountId: null,
+            name: 'External',
+            text: 'fiat credit',
+            createdAt: new Date(now()),
+            hasPhoto: false,
+            ...unsignedNostrDefaults(),
+            goalSats: 2000,
+            goalCurrency: 'USD',
+            goalAmount: '2.00',
+            goalRepayable: true,
+            goalTermDays: 1,
+            goalFundedAt: null,
+            ...over,
+          });
+        };
+        await ask(ids.usd, {});
+        await ask(ids.chf, { goalCurrency: 'CHF' });
+        await ask(ids.funded, { goalFundedAt: new Date(now()) });
+        await ask(ids.bitcoin, { goalCurrency: 'BTC', goalAmount: '2000' });
+        await ask(ids.plain, { goalRepayable: null, goalTermDays: null });
+        return async (id, body) => {
+          const before = new Set((await messageStore.listInvoiceAttempts(100)).map((r) => r.id));
+          const res = await app.request(`/messages/${id}/invoice`, {
+            method: 'POST',
+            headers: { ...AUTH, 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+          });
+          const after = await messageStore.listInvoiceAttempts(100);
+          return { res, attempt: after.find((row) => !before.has(row.id)) };
+        };
+      };
+
+      // 1000 sats at the fresh quote: 0.50 USD, 0.45 CHF, 0.46 EUR, 28.00 PHP.
+      // The server pins them, so the gift goes on to the author checks with an
+      // amount in the credit currency.
+      const fresh = await setup({ latest: async () => quote });
+      for (const id of [ids.usd, ids.chf]) {
+        const pinned = await fresh(id, { sats: 1000 });
+        expect(pinned.attempt).toMatchObject({
+          result: 'no_author',
+          fiatPinned: true,
+          amountUsd: '0.50',
+          amountChf: '0.45',
+          amountEur: '0.46',
+          amountPhp: '28.00',
+        });
+      }
+      // Rounded down, never in the payer's favour: 19 sats is 0.0095 USD.
+      const dust = await fresh(ids.usd, { sats: 19 });
+      expect(dust.attempt).toMatchObject({ fiatPinned: true, amountUsd: '0.00' });
+
+      const expectRefused = async (pay: Pay, id: string): Promise<void> => {
+        const { res, attempt } = await pay(id, { sats: 1000 });
+        expect(res.status).toBe(503);
+        expect(await res.json()).toEqual({ error: 'Messages are unavailable' });
+        expect(attempt).toMatchObject({
+          result: 'spot_unavailable',
+          httpStatus: 503,
+          authorAccountId: 'acc',
+          pr: null,
+          paymentHash: null,
+          fiatPinned: false,
+          amountUsd: null,
+          amountChf: null,
+          amountEur: null,
+          amountPhp: null,
+        });
+      };
+      // No reader, no quote, a failed read, a stale or unreadable quote, or a
+      // quote without the credit currency (an unusable rate counts as none).
+      await expectRefused(await setup(undefined), ids.usd);
+      await expectRefused(await setup({ latest: async () => null }), ids.usd);
+      await expectRefused(
+        await setup({ latest: () => Promise.reject(new Error('spot down')) }),
+        ids.usd,
+      );
+      await expectRefused(
+        await setup({
+          latest: async () => ({ ...quote, asOf: new Date(now() - 10 * 60_000).toISOString() }),
+        }),
+        ids.usd,
+      );
+      await expectRefused(
+        await setup({ latest: async () => ({ ...quote, asOf: 'nope' }) }),
+        ids.usd,
+      );
+      const usdOnly = await setup({
+        latest: async () => ({ ...quote, rates: { USD: '50000.00', CHF: '0' } }),
+      });
+      await expectRefused(usdOnly, ids.chf);
+      expect((await usdOnly(ids.usd, { sats: 1000 })).attempt).toMatchObject({
+        result: 'no_author',
+        fiatPinned: true,
+        amountUsd: '0.50',
+        amountChf: null,
+      });
+
+      // Once funded, on a bitcoin credit, or on a plain ask, an unpinned gift
+      // reads no spot and stays unpinned.
+      const latest = vi.fn(async () => null);
+      const other = await setup({ latest });
+      for (const id of [ids.funded, ids.bitcoin, ids.plain]) {
+        const passed = await other(id, { sats: 1000 });
+        expect(passed.attempt).toMatchObject({
+          result: 'no_author',
+          fiatPinned: false,
+          amountUsd: null,
+        });
+      }
+      expect(latest).not.toHaveBeenCalled();
+    });
+
+    it('stores the server-pinned amount on the minted gift to a collecting fiat credit', async () => {
+      const { parseNostrKek } = await import('@/lib/nostr/kek');
+      const { ensureAccountNostrKey } = await import('@/lib/nostr/keys');
+      const kek = parseNostrKek('11'.repeat(32));
+      const authStore = await namedStore('Ada');
+      await ensureAccountNostrKey(authStore, 'acc', kek);
+      const messageStore = new InMemoryMessageStore();
+      const messageId = '3b3b3b3b-3b3b-43b3-83b3-3b3b3b3b3b3b';
+      await messageStore.create({
+        id: messageId,
+        accountId: 'acc',
+        name: 'Ada',
+        text: 'collecting fiat credit',
+        createdAt: new Date(now()),
+        hasPhoto: false,
+        ...unsignedNostrDefaults(),
+        eventId: 'ee'.repeat(32),
+        goalSats: 2000,
+        goalCurrency: 'PHP',
+        goalAmount: '56.00',
+        goalRepayable: true,
+        goalTermDays: 1,
+        goalFundedAt: null,
+      });
+      const fetchImpl = async (input: string | URL | Request): Promise<Response> => {
+        if (String(input).includes('/.well-known/lnurlp/')) {
+          return Response.json({
+            callback: 'https://example.test/lnurlp/callback',
+            minSendable: 1000,
+            maxSendable: 10_000_000_000,
+            allowsNostr: true,
+            nostrPubkey: 'aa'.repeat(32),
+          });
+        }
+        return Response.json({ pr: 'lnbc21n1test' });
+      };
+      const app = new Hono().route(
+        '/messages',
+        messagesRoutes({
+          store: messageStore,
+          authStore,
+          now,
+          nostrKek: kek,
+          lnurlServer: LNURL_SERVER,
+          fetchImpl,
+          fxSpot: { latest: async () => quote },
+          postLimiter: new PostRateLimiter(),
+          replyLimiter: new PostRateLimiter(REPLY_POST_CAPS),
+          invoiceLimiter: new InvoiceRateLimiter(),
+        }),
+      );
+      await withNip57True(async () => {
+        const res = await app.request(`/messages/${messageId}/invoice`, {
+          method: 'POST',
+          headers: { ...AUTH, 'content-type': 'application/json' },
+          body: JSON.stringify({ sats: 1000 }),
+        });
+        expect(res.status).toBe(200);
+      });
+      // The ok row settles with these amounts (`pinnedInvoiceFiat`), not with
+      // sats priced again at settlement.
+      expect(await messageStore.listInvoiceAttemptsForMessage(messageId)).toEqual([
+        expect.objectContaining({
+          result: 'ok',
+          fiatPinned: true,
+          amountUsd: '0.50',
+          amountChf: '0.45',
+          amountEur: '0.46',
+          amountPhp: '28.00',
+        }),
+      ]);
     });
   });
 

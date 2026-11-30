@@ -25,6 +25,7 @@ import {
   parseUsdPerBtc,
   satsToUsdCents,
   shownFiatFromBody,
+  spotFiatFromSats,
   usdCentsToString,
   type FiatAmounts,
 } from '@/lib/money';
@@ -286,24 +287,7 @@ const SHOWN_ABOVE_SPOT_ERROR = 'Shown amount is above the current price';
 /** 400 text when a pinned gift on a collecting fiat credit has no amount in its currency. */
 const SHOWN_CREDIT_CURRENCY_ERROR = 'A gift to this credit needs an amount in its currency';
 
-/**
- * Whether pinned shown amounts leave out the currency of a fiat credit that
- * is still collecting. Such a gift would add sats but nothing toward the
- * typed goal, and would be owed nothing in the plan, so it is refused.
- *
- * @param row - The note being paid.
- * @param shown - Spot-checked shown amounts.
- * @returns The pinned amounts when the gift must be refused, else null.
- */
-function shownWithoutCreditCurrency(row: MessageRow, shown: ShownInvoiceFiat): FiatAmounts | null {
-  if (!shown.pinned || row.goalRepayable !== true || row.goalFundedAt instanceof Date) {
-    return null;
-  }
-  const currency = typedFiatGoalCurrency(row);
-  return currency !== null && shown.fiat[FIAT_CENTS[currency]] === null ? shown.fiat : null;
-}
-
-/** Outcome of {@link spotCheckedShown}. */
+/** Outcome of {@link spotCheckedShown} and {@link creditGiftShown}. */
 type ShownSpotCheck =
   | { ok: true; shown: ShownInvoiceFiat }
   | {
@@ -346,11 +330,7 @@ async function spotCheckedShown(
   if (!shown.pinned) {
     return { ok: true, shown };
   }
-  const spot = await readAskSpot(deps);
-  const quote = spot.ok ? spot.quote : null;
-  const rates: FxSpotQuote['rates'] | null =
-    quote !== null && freshSpotAsOfMs(quote.asOf, deps.now()) !== null ? quote.rates : null;
-  const check = checkShownFiatAgainstSpot(shown.fiat, sats, rates);
+  const check = checkShownFiatAgainstSpot(shown.fiat, sats, await freshSpotRates(deps));
   if (check === 'within') {
     return { ok: true, shown };
   }
@@ -371,6 +351,82 @@ async function spotCheckedShown(
     result: 'spot_unavailable',
     shown: refused,
   };
+}
+
+/**
+ * Rates of the stored spot quote, read once, when it may still price a gift.
+ * A quote whose `asOf` is `FX_SPOT_MAX_AGE_MS` or older (or unreadable), no
+ * quote, no reader, and a read that throws are all null.
+ *
+ * @param deps - Route deps (`fxSpot`, `now`).
+ * @returns Fiat per 1 BTC, or null.
+ */
+async function freshSpotRates(deps: MessagesRouteDeps): Promise<FxSpotQuote['rates'] | null> {
+  const spot = await readAskSpot(deps);
+  const quote = spot.ok ? spot.quote : null;
+  return quote !== null && freshSpotAsOfMs(quote.asOf, deps.now()) !== null ? quote.rates : null;
+}
+
+/**
+ * Make a gift to a fiat credit that is still collecting (`goalRepayable`, a
+ * typed amount in USD, CHF, EUR, or PHP, no `goalFundedAt`) carry an amount
+ * in the credit currency from the moment it is minted. Without one, its sats
+ * would count nothing toward the typed goal and, after settlement, be priced
+ * at a later spot or not at all.
+ *
+ * - Shown amounts (already spot-checked) without the credit currency are a
+ *   400 refusal (`bad_body`), recorded unpinned.
+ * - Without shown amounts, the server pins the gift itself: it prices `sats`
+ *   at the same fresh stored spot ({@link freshSpotRates},
+ *   {@link spotFiatFromSats}). When that gives no amount in the credit
+ *   currency (no fresh quote, a failed read, or no rate for it), it is a 503
+ *   refusal (`spot_unavailable`) and nothing is minted.
+ *
+ * Any other note keeps the amounts as they are, and reads no spot here.
+ *
+ * @param deps - Route deps (`fxSpot`, `now`).
+ * @param row - The note being paid, read under its lock.
+ * @param shown - Spot-checked shown amounts.
+ * @param sats - Invoice sats.
+ * @returns The amounts to store on the invoice, or the refusal.
+ */
+async function creditGiftShown(
+  deps: MessagesRouteDeps,
+  row: MessageRow,
+  shown: ShownInvoiceFiat,
+  sats: number,
+): Promise<ShownSpotCheck> {
+  const currency =
+    row.goalRepayable === true && !(row.goalFundedAt instanceof Date)
+      ? typedFiatGoalCurrency(row)
+      : null;
+  if (currency === null) {
+    return { ok: true, shown };
+  }
+  const field = FIAT_CENTS[currency];
+  if (shown.pinned) {
+    return shown.fiat[field] === null
+      ? {
+          ok: false,
+          status: 400,
+          error: SHOWN_CREDIT_CURRENCY_ERROR,
+          result: 'bad_body',
+          shown: { pinned: false, fiat: shown.fiat },
+        }
+      : { ok: true, shown };
+  }
+  const rates = await freshSpotRates(deps);
+  const fiat = rates === null ? null : spotFiatFromSats(sats, rates);
+  if (fiat === null || fiat[field] === null) {
+    return {
+      ok: false,
+      status: 503,
+      error: 'Messages are unavailable',
+      result: 'spot_unavailable',
+      shown,
+    };
+  }
+  return { ok: true, shown: { pinned: true, fiat } };
 }
 
 /**
@@ -3689,7 +3745,7 @@ export function messagesRoutes(deps: MessagesRouteDeps): Hono {
         );
         return c.json({ error: checkedShown.error }, checkedShown.status);
       }
-      const shown = checkedShown.shown;
+      const bodyChecked = checkedShown.shown;
       const issueInvoice = async (lockedStore: MessageStore): Promise<Response> => {
         // The session was resolved before a potentially slow invoice mint. A
         // merge that won the account lock may have deleted this identity, so
@@ -3707,7 +3763,7 @@ export function messagesRoutes(deps: MessagesRouteDeps): Hono {
               heart,
               authorAccountId: UNKNOWN_ACCOUNT_ID,
               amountSats: parsed.data.sats,
-              shown,
+              shown: bodyChecked,
               lightningAddress: null,
               zapRequest: null,
               result: 'not_found',
@@ -3730,7 +3786,7 @@ export function messagesRoutes(deps: MessagesRouteDeps): Hono {
               heart,
               authorAccountId: row.accountId ?? account.id,
               amountSats: parsed.data.sats,
-              shown,
+              shown: bodyChecked,
               lightningAddress: null,
               zapRequest: null,
               result: 'credit_closed',
@@ -3744,8 +3800,10 @@ export function messagesRoutes(deps: MessagesRouteDeps): Hono {
           );
           return c.json({ error: 'This credit no longer collects', code: 'credit_closed' }, 409);
         }
-        const withoutCreditCurrency = shownWithoutCreditCurrency(row, shown);
-        if (withoutCreditCurrency !== null) {
+        // A gift to a collecting fiat credit is minted only with an amount in
+        // the credit currency: shown by the payer, or pinned here at the spot.
+        const creditShown = await creditGiftShown(deps, row, bodyChecked, parsed.data.sats);
+        if (!creditShown.ok) {
           await persistInvoiceAttempt(
             lockedStore,
             invoiceAttemptBase({
@@ -3754,11 +3812,11 @@ export function messagesRoutes(deps: MessagesRouteDeps): Hono {
               heart,
               authorAccountId: row.accountId ?? account.id,
               amountSats: parsed.data.sats,
-              shown: { pinned: false, fiat: withoutCreditCurrency },
+              shown: creditShown.shown,
               lightningAddress: null,
               zapRequest: null,
-              result: 'bad_body',
-              httpStatus: 400,
+              result: creditShown.result,
+              httpStatus: creditShown.status,
               pr: null,
               paymentHash: null,
               description: null,
@@ -3766,8 +3824,9 @@ export function messagesRoutes(deps: MessagesRouteDeps): Hono {
               isNip57Invoice: false,
             }),
           );
-          return c.json({ error: SHOWN_CREDIT_CURRENCY_ERROR }, 400);
+          return c.json({ error: creditShown.error }, creditShown.status);
         }
+        const shown = creditShown.shown;
         if (row.accountId === null) {
           await persistInvoiceAttempt(
             lockedStore,

@@ -2575,7 +2575,9 @@ $message_goal_currency$`,
   `ALTER TABLE message ADD COLUMN IF NOT EXISTS goal_closed_at timestamptz`,
   `ALTER TABLE message ADD COLUMN IF NOT EXISTS goal_debt_frozen boolean NOT NULL DEFAULT false`,
   // Only stamps an ask that is still collecting (goal_funded_at IS NULL). A
-  // stored goal_funded_at is never rewritten, so no running plan moves.
+  // stored goal_funded_at is never rewritten, so no running plan changes its
+  // start day or its set of givers (receipts up to goal_funded_at). It writes
+  // no amount; each giver's units still come from payerDebtUnits on read.
   `UPDATE message
    SET goal_funded_at = now()
    WHERE goal_repayable IS TRUE
@@ -5418,7 +5420,9 @@ export class InMemoryMessageStore implements MessageStore {
         })
         .slice(0, 200)
         .map((row) => {
-          // Only a pinned (spot-checked) amount is the heart's frozen figure.
+          // Only a pinned amount is the heart's frozen figure, so an amount
+          // refused by the spot check is not public. A heart pinned before
+          // that check existed keeps its shown amount.
           const pinned = row.fiatPinned === true;
           return {
             accountId: row.payerAccountId,

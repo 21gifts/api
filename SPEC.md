@@ -5835,8 +5835,11 @@ was stored. Rows are newest-first, capped at **200**. Never includes nsec.
 (`null` on forum invoices), plus `fiatPinned` and `amountUsd`, `amountChf`,
 `amountEur`, and `amountPhp` (`null` when unset). A forum attempt can carry
 shown amounts with `fiatPinned: false` only when `POST /messages/:id/invoice`
-refused it after the spot check (`bad_body` above the spot, or
-`spot_unavailable`); such a row has `pr` null and never settles.
+refused it after the spot check, with 400 or 503 (`bad_body` above the spot
+or without the currency of a collecting fiat credit, or `spot_unavailable`);
+such a row has `pr` null and never settles. On a gift sent without amounts to
+a fiat credit that is still collecting, `fiatPinned: true` amounts are the
+server's spot value of the sats, not amounts the payer was shown.
 `result` is one of `ok`, `noZap`, `not_zap`, `unreachable`, `no_event`,
 `no_author`, `no_key`,
 `sign_failed`, `rate_limited`, `bad_body`, `not_found`, `self_heart`,
@@ -7991,7 +7994,7 @@ Optional `heart: true` asks for a heart whose amount is the request's `sats`
 instead of a gift; the server does not read the sender's stored `heartSats`
 (the app normally sends that value) and does not require the two to match (see
 [Hearts](#hearts) below); omitted or `false` is a gift.
-Omitting every amount key leaves the invoice unpinned. Any present amount key records all four as the shown amounts (a missing sibling is null); they pin the invoice only once the spot check below passes, and otherwise no invoice is minted. `"0"`, `"0.0"`, and `"0.00"` are stored as `"0.00"`. An unusable amount string is **400** `{ "error": "Expected a JSON body with a positive \"sats\" integer" }`.
+Omitting every amount key leaves the invoice unpinned, except on a fiat credit that is still collecting, where the server pins the spot value of the sats (below). Any present amount key records all four as the shown amounts (a missing sibling is null); they pin the invoice only once the spot check below passes, and otherwise no invoice is minted. `"0"`, `"0.0"`, and `"0.00"` are stored as `"0.00"`. An unusable amount string is **400** `{ "error": "Expected a JSON body with a positive \"sats\" integer" }`.
 Invalid `text` → **400** `{ "error": "Text must be 1–8000 characters" }`.
 A pinned amount becomes the gift's settlement snapshot: it is added to the
 note's collected totals (which decide when a fiat credit is funded) and is the
@@ -8016,13 +8019,29 @@ existed may be pinned with an unchecked shown amount; it is kept as it was
 committed and counts when it settles. Shown amounts that are all `0.00` or
 null claim nothing and need no quote. On a fiat credit that is still
 collecting (`goalRepayable`, a typed amount in USD, CHF, EUR, or PHP, no
-`goal_funded_at`), pinned amounts whose amount in the credit currency is null
-would add sats but nothing toward the goal and would be owed nothing, so
-after the note is read and found open → **400**
-`{ "error": "A gift to this credit needs an amount in its currency" }`, result
-`bad_body`, and no invoice is minted (`"0.00"` is an amount; sending no amount
-key at all keeps the unpinned path). A refused attempt (400 or 503) records
-the sent amounts with `fiatPinned: false`.
+`goal_funded_at`), every gift or heart is minted with an amount in the credit
+currency, checked after the note is read under its lock and found open. A gift
+without one would add sats but nothing toward the goal, and its sats would be
+priced only at settlement, at a later spot or not at all. So:
+
+- Pinned amounts whose amount in the credit currency is null → **400**
+  `{ "error": "A gift to this credit needs an amount in its currency" }`,
+  result `bad_body`, and no invoice is minted (`"0.00"` is an amount).
+- With no amount key at all, the server pins the gift itself: it prices
+  `sats` at the same stored `FxSpotQuote` under the same 10-minute window, in
+  each currency the quote has a positive rate for, rounded down to a cent
+  (`floor(sats × fiatPerBtc × 100 / 10^8)` cents, so the amount never favours
+  the payer and is always within the check above), and stores those four as
+  the invoice's pinned amounts (`fiatPinned: true`; a currency without a rate
+  is null). Settlement adds exactly those amounts. Without a usable quote, when
+  the spot read throws, or when the quote has no rate for the credit currency,
+  the request fails closed → **503** `{ "error": "Messages are unavailable" }`,
+  result `spot_unavailable`, and no invoice is minted.
+
+On any other note (a bitcoin or legacy ask, a funded credit, a plain note, a
+reply) a gift without amount keys stays unpinned and reads no
+spot here. A refused attempt (400 or 503) records the sent amounts, if any,
+with `fiatPinned: false`.
 The api signs a NIP-57 zap request with the
 **payer** key and returns a BOLT11 invoice for the **author's** receiving address
 (see [Receiving address](#receiving-address))
@@ -8208,7 +8227,7 @@ Success → **Response** `200`:
 }
 ```
 
-`currency` is `BTC`, `USD`, `CHF`, `EUR`, or `PHP`. `fundedAt` is ISO-8601 or null until the ask is first reached, by the same rule as `goal_funded_at` under `POST /messages`: for a fiat ask (`USD`, `CHF`, `EUR`, or `PHP` with a typed amount) when the collected amount in the ask currency (the gift-time snapshots on the note; a gift without one adds nothing, sats do not count) reaches the typed amount rounded to cents (`ROUND(goal_amount, 2)`, above 0); for a bitcoin ask, a legacy `goalSats` ask, or a fiat ask without a typed amount when collected sats reach a positive `goal_sats`. A stored `fundedAt` never changes. `closedAt` is ISO-8601 when the author ended collecting, else null. `paidSats` is the sats actually settled for that share so far (0 when none); `paidAmount` is the two-decimal settled amount for a fiat share, else null. A share is `paid` only when its remainder is zero; a partially paid share keeps `due` or `scheduled`, and `dueSats` is its remainder priced in sats. `startsOn` is the first repayment day as `YYYY-MM-DD` UTC (the `dueOn` of `dayIndex` 0), or null until then; it is the day after `fundedAt`, and for every credit never before 2026-11-28 (21.gifts was unreachable from 2026-11-18 through 2026-11-27). A credit filled on or before 2026-11-27 starts on 2026-11-28; one filled on 2026-11-28 starts on 2026-11-29. `dueOn` is `YYYY-MM-DD` UTC, or null until then. `givenAmount` is null for bitcoin. On a fiat ask it is a two-decimal string in the ask currency: the sum, per giver, of the oldest indexed ingest line of each of that giver's receipts on this note, the amount fixed when it was paid. When at least one named giver has a parseable stored amount in that currency, a named giver without one is `0.00` (as an early close freezes it), so a gift without an amount never changes what another giver is owed; only when no named giver has one is the typed ask amount split by sat weight. `amount` is a two-decimal string in the ask currency, or null for bitcoin. For a fiat ask, `sats` on a repayment is the paid share or null until it is paid. `status` is `paid`, `due`, or `scheduled`. `unassignedSats` is bitcoin with no 21.gifts payer and is not in the plan. `canReceive` is true when the giver has a receiving address (`receivingAddress(account, lnurlServer) !== null`: the LNURL server is configured and the giver has a verified wallet with a username); a giver without an account is false. `dueSats` is set on a line with `status: "due"`: for bitcoin it is the remaining units; for fiat it is the sum of the stored sats of open invoices and the current `FxSpotQuote` price of only the units no open invoice covers. `next.sats` is that same complete sum for the oldest unpaid due share whose giver can receive, not merely the amount of its next invoice. The spot is read at most once per request, shared by `dueSats` and `next.sats`, and only when at least one such uncovered fiat unit exists. `dueSats` is `null` on every other line. `next` is null when there is no payable due share or the credit has not filled. `waiting` is true on a `due` line whose giver cannot receive, and `waitingShares` counts those lines. A due, unpaid share whose giver cannot receive is waiting: it does not hold back `daysPaid` and is not behind. When the giver's wallet is verified, the share can be paid from that day. A share whose day is before the UTC repayment day of the giver's `sparkPubkeyVerifiedAt` is still owed and payable, but never counts against `daysPaid` or as behind, so the waiting days do not become days behind later. `daysDue` counts the term days that have begun, today included; `daysPaid` counts the leading due days that have no other unpaid share. A 1-sat or 1-cent gift is its own row.
+`currency` is `BTC`, `USD`, `CHF`, `EUR`, or `PHP`. `fundedAt` is ISO-8601 or null until the ask is first reached, by the same rule as `goal_funded_at` under `POST /messages`: for a fiat ask (`USD`, `CHF`, `EUR`, or `PHP` with a typed amount) when the collected amount in the ask currency (the gift-time snapshots on the note; a gift without one adds nothing, sats do not count) reaches the typed amount rounded to cents (`ROUND(goal_amount, 2)`, above 0); for a bitcoin ask, a legacy `goalSats` ask, or a fiat ask without a typed amount when collected sats reach a positive `goal_sats`. A stored `fundedAt` never changes. `closedAt` is ISO-8601 when the author ended collecting, else null. `paidSats` is the sats actually settled for that share so far (0 when none); `paidAmount` is the two-decimal settled amount for a fiat share, else null. A share is `paid` only when its remainder is zero; a partially paid share keeps `due` or `scheduled`, and `dueSats` is its remainder priced in sats. `startsOn` is the first repayment day as `YYYY-MM-DD` UTC (the `dueOn` of `dayIndex` 0), or null until then; it is the day after `fundedAt`, and for every credit never before 2026-11-28 (21.gifts was unreachable from 2026-11-18 through 2026-11-27). A credit filled on or before 2026-11-27 starts on 2026-11-28; one filled on 2026-11-28 starts on 2026-11-29. `dueOn` is `YYYY-MM-DD` UTC, or null until then. `givenAmount` is null for bitcoin. On a fiat ask it is a two-decimal string in the ask currency: the sum, per giver, of the oldest indexed ingest line of each of that giver's receipts on this note, the amount fixed when it was paid. When every named giver has a parseable stored amount in that currency, those amounts are used; when any named giver has none, the typed ask amount is split by sat weight across all givers instead (no missing amount is filled in). `amount` is a two-decimal string in the ask currency, or null for bitcoin. For a fiat ask, `sats` on a repayment is the paid share or null until it is paid. `status` is `paid`, `due`, or `scheduled`. `unassignedSats` is bitcoin with no 21.gifts payer and is not in the plan. `canReceive` is true when the giver has a receiving address (`receivingAddress(account, lnurlServer) !== null`: the LNURL server is configured and the giver has a verified wallet with a username); a giver without an account is false. `dueSats` is set on a line with `status: "due"`: for bitcoin it is the remaining units; for fiat it is the sum of the stored sats of open invoices and the current `FxSpotQuote` price of only the units no open invoice covers. `next.sats` is that same complete sum for the oldest unpaid due share whose giver can receive, not merely the amount of its next invoice. The spot is read at most once per request, shared by `dueSats` and `next.sats`, and only when at least one such uncovered fiat unit exists. `dueSats` is `null` on every other line. `next` is null when there is no payable due share or the credit has not filled. `waiting` is true on a `due` line whose giver cannot receive, and `waitingShares` counts those lines. A due, unpaid share whose giver cannot receive is waiting: it does not hold back `daysPaid` and is not behind. When the giver's wallet is verified, the share can be paid from that day. A share whose day is before the UTC repayment day of the giver's `sparkPubkeyVerifiedAt` is still owed and payable, but never counts against `daysPaid` or as behind, so the waiting days do not become days behind later. `daysDue` counts the term days that have begun, today included; `daysPaid` counts the leading due days that have no other unpaid share. A 1-sat or 1-cent gift is its own row.
 
 A missing fiat amount, or a missing rate or failed spot read while any due fiat units are not covered by an open invoice → **503** `{ "error": "Ask amount is unavailable" }`. A due share fully covered by open invoices returns its stored sats without reading the spot. Settled parts also keep their stored sats.
 
@@ -8495,7 +8514,8 @@ where `sats` is the exact `amount_sats` of that heart invoice and the four
 `amount*` fields are its frozen `fiat_usd` / `fiat_chf` / `fiat_eur` / `fiat_php`
 strings, never recalculated; each is JSON `null` when its column is null or
 the invoice is not `fiat_pinned` (since the spot check, a heart is pinned only
-with amounts the server checked, so a refused amount is never public; a heart
+with amounts the server checked, or priced itself on a collecting fiat credit,
+so a refused amount is never public; a heart
 minted before that check keeps the shown amount it was pinned with then).
 `createdAt` is its ISO creation time. `name` is the current display name;
 `username` is present only when set;

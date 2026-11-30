@@ -502,7 +502,9 @@ function zapIngestCatchFields(error: unknown): LogFields {
  * pinned. Since the spot check exists, `POST /messages/:id/invoice` mints a
  * forum invoice with shown amounts only after it bounded them by a fresh
  * stored spot; when it cannot (above the spot, or no usable spot) it mints
- * nothing. A forum `ok` row minted before that check, and every conversation
+ * nothing. A gift sent without amounts to a fiat credit that is still
+ * collecting is pinned by the server at that spot, rounded down to a cent,
+ * or not minted. A forum `ok` row minted before that check, and every conversation
  * invoice (`routes/conversations.ts`), may still be pinned with amounts that
  * were never checked; the row does not say which. Settlement has no age limit
  * (`findOkInvoiceByPaymentHash`) and a full ingest pass reads receipts without

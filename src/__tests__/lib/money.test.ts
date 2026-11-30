@@ -11,6 +11,7 @@ import {
   paymentRateDays,
   quoteFromLargestSibling,
   shownFiatFromBody,
+  spotFiatFromSats,
   parseUsdPerBtc,
   satsToBtcString,
   satsToUsdCents,
@@ -158,6 +159,38 @@ describe('checkShownFiatAgainstSpot', () => {
     expect(
       checkShownFiatAgainstSpot(fiat({ usd: '0.50', php: '999999.00' }), 1000, { PHP: '2800000' }),
     ).toBe('above');
+  });
+});
+
+describe('spotFiatFromSats', () => {
+  const rates = { USD: '50000.00', CHF: '45000', EUR: '46000.5', PHP: '2800000' };
+
+  it('prices sats at the spot, rounded down to a cent', () => {
+    expect(spotFiatFromSats(1000, rates)).toEqual({
+      usd: '0.50',
+      chf: '0.45',
+      eur: '0.46',
+      php: '28.00',
+    });
+    // 19 sats = 0.95 US cents; 1 sat = 2.8 PHP cents.
+    expect(spotFiatFromSats(19, rates)).toMatchObject({ usd: '0.00' });
+    expect(spotFiatFromSats(1, rates)).toMatchObject({ php: '0.02' });
+    expect(spotFiatFromSats(10_000_000, rates)).toMatchObject({ php: '280000.00' });
+  });
+
+  it('is never above what the shown-amount check accepts', () => {
+    for (const sats of [1, 18, 19, 20, 999, 1000, 123_457]) {
+      expect(checkShownFiatAgainstSpot(spotFiatFromSats(sats, rates), sats, rates)).toBe('within');
+    }
+  });
+
+  it('leaves a currency without a usable rate null', () => {
+    expect(spotFiatFromSats(1000, { USD: '50000', CHF: '0', EUR: 'nope' })).toEqual({
+      usd: '0.50',
+      chf: null,
+      eur: null,
+      php: null,
+    });
   });
 });
 

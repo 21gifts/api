@@ -13614,7 +13614,7 @@ describe('PostgresMessageStore', () => {
       },
     ]);
     expect(sql.queries[0]?.text).toContain('LEFT JOIN account a');
-    // Only a pinned (spot-checked) amount is public; an unpinned row reads null.
+    // Only a pinned amount is public; an unpinned (refused) row reads null.
     expect(sql.queries[0]?.text).toContain(
       'CASE WHEN i.fiat_pinned THEN i.fiat_usd::text END AS fiat_usd',
     );
