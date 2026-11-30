@@ -365,6 +365,30 @@ function substantiveEqual(left: WalletTransferRecord, right: WalletTransferRecor
   );
 }
 
+function sameStrings(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+/** Whether two token rows hold the same stored facts (every field except `seenAt`). */
+function tokenFactsEqual(
+  left: WalletTokenTransactionRecord,
+  right: WalletTokenTransactionRecord,
+): boolean {
+  return (
+    left.tokenIdentifier === right.tokenIdentifier &&
+    left.direction === right.direction &&
+    left.amount === right.amount &&
+    sameStrings(left.counterpartyPubkeys, right.counterpartyPubkeys) &&
+    left.inputCount === right.inputCount &&
+    left.resolvedInputCount === right.resolvedInputCount &&
+    sameStrings(left.sparkInvoices, right.sparkInvoices) &&
+    left.type === right.type &&
+    left.status === right.status &&
+    left.transactionCreatedAt?.getTime() === right.transactionCreatedAt?.getTime() &&
+    left.transactionExpiryAt?.getTime() === right.transactionExpiryAt?.getTime()
+  );
+}
+
 function dayOf(row: WalletTransferRecord): string | null {
   const at = row.transferUpdatedAt ?? row.transferCreatedAt;
   return at === null ? null : utcDayKey(at.getTime());
@@ -511,7 +535,10 @@ export class InMemoryWalletTransferStore
     if (existing !== undefined && next.seenAt.getTime() < existing.seenAt.getTime()) {
       next.seenAt = new Date(existing.seenAt.getTime());
     }
-    this.#rows.set(key, next);
+    // Like the SQL guard: a re-read that changes no stored fact keeps the row and its seen time.
+    if (existing === undefined || !substantiveEqual(existing, next)) {
+      this.#rows.set(key, next);
+    }
     const isShop =
       next.status === 'completed' &&
       next.direction === 'out' &&
@@ -527,6 +554,7 @@ export class InMemoryWalletTransferStore
   upsertTokenTransaction(row: WalletTokenTransactionRecord): Promise<void> {
     const key = `${row.accountId}\u0000${row.walletPubkey}\u0000${row.transactionHash}`;
     const existing = this.#tokens.get(key);
+    // Like the SQL guard: an observation older than the stored seen time is ignored.
     if (existing !== undefined && row.seenAt.getTime() < existing.seenAt.getTime()) {
       return Promise.resolve();
     }
@@ -545,7 +573,10 @@ export class InMemoryWalletTransferStore
       next.inputCount = existing.inputCount;
       next.resolvedInputCount = existing.resolvedInputCount;
     }
-    this.#tokens.set(key, next);
+    // Like the SQL guard: a re-read that changes no stored fact keeps the row and its seen time.
+    if (existing === undefined || !tokenFactsEqual(existing, next)) {
+      this.#tokens.set(key, next);
+    }
     return Promise.resolve();
   }
 
@@ -681,6 +712,90 @@ const SHOP_EXISTS_SQL = `EXISTS (
     AND shop.deleted_at IS NULL
     AND shop.text ~* '#21GiftsShop([^A-Za-z0-9_]|$)'
 )`;
+
+/** Stored `transfer_updated_at` after the conflict update: an observation without an operator time keeps the stored one. */
+const TRANSFER_UPDATED_AT_NEXT =
+  'COALESCE(EXCLUDED.transfer_updated_at, wallet_transfer.transfer_updated_at)';
+
+/** Stored `status` after the conflict update: an observation without an operator time never turns a final status back to `pending`. */
+const TRANSFER_STATUS_NEXT = `CASE
+             WHEN EXCLUDED.transfer_updated_at IS NULL
+              AND EXCLUDED.status = 'pending'
+              AND wallet_transfer.status <> 'pending'
+             THEN wallet_transfer.status
+             ELSE EXCLUDED.status
+           END`;
+
+/**
+ * Whether the conflict update changes any stored fact of `wallet_transfer` (every
+ * column it sets except `last_seen_at`). A re-read of an unchanged transfer writes
+ * nothing, so `trg_db_change` logs no row for it.
+ */
+const TRANSFER_VALUES_CHANGE = `(wallet_transfer.direction, wallet_transfer.type, wallet_transfer.amount_sats,
+            wallet_transfer.counterparty_pubkey, wallet_transfer.counterparty_pubkeys,
+            wallet_transfer.counterparty_account_id, wallet_transfer.spark_invoice,
+            wallet_transfer.transfer_created_at, wallet_transfer.transfer_updated_at,
+            wallet_transfer.status)
+           IS DISTINCT FROM
+           (EXCLUDED.direction, EXCLUDED.type, EXCLUDED.amount_sats,
+            EXCLUDED.counterparty_pubkey, EXCLUDED.counterparty_pubkeys,
+            EXCLUDED.counterparty_account_id, EXCLUDED.spark_invoice,
+            EXCLUDED.transfer_created_at, ${TRANSFER_UPDATED_AT_NEXT},
+            ${TRANSFER_STATUS_NEXT})`;
+
+/**
+ * Stored projection column of `wallet_token_transaction` after the conflict update:
+ * the incoming value only from an observation that resolves at least as many inputs
+ * (a row without counts takes only a fully resolved observation).
+ */
+function tokenProjectionNext(column: string): string {
+  return `CASE
+           WHEN wallet_token_transaction.resolved_input_count IS NULL
+             THEN CASE WHEN EXCLUDED.resolved_input_count = EXCLUDED.input_count
+                       THEN EXCLUDED.${column} ELSE wallet_token_transaction.${column} END
+           WHEN EXCLUDED.resolved_input_count >= wallet_token_transaction.resolved_input_count
+             THEN EXCLUDED.${column}
+           ELSE wallet_token_transaction.${column}
+         END`;
+}
+
+/** Stored `input_count` after the conflict update. */
+const TOKEN_INPUT_COUNT_NEXT = `CASE
+           WHEN wallet_token_transaction.resolved_input_count IS NULL
+             THEN EXCLUDED.input_count
+           WHEN EXCLUDED.resolved_input_count >= wallet_token_transaction.resolved_input_count
+             THEN EXCLUDED.input_count
+           ELSE wallet_token_transaction.input_count
+         END`;
+
+/** Stored `resolved_input_count` after the conflict update (never fewer resolved inputs). */
+const TOKEN_RESOLVED_INPUT_COUNT_NEXT = `CASE
+           WHEN wallet_token_transaction.resolved_input_count IS NULL
+             THEN CASE WHEN EXCLUDED.resolved_input_count = EXCLUDED.input_count
+                       THEN EXCLUDED.resolved_input_count
+                       ELSE wallet_token_transaction.resolved_input_count END
+           ELSE GREATEST(EXCLUDED.resolved_input_count,
+                         wallet_token_transaction.resolved_input_count)
+         END`;
+
+/**
+ * Whether the conflict update changes any stored fact of `wallet_token_transaction`
+ * (every column it sets except `last_seen_at`). A re-read of an unchanged token
+ * transaction writes nothing, so `trg_db_change` logs no row for it.
+ */
+const TOKEN_VALUES_CHANGE = `(wallet_token_transaction.token_identifier, wallet_token_transaction.direction,
+          wallet_token_transaction.amount, wallet_token_transaction.counterparty_pubkeys,
+          wallet_token_transaction.input_count, wallet_token_transaction.resolved_input_count,
+          wallet_token_transaction.spark_invoices, wallet_token_transaction.type,
+          wallet_token_transaction.status, wallet_token_transaction.transaction_created_at,
+          wallet_token_transaction.transaction_expiry_at)
+         IS DISTINCT FROM
+         (EXCLUDED.token_identifier, ${tokenProjectionNext('direction')},
+          ${tokenProjectionNext('amount')}, ${tokenProjectionNext('counterparty_pubkeys')},
+          ${TOKEN_INPUT_COUNT_NEXT}, ${TOKEN_RESOLVED_INPUT_COUNT_NEXT},
+          EXCLUDED.spark_invoices, EXCLUDED.type,
+          EXCLUDED.status, EXCLUDED.transaction_created_at,
+          EXCLUDED.transaction_expiry_at)`;
 
 function sqlDate(value: Date | string | null): Date | null {
   return value === null
@@ -819,18 +934,13 @@ export class PostgresWalletTransferStore
            counterparty_account_id = EXCLUDED.counterparty_account_id,
            spark_invoice = EXCLUDED.spark_invoice,
            transfer_created_at = EXCLUDED.transfer_created_at,
-           transfer_updated_at = COALESCE(EXCLUDED.transfer_updated_at, wallet_transfer.transfer_updated_at),
-           status = CASE
-             WHEN EXCLUDED.transfer_updated_at IS NULL
-              AND EXCLUDED.status = 'pending'
-              AND wallet_transfer.status <> 'pending'
-             THEN wallet_transfer.status
-             ELSE EXCLUDED.status
-           END,
+           transfer_updated_at = ${TRANSFER_UPDATED_AT_NEXT},
+           status = ${TRANSFER_STATUS_NEXT},
            last_seen_at = GREATEST(EXCLUDED.last_seen_at, wallet_transfer.last_seen_at)
-         WHERE EXCLUDED.transfer_updated_at IS NULL
+         WHERE (EXCLUDED.transfer_updated_at IS NULL
             OR wallet_transfer.transfer_updated_at IS NULL
-            OR EXCLUDED.transfer_updated_at >= wallet_transfer.transfer_updated_at`,
+            OR EXCLUDED.transfer_updated_at >= wallet_transfer.transfer_updated_at)
+           AND ${TRANSFER_VALUES_CHANGE}`,
         [
           row.accountId,
           row.walletPubkey,
@@ -887,53 +997,19 @@ export class PostgresWalletTransferStore
        VALUES ($1,$2,$3,$4,$5,$6::numeric,$7::text[],$8,$9,$10::text[],$11,$12,$13,$14,$15,$15)
        ON CONFLICT (account_id, wallet_pubkey, transaction_hash) DO UPDATE SET
          token_identifier = EXCLUDED.token_identifier,
-         direction = CASE
-           WHEN wallet_token_transaction.resolved_input_count IS NULL
-             THEN CASE WHEN EXCLUDED.resolved_input_count = EXCLUDED.input_count
-                       THEN EXCLUDED.direction ELSE wallet_token_transaction.direction END
-           WHEN EXCLUDED.resolved_input_count >= wallet_token_transaction.resolved_input_count
-             THEN EXCLUDED.direction
-           ELSE wallet_token_transaction.direction
-         END,
-         amount = CASE
-           WHEN wallet_token_transaction.resolved_input_count IS NULL
-             THEN CASE WHEN EXCLUDED.resolved_input_count = EXCLUDED.input_count
-                       THEN EXCLUDED.amount ELSE wallet_token_transaction.amount END
-           WHEN EXCLUDED.resolved_input_count >= wallet_token_transaction.resolved_input_count
-             THEN EXCLUDED.amount
-           ELSE wallet_token_transaction.amount
-         END,
-         counterparty_pubkeys = CASE
-           WHEN wallet_token_transaction.resolved_input_count IS NULL
-             THEN CASE WHEN EXCLUDED.resolved_input_count = EXCLUDED.input_count
-                       THEN EXCLUDED.counterparty_pubkeys
-                       ELSE wallet_token_transaction.counterparty_pubkeys END
-           WHEN EXCLUDED.resolved_input_count >= wallet_token_transaction.resolved_input_count
-             THEN EXCLUDED.counterparty_pubkeys
-           ELSE wallet_token_transaction.counterparty_pubkeys
-         END,
-         input_count = CASE
-           WHEN wallet_token_transaction.resolved_input_count IS NULL
-             THEN EXCLUDED.input_count
-           WHEN EXCLUDED.resolved_input_count >= wallet_token_transaction.resolved_input_count
-             THEN EXCLUDED.input_count
-           ELSE wallet_token_transaction.input_count
-         END,
-         resolved_input_count = CASE
-           WHEN wallet_token_transaction.resolved_input_count IS NULL
-             THEN CASE WHEN EXCLUDED.resolved_input_count = EXCLUDED.input_count
-                       THEN EXCLUDED.resolved_input_count
-                       ELSE wallet_token_transaction.resolved_input_count END
-           ELSE GREATEST(EXCLUDED.resolved_input_count,
-                         wallet_token_transaction.resolved_input_count)
-         END,
+         direction = ${tokenProjectionNext('direction')},
+         amount = ${tokenProjectionNext('amount')},
+         counterparty_pubkeys = ${tokenProjectionNext('counterparty_pubkeys')},
+         input_count = ${TOKEN_INPUT_COUNT_NEXT},
+         resolved_input_count = ${TOKEN_RESOLVED_INPUT_COUNT_NEXT},
          spark_invoices = EXCLUDED.spark_invoices,
          type = EXCLUDED.type,
          status = EXCLUDED.status,
          transaction_created_at = EXCLUDED.transaction_created_at,
          transaction_expiry_at = EXCLUDED.transaction_expiry_at,
          last_seen_at = EXCLUDED.last_seen_at
-       WHERE EXCLUDED.last_seen_at >= wallet_token_transaction.last_seen_at`,
+       WHERE EXCLUDED.last_seen_at >= wallet_token_transaction.last_seen_at
+         AND ${TOKEN_VALUES_CHANGE}`,
       [
         row.accountId,
         row.walletPubkey,

@@ -4843,8 +4843,13 @@ record of the value-movement facts those two sources observe or report.
   in ordinary observation upserts, `last_seen_at` is never an ordering substitute.
   An incoming operator time is
   accepted over a row without one. An observation without an operator time
-  advances `last_seen_at` but neither clears a stored operator time nor changes
-  a final status back to `pending`.
+  neither clears a stored operator time nor changes a final status back to
+  `pending`. An observation writes the row only when a stored fact changes
+  (every column except `last_seen_at`, compared with `IS DISTINCT FROM` after
+  those two rules); a re-read of an unchanged transfer writes nothing and
+  leaves no `db_change` row. `last_seen_at` is therefore the seen time of the
+  last observation that changed the row (never moved backwards), not of the
+  last re-read.
   Rows are retained; account merge moves them to the survivor like
   `wallet_payment`. If both accounts have this composite key, the survivor row
   keeps the earliest `first_seen_at` and greatest `last_seen_at`; mutable state
@@ -4867,19 +4872,28 @@ record of the value-movement facts those two sources observe or report.
   normalized type and status, client creation/expiry times, and first/last
   observation times. Raw SDK rows, signatures, secret keys, commitments,
   and revocation secrets are never stored in this table or `db_change`.
-  Its current row changes only when the incoming server observation is not older.
-  A later observation with fewer resolved inputs may update its other facts and
-  `last_seen_at`, but cannot replace direction, amount, counterparties, or the
-  better resolution counts. Pre-migration rows have null counts; an incomplete
+  Its current row changes only when the incoming server observation is not older
+  than `last_seen_at` and changes a stored fact (every column except
+  `last_seen_at`, compared with `IS DISTINCT FROM` after the resolution rule
+  below); otherwise the observation is ignored. A re-read of an unchanged token
+  transaction writes nothing and leaves no `db_change` row, so `last_seen_at`,
+  the seen-time watermark, is the seen time of the last change, not of the last
+  re-read. Known, accepted limit: a late-written observation whose seen time
+  lies between the last change and a later unchanged re-read is not older than
+  the watermark, so it can be written; it appears in `db_change`, and the next
+  poll corrects it. A later observation with fewer resolved inputs may update
+  its other facts and `last_seen_at`, but cannot replace direction, amount,
+  counterparties, or the better resolution counts. Pre-migration rows have null counts; an incomplete
   observation cannot replace their projection, while a fully resolved one can.
   A transfer is outgoing only when an input's previous output belongs to this
   wallet; its amount and counterparties are the outputs to other owners.
   Otherwise it is incoming, its amount is the sum of this wallet's outputs,
   and its counterparties are the previous-output owners. Mint and create rows
   use the public issuer key as counterparty. Account-merge duplicates keep the
-  earliest first observation and latest non-projection facts, but choose
-  direction, amount, counterparties, and resolution counts from the
-  better-resolved row (latest observation breaks an equal-quality tie).
+  earliest first observation and the non-projection facts of the later-changed
+  row (greater `last_seen_at`), but choose direction, amount, counterparties,
+  and resolution counts from the better-resolved row (latest change
+  (`last_seen_at`) breaks an equal-quality tie).
 - `wallet_transfer_sync`: the durable per-account/per-wallet time of the last
   complete history pass. An account-merge duplicate keeps the maximum time.
   It drives the daily full reread and is operational
