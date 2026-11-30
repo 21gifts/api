@@ -8,7 +8,12 @@ import { roleAtLeast } from '@/lib/auth/roles';
 import type { Account, AccountRole, AuthStore } from '@/lib/auth/store';
 import { inspectBolt11, isNip57Invoice } from '@/lib/bolt11';
 import { GIFT_INVOICE_MAX_MSAT } from '@/lib/config';
-import { FIAT_CENTS, payerDebtUnits, repaymentSchedule } from '@/lib/credit-repayment';
+import {
+  FIAT_CENTS,
+  fiatAmountToCents,
+  payerDebtUnits,
+  repaymentSchedule,
+} from '@/lib/credit-repayment';
 import { freshSpotAsOfMs, type FxSpotQuote } from '@/lib/fx-spot';
 import { canonicalGoalAmount, type GoalCurrency, type GoalFiatCode } from '@/lib/goal-rate';
 import { effectiveStatus } from '@/lib/funding';
@@ -242,9 +247,11 @@ function invoiceAttemptBase(args: {
   isNip57Invoice: boolean;
   lnurlResponse?: Record<string, unknown> | null;
   /**
-   * Amounts the payer was shown. `pinned: true` is the settlement snapshot.
-   * `pinned: false` with `fiat` records the amounts a refused attempt sent
-   * (above the spot or no usable spot); such an attempt mints nothing.
+   * Amounts to record. `pinned: true` amounts passed the spot check (or were
+   * priced by the server at the spot) and are the snapshot of an `ok` row.
+   * `pinned: false` with `fiat` records unchecked or refused amounts a payer
+   * sent (invalid text, above the spot, no amount in the credit currency, or
+   * no usable spot); such an attempt mints nothing.
    */
   shown?: ShownInvoiceFiat;
   heart?: boolean;
@@ -963,12 +970,33 @@ function parseGoalTermDays(value: unknown, source: 'json' | 'multipart'): GoalTe
   return { ok: false };
 }
 
+/**
+ * Mark a frozen ask repayable when asked to.
+ *
+ * A repayable ask needs an ask. A repayable fiat ask whose typed amount
+ * rounds half-up to 0 cents (below 0.005) is refused with
+ * {@link ASK_UNAVAILABLE}: a fiat credit is funded only when its collected
+ * cents reach the typed cents and a 0-cent goal is never reached
+ * (`goalReached` in `message-store.ts`), so it would collect forever and its
+ * repayment plan would never get a date.
+ *
+ * @param goal - Frozen ask.
+ * @param repayable - `true` for a repayment obligation, else null.
+ * @returns The ask with `goalRepayable`, or the 400 error text.
+ */
 function withGoalRepayable(
   goal: FrozenAsk,
   repayable: true | null,
-): { ok: true; goal: FrozenAsk } | { ok: false } {
+): { ok: true; goal: FrozenAsk } | { ok: false; error: string } {
   if (repayable === true && goal.goalSats === null) {
-    return { ok: false };
+    return { ok: false, error: ASK_OBLIGATION_NEEDS_ASK };
+  }
+  if (
+    repayable === true &&
+    typedFiatGoalCurrency(goal) !== null &&
+    fiatAmountToCents(goal.goalAmount as string) === 0n
+  ) {
+    return { ok: false, error: ASK_UNAVAILABLE };
   }
   return { ok: true, goal: { ...goal, goalRepayable: repayable } };
 }
@@ -1882,7 +1910,7 @@ async function postMultipartMessage(
   }
   const obligated = withGoalRepayable(frozen.goal, repayableParsed.value);
   if (!obligated.ok) {
-    return c.json({ error: ASK_OBLIGATION_NEEDS_ASK }, 400);
+    return c.json({ error: obligated.error }, 400);
   }
   const termed = withGoalTermDays(obligated.goal, termParsed.value);
   if (!termed.ok) {
@@ -2437,7 +2465,7 @@ export function messagesRoutes(deps: MessagesRouteDeps): Hono {
       }
       const obligated = withGoalRepayable(frozen.goal, repayableParsed.value);
       if (!obligated.ok) {
-        return c.json({ error: ASK_OBLIGATION_NEEDS_ASK }, 400);
+        return c.json({ error: obligated.error }, 400);
       }
       const termed = withGoalTermDays(obligated.goal, termParsed.value);
       if (!termed.ok) {
@@ -3674,6 +3702,7 @@ export function messagesRoutes(deps: MessagesRouteDeps): Hono {
       const amountMsat = parsed.data.sats * 1000;
       const invoiceText = normalizeForumText(parsed.data.text ?? '');
       if (invoiceText === null) {
+        // Refused before the spot check: the sent amounts are unchecked, so unpinned.
         await persistInvoiceAttempt(
           deps.store,
           invoiceAttemptBase({
@@ -3682,7 +3711,7 @@ export function messagesRoutes(deps: MessagesRouteDeps): Hono {
             heart,
             authorAccountId: UNKNOWN_ACCOUNT_ID,
             amountSats: parsed.data.sats,
-            shown: bodyShown,
+            shown: { ...bodyShown, pinned: false },
             lightningAddress: null,
             zapRequest: null,
             result: 'bad_body',

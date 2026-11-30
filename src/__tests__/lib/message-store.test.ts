@@ -3628,7 +3628,9 @@ describe('InMemoryMessageStore', () => {
     await store.addSats('fiat-sats-only', 0, usd('0.50'));
     expect((await store.getById('fiat-sats-only'))?.goalFundedAt).toBeNull();
 
-    // A typed amount that rounds to 0 cents is never reached.
+    // A typed amount that rounds to 0 cents is never reached. POST /messages
+    // refuses such a repayable fiat ask, so only a row written directly can
+    // hold one; the store still must not treat it as funded.
     await store.create({
       ...LATE,
       id: 'fiat-dust',

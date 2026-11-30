@@ -10806,10 +10806,11 @@ describe('indexOpenZapReceipts', () => {
     ]);
   });
 
-  it('does not fund a fiat credit from shown amounts the server did not spot-check', async () => {
-    // POST /messages/:id/invoice keeps unchecked shown amounts for display
-    // with fiatPinned false. Settlement must price the gift from the server
-    // spot, so a 1-sat gift showing PHP 999999.00 leaves the PHP loan open.
+  it('does not fund a fiat credit from the amounts of an unpinned ok row (legacy or defensive)', async () => {
+    // POST /messages/:id/invoice no longer mints an ok row with unpinned
+    // amounts: unchecked amounts are refused. An ok row minted before that,
+    // built here by hand, must still not count its amounts as a snapshot, so
+    // a 1-sat gift carrying PHP 999999.00 adds no PHP and leaves the loan open.
     const store = new InMemoryMessageStore();
     const auth = new InMemoryAuthStore();
     await auth.createAccount({

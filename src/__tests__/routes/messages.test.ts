@@ -5657,9 +5657,12 @@ describe('POST /messages/:id/invoice', () => {
     expect(attempts[0]?.result).toBe('bad_body');
   });
 
-  it('stores the fiat shown with the invoice even when the text is rejected', async () => {
+  it('stores the fiat shown unpinned when the text is rejected before the spot check', async () => {
     const messageStore = new InMemoryMessageStore();
-    const app = mount(await namedStore('Ada'), messageStore);
+    const latest = vi.fn(async () => {
+      throw new Error('the spot is not read before the text check');
+    });
+    const app = mount(await namedStore('Ada'), messageStore, { fxSpot: { latest } });
     const res = await app.request('/messages/11111111-1111-4111-8111-111111111111/invoice', {
       method: 'POST',
       headers: { ...AUTH, 'content-type': 'application/json' },
@@ -5673,9 +5676,10 @@ describe('POST /messages/:id/invoice', () => {
       }),
     });
     expect(res.status).toBe(400);
+    expect(latest).not.toHaveBeenCalled();
     const attempt = (await messageStore.listInvoiceAttempts(1))[0];
     expect(attempt?.result).toBe('bad_body');
-    expect(attempt?.fiatPinned).toBe(true);
+    expect(attempt?.fiatPinned).toBe(false);
     expect(attempt?.amountUsd).toBe('5.00');
     expect(attempt?.amountChf).toBe('4.00');
     expect(attempt?.amountEur).toBe('4.50');
@@ -13064,6 +13068,38 @@ describe('GET /messages/hidden', () => {
       expect(json['goalAmount']).toBe('0.00000001');
       expect(json['goalAmountUsd']).toBe('0.00');
       expect(json['goalSats']).toBe(1);
+    });
+
+    it('refuses a repayable fiat ask below half a cent, which could never be funded', async () => {
+      // A fiat credit is funded when collected cents reach the typed cents
+      // (half-up); 0.004 is 0 cents, a goal that is never reached.
+      const dustSpot = askSpot({ ...spot, rates: { ...spot.rates, USD: '100000000.00' } });
+      const dust = await post(
+        {
+          text: 'dust loan',
+          goalCurrency: 'USD',
+          goalAmount: '0.004',
+          goalRepayable: true,
+          goalTermDays: 30,
+        },
+        dustSpot,
+      );
+      expect(dust.res.status).toBe(400);
+      expect(dust.json).toEqual({ error: 'Ask amount is unavailable' });
+      expect(await dust.messageStore.listLatest(10)).toHaveLength(0);
+      const halfCent = await post(
+        {
+          text: 'half-cent loan',
+          goalCurrency: 'USD',
+          goalAmount: '0.005',
+          goalRepayable: true,
+          goalTermDays: 30,
+        },
+        dustSpot,
+      );
+      expect(halfCent.res.status).toBe(200);
+      expect(halfCent.json['goalAmountUsd']).toBe('0.01');
+      expect(halfCent.json['goalTermDays']).toBe(30);
     });
 
     it('rounds the sat price of a fiat ask half-up', async () => {

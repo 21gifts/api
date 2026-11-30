@@ -2196,9 +2196,15 @@ export interface MessageInvoiceAttempt {
   /** Predetermined private-message row id; null/omitted for forum invoices. */
   conversationMessageId?: string | null;
   /**
-   * True when the payer sent the four amounts they were shown and, on a forum
-   * invoice, the server bounded them by a fresh spot quote. A refused forum
-   * attempt keeps the sent amounts with `false`; it mints nothing.
+   * True when the invoice carries a settlement snapshot: the four amounts the
+   * payer sent and, on a forum invoice, the server bounded by a fresh spot
+   * quote; or, on a gift without amounts to a fiat credit that is still
+   * collecting, the server's own spot value of the sats. A forum attempt
+   * refused before or by that check (invalid text, above the spot, no amount
+   * in the credit currency, no usable spot) keeps the sent amounts with
+   * `false`; it mints nothing. A later refusal (e.g. `not_found`, `no_author`)
+   * keeps the checked amounts as they were, `true`, and also mints nothing:
+   * only `ok` rows settle.
    * A pinned snapshot is stored as-is, including nulls, and is not replaced by a later spot.
    */
   fiatPinned?: boolean;
