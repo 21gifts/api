@@ -5886,6 +5886,91 @@ describe('POST /messages/:id/invoice', () => {
       expect(latest).not.toHaveBeenCalled();
       expect(attempt).toMatchObject({ result: 'not_found', fiatPinned: false, amountUsd: null });
     });
+
+    it('refuses a pinned gift without the currency of a collecting fiat credit', async () => {
+      const messageStore = new InMemoryMessageStore();
+      const app = mount(await namedStore('Ada'), messageStore, {
+        fxSpot: { latest: async () => quote },
+      });
+      const ids = {
+        external: '31313131-3131-4313-8313-313131313131',
+        member: '32323232-3232-4323-8323-323232323232',
+        funded: '33333333-3333-4333-8333-333333333333',
+        bitcoin: '34343434-3434-4343-8343-343434343434',
+        plain: '35353535-3535-4353-8353-353535353535',
+      };
+      const ask = async (id: string, over: Partial<MessageRow>): Promise<void> => {
+        await messageStore.create({
+          id,
+          accountId: null,
+          name: 'External',
+          text: 'fiat credit',
+          createdAt: new Date(now()),
+          hasPhoto: false,
+          ...unsignedNostrDefaults(),
+          goalSats: 2000,
+          goalCurrency: 'USD',
+          goalAmount: '2.00',
+          goalRepayable: true,
+          goalTermDays: 1,
+          goalFundedAt: null,
+          ...over,
+        });
+      };
+      await ask(ids.external, {});
+      await ask(ids.member, { accountId: 'bob', name: 'Bob' });
+      await ask(ids.funded, { goalFundedAt: new Date(now()) });
+      await ask(ids.bitcoin, { goalCurrency: 'BTC', goalAmount: '2000' });
+      await ask(ids.plain, { goalRepayable: null, goalTermDays: null });
+      const pay = async (
+        id: string,
+        body: Record<string, unknown>,
+      ): Promise<{ res: Response; attempt: MessageInvoiceAttempt | undefined }> => {
+        // Every attempt here has the same clock time, so find the new one by id.
+        const before = new Set((await messageStore.listInvoiceAttempts(100)).map((row) => row.id));
+        const res = await app.request(`/messages/${id}/invoice`, {
+          method: 'POST',
+          headers: { ...AUTH, 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        const after = await messageStore.listInvoiceAttempts(100);
+        return { res, attempt: after.find((row) => !before.has(row.id)) };
+      };
+
+      // 1000 sats = 0.50 USD = 0.45 CHF at the quote. CHF alone claims nothing
+      // toward a USD goal, so the gift is refused before any author check.
+      const external = await pay(ids.external, { sats: 1000, amountChf: '0.45' });
+      expect(external.res.status).toBe(400);
+      expect(await external.res.json()).toEqual({
+        error: 'A gift to this credit needs an amount in its currency',
+      });
+      expect(external.attempt).toMatchObject({
+        result: 'bad_body',
+        httpStatus: 400,
+        authorAccountId: 'acc',
+        pr: null,
+        fiatPinned: false,
+        amountUsd: null,
+        amountChf: '0.45',
+      });
+      const member = await pay(ids.member, { sats: 1000, amountChf: '0.45' });
+      expect(member.res.status).toBe(400);
+      expect(member.attempt).toMatchObject({ result: 'bad_body', authorAccountId: 'bob' });
+
+      // With the USD amount, without amount keys, once funded, on a bitcoin
+      // credit, or on a plain ask, the gift goes on to the author checks.
+      for (const [id, body] of [
+        [ids.external, { sats: 1000, amountUsd: '0.50' }],
+        [ids.external, { sats: 1000, amountUsd: '0.00' }],
+        [ids.external, { sats: 1000 }],
+        [ids.funded, { sats: 1000, amountChf: '0.45' }],
+        [ids.bitcoin, { sats: 1000, amountChf: '0.45' }],
+        [ids.plain, { sats: 1000, amountChf: '0.45' }],
+      ] as const) {
+        const passed = await pay(id, body);
+        expect(passed.attempt?.result).toBe('no_author');
+      }
+    });
   });
 
   it('returns 401 without a session', async () => {

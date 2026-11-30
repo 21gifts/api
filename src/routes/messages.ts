@@ -8,8 +8,8 @@ import { roleAtLeast } from '@/lib/auth/roles';
 import type { Account, AccountRole, AuthStore } from '@/lib/auth/store';
 import { inspectBolt11, isNip57Invoice } from '@/lib/bolt11';
 import { GIFT_INVOICE_MAX_MSAT } from '@/lib/config';
-import { payerDebtUnits, repaymentSchedule } from '@/lib/credit-repayment';
-import type { FxSpotQuote } from '@/lib/fx-spot';
+import { FIAT_CENTS, payerDebtUnits, repaymentSchedule } from '@/lib/credit-repayment';
+import { freshSpotAsOfMs, type FxSpotQuote } from '@/lib/fx-spot';
 import { canonicalGoalAmount, type GoalCurrency, type GoalFiatCode } from '@/lib/goal-rate';
 import { effectiveStatus } from '@/lib/funding';
 import { InMemoryFundingStore, type FundingStore } from '@/lib/funding-store';
@@ -21,7 +21,6 @@ import type { GiftStore } from '@/lib/gift-store';
 import { attachHeartStats } from '@/lib/heart-stats';
 import { logEvent } from '@/lib/log';
 import {
-  SHOWN_FIAT_SPOT_MAX_AGE_MS,
   checkShownFiatAgainstSpot,
   parseUsdPerBtc,
   satsToUsdCents,
@@ -63,6 +62,7 @@ import {
 } from '@/lib/message';
 import {
   textHasHashtagToken,
+  typedFiatGoalCurrency,
   type MessageEditRow,
   type MessageFeedQuery,
   type MessageInvoiceAttempt,
@@ -283,6 +283,26 @@ type ShownInvoiceFiat = { pinned: false; fiat?: FiatAmounts } | { pinned: true; 
 /** 400 text when a shown amount is above the server spot value of the invoice sats. */
 const SHOWN_ABOVE_SPOT_ERROR = 'Shown amount is above the current price';
 
+/** 400 text when a pinned gift on a collecting fiat credit has no amount in its currency. */
+const SHOWN_CREDIT_CURRENCY_ERROR = 'A gift to this credit needs an amount in its currency';
+
+/**
+ * Whether pinned shown amounts leave out the currency of a fiat credit that
+ * is still collecting. Such a gift would add sats but nothing toward the
+ * typed goal, and would be owed nothing in the plan, so it is refused.
+ *
+ * @param row - The note being paid.
+ * @param shown - Spot-checked shown amounts.
+ * @returns The pinned amounts when the gift must be refused, else null.
+ */
+function shownWithoutCreditCurrency(row: MessageRow, shown: ShownInvoiceFiat): FiatAmounts | null {
+  if (!shown.pinned || row.goalRepayable !== true || row.goalFundedAt instanceof Date) {
+    return null;
+  }
+  const currency = typedFiatGoalCurrency(row);
+  return currency !== null && shown.fiat[FIAT_CENTS[currency]] === null ? shown.fiat : null;
+}
+
 /** Outcome of {@link spotCheckedShown}. */
 type ShownSpotCheck =
   | { ok: true; shown: ShownInvoiceFiat }
@@ -301,7 +321,8 @@ type ShownSpotCheck =
  * than the sats are worth.
  *
  * The stored spot quote is read once. A quote whose `asOf` is
- * `SHOWN_FIAT_SPOT_MAX_AGE_MS` or older (or unreadable) counts as no quote.
+ * `FX_SPOT_MAX_AGE_MS` or older (or unreadable) counts as no quote, as in
+ * the shop price check ({@link freshSpotAsOfMs}).
  * Shown amounts within `SHOWN_FIAT_SPOT_TOLERANCE_PERCENT` of the exact spot
  * value stay pinned. An amount above it is a 400 refusal (`bad_body`).
  * Without a usable quote, when the read throws, or without a rate for a
@@ -327,13 +348,8 @@ async function spotCheckedShown(
   }
   const spot = await readAskSpot(deps);
   const quote = spot.ok ? spot.quote : null;
-  let rates: FxSpotQuote['rates'] | null = null;
-  if (quote !== null) {
-    const asOfMs = Date.parse(quote.asOf);
-    if (Number.isFinite(asOfMs) && deps.now() - asOfMs < SHOWN_FIAT_SPOT_MAX_AGE_MS) {
-      rates = quote.rates;
-    }
-  }
+  const rates: FxSpotQuote['rates'] | null =
+    quote !== null && freshSpotAsOfMs(quote.asOf, deps.now()) !== null ? quote.rates : null;
   const check = checkShownFiatAgainstSpot(shown.fiat, sats, rates);
   if (check === 'within') {
     return { ok: true, shown };
@@ -3727,6 +3743,30 @@ export function messagesRoutes(deps: MessagesRouteDeps): Hono {
             }),
           );
           return c.json({ error: 'This credit no longer collects', code: 'credit_closed' }, 409);
+        }
+        const withoutCreditCurrency = shownWithoutCreditCurrency(row, shown);
+        if (withoutCreditCurrency !== null) {
+          await persistInvoiceAttempt(
+            lockedStore,
+            invoiceAttemptBase({
+              messageId: row.id,
+              payerAccountId: account.id,
+              heart,
+              authorAccountId: row.accountId ?? account.id,
+              amountSats: parsed.data.sats,
+              shown: { pinned: false, fiat: withoutCreditCurrency },
+              lightningAddress: null,
+              zapRequest: null,
+              result: 'bad_body',
+              httpStatus: 400,
+              pr: null,
+              paymentHash: null,
+              description: null,
+              descriptionHash: null,
+              isNip57Invoice: false,
+            }),
+          );
+          return c.json({ error: SHOWN_CREDIT_CURRENCY_ERROR }, 400);
         }
         if (row.accountId === null) {
           await persistInvoiceAttempt(

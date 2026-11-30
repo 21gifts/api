@@ -508,6 +508,23 @@ describe('credit repayment', () => {
     expect(payerDebtUnits('USD', '0.00', [{ accountId: 'a', sats: 5 }])).toEqual([]);
     expect(payerDebtUnits('USD', '1.00', [{ accountId: '', sats: 0 }])).toEqual([]);
   });
+
+  it('owes a giver without a recorded amount 0 cents beside one who has it', () => {
+    // Goal 100.00 USD. A shows 100.00 for 200k sats; B gave 200k sats with no
+    // USD amount. A keeps the full 100.00 instead of half by sat weight.
+    expect(
+      payerDebtUnits('USD', '100.00', [
+        { accountId: 'b', sats: 200_000, usd: null },
+        { accountId: 'a', sats: 200_000, usd: '100.00' },
+        { accountId: 'c', sats: 5, usd: 'nope' },
+        { accountId: '', sats: 9 },
+      ]),
+    ).toEqual([
+      { accountId: 'b', units: 0n },
+      { accountId: 'a', units: 10_000n },
+      { accountId: 'c', units: 0n },
+    ]);
+  });
 });
 
 function sumFor(slices: { accountId: string; units: bigint }[], accountId: string): bigint {

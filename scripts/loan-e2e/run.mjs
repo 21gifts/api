@@ -818,15 +818,18 @@ async function fundGifts(state) {
     if (row !== undefined && Number(row.givenSats) >= giver.sats) {
       continue;
     }
+    // The api refuses a shown amount above the stored spot value of the sats
+    // plus 10 %. At the fixture spot (1 BTC = 1_000_000 in every currency)
+    // one sat is one cent, so each currency shows the giver's sats as cents.
     const invoice = ok(
       await api('POST', `/messages/${messageId}/invoice`, {
         token: accounts[giver.role].token,
         body: {
           sats: giver.sats,
           text: 'gift',
-          amountUsd: '0.10',
-          amountChf: '0.09',
-          amountEur: '0.09',
+          amountUsd: giver.php,
+          amountChf: giver.php,
+          amountEur: giver.php,
           amountPhp: giver.php,
         },
       }),

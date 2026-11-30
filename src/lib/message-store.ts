@@ -227,12 +227,32 @@ function goalReached(row: MessageRow): boolean {
 function typedFiatGoal(
   row: MessageRow,
 ): { cents: bigint; collected: (typeof GOAL_FIAT_COLLECTED)[GoalFiatCode] } | null {
+  const currency = typedFiatGoalCurrency(row);
+  if (currency === null) {
+    return null;
+  }
+  return {
+    cents: fiatAmountToCents(row.goalAmount as string) as bigint,
+    collected: GOAL_FIAT_COLLECTED[currency],
+  };
+}
+
+/**
+ * The currency of a fiat ask with a typed amount: the ask that
+ * {@link goalReached} decides by the collected amount in that currency.
+ *
+ * @param row - Top-level note (`goalCurrency` and `goalAmount`).
+ * @returns USD, CHF, EUR, or PHP; null for a BTC or legacy ask, and for a fiat
+ *   ask whose `goalAmount` is null, empty, or does not parse.
+ */
+export function typedFiatGoalCurrency(
+  row: Pick<MessageRow, 'goalCurrency' | 'goalAmount'>,
+): GoalFiatCode | null {
   const currency = row.goalCurrency;
   if (currency === null || currency === undefined || currency === 'BTC') {
     return null;
   }
-  const cents = fiatAmountToCents(row.goalAmount ?? '');
-  return cents === null ? null : { cents, collected: GOAL_FIAT_COLLECTED[currency] };
+  return fiatAmountToCents(row.goalAmount ?? '') === null ? null : currency;
 }
 
 /**

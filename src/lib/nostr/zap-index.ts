@@ -499,10 +499,17 @@ function zapIngestCatchFields(error: unknown): LogFields {
  */
 /**
  * Stored amounts from an invoice the payer already priced. Undefined when not
- * pinned. `POST /messages/:id/invoice` mints a forum invoice with shown
- * amounts only after it bounded them by a fresh stored spot; when it cannot
- * (above the spot, or no usable spot) it mints nothing, so no `ok` row
- * carries amounts that were not checked.
+ * pinned. Since the spot check exists, `POST /messages/:id/invoice` mints a
+ * forum invoice with shown amounts only after it bounded them by a fresh
+ * stored spot; when it cannot (above the spot, or no usable spot) it mints
+ * nothing. A forum `ok` row minted before that check, and every conversation
+ * invoice (`routes/conversations.ts`), may still be pinned with amounts that
+ * were never checked; the row does not say which. Settlement has no age limit
+ * (`findOkInvoiceByPaymentHash`) and a full ingest pass reads receipts without
+ * `since`, so such an older forum invoice that is paid, or whose receipt is
+ * indexed, after the release still adds its shown amounts to the note's
+ * totals. Those amounts are committed and are not priced again
+ * (`docs/fiat-amounts.md`).
  */
 function pinnedInvoiceFiat(invoice: MessageInvoiceAttempt | undefined): FiatAmounts | undefined {
   if (invoice?.fiatPinned !== true) {

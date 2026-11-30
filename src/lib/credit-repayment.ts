@@ -490,7 +490,8 @@ export interface PayerContribution {
   php?: string | null;
 }
 
-const FIAT_CENTS = {
+/** Amount field (in `PayerContribution` and `FiatAmounts`) per fiat ask currency. */
+export const FIAT_CENTS = {
   USD: 'usd',
   CHF: 'chf',
   EUR: 'eur',
@@ -503,8 +504,12 @@ type FiatCode = keyof typeof FIAT_CENTS;
  * Whole units each giver is owed.
  *
  * Bitcoin asks use the sats they paid. Fiat asks use the cents recorded in
- * the goal currency, including a 1-cent gift. When a snapshot is missing,
- * the typed amount is split by sat weight. Sats with no account are weight
+ * the goal currency, including a 1-cent gift. When at least one named giver
+ * has a recorded amount, a named giver without one is owed 0 cents, as an
+ * early close freezes it, so a gift without an amount never changes what
+ * another giver is owed (`docs/fiat-amounts.md`: a missing amount is not
+ * filled from another row). Only when no named giver has a recorded amount
+ * is the typed amount split by sat weight. Sats with no account are weight
  * on that split and are then dropped, so they are not repaid to someone
  * else. An empty account does not erase a recorded snapshot.
  *
@@ -521,21 +526,15 @@ export function payerDebtUnits(
   if (goalCurrency !== null && goalCurrency !== undefined && goalCurrency in FIAT_CENTS) {
     const field = FIAT_CENTS[goalCurrency as FiatCode];
     const named = payers.filter((payer) => payer.accountId !== '');
-    const priced = named.map((payer) => ({
-      accountId: payer.accountId,
-      cents: payer[field],
-    }));
-    if (named.length > 0 && priced.every((payer) => typeof payer.cents === 'string')) {
-      const parsed = priced.map((payer) => ({
+    const priced = named.map((payer) => {
+      const amount = payer[field];
+      return {
         accountId: payer.accountId,
-        units: fiatAmountToCents(payer.cents as string),
-      }));
-      if (parsed.every((payer) => payer.units !== null)) {
-        return parsed.map((payer) => ({
-          accountId: payer.accountId,
-          units: payer.units as bigint,
-        }));
-      }
+        units: typeof amount === 'string' ? fiatAmountToCents(amount) : null,
+      };
+    });
+    if (priced.some((payer) => payer.units !== null)) {
+      return priced.map((payer) => ({ accountId: payer.accountId, units: payer.units ?? 0n }));
     }
     if (goalAmount === null || goalAmount === undefined) {
       return 'unavailable';

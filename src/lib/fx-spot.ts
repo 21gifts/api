@@ -19,6 +19,13 @@ export const FX_SPOT_SOURCE_COINBASE = 'coinbase-exchange-rates';
 /** Refresh the stored quote this often (milliseconds). */
 export const FX_SPOT_REFRESH_MS = 5 * 60_000;
 
+/**
+ * A stored quote at least this old checks no price. Both price checks against
+ * the stored quote use it: the shop offer check (`shop-payment.ts`) and the
+ * shown amounts on a gift invoice (`routes/messages.ts`).
+ */
+export const FX_SPOT_MAX_AGE_MS = 10 * 60_000;
+
 /** Fiat currencies quoted per 1 BTC. */
 export type SpotFiat = 'USD' | 'CHF' | 'EUR' | 'PHP';
 
@@ -39,6 +46,19 @@ export interface FxSpotQuote {
 }
 
 const DECIMAL_RE = /^\d{1,24}(?:\.\d{1,24})?$/;
+
+/**
+ * Read a stored quote's `asOf` when the quote may still check a price.
+ *
+ * @param asOf - The quote's `asOf` text.
+ * @param nowMs - Current time in epoch ms.
+ * @returns `asOf` in epoch ms when it is readable and younger than
+ *   {@link FX_SPOT_MAX_AGE_MS}; otherwise `null`.
+ */
+export function freshSpotAsOfMs(asOf: string, nowMs: number): number | null {
+  const asOfMs = Date.parse(asOf);
+  return Number.isFinite(asOfMs) && nowMs - asOfMs < FX_SPOT_MAX_AGE_MS ? asOfMs : null;
+}
 
 /**
  * Resolve the provider URL from the environment.

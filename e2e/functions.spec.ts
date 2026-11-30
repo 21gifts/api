@@ -1815,6 +1815,17 @@ test('Function: checkShownFiatAgainstSpot — pinned invoice is 401', async ({ r
   expect(res.status()).toBe(401);
 });
 
+test('Function: typedFiatGoalCurrency — pinned invoice without the credit currency is 401', async ({
+  request,
+}) => {
+  // The session gate runs before the note is read, so a gift that leaves out
+  // a credit's currency is not reported as missing it.
+  const res = await request.post('/messages/00000000-0000-4000-8000-000000000001/invoice', {
+    data: { sats: 21, amountChf: '0.01' },
+  });
+  expect(res.status()).toBe(401);
+});
+
 test('Function: normalizeAmountUsd — empty stats skip USD conversion', async ({ request }) => {
   const res = await request.get('/gifts/stats');
   expect(res.status()).toBe(200);
@@ -4140,6 +4151,11 @@ test('Function: fxRoutes — GET /fx/spot is public', async ({ request }) => {
   await expectEmptySpot(request);
 });
 test('Function: resolveFxSpotUrl — the pinned unreachable provider URL is used', async ({
+  request,
+}) => {
+  await expectEmptySpot(request);
+});
+test('Function: freshSpotAsOfMs — without a stored quote no price is checked', async ({
   request,
 }) => {
   await expectEmptySpot(request);

@@ -16,6 +16,7 @@ import type { LnurlServerConfig, ShopPaymentConfig } from '@/lib/config';
 import { canonicalDecimal } from '@/lib/decimal';
 import { erc20TransferData, parseErc20TransferData, recommendedMinFee } from '@/lib/evm-transfer';
 import { evmGasPrice } from '@/lib/evm-rpc';
+import { FX_SPOT_MAX_AGE_MS, freshSpotAsOfMs } from '@/lib/fx-spot';
 import type { FxSpotStore } from '@/lib/fx-spot-store';
 import { requestGiftInvoice } from '@/lib/gift-invoice';
 import { IpRateLimiter } from '@/lib/ip-rate-limit';
@@ -106,8 +107,6 @@ export const SHOP_MAX_WAITING_REQUESTS = 50;
 export const SHOP_ACCOUNT_CREATIONS_PER_MINUTE = 10;
 /** Creations the api may start per minute. */
 export const SHOP_API_CREATIONS_PER_MINUTE = 60;
-/** Spot quotes older than this are not used for the price check. */
-export const SHOP_SPOT_MAX_AGE_MS = 10 * 60_000;
 /**
  * Settlement reads every {@link SHOP_SETTLE_FAST_INTERVAL_MS} for this long after
  * creation, then every {@link SHOP_SETTLE_SLOW_INTERVAL_MS}.
@@ -1873,7 +1872,7 @@ export class ShopPayments {
         amountSats: target.amountSats,
         bolt11ExpiresAtMs: target.bolt11ExpiresAtMs,
         batchDeposits,
-        usdPerBtc: nowMs - spot.asOfMs < SHOP_SPOT_MAX_AGE_MS ? spot.usd : null,
+        usdPerBtc: nowMs - spot.asOfMs < FX_SPOT_MAX_AGE_MS ? spot.usd : null,
         nowMs,
       });
       const fields = {
@@ -1920,8 +1919,8 @@ export class ShopPayments {
   }
 
   /**
-   * The stored spot quote's USD rate when its `asOf` is younger than ten
-   * minutes; never waits for a fetch.
+   * The stored spot quote's USD rate when its `asOf` is younger than
+   * `FX_SPOT_MAX_AGE_MS` ({@link freshSpotAsOfMs}); never waits for a fetch.
    *
    * @returns The decimal rate and its `asOf` in epoch ms, or `null` when the
    *   store has no quote, no USD rate, a stale or unreadable `asOf`, or fails.
@@ -1933,10 +1932,8 @@ export class ShopPayments {
       if (spot === null || usd === undefined) {
         return null;
       }
-      const asOfMs = Date.parse(spot.asOf);
-      return Number.isFinite(asOfMs) && this.#deps.now() - asOfMs < SHOP_SPOT_MAX_AGE_MS
-        ? { usd, asOfMs }
-        : null;
+      const asOfMs = freshSpotAsOfMs(spot.asOf, this.#deps.now());
+      return asOfMs === null ? null : { usd, asOfMs };
     } catch {
       return null;
     }

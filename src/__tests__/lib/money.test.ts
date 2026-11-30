@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
   SATS_PER_BTC,
-  SHOWN_FIAT_SPOT_MAX_AGE_MS,
   SHOWN_FIAT_SPOT_TOLERANCE_PERCENT,
   checkShownFiatAgainstSpot,
   crossForPaymentDay,
@@ -87,9 +86,8 @@ describe('checkShownFiatAgainstSpot', () => {
     ...over,
   });
 
-  it('uses a 10 percent tolerance and a 10 minute spot age', () => {
+  it('uses a 10 percent tolerance', () => {
     expect(SHOWN_FIAT_SPOT_TOLERANCE_PERCENT).toBe(10);
-    expect(SHOWN_FIAT_SPOT_MAX_AGE_MS).toBe(600_000);
   });
 
   it('allows each currency up to the exact spot value plus the tolerance, never rounded up', () => {

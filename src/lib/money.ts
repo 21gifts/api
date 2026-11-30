@@ -437,12 +437,6 @@ export function shownFiatFromBody(
  */
 export const SHOWN_FIAT_SPOT_TOLERANCE_PERCENT = 10;
 
-/**
- * A stored spot quote at least this old cannot check a shown amount (the same
- * 10 minutes as `SHOP_SPOT_MAX_AGE_MS` for the shop price check).
- */
-export const SHOWN_FIAT_SPOT_MAX_AGE_MS = 10 * 60_000;
-
 /** Result of {@link checkShownFiatAgainstSpot}. */
 export type ShownFiatSpotCheck = 'within' | 'above' | 'unchecked';
 
