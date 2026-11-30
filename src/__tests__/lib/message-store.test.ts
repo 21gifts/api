@@ -6060,7 +6060,13 @@ describe('InMemoryMessageStore', () => {
         21,
         'aa'.repeat(32),
         new Date('2026-08-28T12:00:00.000Z'),
-        { amountUsd: '0.02', amountChf: '0.02', amountEur: '0.02', amountPhp: '1.25' },
+        {
+          fiatPinned: true,
+          amountUsd: '0.02',
+          amountChf: '0.02',
+          amountEur: '0.02',
+          amountPhp: '1.25',
+        },
       ],
       [
         'new',
@@ -6068,7 +6074,7 @@ describe('InMemoryMessageStore', () => {
         1,
         'bb'.repeat(32),
         new Date('2026-08-28T12:00:01.000Z'),
-        { amountUsd: null, amountChf: null, amountEur: null, amountPhp: null },
+        { fiatPinned: true, amountUsd: null, amountChf: null, amountEur: null, amountPhp: null },
       ],
       ['other-note', 'note-b', 2, 'cc'.repeat(32), new Date('2026-08-28T12:00:02.000Z'), {}],
     ] as const) {
@@ -6117,6 +6123,49 @@ describe('InMemoryMessageStore', () => {
       },
     ]);
     expect(await store.heartSenders('note-empty')).toEqual([]);
+  });
+
+  it('heartSenders returns no fiat for a heart whose amounts were never pinned', async () => {
+    const store = new InMemoryMessageStore();
+    const paymentHash = 'dd'.repeat(32);
+    const at = new Date('2026-08-28T12:00:00.000Z');
+    await store.recordInvoiceAttempt({
+      id: 'inv-unpinned',
+      createdAt: at,
+      messageId: 'note-a',
+      payerAccountId: 'payer',
+      authorAccountId: 'a',
+      amountSats: 1,
+      lightningAddress: null,
+      zapRequest: null,
+      result: 'ok',
+      httpStatus: 200,
+      pr: null,
+      paymentHash,
+      description: null,
+      descriptionHash: null,
+      isNip57Invoice: false,
+      lnurlResponse: null,
+      fiatPinned: false,
+      amountUsd: '5.00',
+      amountChf: '4.00',
+      amountEur: '4.50',
+      amountPhp: '999999.00',
+      heart: true,
+    });
+    await store.claimZapPayment(paymentHash, 'receipt-unpinned', at);
+    expect(await store.heartSenders('note-a')).toEqual([
+      {
+        accountId: 'payer',
+        name: null,
+        sats: 1,
+        amountUsd: null,
+        amountChf: null,
+        amountEur: null,
+        amountPhp: null,
+        createdAt: at,
+      },
+    ]);
   });
 
   it('heartSenders filters unpaid, non-heart, and foreign rows and breaks ties by id desc', async () => {
@@ -13565,8 +13614,19 @@ describe('PostgresMessageStore', () => {
       },
     ]);
     expect(sql.queries[0]?.text).toContain('LEFT JOIN account a');
-    expect(sql.queries[0]?.text).toContain('i.fiat_usd::text AS fiat_usd');
-    expect(sql.queries[0]?.text).toContain('i.fiat_php::text AS fiat_php');
+    // Only a pinned (spot-checked) amount is public; an unpinned row reads null.
+    expect(sql.queries[0]?.text).toContain(
+      'CASE WHEN i.fiat_pinned THEN i.fiat_usd::text END AS fiat_usd',
+    );
+    expect(sql.queries[0]?.text).toContain(
+      'CASE WHEN i.fiat_pinned THEN i.fiat_chf::text END AS fiat_chf',
+    );
+    expect(sql.queries[0]?.text).toContain(
+      'CASE WHEN i.fiat_pinned THEN i.fiat_eur::text END AS fiat_eur',
+    );
+    expect(sql.queries[0]?.text).toContain(
+      'CASE WHEN i.fiat_pinned THEN i.fiat_php::text END AS fiat_php',
+    );
     expect(sql.queries[0]?.text).toContain('ORDER BY i.created_at DESC, i.id DESC');
     expect(sql.queries[0]?.params).toEqual([messageId]);
   });

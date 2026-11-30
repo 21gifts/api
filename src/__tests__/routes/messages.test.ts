@@ -5699,8 +5699,9 @@ describe('POST /messages/:id/invoice', () => {
 
   describe('shown amounts against the stored spot', () => {
     // 1 BTC = 50 000 USD = 45 000 CHF = 46 000 EUR = 2 800 000 PHP.
+    // Stamped one minute before the route clock, so it is fresh.
     const quote: FxSpotQuote = {
-      asOf: '2026-11-28T12:00:00.000Z',
+      asOf: new Date(now() - 60_000).toISOString(),
       source: 'test',
       rates: { USD: '50000.00', CHF: '45000.00', EUR: '46000.00', PHP: '2800000.00' },
     };
@@ -5736,13 +5737,14 @@ describe('POST /messages/:id/invoice', () => {
         amountSats: 1,
         pr: null,
         paymentHash: null,
-        fiatPinned: true,
+        fiatPinned: false,
         amountPhp: '999999.00',
       });
     });
 
-    it('pins amounts up to the spot value plus 10 percent, rounded up to a cent', async () => {
-      // 1000 sats = 0.50 USD, 0.45 CHF, 0.46 EUR, 28.00 PHP; plus 10 %.
+    it('pins amounts up to the exact spot value plus 10 percent', async () => {
+      // 1000 sats = 0.50 USD, 0.45 CHF, 0.46 EUR, 28.00 PHP; plus 10 %:
+      // 0.55 USD, 0.495 CHF, 0.506 EUR, 30.80 PHP.
       const { res, attempt } = await invoice(
         {
           sats: 1000,
@@ -5773,47 +5775,116 @@ describe('POST /messages/:id/invoice', () => {
       expect(attempt?.result).toBe('bad_body');
     });
 
-    it('lets 1 sat show one cent', async () => {
-      // 1 sat = 0.0005 USD; plus 10 % rounds up to 0.01.
-      const { attempt } = await invoice(
+    it('rejects one cent on 1 sat, whose value is far below a cent', async () => {
+      // 1 sat = 0.0005 USD; plus 10 % is 0.00055 USD, not rounded up to 0.01.
+      const { res, attempt } = await invoice(
         { sats: 1, amountUsd: '0.01', amountChf: '0.00', amountEur: null },
         { latest: async () => quote },
       );
-      expect(attempt).toMatchObject({ result: 'not_found', fiatPinned: true, amountUsd: '0.01' });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: 'Shown amount is above the current price' });
+      expect(attempt).toMatchObject({ result: 'bad_body', fiatPinned: false, amountUsd: '0.01' });
     });
 
-    it('keeps the shown amounts for display only when no spot quote is stored', async () => {
-      const { res, attempt } = await invoice(
+    it('lets 1 sat show 0.00 and pins it', async () => {
+      const { attempt } = await invoice(
+        { sats: 1, amountUsd: '0.00', amountChf: null },
+        { latest: async () => quote },
+      );
+      expect(attempt).toMatchObject({ result: 'not_found', fiatPinned: true, amountUsd: '0.00' });
+    });
+
+    it('lets one cent through at the smallest sats worth it', async () => {
+      // 1 cent = 20 sats; 19 sats * 1.10 = 1.045 cents, 18 sats * 1.10 = 0.99 cents.
+      const within = await invoice({ sats: 19, amountUsd: '0.01' }, { latest: async () => quote });
+      expect(within.attempt).toMatchObject({ result: 'not_found', fiatPinned: true });
+      const above = await invoice({ sats: 18, amountUsd: '0.01' }, { latest: async () => quote });
+      expect(above.res.status).toBe(400);
+    });
+
+    async function expectUnavailable(
+      body: Record<string, unknown>,
+      fxSpot: MessagesRouteDeps['fxSpot'],
+      sent: Partial<MessageInvoiceAttempt>,
+    ): Promise<void> {
+      const { res, attempt } = await invoice(body, fxSpot);
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({ error: 'Messages are unavailable' });
+      expect(attempt).toMatchObject({
+        result: 'spot_unavailable',
+        httpStatus: 503,
+        pr: null,
+        paymentHash: null,
+        fiatPinned: false,
+        ...sent,
+      });
+    }
+
+    it('mints nothing when no spot quote is stored', async () => {
+      await expectUnavailable(
         { sats: 1, amountPhp: '999999.00' },
         { latest: async () => null },
+        { amountPhp: '999999.00' },
       );
-      expect(res.status).toBe(404);
-      expect(attempt).toMatchObject({
-        result: 'not_found',
-        fiatPinned: false,
-        amountPhp: '999999.00',
-      });
     });
 
-    it('keeps the shown amounts for display only without a spot reader', async () => {
-      const { attempt } = await invoice({ sats: 21, amountUsd: '5.00' }, undefined);
-      expect(attempt).toMatchObject({ fiatPinned: false, amountUsd: '5.00' });
+    it('mints nothing without a spot reader', async () => {
+      await expectUnavailable({ sats: 21, amountUsd: '5.00' }, undefined, { amountUsd: '5.00' });
     });
 
-    it('keeps the shown amounts for display only when the spot read throws', async () => {
-      const { attempt } = await invoice(
+    it('mints nothing when the spot read throws', async () => {
+      await expectUnavailable(
         { sats: 1000, amountUsd: '0.50' },
         { latest: () => Promise.reject(new Error('spot down')) },
+        { amountUsd: '0.50' },
       );
-      expect(attempt).toMatchObject({ fiatPinned: false, amountUsd: '0.50' });
     });
 
-    it('keeps the shown amounts for display only when the quote lacks a shown currency', async () => {
-      const { attempt } = await invoice(
+    it('mints nothing when the quote lacks a shown currency', async () => {
+      await expectUnavailable(
         { sats: 1000, amountUsd: '0.50', amountPhp: '28.00' },
         { latest: async () => ({ ...quote, rates: { USD: '50000.00' } }) },
+        { amountUsd: '0.50', amountPhp: '28.00' },
       );
-      expect(attempt).toMatchObject({ fiatPinned: false, amountUsd: '0.50', amountPhp: '28.00' });
+    });
+
+    it('mints nothing when the quote is 10 minutes old or older', async () => {
+      const stale = { ...quote, asOf: new Date(now() - 10 * 60_000).toISOString() };
+      await expectUnavailable(
+        { sats: 1000, amountUsd: '0.50' },
+        { latest: async () => stale },
+        { amountUsd: '0.50' },
+      );
+      const almost = { ...quote, asOf: new Date(now() - 10 * 60_000 + 1).toISOString() };
+      const { attempt } = await invoice(
+        { sats: 1000, amountUsd: '0.50' },
+        { latest: async () => almost },
+      );
+      expect(attempt).toMatchObject({ result: 'not_found', fiatPinned: true, amountUsd: '0.50' });
+    });
+
+    it('mints nothing when the quote time cannot be read', async () => {
+      await expectUnavailable(
+        { sats: 1000, amountUsd: '0.50' },
+        { latest: async () => ({ ...quote, asOf: 'nope' }) },
+        { amountUsd: '0.50' },
+      );
+    });
+
+    it('needs no spot for amounts that claim nothing', async () => {
+      const latest = vi.fn(async () => null);
+      const { attempt } = await invoice(
+        { sats: 21, amountUsd: '0.00', amountPhp: null },
+        { latest },
+      );
+      expect(attempt).toMatchObject({ result: 'not_found', fiatPinned: true, amountUsd: '0.00' });
+    });
+
+    it('does not read the spot when no amount key is sent', async () => {
+      const latest = vi.fn(async () => null);
+      const { attempt } = await invoice({ sats: 21 }, { latest });
+      expect(latest).not.toHaveBeenCalled();
+      expect(attempt).toMatchObject({ result: 'not_found', fiatPinned: false, amountUsd: null });
     });
   });
 
@@ -8880,7 +8951,13 @@ describe('GET /messages/:id/replies', () => {
         olderHash,
         21,
         now(),
-        { amountUsd: '0.02', amountChf: '0.02', amountEur: '0.02', amountPhp: '1.25' },
+        {
+          fiatPinned: true,
+          amountUsd: '0.02',
+          amountChf: '0.02',
+          amountEur: '0.02',
+          amountPhp: '1.25',
+        },
       ],
       [
         'inv-newer',
@@ -8888,7 +8965,13 @@ describe('GET /messages/:id/replies', () => {
         newerHash,
         1,
         now() + 1,
-        { amountUsd: '0.00', amountChf: '0.00', amountEur: '0.00', amountPhp: '0.00' },
+        {
+          fiatPinned: true,
+          amountUsd: '0.00',
+          amountChf: '0.00',
+          amountEur: '0.00',
+          amountPhp: '0.00',
+        },
       ],
       ['inv-missing', 'gone', missingHash, 5, now() + 2, {}],
     ] as const) {

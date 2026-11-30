@@ -2149,7 +2149,8 @@ export type MessageInvoiceResult =
   | 'credit_closed'
   | 'self_heart'
   | 'self_reply'
-  | 'heart_unavailable';
+  | 'heart_unavailable'
+  | 'spot_unavailable';
 
 /** One persisted invoice attempt for operator debug. */
 export interface MessageInvoiceAttempt {
@@ -2175,7 +2176,9 @@ export interface MessageInvoiceAttempt {
   /** Predetermined private-message row id; null/omitted for forum invoices. */
   conversationMessageId?: string | null;
   /**
-   * True when the payer sent the four amounts they were shown.
+   * True when the payer sent the four amounts they were shown and, on a forum
+   * invoice, the server bounded them by a fresh spot quote. A refused forum
+   * attempt keeps the sent amounts with `false`; it mints nothing.
    * A pinned snapshot is stored as-is, including nulls, and is not replaced by a later spot.
    */
   fiatPinned?: boolean;
@@ -5394,16 +5397,20 @@ export class InMemoryMessageStore implements MessageStore {
           return byTime !== 0 ? byTime : b.id.localeCompare(a.id);
         })
         .slice(0, 200)
-        .map((row) => ({
-          accountId: row.payerAccountId,
-          name: null,
-          sats: row.amountSats,
-          amountUsd: row.amountUsd ?? null,
-          amountChf: row.amountChf ?? null,
-          amountEur: row.amountEur ?? null,
-          amountPhp: row.amountPhp ?? null,
-          createdAt: new Date(row.createdAt.getTime()),
-        })),
+        .map((row) => {
+          // Only a pinned (spot-checked) amount is the heart's frozen figure.
+          const pinned = row.fiatPinned === true;
+          return {
+            accountId: row.payerAccountId,
+            name: null,
+            sats: row.amountSats,
+            amountUsd: pinned ? (row.amountUsd ?? null) : null,
+            amountChf: pinned ? (row.amountChf ?? null) : null,
+            amountEur: pinned ? (row.amountEur ?? null) : null,
+            amountPhp: pinned ? (row.amountPhp ?? null) : null,
+            createdAt: new Date(row.createdAt.getTime()),
+          };
+        }),
     );
   }
 
@@ -9823,10 +9830,10 @@ export class PostgresMessageStore implements MessageStore {
               a.username,
               a.role,
               i.amount_sats,
-              i.fiat_usd::text AS fiat_usd,
-              i.fiat_chf::text AS fiat_chf,
-              i.fiat_eur::text AS fiat_eur,
-              i.fiat_php::text AS fiat_php,
+              CASE WHEN i.fiat_pinned THEN i.fiat_usd::text END AS fiat_usd,
+              CASE WHEN i.fiat_pinned THEN i.fiat_chf::text END AS fiat_chf,
+              CASE WHEN i.fiat_pinned THEN i.fiat_eur::text END AS fiat_eur,
+              CASE WHEN i.fiat_pinned THEN i.fiat_php::text END AS fiat_php,
               i.created_at
        FROM message_invoice i
        INNER JOIN nostr_zap_payment p

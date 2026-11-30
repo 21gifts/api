@@ -437,6 +437,12 @@ export function shownFiatFromBody(
  */
 export const SHOWN_FIAT_SPOT_TOLERANCE_PERCENT = 10;
 
+/**
+ * A stored spot quote at least this old cannot check a shown amount (the same
+ * 10 minutes as `SHOP_SPOT_MAX_AGE_MS` for the shop price check).
+ */
+export const SHOWN_FIAT_SPOT_MAX_AGE_MS = 10 * 60_000;
+
 /** Result of {@link checkShownFiatAgainstSpot}. */
 export type ShownFiatSpotCheck = 'within' | 'above' | 'unchecked';
 
@@ -445,13 +451,16 @@ export type ShownFiatSpotCheck = 'within' | 'above' | 'unchecked';
  * invoice sats.
  *
  * A shown amount of 0 or null claims nothing and needs no rate. Any other
- * amount may be at most the spot value of `sats` in that currency plus
- * {@link SHOWN_FIAT_SPOT_TOLERANCE_PERCENT}, rounded up to a whole cent, so a
- * 1-sat gift can still show 0.01. Integer math only.
+ * amount, in cents, may be at most the exact spot value of `sats` in that
+ * currency plus {@link SHOWN_FIAT_SPOT_TOLERANCE_PERCENT}. The limit is not
+ * rounded to a cent in the payer's favour, so a gift worth less than a cent
+ * may only show 0.00, and many tiny gifts cannot add up to more than their
+ * sats are worth plus the tolerance. Integer math only.
  *
  * @param fiat - Normalized shown amounts ({@link shownFiatFromBody}).
  * @param sats - Invoice sats.
- * @param rates - Fiat per 1 BTC from the stored spot quote, or null without a quote.
+ * @param rates - Fiat per 1 BTC from the stored spot quote, or null without a
+ *   usable quote.
  * @returns `above` when any amount is over that limit; otherwise `unchecked`
  *   when any amount that claims something has no usable rate (or no quote);
  *   otherwise `within`.
@@ -479,10 +488,10 @@ export function checkShownFiatAgainstSpot(
       unchecked = true;
       continue;
     }
-    // Limit in cents: ceil(sats * rate * (100 + tolerance) / 10^8), rate = numerator / 10^scale.
-    // Over it exactly when (cents - 1) * 10^8 * 10^scale >= sats * numerator * (100 + tolerance).
+    // Exact limit in cents: sats * rate * (100 + tolerance) / 10^8, rate = numerator / 10^scale.
+    // Over it exactly when cents * 10^8 * 10^scale > sats * numerator * (100 + tolerance).
     if (
-      BigInt(cents - 1) * BigInt(SATS_PER_BTC) * 10n ** BigInt(parts.scale) >=
+      BigInt(cents) * BigInt(SATS_PER_BTC) * 10n ** BigInt(parts.scale) >
       BigInt(sats) * parts.numerator * BigInt(100 + SHOWN_FIAT_SPOT_TOLERANCE_PERCENT)
     ) {
       return 'above';

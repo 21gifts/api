@@ -21,6 +21,7 @@ import type { GiftStore } from '@/lib/gift-store';
 import { attachHeartStats } from '@/lib/heart-stats';
 import { logEvent } from '@/lib/log';
 import {
+  SHOWN_FIAT_SPOT_MAX_AGE_MS,
   checkShownFiatAgainstSpot,
   parseUsdPerBtc,
   satsToUsdCents,
@@ -241,7 +242,8 @@ function invoiceAttemptBase(args: {
   lnurlResponse?: Record<string, unknown> | null;
   /**
    * Amounts the payer was shown. `pinned: true` is the settlement snapshot.
-   * `pinned: false` with `fiat` keeps the shown amounts for display only.
+   * `pinned: false` with `fiat` records the amounts a refused attempt sent
+   * (above the spot or no usable spot); such an attempt mints nothing.
    */
   shown?: ShownInvoiceFiat;
   heart?: boolean;
@@ -281,39 +283,78 @@ type ShownInvoiceFiat = { pinned: false; fiat?: FiatAmounts } | { pinned: true; 
 /** 400 text when a shown amount is above the server spot value of the invoice sats. */
 const SHOWN_ABOVE_SPOT_ERROR = 'Shown amount is above the current price';
 
+/** Outcome of {@link spotCheckedShown}. */
+type ShownSpotCheck =
+  | { ok: true; shown: ShownInvoiceFiat }
+  | {
+      ok: false;
+      status: 400 | 503;
+      error: string;
+      result: 'bad_body' | 'spot_unavailable';
+      shown: ShownInvoiceFiat;
+    };
+
 /**
  * Decide whether the amounts a payer was shown may be the gift's settlement
  * snapshot. That snapshot is what a fiat credit counts toward its goal and
  * what each giver is repaid, so the payer must not be able to claim more
  * than the sats are worth.
  *
- * The stored spot quote is read once. Shown amounts within
- * `SHOWN_FIAT_SPOT_TOLERANCE_PERCENT` of the spot stay pinned. An amount
- * above it is `above` (the route answers 400). Without a quote, when the read
- * throws, or without a rate for a shown currency, the amounts are kept for
- * display only (`pinned: false`), and settlement prices the gift from the
- * server spot as for an unpinned invoice.
+ * The stored spot quote is read once. A quote whose `asOf` is
+ * `SHOWN_FIAT_SPOT_MAX_AGE_MS` or older (or unreadable) counts as no quote.
+ * Shown amounts within `SHOWN_FIAT_SPOT_TOLERANCE_PERCENT` of the exact spot
+ * value stay pinned. An amount above it is a 400 refusal (`bad_body`).
+ * Without a usable quote, when the read throws, or without a rate for a
+ * shown currency, it is a 503 refusal (`spot_unavailable`): the route mints
+ * nothing, because a shown amount is never replaced later by sats priced at
+ * another spot (`docs/fiat-amounts.md`).
  *
- * @param deps - Route deps (`fxSpot`).
+ * A refused attempt records the sent amounts with `pinned: false`.
+ *
+ * @param deps - Route deps (`fxSpot`, `now`).
  * @param shown - Parsed shown amounts.
  * @param sats - Invoice sats.
- * @returns The shown amounts to store, or `above`.
+ * @returns The shown amounts to store, or the 400/503 refusal with the
+ *   attempt result and the amounts to record on it.
  */
 async function spotCheckedShown(
   deps: MessagesRouteDeps,
   shown: ShownInvoiceFiat,
   sats: number,
-): Promise<ShownInvoiceFiat | 'above'> {
+): Promise<ShownSpotCheck> {
   if (!shown.pinned) {
-    return shown;
+    return { ok: true, shown };
   }
   const spot = await readAskSpot(deps);
-  const rates = spot.ok && spot.quote !== null ? spot.quote.rates : null;
-  const check = checkShownFiatAgainstSpot(shown.fiat, sats, rates);
-  if (check === 'above') {
-    return 'above';
+  const quote = spot.ok ? spot.quote : null;
+  let rates: FxSpotQuote['rates'] | null = null;
+  if (quote !== null) {
+    const asOfMs = Date.parse(quote.asOf);
+    if (Number.isFinite(asOfMs) && deps.now() - asOfMs < SHOWN_FIAT_SPOT_MAX_AGE_MS) {
+      rates = quote.rates;
+    }
   }
-  return check === 'within' ? shown : { pinned: false, fiat: shown.fiat };
+  const check = checkShownFiatAgainstSpot(shown.fiat, sats, rates);
+  if (check === 'within') {
+    return { ok: true, shown };
+  }
+  const refused: ShownInvoiceFiat = { pinned: false, fiat: shown.fiat };
+  if (check === 'above') {
+    return {
+      ok: false,
+      status: 400,
+      error: SHOWN_ABOVE_SPOT_ERROR,
+      result: 'bad_body',
+      shown: refused,
+    };
+  }
+  return {
+    ok: false,
+    status: 503,
+    error: 'Messages are unavailable',
+    result: 'spot_unavailable',
+    shown: refused,
+  };
 }
 
 /**
@@ -3606,9 +3647,10 @@ export function messagesRoutes(deps: MessagesRouteDeps): Hono {
         return c.json({ error: POSITIVE_SATS_BODY_ERROR }, 400);
       }
       // A pinned amount becomes the gift's settlement snapshot, which funds a
-      // fiat credit and sets each giver's claim. Bound it by the server spot.
+      // fiat credit and sets each giver's claim. Bound it by the server spot;
+      // an amount that cannot be checked mints nothing (fail closed).
       const checkedShown = await spotCheckedShown(deps, bodyShown, parsed.data.sats);
-      if (checkedShown === 'above') {
+      if (!checkedShown.ok) {
         await persistInvoiceAttempt(
           deps.store,
           invoiceAttemptBase({
@@ -3617,11 +3659,11 @@ export function messagesRoutes(deps: MessagesRouteDeps): Hono {
             heart,
             authorAccountId: UNKNOWN_ACCOUNT_ID,
             amountSats: parsed.data.sats,
-            shown: bodyShown,
+            shown: checkedShown.shown,
             lightningAddress: null,
             zapRequest: null,
-            result: 'bad_body',
-            httpStatus: 400,
+            result: checkedShown.result,
+            httpStatus: checkedShown.status,
             pr: null,
             paymentHash: null,
             description: null,
@@ -3629,9 +3671,9 @@ export function messagesRoutes(deps: MessagesRouteDeps): Hono {
             isNip57Invoice: false,
           }),
         );
-        return c.json({ error: SHOWN_ABOVE_SPOT_ERROR }, 400);
+        return c.json({ error: checkedShown.error }, checkedShown.status);
       }
-      const shown = checkedShown;
+      const shown = checkedShown.shown;
       const issueInvoice = async (lockedStore: MessageStore): Promise<Response> => {
         // The session was resolved before a potentially slow invoice mint. A
         // merge that won the account lock may have deleted this identity, so
