@@ -3238,6 +3238,8 @@ newest-first, capped at 200. Body `{ "messages": [...] }` via
 `authorCanReceive` (true when the author has a receiving address, signed or not);
 optional `goalSats` omitted when unset, optional `goalRepayable: true` when
 the stored column is true (omitted when null; never false), optional
+`goalFundedAt` as an ISO-8601 string when `goal_funded_at` is set (omitted
+otherwise), optional
 `goalClosedAt` as an ISO-8601 string when `goal_closed_at` is set (omitted
 otherwise), optional `goalTermDays` when the stored column is not null
 (omitted when null), and when
@@ -5831,11 +5833,19 @@ Success → **Response** `200`:
 was stored. Rows are newest-first, capped at **200**. Never includes nsec.
 `serializeInvoice` includes `conversationId` and `conversationMessageId`
 (`null` on forum invoices), plus `fiatPinned` and `amountUsd`, `amountChf`,
-`amountEur`, and `amountPhp` (`null` when unset).
+`amountEur`, and `amountPhp` (`null` when unset). A forum attempt can carry
+shown amounts with `fiatPinned: false` only when `POST /messages/:id/invoice`
+refused it before or by the spot check, with 400 or 503 (`bad_body` for
+invalid text, above the spot, or without the currency of a collecting fiat
+credit, or `spot_unavailable`); such a row has `pr` null and never settles. A
+row refused later keeps the checked amounts with `fiatPinned: true` and also
+never settles: only `ok` rows do. On a gift sent without amounts to
+a fiat credit that is still collecting, `fiatPinned: true` amounts are the
+server's spot value of the sats, not amounts the payer was shown.
 `result` is one of `ok`, `noZap`, `not_zap`, `unreachable`, `no_event`,
 `no_author`, `no_key`,
 `sign_failed`, `rate_limited`, `bad_body`, `not_found`, `self_heart`,
-`self_reply`, `heart_unavailable`. `isNip57Invoice` is
+`self_reply`, `heart_unavailable`, `spot_unavailable`. `isNip57Invoice` is
 true only when `descriptionHash` equals SHA-256 of the zap-request JSON string
 (serialised with NIP-01 field order `id, pubkey, created_at, kind, tags,
 content, sig`) sent as LNURL `nostr=`. Failure rows have `pr` null and
@@ -6005,7 +6015,9 @@ with an operator key token of level `read` or higher (a lower key token → `403
 JSON `{ "messages": [ … ] }` via `serializeDebugMessage`, including
 `nostrEvent`, `claimedUntil`, `contentFp`, photo MIME/byte lengths,
 stored `goalSats` (JSON `null` when unset), `goalRepayable: true` only when
-the stored column is true (omitted when null; never false), `goalClosedAt` as
+the stored column is true (omitted when null; never false), `goalFundedAt` as
+an ISO-8601 string only when `goal_funded_at` is set (omitted otherwise),
+`goalClosedAt` as
 an ISO-8601 string only when `goal_closed_at` is set (omitted otherwise),
 `goalTermDays` only when the stored column is not null (omitted when null),
 `goalCurrency`,
@@ -6047,7 +6059,8 @@ Same operator gate as `GET /debug/messages`. Body is the debug object
 (not wrapped), including `nostrEvent`, `claimedUntil`, `contentFp`, photo
 MIME/byte lengths, stored `goalSats` (JSON `null` when unset),
 `goalRepayable: true` only when the stored column is true (omitted when null;
-never false), `goalClosedAt` as an ISO-8601 string only when `goal_closed_at`
+never false), `goalFundedAt` as an ISO-8601 string only when `goal_funded_at`
+is set (omitted otherwise), `goalClosedAt` as an ISO-8601 string only when `goal_closed_at`
 is set (omitted otherwise), `goalTermDays` only when the stored column is not
 null (omitted when null), `goalCurrency`, `goalAmount`, and the four `goalAmount*`
 snapshots when `goalCurrency` is stored (omitted on a legacy row; a snapshot
@@ -7277,7 +7290,9 @@ display. Each message exposes the author **name snapshotted at post time**,
 `createdAt`, `sats` (validated Lightning receipts on that note, default 0),
 optional `goalSats` (positive integer on a top-level note; omitted when
 unset/null/0), optional `goalRepayable: true` when the stored column is true
-(omitted when null; never false), optional `goalClosedAt` as an ISO-8601
+(omitted when null; never false), optional `goalFundedAt` as an ISO-8601
+string when `goal_funded_at` is set (omitted otherwise), optional
+`goalClosedAt` as an ISO-8601
 string when `goal_closed_at` is set (omitted otherwise), optional
 `goalTermDays` when the stored column is not null (omitted when null), and when
 `goalCurrency` is stored also
@@ -7723,7 +7738,7 @@ A pin on that note must pass `shopPlaceProblem` then `shopTextProblem`;
 otherwise **400** with that shop error and nothing is stored. A reply, and
 a note that is not a shop, may still omit the pin.
 An invalid multipart `goalSats` → **400** `{ "error": "Goal must be a positive whole-sat amount" }`.
-A post sends either legacy `goalSats` alone, or both `goalCurrency` (`BTC`, `USD`, `CHF`, `EUR`, or `PHP`) and `goalAmount` (trimmed decimal string, comma or dot, at most eight fractional digits). Both styles together, only one of the new pair, a non-string `goalAmount`, or a string that fails that grammar → **400** `{ "error": "Send either goalSats or both goalCurrency and goalAmount" }`. A reply that sends `goalSats`, `goalCurrency`, `goalAmount`, `goalRepayable`, or `goalTermDays` → **400** `{ "error": "A reply cannot ask for a goal" }`. Optional `goalRepayable` (JSON boolean or multipart string) marks a top-level ask as repayable. Absent, JSON `null`, or a missing/empty multipart field stores SQL NULL and the 200 JSON omits the key. JSON `true` or multipart `"true"` stores `true` only when this create also stores an ask (`goalSats`, or both `goalCurrency` and `goalAmount`) and a term; the 200 JSON then includes `goalRepayable: true`. JSON `false`, any other type, or any other string → **400** `{ "error": "Ask obligation must be true" }`. `true` without an ask → **400** `{ "error": "A repayment obligation needs an ask" }`. Stored values are SQL NULL or TRUE, never `false`. Optional `goalTermDays` (JSON number or multipart digits) is the agreed repayment term in whole days. Absent, JSON `null`, or a missing/empty multipart field stores SQL NULL and the 200 JSON omits the key. A whole number from 1 to 3650 stores that integer only when this create also stores `goalRepayable: true` and an ask; the 200 JSON then includes `goalTermDays` as that integer. Anything else, including 0, 3651, a fraction, or a string that is not an integer → **400** `{ "error": "Ask term must be a whole number of days from 1 to 3650" }`. A term without `goalRepayable: true` → **400** `{ "error": "A repayment term needs a repayable ask" }`. `goalRepayable: true` without a term → **400** `{ "error": "A repayable ask needs a term in days" }`. Interest is not stored. When collected sats first reach `goal_sats`, `goal_funded_at` is set. Repayment is due each UTC day starting the day after that for `goal_term_days` days, but for every credit never before 2026-11-28 UTC. 21.gifts was unreachable from 2026-11-18 through 2026-11-27, so a credit that filled on or before 2026-11-27 starts on 2026-11-28 (day 0 is 2026-11-28); every day of that plan moves by the same number of days and keeps its day number. A credit that filled on 2026-11-28 or later starts the day after it filled. `GET /messages/:id/repayment` returns that first day as `startsOn`. Each giver is repaid exactly what they paid: their sats on a bitcoin ask, or the cents of the goal currency recorded on their payments on a fiat ask. A fraction below one sat or one cent carries to a later day until it is one whole unit, so a gift of 1 sat or 1 cent comes back in full. The shares of one day add up to that day's split of the total, with the remainder on the last day. The author pays the next unpaid share at that giver's Lightning address. A fiat share is priced in bitcoin at the rate of the day it is paid. A paid zap whose invoice description is `repay:<day>:<accountId>` is stored in `message_repayment` and does not increase the ask. `GET /messages/:id/repayment` is public on a live repayable ask and lists every giver and every Lightning repayment (who, how much, which UTC day, and whether it is paid, due, or still scheduled). Dates are omitted until the credit is fully given. Sats with no 21.gifts payer are reported separately and are not repaid. The flag and term are not written into Nostr event content or the note text. A BTC `goalAmount` is the whole-sat canonical string: a dot, no exponent, no leading zeros, and no trailing fractional zeros (`10.` and `10.0` are `10`). A fiat `goalAmount` keeps the typed decimal after trim and a comma turned into a dot (`5.00` stays `5.00`, `1.0` stays `1.0`), and that string is also stored in `goal_amount_text`. A read uses `goal_amount_text` when it is a non-empty string, otherwise the numeric column. `goal_sats` is that integer for `BTC` (1..10_000_000; a missing spot quote does not reject it). For fiat, sats are half-up from the current spot rate of the typed currency (`round(typed * 1e8 / fiatPerBtc)`), and a positive amount that rounds to 0 becomes 1. Fiat needs a spot quote that prices the typed currency and a result in 1..10_000_000; otherwise **400** `{ "error": "Ask amount is unavailable" }`. If the spot read throws for a fiat ask → **503** `{ "error": "Messages are unavailable" }`. A BTC ask still stores the typed sats when the spot read throws or returns no quote. The typed currency's snapshot is the typed amount at two decimals, not a satoshi round trip. The other three currencies are frozen from that same spot quote and are null when their rate is missing. A BTC ask freezes each fiat snapshot from the spot, or leaves it null. Frozen columns `goal_currency`, `goal_amount`, and `goal_fiat_usd` / `goal_fiat_chf` / `goal_fiat_eur` / `goal_fiat_php` are null when there is no currency ask. Legacy rows keep `goal_sats` and leave the new columns null (no backfill). Public, debug, and hidden JSON include `goalRepayable: true` only when the column is true and omit the key when null (never emit `false`). Public and debug JSON omit the currency-ask keys when `goal_currency` is null. When it is set they include `goalCurrency`, `goalAmount` (the stored typed string, not the two-decimal snapshot), `goalSats`, and `goalAmountUsd` / `goalAmountChf` / `goalAmountEur` / `goalAmountPhp` (two-decimal string or null). Payment progress fiat stays the sum of per-payment gift-day snapshots. A null component on a later payment does not wipe a stored total; a null stored column is assigned the next non-null snapshot and is not rebuilt. One-time and Daily are still not stored. Settlement is not moved onto Coinbase spot.
+A post sends either legacy `goalSats` alone, or both `goalCurrency` (`BTC`, `USD`, `CHF`, `EUR`, or `PHP`) and `goalAmount` (trimmed decimal string, comma or dot, at most eight fractional digits). Both styles together, only one of the new pair, a non-string `goalAmount`, or a string that fails that grammar → **400** `{ "error": "Send either goalSats or both goalCurrency and goalAmount" }`. A reply that sends `goalSats`, `goalCurrency`, `goalAmount`, `goalRepayable`, or `goalTermDays` → **400** `{ "error": "A reply cannot ask for a goal" }`. Optional `goalRepayable` (JSON boolean or multipart string) marks a top-level ask as repayable. Absent, JSON `null`, or a missing/empty multipart field stores SQL NULL and the 200 JSON omits the key. JSON `true` or multipart `"true"` stores `true` only when this create also stores an ask (`goalSats`, or both `goalCurrency` and `goalAmount`) and a term; the 200 JSON then includes `goalRepayable: true`. JSON `false`, any other type, or any other string → **400** `{ "error": "Ask obligation must be true" }`. `true` without an ask → **400** `{ "error": "A repayment obligation needs an ask" }`. `true` on a fiat ask (`USD`, `CHF`, `EUR`, or `PHP`) whose typed amount rounds half-up to 0 cents (below 0.005, for example `0.004`) → **400** `{ "error": "Ask amount is unavailable" }`: a fiat credit is funded only when its collected cents reach the typed cents, and a 0-cent goal is never reached, so the credit would collect forever and its repayment plan would never get a date. `0.005` rounds to `0.01` and is stored. A fiat ask that small without `goalRepayable` is still stored. Stored values are SQL NULL or TRUE, never `false`. Optional `goalTermDays` (JSON number or multipart digits) is the agreed repayment term in whole days. Absent, JSON `null`, or a missing/empty multipart field stores SQL NULL and the 200 JSON omits the key. A whole number from 1 to 3650 stores that integer only when this create also stores `goalRepayable: true` and an ask; the 200 JSON then includes `goalTermDays` as that integer. Anything else, including 0, 3651, a fraction, or a string that is not an integer → **400** `{ "error": "Ask term must be a whole number of days from 1 to 3650" }`. A term without `goalRepayable: true` → **400** `{ "error": "A repayment term needs a repayable ask" }`. `goalRepayable: true` without a term → **400** `{ "error": "A repayable ask needs a term in days" }`. Interest is not stored. `goal_funded_at` is set when the ask is first reached: for a fiat ask (`goal_currency` `USD`, `CHF`, `EUR`, or `PHP` with a `goal_amount`) when the collected amount in the ask currency (the gift-time snapshots on the note; a gift without one adds nothing, sats do not count) reaches the typed amount rounded to cents (`ROUND(goal_amount, 2)`, above 0); for a bitcoin ask, a legacy `goalSats` ask, or a fiat ask without a typed amount when collected sats reach a positive `goal_sats`. A gift's snapshot is priced by the server, or is the payer's shown amount only after `POST /messages/:id/invoice` bounded it by a fresh stored spot; a shown amount that cannot be checked mints no invoice, so it never counts. This holds for invoices minted since that check exists: a forum invoice minted before it kept the payer's shown amount without a spot check, settlement has no age limit on the invoice, so such an invoice paid or indexed later still counts its shown amount, and totals collected before the check may already contain such amounts; committed amounts are not priced again (`docs/fiat-amounts.md`). A fiat ask has no typed amount when `goal_amount` is NULL; in the in-memory store an empty or unparsable `goalAmount` is the same case. A stored `goal_funded_at` never changes. Repayment is due each UTC day starting the day after that for `goal_term_days` days, but for every credit never before 2026-11-28 UTC. 21.gifts was unreachable from 2026-11-18 through 2026-11-27, so a credit that filled on or before 2026-11-27 starts on 2026-11-28 (day 0 is 2026-11-28); every day of that plan moves by the same number of days and keeps its day number. A credit that filled on 2026-11-28 or later starts the day after it filled. `GET /messages/:id/repayment` returns that first day as `startsOn`. Each giver is repaid exactly what they paid: their sats on a bitcoin ask, or the cents of the goal currency recorded on their payments on a fiat ask. A fraction below one sat or one cent carries to a later day until it is one whole unit, so a gift of 1 sat or 1 cent comes back in full. The shares of one day add up to that day's split of the total, with the remainder on the last day. The author pays the next unpaid share at that giver's Lightning address. A fiat share is priced in bitcoin at the rate of the day it is paid. A paid zap whose invoice description is `repay:<day>:<accountId>` is stored in `message_repayment` and does not increase the ask. `GET /messages/:id/repayment` is public on a live repayable ask and lists every giver and every Lightning repayment (who, how much, which UTC day, and whether it is paid, due, or still scheduled). Dates are omitted until the credit is fully given. Sats with no 21.gifts payer are reported separately and are not repaid. The flag and term are not written into Nostr event content or the note text. A BTC `goalAmount` is the whole-sat canonical string: a dot, no exponent, no leading zeros, and no trailing fractional zeros (`10.` and `10.0` are `10`). A fiat `goalAmount` keeps the typed decimal after trim and a comma turned into a dot (`5.00` stays `5.00`, `1.0` stays `1.0`), and that string is also stored in `goal_amount_text`. A read uses `goal_amount_text` when it is a non-empty string, otherwise the numeric column. `goal_sats` is that integer for `BTC` (1..10_000_000; a missing spot quote does not reject it). For fiat, sats are half-up from the current spot rate of the typed currency (`round(typed * 1e8 / fiatPerBtc)`), and a positive amount that rounds to 0 becomes 1. Fiat needs a spot quote that prices the typed currency and a result in 1..10_000_000; otherwise **400** `{ "error": "Ask amount is unavailable" }`. If the spot read throws for a fiat ask → **503** `{ "error": "Messages are unavailable" }`. A BTC ask still stores the typed sats when the spot read throws or returns no quote. The typed currency's snapshot is the typed amount at two decimals, not a satoshi round trip. The other three currencies are frozen from that same spot quote and are null when their rate is missing. A BTC ask freezes each fiat snapshot from the spot, or leaves it null. Frozen columns `goal_currency`, `goal_amount`, and `goal_fiat_usd` / `goal_fiat_chf` / `goal_fiat_eur` / `goal_fiat_php` are null when there is no currency ask. Legacy rows keep `goal_sats` and leave the new columns null (no backfill). Public, debug, and hidden JSON include `goalRepayable: true` only when the column is true and omit the key when null (never emit `false`). Public and debug JSON omit the currency-ask keys when `goal_currency` is null. When it is set they include `goalCurrency`, `goalAmount` (the stored typed string, not the two-decimal snapshot), `goalSats`, and `goalAmountUsd` / `goalAmountChf` / `goalAmountEur` / `goalAmountPhp` (two-decimal string or null). Payment progress fiat stays the sum of per-payment gift-day snapshots. A null component on a later payment does not wipe a stored total; a null stored column is assigned the next non-null snapshot and is not rebuilt. One-time and Daily are still not stored. Settlement is not moved onto Coinbase spot.
 For repayment pricing, “the rate of the day it is paid” means the current
 stored `FxSpotQuote` at invoice creation. The quote is read once per request.
 Gift rows and their daily proportions are not read. Not-yet-invoiced units move
@@ -7734,6 +7749,17 @@ Every public, debug, and hidden forum message JSON that can carry
 `goal_closed_at` is set and omits `goalClosedAt` otherwise. This applies to
 lists, single messages, member feeds and profile messages, external-author
 feeds, funding surfaces, and the corresponding `GET /view/:viewKey` surfaces.
+
+The same public, debug, and hidden forum message JSON carries `goalFundedAt`
+as an ISO-8601 string exactly when `message.goal_funded_at` is set on a
+top-level note and omits the key otherwise; a reply never carries it (even
+with a stray stamp), and a note without an ask has no stamp. The value
+is the stored stamp, not a recount of the collected totals. A stored
+`goal_funded_at` never moves, so a fiat credit that reached its goal under the
+earlier sats rule stays funded even when its collected fiat is below the typed
+amount. Clients take "funded" from this key and do not compute it. The api
+only reads the existing `message.goal_funded_at` column for it (no schema
+change); both stores return it on every row.
 
 JSON type/range errors keep **400** `{ "error": "Expected a JSON body with text and/or photo" }`.
 Above 10_000_000 is rejected, not clamped. Multipart video posts do not
@@ -7756,7 +7782,8 @@ stills) and `photoTakenAt` only when `photoCount` is 1, `hasVideo`,
 `videoContentType`, and always `shopNpub` (the npub of a currently listed
 shop with a key, otherwise JSON `null`). May include `goalSats` (positive integer on a top-level
 note; omitted when unset). May include `goalRepayable: true` when the stored
-column is true (omitted when null; never false). May include `goalClosedAt` as
+column is true (omitted when null; never false). May include `goalFundedAt` as
+an ISO-8601 string when `goal_funded_at` is set (omitted otherwise). May include `goalClosedAt` as
 an ISO-8601 string when `goal_closed_at` is set (omitted otherwise). May include
 `goalTermDays` when the stored column is not null (omitted when null). May include
 `accountId` (21gifts author id) and `mentions`
@@ -7969,8 +7996,60 @@ Optional `heart: true` asks for a heart whose amount is the request's `sats`
 instead of a gift; the server does not read the sender's stored `heartSats`
 (the app normally sends that value) and does not require the two to match (see
 [Hearts](#hearts) below); omitted or `false` is a gift.
-Omitting every amount key leaves the invoice unpinned. Any present amount key pins all four; a missing sibling is null. `"0"`, `"0.0"`, and `"0.00"` are stored as `"0.00"`. An unusable amount string is **400** `{ "error": "Expected a JSON body with a positive \"sats\" integer" }`.
+Omitting every amount key leaves the invoice unpinned, except on a fiat credit that is still collecting, where the server pins the spot value of the sats (below). Any present amount key records all four as the shown amounts (a missing sibling is null); they pin the invoice only once the spot check below passes, and otherwise no invoice is minted. `"0"`, `"0.0"`, and `"0.00"` are stored as `"0.00"`. An unusable amount string is **400** `{ "error": "Expected a JSON body with a positive \"sats\" integer" }`.
 Invalid `text` → **400** `{ "error": "Text must be 1–8000 characters" }`.
+A pinned amount becomes the gift's settlement snapshot: it is added to the
+note's collected totals (which decide when a fiat credit is funded) and is the
+giver's recorded amount in a repayment plan. So the server bounds it by the
+current stored `FxSpotQuote` (read once, after the body, text, and sats
+checks). A quote whose `asOf` is 10 minutes old or older, or unreadable, counts
+as no quote (`FX_SPOT_MAX_AGE_MS`, the one window the shop price check also
+uses). Each shown amount
+above 0, in cents, may be at most the exact spot value of `sats` in that
+currency plus 10 % (`sats × fiatPerBtc × 1.10 / 10^8`), not rounded up to a
+cent: at 50 000 USD per BTC, 1 sat may only show `0.00`, and 19 sats is the
+least that may show `0.01`. So many small gifts together never claim more than
+their sats' spot value plus 10 %. One amount above that → **400**
+`{ "error": "Shown amount is above the current price" }`, result `bad_body`,
+and no invoice is minted. Without a usable quote, when the spot read throws,
+or when the quote has no rate for a shown currency above 0, the request fails
+closed → **503** `{ "error": "Messages are unavailable" }`, result
+`spot_unavailable`, and no invoice is minted, so no `ok` row exists; a shown
+amount is never stored unchecked and later replaced by the sats priced at
+another spot (`docs/fiat-amounts.md`). An `ok` row minted before this check
+existed may be pinned with an unchecked shown amount; it is kept as it was
+committed and counts when it settles. Shown amounts that are all `0.00` or
+null claim nothing and need no quote. On a fiat credit that is still
+collecting (`goalRepayable`, a typed amount in USD, CHF, EUR, or PHP, no
+`goal_funded_at`), every gift or heart is minted with an amount in the credit
+currency, checked after the note is read under its lock and found open. A gift
+without one would add sats but nothing toward the goal, and its sats would be
+priced only at settlement, at a later spot or not at all. So:
+
+- Pinned amounts whose amount in the credit currency is null → **400**
+  `{ "error": "A gift to this credit needs an amount in its currency" }`,
+  result `bad_body`, and no invoice is minted (`"0.00"` is an amount).
+- With no amount key at all, the server pins the gift itself: it prices
+  `sats` at the same stored `FxSpotQuote` under the same 10-minute window, in
+  each currency the quote has a positive rate for, rounded down to a cent
+  (`floor(sats × fiatPerBtc × 100 / 10^8)` cents, so the amount never favours
+  the payer and is always within the check above), and stores those four as
+  the invoice's pinned amounts (`fiatPinned: true`; a currency without a rate
+  is null). Settlement adds exactly those amounts. Without a usable quote, when
+  the spot read throws, or when the quote has no rate for the credit currency,
+  the request fails closed → **503** `{ "error": "Messages are unavailable" }`,
+  result `spot_unavailable`, and no invoice is minted.
+
+On any other note (a bitcoin or legacy ask, a funded credit, a plain note, a
+reply) a gift without amount keys stays unpinned and reads no
+spot here. An attempt refused before or by these checks (400 invalid `text`,
+400 `bad_body` above the spot or without the credit currency, 503
+`spot_unavailable`) records the sent amounts, if any, with
+`fiatPinned: false`. An attempt refused after them (for example `not_found`,
+`credit_closed`, `no_author`, `no_event`, `self_heart`, `self_reply`, `no_key`,
+`heart_unavailable`, `rate_limited`) records the checked amounts as they would
+have been pinned (`fiatPinned: true`); like every row but `ok`, it hands out
+no invoice and never settles.
 The api signs a NIP-57 zap request with the
 **payer** key and returns a BOLT11 invoice for the **author's** receiving address
 (see [Receiving address](#receiving-address))
@@ -8156,7 +8235,7 @@ Success → **Response** `200`:
 }
 ```
 
-`currency` is `BTC`, `USD`, `CHF`, `EUR`, or `PHP`. `fundedAt` is ISO-8601 or null until collected sats first reach the ask. `closedAt` is ISO-8601 when the author ended collecting, else null. `paidSats` is the sats actually settled for that share so far (0 when none); `paidAmount` is the two-decimal settled amount for a fiat share, else null. A share is `paid` only when its remainder is zero; a partially paid share keeps `due` or `scheduled`, and `dueSats` is its remainder priced in sats. `startsOn` is the first repayment day as `YYYY-MM-DD` UTC (the `dueOn` of `dayIndex` 0), or null until then; it is the day after `fundedAt`, and for every credit never before 2026-11-28 (21.gifts was unreachable from 2026-11-18 through 2026-11-27). A credit filled on or before 2026-11-27 starts on 2026-11-28; one filled on 2026-11-28 starts on 2026-11-29. `dueOn` is `YYYY-MM-DD` UTC, or null until then. `givenAmount` is null for bitcoin. On a fiat ask it is a two-decimal string in the ask currency: the sum, per giver, of the oldest indexed ingest line of each of that giver's receipts on this note, the amount fixed when it was paid, when every named giver has a parseable stored amount in that currency; otherwise the typed ask amount is split by sat weight. `amount` is a two-decimal string in the ask currency, or null for bitcoin. For a fiat ask, `sats` on a repayment is the paid share or null until it is paid. `status` is `paid`, `due`, or `scheduled`. `unassignedSats` is bitcoin with no 21.gifts payer and is not in the plan. `canReceive` is true when the giver has a receiving address (`receivingAddress(account, lnurlServer) !== null`: the LNURL server is configured and the giver has a verified wallet with a username); a giver without an account is false. `dueSats` is set on a line with `status: "due"`: for bitcoin it is the remaining units; for fiat it is the sum of the stored sats of open invoices and the current `FxSpotQuote` price of only the units no open invoice covers. `next.sats` is that same complete sum for the oldest unpaid due share whose giver can receive, not merely the amount of its next invoice. The spot is read at most once per request, shared by `dueSats` and `next.sats`, and only when at least one such uncovered fiat unit exists. `dueSats` is `null` on every other line. `next` is null when there is no payable due share or the credit has not filled. `waiting` is true on a `due` line whose giver cannot receive, and `waitingShares` counts those lines. A due, unpaid share whose giver cannot receive is waiting: it does not hold back `daysPaid` and is not behind. When the giver's wallet is verified, the share can be paid from that day. A share whose day is before the UTC repayment day of the giver's `sparkPubkeyVerifiedAt` is still owed and payable, but never counts against `daysPaid` or as behind, so the waiting days do not become days behind later. `daysDue` counts the term days that have begun, today included; `daysPaid` counts the leading due days that have no other unpaid share. A 1-sat or 1-cent gift is its own row.
+`currency` is `BTC`, `USD`, `CHF`, `EUR`, or `PHP`. `fundedAt` is ISO-8601 or null until the ask is first reached, by the same rule as `goal_funded_at` under `POST /messages`: for a fiat ask (`USD`, `CHF`, `EUR`, or `PHP` with a typed amount) when the collected amount in the ask currency (the gift-time snapshots on the note; a gift without one adds nothing, sats do not count) reaches the typed amount rounded to cents (`ROUND(goal_amount, 2)`, above 0); for a bitcoin ask, a legacy `goalSats` ask, or a fiat ask without a typed amount when collected sats reach a positive `goal_sats`. A stored `fundedAt` never changes. `closedAt` is ISO-8601 when the author ended collecting, else null. `paidSats` is the sats actually settled for that share so far (0 when none); `paidAmount` is the two-decimal settled amount for a fiat share, else null. A share is `paid` only when its remainder is zero; a partially paid share keeps `due` or `scheduled`, and `dueSats` is its remainder priced in sats. `startsOn` is the first repayment day as `YYYY-MM-DD` UTC (the `dueOn` of `dayIndex` 0), or null until then; it is the day after `fundedAt`, and for every credit never before 2026-11-28 (21.gifts was unreachable from 2026-11-18 through 2026-11-27). A credit filled on or before 2026-11-27 starts on 2026-11-28; one filled on 2026-11-28 starts on 2026-11-29. `dueOn` is `YYYY-MM-DD` UTC, or null until then. `givenAmount` is null for bitcoin. On a fiat ask it is a two-decimal string in the ask currency: the sum, per giver, of the oldest indexed ingest line of each of that giver's receipts on this note, the amount fixed when it was paid. When every named giver has a parseable stored amount in that currency, those amounts are used; when any named giver has none, the typed ask amount is split by sat weight across all givers instead (no missing amount is filled in). `amount` is a two-decimal string in the ask currency, or null for bitcoin. For a fiat ask, `sats` on a repayment is the paid share or null until it is paid. `status` is `paid`, `due`, or `scheduled`. `unassignedSats` is bitcoin with no 21.gifts payer and is not in the plan. `canReceive` is true when the giver has a receiving address (`receivingAddress(account, lnurlServer) !== null`: the LNURL server is configured and the giver has a verified wallet with a username); a giver without an account is false. `dueSats` is set on a line with `status: "due"`: for bitcoin it is the remaining units; for fiat it is the sum of the stored sats of open invoices and the current `FxSpotQuote` price of only the units no open invoice covers. `next.sats` is that same complete sum for the oldest unpaid due share whose giver can receive, not merely the amount of its next invoice. The spot is read at most once per request, shared by `dueSats` and `next.sats`, and only when at least one such uncovered fiat unit exists. `dueSats` is `null` on every other line. `next` is null when there is no payable due share or the credit has not filled. `waiting` is true on a `due` line whose giver cannot receive, and `waitingShares` counts those lines. A due, unpaid share whose giver cannot receive is waiting: it does not hold back `daysPaid` and is not behind. When the giver's wallet is verified, the share can be paid from that day. A share whose day is before the UTC repayment day of the giver's `sparkPubkeyVerifiedAt` is still owed and payable, but never counts against `daysPaid` or as behind, so the waiting days do not become days behind later. `daysDue` counts the term days that have begun, today included; `daysPaid` counts the leading due days that have no other unpaid share. A 1-sat or 1-cent gift is its own row.
 
 A missing fiat amount, or a missing rate or failed spot read while any due fiat units are not covered by an open invoice → **503** `{ "error": "Ask amount is unavailable" }`. A due share fully covered by open invoices returns its stored sats without reading the spot. Settled parts also keep their stored sats.
 
@@ -8433,7 +8512,7 @@ receiving address (see [Receiving address](#receiving-address)),
 the stored author id is non-null, with or without a session. External replies
 set `via: "nostr"`, keep `payable: false` and `authorCanReceive: false`, and omit `accountId`, `role`, and the
 pubkey. Replies never include `goalSats`, `goalRepayable`, or `goalTermDays`.
-They also never include `goalClosedAt`.
+They also never include `goalClosedAt` or `goalFundedAt`.
 Photo and video bytes are never included. `:id` is a UUID
 (`MESSAGE_ID_RE`). The response also carries `hearts`: one entry per claimed
 paid heart on the parent, ordered newest first (`createdAt` desc, then invoice
@@ -8441,7 +8520,11 @@ id desc), capped at 200. Each entry is
 `{ accountId, name, username?, role?, sats, amountUsd, amountChf, amountEur, amountPhp, createdAt }`,
 where `sats` is the exact `amount_sats` of that heart invoice and the four
 `amount*` fields are its frozen `fiat_usd` / `fiat_chf` / `fiat_eur` / `fiat_php`
-strings, never recalculated; each is JSON `null` when its column is null.
+strings, never recalculated; each is JSON `null` when its column is null or
+the invoice is not `fiat_pinned` (since the spot check, a heart is pinned only
+with amounts the server checked, or priced itself on a collecting fiat credit,
+so a refused amount is never public; a heart
+minted before that check keeps the shown amount it was pinned with then).
 `createdAt` is its ISO creation time. `name` is the current display name;
 `username` is present only when set;
 `role` is present only while the account exists. A deleted account keeps the
@@ -8801,6 +8884,8 @@ those paths are not captured as `:id`. A live GET returns
 the public message JSON (`sats`, optional `goalSats` on a top-level note
 when the stored ask is a positive integer, optional `goalRepayable: true`
 when the stored column is true (omitted when null; never false), optional
+`goalFundedAt` as an ISO-8601 string when `goal_funded_at` is set (omitted
+otherwise), optional
 `goalClosedAt` as an ISO-8601 string when `goal_closed_at` is set (omitted
 otherwise), optional `goalTermDays` when the stored column is not null
 (omitted when null), and when
@@ -9085,7 +9170,8 @@ when there are no stills) and `photoTakenAt` only when `photoCount` is 1 /
 `hasVideo` / `videoContentType`, optional `goalSats` (positive integer on a
 top-level note; omitted when unset/null/0 or on a reply), optional
 `goalRepayable: true` when the stored column is true (omitted when null;
-never false), optional `goalClosedAt` as an ISO-8601 string when
+never false), optional `goalFundedAt` as an ISO-8601 string when
+`goal_funded_at` is set (omitted otherwise), optional `goalClosedAt` as an ISO-8601 string when
 `goal_closed_at` is set (omitted otherwise), optional `goalTermDays` when the
 stored column is not null (omitted when null), and when `goalCurrency` is
 stored also `goalCurrency`,

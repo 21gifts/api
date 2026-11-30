@@ -194,7 +194,7 @@ const REPAYMENT_EARLIEST_START_MS = Date.UTC(2026, 10, 28);
  * UTC). A credit that filled on or before 2026-11-27 starts on 2026-11-28; one
  * that filled on 2026-11-28 starts on 2026-11-29.
  *
- * @param fundedAtMs - When collected sats first reached the goal.
+ * @param fundedAtMs - When the credit first reached its goal (`goal_funded_at`).
  * @returns Epoch milliseconds of that UTC midnight.
  */
 export function repaymentStartMs(fundedAtMs: number): number {
@@ -490,7 +490,8 @@ export interface PayerContribution {
   php?: string | null;
 }
 
-const FIAT_CENTS = {
+/** Amount field (in `PayerContribution` and `FiatAmounts`) per fiat ask currency. */
+export const FIAT_CENTS = {
   USD: 'usd',
   CHF: 'chf',
   EUR: 'eur',
@@ -503,10 +504,12 @@ type FiatCode = keyof typeof FIAT_CENTS;
  * Whole units each giver is owed.
  *
  * Bitcoin asks use the sats they paid. Fiat asks use the cents recorded in
- * the goal currency, including a 1-cent gift. When a snapshot is missing,
- * the typed amount is split by sat weight. Sats with no account are weight
- * on that split and are then dropped, so they are not repaid to someone
- * else. An empty account does not erase a recorded snapshot.
+ * the goal currency, including a 1-cent gift, when every named giver has a
+ * recorded amount. When any named giver has none (null or unparsable), the
+ * typed amount is split by sat weight across all givers instead; no missing
+ * amount is filled in. Sats with no account are weight on that split and are
+ * then dropped, so they are not repaid to someone else. An empty account does
+ * not erase a recorded snapshot.
  *
  * @param goalCurrency - Ask currency, or null.
  * @param goalAmount - Typed fiat amount, used only when a snapshot is missing.
@@ -521,21 +524,15 @@ export function payerDebtUnits(
   if (goalCurrency !== null && goalCurrency !== undefined && goalCurrency in FIAT_CENTS) {
     const field = FIAT_CENTS[goalCurrency as FiatCode];
     const named = payers.filter((payer) => payer.accountId !== '');
-    const priced = named.map((payer) => ({
-      accountId: payer.accountId,
-      cents: payer[field],
-    }));
-    if (named.length > 0 && priced.every((payer) => typeof payer.cents === 'string')) {
-      const parsed = priced.map((payer) => ({
+    const priced = named.map((payer) => {
+      const amount = payer[field];
+      return {
         accountId: payer.accountId,
-        units: fiatAmountToCents(payer.cents as string),
-      }));
-      if (parsed.every((payer) => payer.units !== null)) {
-        return parsed.map((payer) => ({
-          accountId: payer.accountId,
-          units: payer.units as bigint,
-        }));
-      }
+        units: typeof amount === 'string' ? fiatAmountToCents(amount) : null,
+      };
+    });
+    if (named.length > 0 && priced.every((payer) => payer.units !== null)) {
+      return priced.map((payer) => ({ accountId: payer.accountId, units: payer.units as bigint }));
     }
     if (goalAmount === null || goalAmount === undefined) {
       return 'unavailable';
@@ -608,7 +605,7 @@ export interface RepaymentLedgerLine {
  * UTC date of one repayment day. Day 0 is `repaymentStartMs`: the UTC day after the
  * credit filled, never before 2026-11-28.
  *
- * @param fundedAtMs - When collected sats first reached the goal.
+ * @param fundedAtMs - When the credit first reached its goal (`goal_funded_at`).
  * @param dayIndex - Zero-based day in the term.
  * @returns `YYYY-MM-DD` in UTC.
  */

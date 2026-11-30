@@ -1527,6 +1527,7 @@ describe('GET /members/:accountId/credits', () => {
     const older = '53535353-5353-4353-8353-535353535353';
     const newer = '54545454-5454-4454-8454-545454545454';
     const closedAt = new Date('2026-11-12T09:10:11.000Z');
+    const fundedAt = new Date('2026-11-11T07:08:09.000Z');
     await messageStore.create({
       id: older,
       accountId: ACCOUNT_ID,
@@ -1548,6 +1549,7 @@ describe('GET /members/:accountId/credits', () => {
       ...unsignedNostrDefaults(),
       eventId: 'ee'.repeat(32),
       goalRepayable: true,
+      goalFundedAt: fundedAt,
       goalClosedAt: closedAt,
       shopAccount: { id: OTHER_ID, username: 'bob', name: 'Bob' },
     });
@@ -1595,6 +1597,7 @@ describe('GET /members/:accountId/credits', () => {
         payable: boolean;
         parentId?: string;
         goalClosedAt?: string;
+        goalFundedAt?: string;
       }>;
     };
     expect(body.messages.map((item) => item.id)).toEqual([newer, older]);
@@ -1602,11 +1605,13 @@ describe('GET /members/:accountId/credits', () => {
     expect(body.messages[0]?.replyCount).toBe(1);
     expect(body.messages[0]?.payable).toBe(true);
     expect(body.messages[0]?.goalClosedAt).toBe(closedAt.toISOString());
+    expect(body.messages[0]?.goalFundedAt).toBe(fundedAt.toISOString());
     expect(body.messages[0]).not.toHaveProperty('parentId');
     expect(body.messages[1]?.accountId).toBe(ACCOUNT_ID);
     expect(body.messages[1]?.replyCount).toBe(0);
     expect(body.messages[1]?.payable).toBe(false);
     expect(body.messages[1]).not.toHaveProperty('goalClosedAt');
+    expect(body.messages[1]).not.toHaveProperty('goalFundedAt');
     expect(body.messages[1]).not.toHaveProperty('parentId');
   });
 

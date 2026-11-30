@@ -30,7 +30,12 @@ import { migrateDbChangeSchema } from '@/lib/db-change';
 import { DEBUG_DB_PAGE_SIZE, PostgresDebugDbStore } from '@/lib/debug-db';
 import { migrateFxSpotSchema, PostgresFxSpotStore } from '@/lib/fx-spot-store';
 import { NOT_PAYABLE, serializeMessage, unsignedNostrDefaults } from '@/lib/message';
-import { migrateMessageSchema, PostgresMessageStore, type MessageStore } from '@/lib/message-store';
+import {
+  MESSAGE_SCHEMA_SQL,
+  migrateMessageSchema,
+  PostgresMessageStore,
+  type MessageStore,
+} from '@/lib/message-store';
 import { migrateBannerSchema } from '@/lib/banner-store';
 import {
   DAMUS_THREAD_CLEANUP_KEY,
@@ -6198,6 +6203,131 @@ describe('PostgresMessageStore loan ledger fiat', () => {
         await client.execute('DELETE FROM nostr_zap_receipt WHERE message_id = $1', [loanId]);
         await client.execute('DELETE FROM message WHERE id = $1', [loanId]);
         await client.execute('DELETE FROM account WHERE id = $1 OR id = $2', [authorId, payerId]);
+      }
+      await closeIfPossible(sql);
+    }
+  });
+
+  test('funds a fiat loan from its collected ask currency and backfills only null goal_funded_at', async () => {
+    const { client, sql } = createBunSqlClient(databaseUrl);
+    const byFiat = crypto.randomUUID();
+    const bySatsOnly = crypto.randomUUID();
+    const byAddSats = crypto.randomUUID();
+    const untyped = crypto.randomUUID();
+    const unstamped = crypto.randomUUID();
+    const stamped = crypto.randomUUID();
+    const ids = [byFiat, bySatsOnly, byAddSats, untyped, unstamped, stamped];
+    let ready = false;
+    const fundedAt = async (id: string): Promise<string | null> => {
+      const rows = await client.query<{ funded_at: string | null }>(
+        `SELECT goal_funded_at::text AS funded_at FROM message WHERE id = $1::uuid`,
+        [id],
+      );
+      return rows[0]?.funded_at ?? null;
+    };
+    const loan = (
+      id: string,
+      currency: 'USD' | 'CHF' | 'EUR',
+      amount: string | null,
+      goalSats: number,
+    ): Parameters<MessageStore['create']>[0] => ({
+      id,
+      accountId: null,
+      name: 'Ada',
+      text: 'fiat funding',
+      createdAt: new Date(),
+      hasPhoto: false,
+      ...unsignedNostrDefaults(),
+      goalSats,
+      goalCurrency: currency,
+      goalAmount: amount,
+      goalRepayable: true,
+      goalTermDays: 1,
+    });
+    try {
+      await migrateAuthSchema(client);
+      await migrateBtcUsdSchema(client);
+      await migrateFiatSchema(client);
+      await migrateMessageSchema(client);
+      await migrateShopIdentitySchema(client);
+      ready = true;
+      const store = new PostgresMessageStore(client);
+
+      // recordZapReceipt: the USD total decides, not the far larger goalSats.
+      await store.create(loan(byFiat, 'USD', '1.00', 1_000_000));
+      await store.recordZapReceipt(`${byFiat}-1`, byFiat, 100, {
+        usd: '0.60',
+        chf: null,
+        eur: null,
+        php: null,
+      });
+      expect(await fundedAt(byFiat)).toBeNull();
+      await store.recordZapReceipt(`${byFiat}-2`, byFiat, 100, {
+        usd: '0.40',
+        chf: null,
+        eur: null,
+        php: null,
+      });
+      const fiatFunded = await fundedAt(byFiat);
+      expect(fiatFunded).not.toBeNull();
+
+      // Sats past goalSats without a USD snapshot do not fund a USD ask.
+      await store.create(loan(bySatsOnly, 'USD', '1.00', 100));
+      await store.recordZapReceipt(`${bySatsOnly}-1`, bySatsOnly, 200, null);
+      expect(await fundedAt(bySatsOnly)).toBeNull();
+
+      // addSats uses the same rule.
+      await store.create(loan(byAddSats, 'CHF', '2.00', 1_000_000));
+      await store.addSats(byAddSats, 50, { usd: null, chf: '2.00', eur: null, php: null });
+      expect(await fundedAt(byAddSats)).not.toBeNull();
+
+      // A fiat ask with no typed amount (NULL goal_amount, the in-memory
+      // null, empty, or unparsable goalAmount) keeps the sat rule.
+      await store.create(loan(untyped, 'EUR', null, 100));
+      await store.recordZapReceipt(`${untyped}-1`, untyped, 99, {
+        usd: null,
+        chf: null,
+        eur: '999.00',
+        php: null,
+      });
+      expect(await fundedAt(untyped)).toBeNull();
+      await store.recordZapReceipt(`${untyped}-2`, untyped, 1, null);
+      expect(await fundedAt(untyped)).not.toBeNull();
+
+      // Boot backfill: stamps a reached ask with a null goal_funded_at and
+      // leaves a stored goal_funded_at unchanged.
+      await store.create(loan(unstamped, 'EUR', '5.00', 1_000_000));
+      await client.execute(`UPDATE message SET sats = 10, fiat_eur = 5.00 WHERE id = $1::uuid`, [
+        unstamped,
+      ]);
+      await store.create(loan(stamped, 'USD', '1.00', 1_000_000));
+      await client.execute(
+        `UPDATE message
+         SET sats = 10, fiat_usd = 1.00,
+             goal_funded_at = '2026-11-10T12:00:00Z'::timestamptz
+         WHERE id = $1::uuid`,
+        [stamped],
+      );
+      const stampedBefore = await fundedAt(stamped);
+      expect(await fundedAt(unstamped)).toBeNull();
+      // Run only the boot backfill statement, limited to this test's rows, so
+      // it neither stamps other tests' rows nor runs the recorded_at backfill.
+      const backfill = MESSAGE_SCHEMA_SQL.find((statement) =>
+        statement.includes('SET goal_funded_at = now()'),
+      );
+      expect(backfill).toBeDefined();
+      const own = ids.map((_, index) => `$${index + 1}::uuid`).join(', ');
+      await client.execute(`${backfill ?? ''}\n     AND message.id IN (${own})`, ids);
+      expect(await fundedAt(unstamped)).not.toBeNull();
+      expect(await fundedAt(stamped)).toBe(stampedBefore);
+      expect(await fundedAt(byFiat)).toBe(fiatFunded);
+      expect(await fundedAt(bySatsOnly)).toBeNull();
+    } finally {
+      if (ready) {
+        for (const id of ids) {
+          await client.execute('DELETE FROM nostr_zap_receipt WHERE message_id = $1', [id]);
+          await client.execute('DELETE FROM message WHERE id = $1', [id]);
+        }
       }
       await closeIfPossible(sql);
     }

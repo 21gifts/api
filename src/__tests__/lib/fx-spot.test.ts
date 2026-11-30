@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BTC_USD_SPOT_TIMEOUT_MS } from '@/lib/btc-usd-spot';
 import {
+  FX_SPOT_MAX_AGE_MS,
   FX_SPOT_REFRESH_MS,
   FX_SPOT_SOURCE_COINBASE,
   fetchFxSpot,
+  freshSpotAsOfMs,
   resolveFxSpotUrl,
   runFxSpotTick,
   startFxSpotWorker,
@@ -34,6 +36,16 @@ function eventsOf(warn: ReturnType<typeof vi.spyOn>): string[] {
 afterEach(() => {
   vi.restoreAllMocks();
   vi.useRealTimers();
+});
+
+describe('freshSpotAsOfMs', () => {
+  it('keeps an asOf younger than 10 minutes, refuses the limit or junk', () => {
+    expect(FX_SPOT_MAX_AGE_MS).toBe(600_000);
+    const asOf = new Date(NOW).toISOString();
+    expect(freshSpotAsOfMs(asOf, NOW + FX_SPOT_MAX_AGE_MS - 1)).toBe(NOW);
+    expect(freshSpotAsOfMs(asOf, NOW + FX_SPOT_MAX_AGE_MS)).toBeNull();
+    expect(freshSpotAsOfMs('not a date', NOW)).toBeNull();
+  });
 });
 
 describe('resolveFxSpotUrl', () => {
