@@ -250,6 +250,10 @@ export function debugPaymentsRoutes(deps: DebugPaymentsRouteDeps): Hono {
             return c.json({ error: 'Message not found' }, 404);
           case 'duplicate':
             return c.json({ error: 'Already settled' }, 409);
+          case 'spot_unavailable':
+            return c.json({ error: 'Price unavailable' }, 503);
+          case 'credit_currency':
+            return c.json({ error: 'A gift to this credit needs an amount in its currency' }, 409);
         }
       } catch {
         logEvent('debug.invoices.settle_failed');

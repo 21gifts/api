@@ -47,6 +47,22 @@ charge, on the paid charge, and on the history both sides keep of that
 payment. A response that carries only the sat count, so either side prices
 those sats, breaks this rule.
 
+## A gift to a fiat credit that is still collecting
+
+A fiat credit counts each gift toward its typed goal by the gift's amount in
+the credit currency, and repays each giver that amount. So a gift is stored on
+such a credit only with an amount in that currency that the server fixed:
+the payer's shown amount after the server checked it against the stored spot,
+or the gift's sats priced by the server at that stored spot, rounded down to a
+cent. This holds for every path a gift takes, the invoice and the settlement
+of a zap alike.
+
+A gift that has no such amount when it would be stored is not stored while
+the credit collects. It is not stored with a missing amount and filled in
+later. A committed amount without the credit currency stays as it is; it is
+not filled from a spot. A gift that is no giver of the credit, such as a Fond
+payout, adds its sats but no amount in any currency to the credit.
+
 ## What may use the rate of now
 
 The current spot, served for what a holding is worth right now, is not a

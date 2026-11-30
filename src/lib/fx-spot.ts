@@ -61,6 +61,35 @@ export function freshSpotAsOfMs(asOf: string, nowMs: number): number | null {
 }
 
 /**
+ * Rates of the stored quote, read once, when they may still price a gift.
+ * Every place that pins the amount of a gift to a fiat credit that is still
+ * collecting reads the spot through this function: `POST /messages/:id/invoice`
+ * when it mints, and the zap settlement (`nostr/zap-index.ts`) for a gift that
+ * reached the credit without amounts.
+ *
+ * @param fxSpot - Stored-quote reader, or undefined when none is wired.
+ * @param nowMs - Current time in epoch ms.
+ * @returns Fiat per 1 BTC, or null: no reader, a read that throws, no quote,
+ *   or a quote whose `asOf` is {@link FX_SPOT_MAX_AGE_MS} old or older (or
+ *   unreadable; {@link freshSpotAsOfMs}).
+ */
+export async function readFreshSpotRates(
+  fxSpot: { latest(): Promise<FxSpotQuote | null> } | undefined,
+  nowMs: number,
+): Promise<SpotRates | null> {
+  if (fxSpot === undefined) {
+    return null;
+  }
+  let quote: FxSpotQuote | null;
+  try {
+    quote = await fxSpot.latest();
+  } catch {
+    return null;
+  }
+  return quote !== null && freshSpotAsOfMs(quote.asOf, nowMs) !== null ? quote.rates : null;
+}
+
+/**
  * Resolve the provider URL from the environment.
  *
  * Blank or unset `BTC_FIAT_SPOT_URL` yields the Coinbase default so the process

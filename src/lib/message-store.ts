@@ -256,6 +256,25 @@ export function typedFiatGoalCurrency(
 }
 
 /**
+ * The credit currency of a fiat credit that is still collecting: a repayable
+ * ask (`goalRepayable`) with a typed amount in USD, CHF, EUR, or PHP and no
+ * `goalFundedAt` (closing a credit stamps it too). Every gift such a note
+ * stores must carry an amount in that currency, pinned by the server
+ * (`docs/fiat-amounts.md`): `POST /messages/:id/invoice` checks it when it
+ * mints, and the zap settlement checks it again under the message lock.
+ *
+ * @param row - Top-level note, read under its lock where a decision depends on it.
+ * @returns USD, CHF, EUR, or PHP; null for any other note.
+ */
+export function collectingFiatCreditCurrency(
+  row: Pick<MessageRow, 'goalRepayable' | 'goalFundedAt' | 'goalCurrency' | 'goalAmount'>,
+): GoalFiatCode | null {
+  return row.goalRepayable === true && !(row.goalFundedAt instanceof Date)
+    ? typedFiatGoalCurrency(row)
+    : null;
+}
+
+/**
  * SQL form of {@link goalReached} for one `message` row. Change both together.
  *
  * Without `added`, it reads the stored totals. With `added`, it reads the

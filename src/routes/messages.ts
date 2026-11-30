@@ -14,7 +14,7 @@ import {
   payerDebtUnits,
   repaymentSchedule,
 } from '@/lib/credit-repayment';
-import { freshSpotAsOfMs, type FxSpotQuote } from '@/lib/fx-spot';
+import { readFreshSpotRates, type FxSpotQuote } from '@/lib/fx-spot';
 import { canonicalGoalAmount, type GoalCurrency, type GoalFiatCode } from '@/lib/goal-rate';
 import { effectiveStatus } from '@/lib/funding';
 import { InMemoryFundingStore, type FundingStore } from '@/lib/funding-store';
@@ -67,6 +67,7 @@ import {
   type MessageShopAccount,
 } from '@/lib/message';
 import {
+  collectingFiatCreditCurrency,
   textHasHashtagToken,
   typedFiatGoalCurrency,
   type MessageEditRow,
@@ -313,7 +314,7 @@ type ShownSpotCheck =
  *
  * The stored spot quote is read once. A quote whose `asOf` is
  * `FX_SPOT_MAX_AGE_MS` or older (or unreadable) counts as no quote, as in
- * the shop price check ({@link freshSpotAsOfMs}).
+ * the shop price check ({@link readFreshSpotRates}).
  * Shown amounts within `SHOWN_FIAT_SPOT_TOLERANCE_PERCENT` of the exact spot
  * value stay pinned. An amount above it is a 400 refusal (`bad_body`).
  * Without a usable quote, when the read throws, or without a rate for a
@@ -368,10 +369,8 @@ async function spotCheckedShown(
  * @param deps - Route deps (`fxSpot`, `now`).
  * @returns Fiat per 1 BTC, or null.
  */
-async function freshSpotRates(deps: MessagesRouteDeps): Promise<FxSpotQuote['rates'] | null> {
-  const spot = await readAskSpot(deps);
-  const quote = spot.ok ? spot.quote : null;
-  return quote !== null && freshSpotAsOfMs(quote.asOf, deps.now()) !== null ? quote.rates : null;
+function freshSpotRates(deps: MessagesRouteDeps): Promise<FxSpotQuote['rates'] | null> {
+  return readFreshSpotRates(deps.fxSpot, deps.now());
 }
 
 /**
@@ -390,6 +389,9 @@ async function freshSpotRates(deps: MessagesRouteDeps): Promise<FxSpotQuote['rat
  *   refusal (`spot_unavailable`) and nothing is minted.
  *
  * Any other note keeps the amounts as they are, and reads no spot here.
+ * Gifts that never pass this route (a zap without a 21.gifts invoice, an
+ * invoice minted unpinned before this rule) are held to the same rule when
+ * they settle (`collectingCreditSettlementFiat` in `nostr/zap-index.ts`).
  *
  * @param deps - Route deps (`fxSpot`, `now`).
  * @param row - The note being paid, read under its lock.
@@ -403,10 +405,7 @@ async function creditGiftShown(
   shown: ShownInvoiceFiat,
   sats: number,
 ): Promise<ShownSpotCheck> {
-  const currency =
-    row.goalRepayable === true && !(row.goalFundedAt instanceof Date)
-      ? typedFiatGoalCurrency(row)
-      : null;
+  const currency = collectingFiatCreditCurrency(row);
   if (currency === null) {
     return { ok: true, shown };
   }

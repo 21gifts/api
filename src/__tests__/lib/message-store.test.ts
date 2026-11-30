@@ -9,6 +9,7 @@ import {
   type MessageRow,
 } from '@/lib/message';
 import {
+  collectingFiatCreditCurrency,
   InMemoryMessageStore,
   MESSAGE_SCHEMA_SQL,
   migrateMessageSchema,
@@ -20,6 +21,28 @@ import {
 import type { FiatAmounts } from '@/lib/money';
 import { shopTextProblem } from '@/lib/shop-place';
 import { resolveMediaDir, videoFilePath } from '@/lib/video';
+
+describe('collectingFiatCreditCurrency', () => {
+  it('names the currency of a repayable typed fiat ask that is not funded, and nothing else', () => {
+    const credit = {
+      goalRepayable: true as const,
+      goalFundedAt: null,
+      goalCurrency: 'CHF' as const,
+      goalAmount: '100.00',
+    };
+    expect(collectingFiatCreditCurrency(credit)).toBe('CHF');
+    expect(collectingFiatCreditCurrency({ ...credit, goalCurrency: 'PHP' })).toBe('PHP');
+    // Funded (or closed, which stamps it too), not repayable, a bitcoin ask,
+    // or no typed amount: no credit currency.
+    expect(
+      collectingFiatCreditCurrency({ ...credit, goalFundedAt: new Date('2026-11-01T00:00:00Z') }),
+    ).toBeNull();
+    expect(collectingFiatCreditCurrency({ ...credit, goalRepayable: null })).toBeNull();
+    expect(collectingFiatCreditCurrency({ ...credit, goalCurrency: 'BTC' })).toBeNull();
+    expect(collectingFiatCreditCurrency({ ...credit, goalAmount: null })).toBeNull();
+    expect(collectingFiatCreditCurrency({})).toBeNull();
+  });
+});
 
 class MockSql implements SqlClient {
   executes: { text: string; params: readonly unknown[] }[] = [];

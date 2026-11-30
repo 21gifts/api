@@ -2,11 +2,16 @@ import { createHash } from 'node:crypto';
 import { describe, expect, it, vi, type MockInstance } from 'vitest';
 import { InMemoryAuthStore, type Account } from '@/lib/auth/store';
 import { decodeBolt11, inspectBolt11 } from '@/lib/bolt11';
+import type { SqlClient } from '@/lib/auth/sql';
 import {
   parseRepaymentDescription,
+  payerDebtUnits,
   repaymentDescription,
   repaymentPartDescription,
 } from '@/lib/credit-repayment';
+import type { SpotRates } from '@/lib/fx-spot';
+import type { FxSpotStore } from '@/lib/fx-spot-store';
+import type { FiatAmounts } from '@/lib/money';
 import { LN_ADDRESS_CACHE_TTL_MS } from '@/lib/config';
 import type { FetchFn } from '@/lib/lnurlp';
 import { unsignedConversationDefaults } from '@/lib/conversation';
@@ -20,6 +25,7 @@ import { InMemoryConversationStore } from '@/lib/conversation-store';
 import { InMemoryFundingStore } from '@/lib/funding-store';
 import {
   InMemoryMessageStore,
+  PostgresMessageStore,
   type MessageFeedQuery,
   type MessageInvoiceAttempt,
   type MessageListRow,
@@ -10480,8 +10486,11 @@ describe('indexOpenZapReceipts', () => {
   });
 
   it('freezes a PR-only invoice payer and pinned cents before gift-reply repair', async () => {
+    // Close the credit at the first read that finds the stored receipt, i.e. the
+    // gift-reply repair read. Earlier reads (payer resolution, the collecting-credit
+    // check under the message lock) happen before the receipt is stored.
     class CloseBeforeGiftRepairStore extends InMemoryMessageStore {
-      receiptReads = 0;
+      closed = false;
       frozenPayers:
         Awaited<ReturnType<InMemoryMessageStore['previewCreditPayerSnapshot']>> | undefined;
 
@@ -10489,9 +10498,9 @@ describe('indexOpenZapReceipts', () => {
         ...args: Parameters<InMemoryMessageStore['getZapReceiptGift']>
       ): Promise<ZapReceiptGiftState | undefined> {
         const gift = await super.getZapReceiptGift(...args);
-        if (args[0] === 'r-known-payer-close') {
-          this.receiptReads += 1;
-          if (this.receiptReads === 2) {
+        if (args[0] === 'r-known-payer-close' && gift !== undefined) {
+          if (!this.closed) {
+            this.closed = true;
             const closedAt = new Date('2100-01-01T00:00:00.000Z');
             await this.closeCredit('m-known-payer-close', closedAt);
             this.frozenPayers = await this.previewCreditPayerSnapshot(
@@ -10778,6 +10787,8 @@ describe('indexOpenZapReceipts', () => {
       return lnurlFetch(PROVIDER_PUBKEY)(input, init);
     };
 
+    // An unpinned invoice to a collecting fiat credit is priced at the fresh
+    // stored spot, not at the Coinbase snapshot of the settlement.
     await ingest({
       store,
       auth,
@@ -10786,6 +10797,7 @@ describe('indexOpenZapReceipts', () => {
       timeoutMs: 50,
       now: () => Date.parse('2026-11-12T12:00:00.000Z'),
       fetchImpl,
+      fxSpot: storedSpot(FRESH_SPOT_AS_OF, { USD: '1000000' }),
     });
     await expect(
       store.closeCredit('m-unpinned-close', new Date('2100-01-01T00:00:00.000Z')),
@@ -10902,19 +10914,29 @@ describe('indexOpenZapReceipts', () => {
       return lnurlFetch(PROVIDER_PUBKEY)(input, init);
     };
 
-    await ingest({
-      store,
-      auth,
-      querier,
-      urls: URLS,
-      timeoutMs: 50,
-      now: () => Date.parse('2026-11-12T12:00:00.000Z'),
-      fetchImpl,
-    });
+    // Without a fresh stored spot the gift is not stored yet, and its hash stays free.
+    const ingestAt = (fxSpot: Pick<FxSpotStore, 'latest'>): Promise<void> =>
+      ingest({
+        store,
+        auth,
+        querier,
+        urls: URLS,
+        timeoutMs: 50,
+        now: () => Date.parse('2026-11-12T12:00:00.000Z'),
+        fetchImpl,
+        fxSpot,
+      });
+    await ingestAt(storedSpot(STALE_SPOT_AS_OF, { PHP: '5600000' }));
+    expect((await store.getById('m-unchecked-pin'))?.sats).toBe(0);
+    expect(await store.zapPaymentReceiptId('c7'.repeat(32))).toBeUndefined();
+    expect(await rejectionOf(store, 'r-unchecked-pin')).toBe('spot_unavailable');
 
+    // The next ingest pass with a fresh spot stores it at the spot value of
+    // its one sat (5.6 PHP cents, rounded down), never the 999999.00 claimed.
+    await ingestAt(storedSpot(FRESH_SPOT_AS_OF, { PHP: '5600000' }));
     const loan = await store.getById('m-unchecked-pin');
     expect(loan?.sats).toBe(1);
-    expect(loan?.amountPhp).toBeNull();
+    expect(loan?.amountPhp).toBe('0.05');
     expect(loan?.goalFundedAt).toBeNull();
   });
 
@@ -16190,4 +16212,448 @@ describe('platform-note compose fee picks the note limiter', () => {
       expect(texts).not.toContain('Limited');
     },
   );
+});
+
+/** Clock of the collecting-credit settlement tests. */
+const CREDIT_NOW = Date.parse('2026-11-12T12:00:00.000Z');
+/** A stored quote one minute old: fresh. */
+const FRESH_SPOT_AS_OF = CREDIT_NOW - 60_000;
+/** A stored quote exactly `FX_SPOT_MAX_AGE_MS` old: too old to price a gift. */
+const STALE_SPOT_AS_OF = CREDIT_NOW - 600_000;
+
+/** Stored-quote reader that returns one quote. */
+function storedSpot(asOfMs: number, rates: SpotRates): Pick<FxSpotStore, 'latest'> {
+  return {
+    latest: async () => ({ asOf: new Date(asOfMs).toISOString(), source: 'test', rates }),
+  };
+}
+
+/** Amounts with only a CHF figure. */
+function chfOnly(chf: string): FiatAmounts {
+  return { usd: null, chf, eur: null, php: null };
+}
+
+/** A CHF credit of 100.00 that is still collecting. */
+async function createChfCredit(
+  store: MessageStore,
+  id: string,
+  accountId = 'credit-author',
+): Promise<void> {
+  await store.create({
+    id,
+    accountId,
+    name: 'Ada',
+    text: 'loan',
+    createdAt: new Date('2026-11-12T00:00:00.000Z'),
+    hasPhoto: false,
+    ...unsignedNostrDefaults(),
+    goalSats: 100,
+    goalRepayable: true,
+    goalTermDays: 1,
+    goalFundedAt: null,
+    goalCurrency: 'CHF',
+    goalAmount: '100.00',
+  });
+}
+
+/** Reason of the rejected ingest row of one receipt (rows of one millisecond have no order). */
+async function rejectionOf(store: MessageStore, receiptId: string): Promise<string | null> {
+  const row = (await store.listZapIngests(100)).find(
+    (ingest) => ingest.receiptId === receiptId && ingest.outcome === 'rejected',
+  );
+  return row?.reason ?? null;
+}
+
+/** One member gift through {@link indexZapReceipt}, without an invoice. */
+function creditGift(
+  store: MessageStore,
+  args: {
+    messageId: string;
+    receiptId: string;
+    paymentHash?: string;
+    payer: string;
+    sats: number;
+    fiat?: FiatAmounts;
+    unpinnedFiat?: FiatAmounts | null;
+    fxSpot?: Pick<FxSpotStore, 'latest'>;
+  },
+): Promise<boolean> {
+  return indexZapReceipt({
+    store,
+    messageId: args.messageId,
+    receipt: { id: args.receiptId, pubkey: PROVIDER_PUBKEY, tags: [] },
+    providerPubkey: PROVIDER_PUBKEY,
+    amountSats: args.sats,
+    payerAccountId: args.payer,
+    now: () => CREDIT_NOW,
+    ...(args.paymentHash === undefined ? {} : { paymentHash: args.paymentHash }),
+    ...(args.fiat === undefined ? {} : { fiat: args.fiat }),
+    ...(args.unpinnedFiat === undefined ? {} : { unpinnedFiat: args.unpinnedFiat }),
+    ...(args.fxSpot === undefined ? {} : { fxSpot: args.fxSpot }),
+  });
+}
+
+describe('gifts to a fiat credit that is still collecting', () => {
+  it('does not store a gift without a pinned CHF amount, so it cannot split the plan of the others', async () => {
+    // Review example: goal 100 CHF. A zaps without an invoice and the
+    // settlement has no CHF amount; B and C give 50.00 CHF each. Stored with a
+    // named giver and no CHF, A would make payerDebtUnits split the 100 by sat
+    // weight (33.33 each). A is not stored while the credit collects.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(CREDIT_NOW);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const store = new InMemoryMessageStore();
+      await createChfCredit(store, 'credit-split');
+      // delta = null: the settlement spot fetch failed, and the stored quote is too old.
+      await expect(
+        creditGift(store, {
+          messageId: 'credit-split',
+          receiptId: 'r-split-a',
+          paymentHash: 'a0'.repeat(32),
+          payer: 'giver-a',
+          sats: 50_000,
+          unpinnedFiat: null,
+          fxSpot: storedSpot(STALE_SPOT_AS_OF, { CHF: '100000' }),
+        }),
+      ).resolves.toBe(false);
+      expect(await rejectionOf(store, 'r-split-a')).toBe('spot_unavailable');
+      // chf = null: a USD snapshot without the CHF cross, and a fresh quote without a CHF rate.
+      await expect(
+        creditGift(store, {
+          messageId: 'credit-split',
+          receiptId: 'r-split-a2',
+          paymentHash: 'a2'.repeat(32),
+          payer: 'giver-a',
+          sats: 50_000,
+          unpinnedFiat: { usd: '55.00', chf: null, eur: null, php: null },
+          fxSpot: storedSpot(FRESH_SPOT_AS_OF, { USD: '110000' }),
+        }),
+      ).resolves.toBe(false);
+      expect(await rejectionOf(store, 'r-split-a2')).toBe('spot_unavailable');
+      expect(loggedEvents(warn)).toContainEqual(
+        expect.objectContaining({ event: 'nostr.zap.rejected', reason: 'spot_unavailable' }),
+      );
+      // Not stored, and the payment hashes stay free for a later settlement.
+      expect(await store.getZapReceiptGift('r-split-a')).toBeUndefined();
+      expect(await store.getZapReceiptGift('r-split-a2')).toBeUndefined();
+      expect(await store.zapPaymentReceiptId('a0'.repeat(32))).toBeUndefined();
+      expect(await store.zapPaymentReceiptId('a2'.repeat(32))).toBeUndefined();
+      expect((await store.getById('credit-split'))?.sats).toBe(0);
+
+      for (const [receiptId, paymentHash, payer] of [
+        ['r-split-b', 'b0'.repeat(32), 'giver-b'],
+        ['r-split-c', 'c0'.repeat(32), 'giver-c'],
+      ] as const) {
+        vi.setSystemTime(Date.now() + 1_000);
+        await expect(
+          creditGift(store, {
+            messageId: 'credit-split',
+            receiptId,
+            paymentHash,
+            payer,
+            sats: 50_000,
+            fiat: chfOnly('50.00'),
+          }),
+        ).resolves.toBe(true);
+      }
+      expect((await store.getById('credit-split'))?.goalFundedAt).toBeInstanceOf(Date);
+      const plan = payerDebtUnits('CHF', '100.00', await store.listCreditPayers('credit-split'));
+      expect(plan).toEqual([
+        { accountId: 'giver-b', units: 5000n },
+        { accountId: 'giver-c', units: 5000n },
+      ]);
+
+      // A's receipt comes again after the credit stopped collecting. It is
+      // stored like a gift to any other note, past goal_funded_at, so it is no
+      // giver of the plan and the plan of B and C does not change.
+      vi.setSystemTime(Date.now() + 60_000);
+      await expect(
+        creditGift(store, {
+          messageId: 'credit-split',
+          receiptId: 'r-split-a',
+          paymentHash: 'a0'.repeat(32),
+          payer: 'giver-a',
+          sats: 50_000,
+          unpinnedFiat: null,
+          fxSpot: storedSpot(STALE_SPOT_AS_OF, { CHF: '100000' }),
+        }),
+      ).resolves.toBe(true);
+      expect((await store.getById('credit-split'))?.sats).toBe(150_000);
+      const after = await store.listCreditPayers('credit-split');
+      expect(payerDebtUnits('CHF', '100.00', after)).toEqual(plan);
+    } finally {
+      warn.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('prices a gift without committed amounts at the fresh stored spot, rounded down', async () => {
+    const store = new InMemoryMessageStore();
+    await createChfCredit(store, 'credit-priced');
+    // The settlement snapshot (99.99 USD) is not committed: the stored spot replaces it.
+    await expect(
+      creditGift(store, {
+        messageId: 'credit-priced',
+        receiptId: 'r-priced-a',
+        paymentHash: 'd0'.repeat(32),
+        payer: 'giver-a',
+        sats: 50_000,
+        unpinnedFiat: { usd: '99.99', chf: null, eur: null, php: null },
+        fxSpot: storedSpot(FRESH_SPOT_AS_OF, { USD: '110000', CHF: '100000' }),
+      }),
+    ).resolves.toBe(true);
+    expect(await store.listCreditPayers('credit-priced')).toEqual([
+      { accountId: 'giver-a', sats: 50_000, usd: '55.00', chf: '50.00', eur: null, php: null },
+    ]);
+    await expect(
+      creditGift(store, {
+        messageId: 'credit-priced',
+        receiptId: 'r-priced-b',
+        paymentHash: 'd1'.repeat(32),
+        payer: 'giver-b',
+        sats: 50_000,
+        fiat: chfOnly('50.00'),
+      }),
+    ).resolves.toBe(true);
+    expect((await store.getById('credit-priced'))?.goalFundedAt).toBeInstanceOf(Date);
+    const payers = await store.listCreditPayers('credit-priced');
+    expect(payerDebtUnits('CHF', '100.00', payers)).toEqual([
+      { accountId: 'giver-a', units: 5000n },
+      { accountId: 'giver-b', units: 5000n },
+    ]);
+  });
+
+  it('refuses committed amounts without CHF and keeps the settled and duplicate outcomes', async () => {
+    const store = new InMemoryMessageStore();
+    await createChfCredit(store, 'credit-committed');
+    const fresh = storedSpot(FRESH_SPOT_AS_OF, { CHF: '100000' });
+    // Committed amounts are never filled from a spot.
+    await expect(
+      creditGift(store, {
+        messageId: 'credit-committed',
+        receiptId: 'r-committed-usd',
+        paymentHash: 'e0'.repeat(32),
+        payer: 'giver-a',
+        sats: 21,
+        fiat: { usd: '0.21', chf: null, eur: null, php: null },
+        fxSpot: fresh,
+      }),
+    ).resolves.toBe(false);
+    expect(await rejectionOf(store, 'r-committed-usd')).toBe('credit_currency');
+    expect(await store.zapPaymentReceiptId('e0'.repeat(32))).toBeUndefined();
+
+    // A payment hash another receipt owns stays `settled`.
+    await store.claimZapPayment('e1'.repeat(32), 'another-receipt', new Date(0));
+    await expect(
+      creditGift(store, {
+        messageId: 'credit-committed',
+        receiptId: 'r-committed-other',
+        paymentHash: 'e1'.repeat(32),
+        payer: 'giver-a',
+        sats: 21,
+        unpinnedFiat: null,
+      }),
+    ).resolves.toBe(false);
+    expect(await rejectionOf(store, 'r-committed-other')).toBe('settled');
+
+    // A hash this receipt claimed without storing it is still held to the rule.
+    await store.claimZapPayment('e2'.repeat(32), 'r-committed-own', new Date(0));
+    await expect(
+      creditGift(store, {
+        messageId: 'credit-committed',
+        receiptId: 'r-committed-own',
+        paymentHash: 'e2'.repeat(32),
+        payer: 'giver-a',
+        sats: 21,
+        unpinnedFiat: null,
+      }),
+    ).resolves.toBe(false);
+    expect(await rejectionOf(store, 'r-committed-own')).toBe('spot_unavailable');
+
+    // A stored receipt that comes again stays a duplicate.
+    const stored = {
+      messageId: 'credit-committed',
+      receiptId: 'r-committed-ok',
+      paymentHash: 'e3'.repeat(32),
+      payer: 'giver-a',
+      sats: 21,
+    };
+    await expect(creditGift(store, { ...stored, fiat: chfOnly('0.02') })).resolves.toBe(true);
+    await expect(creditGift(store, { ...stored, unpinnedFiat: null })).resolves.toBe(false);
+    expect(await rejectionOf(store, 'r-committed-ok')).toBe('duplicate');
+  });
+
+  it('applies the rule without a payment hash, and skips it for a note it cannot find', async () => {
+    const store = new InMemoryMessageStore();
+    await createChfCredit(store, 'credit-unlocked');
+    const gift = {
+      messageId: 'credit-unlocked',
+      receiptId: 'r-unlocked',
+      payer: 'giver-a',
+      sats: 21,
+      unpinnedFiat: null,
+    };
+    await expect(creditGift(store, gift)).resolves.toBe(false);
+    expect(await rejectionOf(store, 'r-unlocked')).toBe('spot_unavailable');
+    expect(await store.getZapReceiptGift('r-unlocked')).toBeUndefined();
+    await expect(
+      creditGift(store, { ...gift, fxSpot: storedSpot(FRESH_SPOT_AS_OF, { CHF: '100000' }) }),
+    ).resolves.toBe(true);
+    expect(await store.listCreditPayers('credit-unlocked')).toEqual([
+      { accountId: 'giver-a', sats: 21, usd: null, chf: '0.02', eur: null, php: null },
+    ]);
+
+    await expect(
+      creditGift(store, {
+        messageId: 'credit-missing',
+        receiptId: 'r-missing',
+        paymentHash: 'e4'.repeat(32),
+        payer: 'giver-a',
+        sats: 21,
+        unpinnedFiat: null,
+      }),
+    ).resolves.toBe(true);
+  });
+
+  it('holds a manual settle to the rule and refuses without claiming', async () => {
+    const auth = new InMemoryAuthStore();
+    const store = new InMemoryMessageStore();
+    await seedStore({ store, auth, accountId: 'manual-author', messageId: 'manual-unused' });
+    await createChfCredit(store, 'manual-message', 'manual-author');
+    const paymentHash = 'f0'.repeat(32);
+    await seedManualInvoice(store, paymentHash, { fiatPinned: false });
+    const fetchImpl = vi.fn(async () => new Response('no', { status: 500 }));
+    const settle = (
+      fxSpot: Pick<FxSpotStore, 'latest'>,
+    ): ReturnType<typeof settleInvoiceManually> =>
+      settleInvoiceManually({
+        store,
+        auth,
+        now: () => CREDIT_NOW,
+        paymentHash,
+        note: 'legacy unpinned gift',
+        fetchImpl,
+        fxSpot,
+      });
+
+    await expect(settle(storedSpot(STALE_SPOT_AS_OF, { CHF: '100000' }))).resolves.toEqual({
+      ok: false,
+      reason: 'spot_unavailable',
+    });
+    expect(await store.zapPaymentReceiptId(paymentHash)).toBeUndefined();
+    expect((await store.getById('manual-message'))?.sats).toBe(0);
+
+    await expect(settle(storedSpot(FRESH_SPOT_AS_OF, { CHF: '100000' }))).resolves.toMatchObject({
+      ok: true,
+    });
+    expect(await store.listCreditPayers('manual-message')).toEqual([
+      { accountId: 'manual-payer', sats: 210_000, usd: null, chf: '210.00', eur: null, php: null },
+    ]);
+
+    const pinnedStore = new InMemoryMessageStore();
+    await createChfCredit(pinnedStore, 'manual-message', 'manual-author');
+    const pinnedHash = 'f1'.repeat(32);
+    await seedManualInvoice(pinnedStore, pinnedHash, {
+      fiatPinned: true,
+      amountUsd: '2.10',
+      amountChf: null,
+      amountEur: null,
+      amountPhp: null,
+    });
+    await expect(
+      settleInvoiceManually({
+        store: pinnedStore,
+        auth,
+        now: () => CREDIT_NOW,
+        paymentHash: pinnedHash,
+        note: 'legacy pinned gift',
+        fetchImpl,
+        fxSpot: storedSpot(FRESH_SPOT_AS_OF, { CHF: '100000' }),
+      }),
+    ).resolves.toEqual({ ok: false, reason: 'credit_currency' });
+    expect(await pinnedStore.zapPaymentReceiptId(pinnedHash)).toBeUndefined();
+  });
+
+  it('holds the Postgres store to the same rule', async () => {
+    const creditId = '11111111-1111-4111-8111-111111111111';
+    class RoutedSql implements SqlClient {
+      readonly statements: { text: string; params: readonly unknown[] }[] = [];
+
+      query<T>(text: string, params: readonly unknown[] = []): Promise<T[]> {
+        this.statements.push({ text, params });
+        if (text.includes('FROM message WHERE id = $1')) {
+          return Promise.resolve([
+            {
+              id: creditId,
+              account_id: 'credit-author',
+              name: 'Ada',
+              text: 'loan',
+              created_at: new Date('2026-11-12T00:00:00.000Z'),
+              has_photo: false,
+              sats: '0',
+              goal_sats: '100',
+              goal_repayable: true,
+              goal_term_days: 1,
+              goal_funded_at: null,
+              goal_currency: 'CHF',
+              goal_amount: '100.00',
+              goal_amount_text: '100.00',
+            },
+          ] as T[]);
+        }
+        if (text.includes('INSERT INTO nostr_zap_payment')) {
+          return Promise.resolve([{ receipt_event_id: params[1] }] as T[]);
+        }
+        if (text.includes('INSERT INTO nostr_zap_receipt')) {
+          return Promise.resolve([{ event_id: params[0] }] as T[]);
+        }
+        return Promise.resolve([]);
+      }
+
+      execute(text: string, params: readonly unknown[] = []): Promise<void> {
+        this.statements.push({ text, params });
+        return Promise.resolve();
+      }
+    }
+    const gift = {
+      messageId: creditId,
+      payer: 'giver-a',
+      sats: 21,
+      unpinnedFiat: { usd: '0.21', chf: null, eur: null, php: null },
+    };
+
+    const refusedSql = new RoutedSql();
+    await expect(
+      creditGift(new PostgresMessageStore(refusedSql), {
+        ...gift,
+        receiptId: 'r-pg-refused',
+        paymentHash: 'f2'.repeat(32),
+        fxSpot: storedSpot(FRESH_SPOT_AS_OF, { USD: '100000' }),
+      }),
+    ).resolves.toBe(false);
+    const refusedTexts = refusedSql.statements.map((statement) => statement.text);
+    expect(refusedTexts.some((text) => text.includes('INSERT INTO nostr_zap_payment'))).toBe(false);
+    expect(refusedTexts.some((text) => text.includes('INSERT INTO nostr_zap_receipt'))).toBe(false);
+    const rejected = refusedSql.statements.find((statement) =>
+      statement.text.includes('INSERT INTO nostr_zap_ingest'),
+    );
+    expect(rejected?.params.slice(5, 7)).toEqual(['rejected', 'spot_unavailable']);
+
+    const pricedSql = new RoutedSql();
+    await expect(
+      creditGift(new PostgresMessageStore(pricedSql), {
+        ...gift,
+        receiptId: 'r-pg-priced',
+        paymentHash: 'f3'.repeat(32),
+        fxSpot: storedSpot(FRESH_SPOT_AS_OF, { USD: '100000', CHF: '100000' }),
+      }),
+    ).resolves.toBe(true);
+    const stored = pricedSql.statements.find((statement) =>
+      statement.text.includes('INSERT INTO nostr_zap_receipt'),
+    );
+    // The note delta ($4..$7) and the giver's indexed amounts ($20..$23).
+    expect(stored?.params.slice(3, 7)).toEqual(['0.02', '0.02', null, null]);
+    expect(stored?.params.slice(19, 23)).toEqual(['0.02', '0.02', null, null]);
+  });
 });

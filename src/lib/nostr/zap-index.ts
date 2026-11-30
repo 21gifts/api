@@ -19,13 +19,15 @@ import {
 } from '@/lib/message';
 import {
   ZapIngestRecordError,
+  collectingFiatCreditCurrency,
   type MessageInvoiceAttempt,
   type RepaymentSettlement,
   type MessageStore,
   type ZapIngestRow,
   type ZapReceiptSettlement,
 } from '@/lib/message-store';
-import { fiatFromSats, type FiatAmounts, type FiatCrossRates } from '@/lib/money';
+import { fiatFromSats, spotFiatFromSats, type FiatAmounts, type FiatCrossRates } from '@/lib/money';
+import { readFreshSpotRates } from '@/lib/fx-spot';
 import type { FetchFn } from '@/lib/lnurlp';
 import type { FiatRateBook } from '@/lib/usd-fiat-store';
 import { resolveLnurlp } from '@/lib/lnurlp';
@@ -51,7 +53,11 @@ import type { NotificationStore } from '@/lib/notification-store';
 import { normalizeHex32, preimageMatchesHash } from '@/lib/proof';
 import type { PushStore } from '@/lib/push-store';
 import { verifyEvent } from 'nostr-tools/pure';
-import { parseRepaymentDescription, parseRepaymentPartDescription } from '@/lib/credit-repayment';
+import {
+  FIAT_CENTS,
+  parseRepaymentDescription,
+  parseRepaymentPartDescription,
+} from '@/lib/credit-repayment';
 import { lnurlServerFetch, receivingAddress } from '@/lib/receiving-address';
 
 /** Minimal zap receipt fields we validate. */
@@ -81,7 +87,15 @@ type SettleInvoiceResult =
   | { ok: true; receiptId: string; messageId: string; amountSats: number; resumed: boolean }
   | {
       ok: false;
-      reason: 'shape' | 'note' | 'preimage' | 'invoice' | 'conversation' | 'message' | 'duplicate';
+      reason:
+        | 'shape'
+        | 'note'
+        | 'preimage'
+        | 'invoice'
+        | 'conversation'
+        | 'message'
+        | 'duplicate'
+        | CreditFiatRefusal;
     };
 
 /** Build immutable settlement identity only from an invoice read under its message lock. */
@@ -511,7 +525,12 @@ function zapIngestCatchFields(error: unknown): LogFields {
  * `since`, so such an older forum invoice that is paid, or whose receipt is
  * indexed, after the release still adds its shown amounts to the note's
  * totals. Those amounts are committed and are not priced again
- * (`docs/fiat-amounts.md`).
+ * (`docs/fiat-amounts.md`). On a fiat credit that is still collecting,
+ * settlement holds every gift to the mint rule once more
+ * ({@link collectingCreditSettlementFiat}): a gift without an invoice, or with
+ * one minted unpinned before that rule, is priced at the fresh stored spot or
+ * not stored yet, and a pinned invoice without the credit currency is not
+ * stored while the credit collects.
  */
 function pinnedInvoiceFiat(invoice: MessageInvoiceAttempt | undefined): FiatAmounts | undefined {
   if (invoice?.fiatPinned !== true) {
@@ -560,6 +579,86 @@ async function snapshotSatsFiat(args: {
   } catch {
     return null;
   }
+}
+
+/**
+ * Why a gift to a fiat credit that is still collecting is not settled now:
+ * `spot_unavailable` when a gift without committed amounts cannot be priced in
+ * the credit currency at a fresh stored spot, `credit_currency` when its
+ * committed amounts have none in that currency.
+ */
+type CreditFiatRefusal = 'spot_unavailable' | 'credit_currency';
+
+/**
+ * Settlement amounts of a forum gift, held to the rule of a fiat credit that is
+ * still collecting ({@link collectingFiatCreditCurrency}). Runs under the
+ * note's message lock, right before the gift is stored.
+ *
+ * Such a credit counts a gift toward its typed goal only by its amount in the
+ * credit currency, and repays each named giver that amount. A named giver
+ * without one makes `payerDebtUnits` split the typed amount by sat weight over
+ * every giver, so a single gift without that amount takes value from all
+ * others. So no gift is stored on such a credit without an amount in the
+ * credit currency that the server pinned:
+ *
+ * - Committed amounts (a pinned invoice) are kept when they have one. When they
+ *   have none (only an invoice pinned before `POST /messages/:id/invoice`
+ *   checked the credit currency), the gift is refused with `credit_currency`;
+ *   a committed amount is never filled from a spot (`docs/fiat-amounts.md`).
+ * - A gift without committed amounts (a zap without an invoice, an invoice
+ *   minted unpinned before the mint rule) is priced like a gift the route
+ *   pins itself: its sats at the fresh stored spot
+ *   ({@link readFreshSpotRates}, the same quote and the same age limit),
+ *   rounded down to a cent ({@link spotFiatFromSats}), all four currencies
+ *   from that one quote. Without a rate for the credit currency it is refused
+ *   with `spot_unavailable`.
+ *
+ * A refused gift is not stored and its payment hash is not claimed; the
+ * caller retries it later (see {@link indexZapReceiptSettlement}). The rule is
+ * skipped when the receipt is already stored or its payment hash is claimed by
+ * another receipt, so those keep their `duplicate` / `settled` outcome. Any
+ * other note keeps the committed amounts, or else the unpriced snapshot.
+ *
+ * @param args - Locked store, note, receipt id, payment hash, sats, committed
+ *   amounts, the settlement-time snapshot, spot reader, and clock.
+ * @returns The amounts to store with the gift, or the refusal.
+ */
+async function collectingCreditSettlementFiat(args: {
+  store: MessageStore;
+  messageId: string;
+  receiptId: string;
+  paymentHash: string | undefined;
+  sats: number;
+  committed: FiatAmounts | undefined;
+  unpriced: FiatAmounts | null;
+  fxSpot: Pick<FxSpotStore, 'latest'> | undefined;
+  nowMs: number;
+}): Promise<{ ok: true; fiat: FiatAmounts | null } | { ok: false; reason: CreditFiatRefusal }> {
+  const note = await args.store.getById(args.messageId);
+  const currency = note === undefined ? null : collectingFiatCreditCurrency(note);
+  if (currency === null) {
+    return { ok: true, fiat: args.committed ?? args.unpriced };
+  }
+  if ((await args.store.getZapReceiptGift(args.receiptId)) !== undefined) {
+    return { ok: true, fiat: args.committed ?? args.unpriced };
+  }
+  if (args.paymentHash !== undefined) {
+    const claimedBy = await args.store.zapPaymentReceiptId(args.paymentHash);
+    if (claimedBy !== undefined && claimedBy !== args.receiptId) {
+      return { ok: true, fiat: args.committed ?? args.unpriced };
+    }
+  }
+  const field = FIAT_CENTS[currency];
+  if (args.committed !== undefined) {
+    return args.committed[field] === null
+      ? { ok: false, reason: 'credit_currency' }
+      : { ok: true, fiat: args.committed };
+  }
+  const rates = await readFreshSpotRates(args.fxSpot, args.nowMs);
+  const fiat = rates === null ? null : spotFiatFromSats(args.sats, rates);
+  return fiat === null || fiat[field] === null
+    ? { ok: false, reason: 'spot_unavailable' }
+    : { ok: true, fiat };
 }
 
 /**
@@ -619,6 +718,12 @@ function zapIngestRow(args: {
  * atomically and return `resumed: false`. Repayment claims and rows are atomic,
  * while their subsequent ingest write remains retryable. A fresh settle on a
  * hidden or missing note is refused.
+ * A fresh normal credit to a fiat credit that is still collecting is held to
+ * {@link collectingCreditSettlementFiat} under the message lock: an unpinned
+ * invoice is priced at the fresh stored spot (`fxSpot`), and a refusal
+ * (`spot_unavailable`, `credit_currency`) stores and claims nothing, so the
+ * operator can settle again once the spot is fresh or the credit stopped
+ * collecting.
  * On a member note, fans out `notifyZap` and attempts the payer gift-reply
  * unless the settled invoice is a heart (`heart === true`): then credits
  * sats, calls `notifyHeart`, and skips `notifyZap` and the gift-reply.
@@ -798,7 +903,21 @@ export async function settleInvoiceManually(args: {
     if (lockedInvoice?.messageId !== message.id) {
       return { kind: 'invoice' } as const;
     }
-    const delta = pinnedInvoiceFiat(lockedInvoice) ?? spotDelta;
+    const credit = await collectingCreditSettlementFiat({
+      store: lockedStore,
+      messageId: message.id,
+      receiptId,
+      paymentHash,
+      sats: lockedInvoice.amountSats,
+      committed: pinnedInvoiceFiat(lockedInvoice),
+      unpriced: spotDelta,
+      fxSpot: args.fxSpot,
+      nowMs: args.now(),
+    });
+    if (!credit.ok) {
+      return { kind: 'credit', reason: credit.reason } as const;
+    }
+    const delta = credit.fiat;
     const tags: string[][] = [];
     if (typeof message.eventId === 'string' && message.eventId !== '') {
       tags.push(['e', message.eventId]);
@@ -877,6 +996,10 @@ export async function settleInvoiceManually(args: {
   }
   if (settlement.kind === 'duplicate') {
     return { ok: false, reason: 'duplicate' };
+  }
+  if (settlement.kind === 'credit') {
+    logEvent('nostr.zap.rejected', { reason: settlement.reason });
+    return { ok: false, reason: settlement.reason };
   }
   const settledInvoice = settlement.invoice;
   const ingest = settlement.ingest;
@@ -991,6 +1114,10 @@ export async function settleInvoiceManually(args: {
  * and message credit are written under one per-message lock. An invoice-less
  * member settlement re-resolves the signed pubkey under its payer account lock,
  * restarting with a changed account id before taking that message lock.
+ * A gift to a fiat credit that is still collecting is held to
+ * {@link collectingCreditSettlementFiat} right before it is stored (under that
+ * lock when `paymentHash` is supplied); a refusal stores nothing and returns
+ * false.
  *
  * @returns Whether sats were added.
  */
@@ -1022,9 +1149,20 @@ export async function indexZapReceipt(args: {
   /**
    * Amounts already stored for this payment. Omission computes a settlement-
    * time snapshot; explicit `null` stores no snapshot. A pinned invoice found
-   * by the locked re-read takes precedence over either choice.
+   * by the locked re-read takes precedence over either choice. On a fiat
+   * credit that is still collecting, non-null amounts count as committed;
+   * omission and `null` count as no amounts, so the gift is priced at the
+   * fresh stored spot or refused ({@link collectingCreditSettlementFiat}).
    */
   fiat?: FiatAmounts | null;
+  /**
+   * Settlement-time snapshot already taken by the caller. Unlike `fiat`, it
+   * is not committed: on a fiat credit that is still collecting it is replaced
+   * by the stored-spot price. Ignored when `fiat` is given.
+   */
+  unpinnedFiat?: FiatAmounts | null;
+  /** Stored spot that prices a gift without amounts to a collecting fiat credit. */
+  fxSpot?: Pick<FxSpotStore, 'latest'>;
 }): Promise<boolean> {
   return (await indexZapReceiptSettlement(args)).indexed;
 }
@@ -1036,14 +1174,28 @@ interface ZapReceiptIndexResult {
 }
 
 interface LockedZapReceiptSettlement {
-  kind: 'added' | 'duplicate' | 'invoice' | 'settled';
+  kind: 'added' | 'duplicate' | 'invoice' | 'settled' | CreditFiatRefusal;
   heart: boolean;
   payerAccountId: string | undefined;
 }
 
 const INVOICE_LESS_PAYER_LOCK_ATTEMPTS = 3;
 
-/** Index a receipt and retain payer identity and heart state from the locked settlement. */
+/**
+ * Index a receipt and retain payer identity and heart state from the locked
+ * settlement.
+ *
+ * A gift that {@link collectingCreditSettlementFiat} refuses on a fiat credit
+ * that is still collecting is persisted as `rejected` with reason
+ * `spot_unavailable` or `credit_currency`. It adds no sats, stores no receipt,
+ * and leaves the payment hash unclaimed. Like every rejection but `duplicate`
+ * it is checked again on each ingest of the receipt (every full pass while the
+ * note is among the scanned notes, a hot pass for its note, the Spark
+ * invoice worker). It is stored once a fresh spot prices it, or, after the
+ * credit was funded or closed, like a gift to any other note: then it adds
+ * its sats and amounts to the note, but it is past `goal_funded_at`, so it is
+ * not a giver of the repayment plan.
+ */
 async function indexZapReceiptSettlement(
   args: Parameters<typeof indexZapReceipt>[0] & {
     heart?: boolean;
@@ -1105,16 +1257,35 @@ async function indexZapReceiptSettlement(
     return { indexed: false, heart: false };
   }
   const now = args.now ?? Date.now;
+  // Non-null caller amounts are committed; a null or a snapshot taken here is not.
+  const committedFiat = args.fiat ?? undefined;
   const baseDelta =
     args.fiat !== undefined
       ? args.fiat
-      : await snapshotSatsFiat({
-          sats: args.amountSats,
-          at: new Date(now()),
-          fetchImpl: args.fetchImpl ?? fetch,
-          now,
-          ...(args.fiatRates === undefined ? {} : { fiatRates: args.fiatRates }),
-        });
+      : args.unpinnedFiat !== undefined
+        ? args.unpinnedFiat
+        : await snapshotSatsFiat({
+            sats: args.amountSats,
+            at: new Date(now()),
+            fetchImpl: args.fetchImpl ?? fetch,
+            now,
+            ...(args.fiatRates === undefined ? {} : { fiatRates: args.fiatRates }),
+          });
+  const creditFiat = (
+    store: MessageStore,
+    committed: FiatAmounts | undefined,
+  ): ReturnType<typeof collectingCreditSettlementFiat> =>
+    collectingCreditSettlementFiat({
+      store,
+      messageId: args.messageId,
+      receiptId: args.receipt.id,
+      paymentHash: args.paymentHash,
+      sats: args.amountSats,
+      committed,
+      unpriced: baseDelta,
+      fxSpot: args.fxSpot,
+      nowMs: now(),
+    });
   const paymentHash = args.paymentHash;
   let indexedIngest: ZapIngestRow;
   const receiptSettlement = (
@@ -1165,13 +1336,22 @@ async function indexZapReceiptSettlement(
     lockedPayerAccountId: string | undefined,
   ): Promise<LockedZapReceiptSettlement> => {
     if (paymentHash === undefined) {
-      const settled = receiptSettlement(store, baseDelta, undefined, lockedPayerAccountId);
+      const credit = await creditFiat(store, committedFiat);
+      const unlockedDelta = credit.ok ? credit.fiat : null;
+      const settled = receiptSettlement(store, unlockedDelta, undefined, lockedPayerAccountId);
+      if (!credit.ok) {
+        return {
+          kind: credit.reason,
+          heart: settled.heart,
+          payerAccountId: settled.payerAccountId,
+        };
+      }
       return {
         kind: (await store.recordZapReceipt(
           args.receipt.id,
           args.messageId,
           args.amountSats,
-          baseDelta,
+          unlockedDelta,
           false,
           settled.receipt,
         ))
@@ -1213,8 +1393,20 @@ async function indexZapReceiptSettlement(
           payerAccountId: undefined,
         } as const;
       }
-      const delta = pinnedInvoiceFiat(lockedInvoice) ?? baseDelta;
+      const credit = await creditFiat(
+        lockedStore,
+        pinnedInvoiceFiat(lockedInvoice) ?? committedFiat,
+      );
+      const delta = credit.ok ? credit.fiat : null;
       const settled = receiptSettlement(lockedStore, delta, lockedInvoice, lockedPayerAccountId);
+      if (!credit.ok) {
+        // Not stored and the payment hash stays unclaimed, so a later pass can settle it.
+        return {
+          kind: credit.reason,
+          heart: settled.heart,
+          payerAccountId: settled.payerAccountId,
+        } as const;
+      }
       if (!(await lockedStore.claimZapPayment(paymentHash, args.receipt.id, new Date(now())))) {
         return {
           kind: 'settled',
@@ -1277,8 +1469,12 @@ async function indexZapReceiptSettlement(
     return { indexed: false, heart: false };
   }
   if (settlement.kind !== 'added') {
-    if (settlement.kind === 'settled') {
-      logEvent('nostr.zap.rejected', { reason: 'settled' });
+    if (
+      settlement.kind === 'settled' ||
+      settlement.kind === 'spot_unavailable' ||
+      settlement.kind === 'credit_currency'
+    ) {
+      logEvent('nostr.zap.rejected', { reason: settlement.kind });
     }
     await persistZapIngest(
       args.store,
@@ -2102,7 +2298,10 @@ async function ingestOneReceipt(
   const effectiveInvoice = invoice ?? payerResolution.invoice;
   const pinnedForum = pinnedInvoiceFiat(effectiveInvoice);
   // A null fallback avoids a spot fetch; indexZapReceipt replaces it only from
-  // the invoice re-read while holding the message lock.
+  // the invoice re-read while holding the message lock. This snapshot is not
+  // committed: on a fiat credit that is still collecting, the locked
+  // settlement prices the gift at the fresh stored spot instead, or does not
+  // store it yet (collectingCreditSettlementFiat).
   const forumDelta =
     pinnedForum !== undefined
       ? null
@@ -2144,7 +2343,8 @@ async function ingestOneReceipt(
     now: args.now,
     paymentHash: decoded.paymentHash,
     ...(args.fiatRates === undefined ? {} : { fiatRates: args.fiatRates }),
-    fiat: forumDelta,
+    ...(args.fxSpot === undefined ? {} : { fxSpot: args.fxSpot }),
+    unpinnedFiat: forumDelta,
     ...(payerAccountId === undefined ? {} : { payerAccountId }),
     ...(invoiceLessPayer === undefined ? {} : { invoiceLessPayer }),
     ...(payerComment === undefined ? {} : { payerComment }),

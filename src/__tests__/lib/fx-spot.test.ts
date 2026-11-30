@@ -6,6 +6,7 @@ import {
   FX_SPOT_SOURCE_COINBASE,
   fetchFxSpot,
   freshSpotAsOfMs,
+  readFreshSpotRates,
   resolveFxSpotUrl,
   runFxSpotTick,
   startFxSpotWorker,
@@ -45,6 +46,29 @@ describe('freshSpotAsOfMs', () => {
     expect(freshSpotAsOfMs(asOf, NOW + FX_SPOT_MAX_AGE_MS - 1)).toBe(NOW);
     expect(freshSpotAsOfMs(asOf, NOW + FX_SPOT_MAX_AGE_MS)).toBeNull();
     expect(freshSpotAsOfMs('not a date', NOW)).toBeNull();
+  });
+});
+
+describe('readFreshSpotRates', () => {
+  it('returns the rates of a fresh quote and null for every other read', async () => {
+    const rates = { USD: '50000', CHF: '45000' };
+    const quote = { asOf: new Date(NOW).toISOString(), source: FX_SPOT_SOURCE_COINBASE, rates };
+    expect(await readFreshSpotRates({ latest: async () => quote }, NOW)).toEqual(rates);
+    expect(
+      await readFreshSpotRates({ latest: async () => quote }, NOW + FX_SPOT_MAX_AGE_MS),
+    ).toBeNull();
+    expect(await readFreshSpotRates({ latest: async () => null }, NOW)).toBeNull();
+    expect(
+      await readFreshSpotRates(
+        {
+          latest: async () => {
+            throw new Error('db');
+          },
+        },
+        NOW,
+      ),
+    ).toBeNull();
+    expect(await readFreshSpotRates(undefined, NOW)).toBeNull();
   });
 });
 
