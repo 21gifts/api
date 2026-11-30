@@ -431,6 +431,67 @@ export function shownFiatFromBody(
 }
 
 /**
+ * How far a shown amount may sit above the server's spot value of the same
+ * sats. It absorbs spot movement between the payer's price and the server's
+ * stored quote (the same 10 % as the welcome exception in `routes/invoices.ts`).
+ */
+export const SHOWN_FIAT_SPOT_TOLERANCE_PERCENT = 10;
+
+/** Result of {@link checkShownFiatAgainstSpot}. */
+export type ShownFiatSpotCheck = 'within' | 'above' | 'unchecked';
+
+/**
+ * Check the amounts a payer was shown against the server's spot value of the
+ * invoice sats.
+ *
+ * A shown amount of 0 or null claims nothing and needs no rate. Any other
+ * amount may be at most the spot value of `sats` in that currency plus
+ * {@link SHOWN_FIAT_SPOT_TOLERANCE_PERCENT}, rounded up to a whole cent, so a
+ * 1-sat gift can still show 0.01. Integer math only.
+ *
+ * @param fiat - Normalized shown amounts ({@link shownFiatFromBody}).
+ * @param sats - Invoice sats.
+ * @param rates - Fiat per 1 BTC from the stored spot quote, or null without a quote.
+ * @returns `above` when any amount is over that limit; otherwise `unchecked`
+ *   when any amount that claims something has no usable rate (or no quote);
+ *   otherwise `within`.
+ */
+export function checkShownFiatAgainstSpot(
+  fiat: FiatAmounts,
+  sats: number,
+  rates: Partial<Record<'USD' | 'CHF' | 'EUR' | 'PHP', string>> | null,
+): ShownFiatSpotCheck {
+  const shown = [
+    [fiat.usd, 'USD'],
+    [fiat.chf, 'CHF'],
+    [fiat.eur, 'EUR'],
+    [fiat.php, 'PHP'],
+  ] as const;
+  let unchecked = false;
+  for (const [amount, code] of shown) {
+    const cents = amount === null ? null : centsFromAmount(amount);
+    if (cents === null || cents <= 0) {
+      continue;
+    }
+    const rate = rates?.[code];
+    const parts = rate === undefined ? null : decimalParts(rate);
+    if (parts === null || parts.numerator <= 0n) {
+      unchecked = true;
+      continue;
+    }
+    // Limit in cents: ceil(sats * rate * (100 + tolerance) / 10^8), rate = numerator / 10^scale.
+    // Over it exactly when (cents - 1) * 10^8 * 10^scale >= sats * numerator * (100 + tolerance).
+    if (
+      BigInt(cents - 1) * BigInt(SATS_PER_BTC) * 10n ** BigInt(parts.scale) >=
+      BigInt(sats) * parts.numerator * BigInt(100 + SHOWN_FIAT_SPOT_TOLERANCE_PERCENT)
+    ) {
+      return 'above';
+    }
+  }
+  return unchecked ? 'unchecked' : 'within';
+}
+
+/**
  * Convert one quote, or `null` when that cross is missing.
  *
  * @param usdCents - Integer USD cents.

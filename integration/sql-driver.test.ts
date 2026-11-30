@@ -30,7 +30,12 @@ import { migrateDbChangeSchema } from '@/lib/db-change';
 import { DEBUG_DB_PAGE_SIZE, PostgresDebugDbStore } from '@/lib/debug-db';
 import { migrateFxSpotSchema, PostgresFxSpotStore } from '@/lib/fx-spot-store';
 import { NOT_PAYABLE, serializeMessage, unsignedNostrDefaults } from '@/lib/message';
-import { migrateMessageSchema, PostgresMessageStore, type MessageStore } from '@/lib/message-store';
+import {
+  MESSAGE_SCHEMA_SQL,
+  migrateMessageSchema,
+  PostgresMessageStore,
+  type MessageStore,
+} from '@/lib/message-store';
 import { migrateBannerSchema } from '@/lib/banner-store';
 import {
   DAMUS_THREAD_CLEANUP_KEY,
@@ -6208,9 +6213,10 @@ describe('PostgresMessageStore loan ledger fiat', () => {
     const byFiat = crypto.randomUUID();
     const bySatsOnly = crypto.randomUUID();
     const byAddSats = crypto.randomUUID();
+    const untyped = crypto.randomUUID();
     const unstamped = crypto.randomUUID();
     const stamped = crypto.randomUUID();
-    const ids = [byFiat, bySatsOnly, byAddSats, unstamped, stamped];
+    const ids = [byFiat, bySatsOnly, byAddSats, untyped, unstamped, stamped];
     let ready = false;
     const fundedAt = async (id: string): Promise<string | null> => {
       const rows = await client.query<{ funded_at: string | null }>(
@@ -6222,7 +6228,7 @@ describe('PostgresMessageStore loan ledger fiat', () => {
     const loan = (
       id: string,
       currency: 'USD' | 'CHF' | 'EUR',
-      amount: string,
+      amount: string | null,
       goalSats: number,
     ): Parameters<MessageStore['create']>[0] => ({
       id,
@@ -6275,6 +6281,19 @@ describe('PostgresMessageStore loan ledger fiat', () => {
       await store.addSats(byAddSats, 50, { usd: null, chf: '2.00', eur: null, php: null });
       expect(await fundedAt(byAddSats)).not.toBeNull();
 
+      // A fiat ask with no typed amount (NULL goal_amount, the in-memory
+      // null, empty, or unparsable goalAmount) keeps the sat rule.
+      await store.create(loan(untyped, 'EUR', null, 100));
+      await store.recordZapReceipt(`${untyped}-1`, untyped, 99, {
+        usd: null,
+        chf: null,
+        eur: '999.00',
+        php: null,
+      });
+      expect(await fundedAt(untyped)).toBeNull();
+      await store.recordZapReceipt(`${untyped}-2`, untyped, 1, null);
+      expect(await fundedAt(untyped)).not.toBeNull();
+
       // Boot backfill: stamps a reached ask with a null goal_funded_at and
       // leaves a stored goal_funded_at unchanged.
       await store.create(loan(unstamped, 'EUR', '5.00', 1_000_000));
@@ -6291,7 +6310,14 @@ describe('PostgresMessageStore loan ledger fiat', () => {
       );
       const stampedBefore = await fundedAt(stamped);
       expect(await fundedAt(unstamped)).toBeNull();
-      await migrateMessageSchema(client);
+      // Run only the boot backfill statement, limited to this test's rows, so
+      // it neither stamps other tests' rows nor runs the recorded_at backfill.
+      const backfill = MESSAGE_SCHEMA_SQL.find((statement) =>
+        statement.includes('SET goal_funded_at = now()'),
+      );
+      expect(backfill).toBeDefined();
+      const own = ids.map((_, index) => `$${index + 1}::uuid`).join(', ');
+      await client.execute(`${backfill ?? ''}\n     AND message.id IN (${own})`, ids);
       expect(await fundedAt(unstamped)).not.toBeNull();
       expect(await fundedAt(stamped)).toBe(stampedBefore);
       expect(await fundedAt(byFiat)).toBe(fiatFunded);

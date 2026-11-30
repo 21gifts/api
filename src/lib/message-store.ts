@@ -198,29 +198,41 @@ const GOAL_FIAT_COLLECTED = {
  * Any other ask (BTC or legacy, or a fiat ask with no typed amount) is reached
  * when collected sats reach a positive `goalSats`.
  *
+ * "Typed amount" means a decimal that parses to cents. A null, empty, or
+ * unparsable `goalAmount` counts as no typed amount, so the sat rule applies.
+ * That is the SQL rule too: `goal_amount` is numeric, so a value that does not
+ * parse can only be NULL there. A collected total that does not parse (it can
+ * only exist in memory) reaches nothing.
+ *
  * @param row - Note after the latest gift was added.
  * @returns True when the goal is reached.
  */
 function goalReached(row: MessageRow): boolean {
-  const currency = row.goalCurrency;
-  const typed = row.goalAmount;
-  if (
-    currency !== null &&
-    currency !== undefined &&
-    currency !== 'BTC' &&
-    typed !== null &&
-    typed !== undefined
-  ) {
-    const goal = fiatAmountToCents(typed);
-    if (goal !== null) {
-      const collected = row[GOAL_FIAT_COLLECTED[currency]];
-      const cents =
-        collected === null || collected === undefined ? 0n : (fiatAmountToCents(collected) ?? 0n);
-      return goal > 0n && cents >= goal;
-    }
+  const goal = typedFiatGoal(row);
+  if (goal !== null) {
+    const collected = fiatAmountToCents(row[goal.collected] ?? '0');
+    return goal.cents > 0n && collected !== null && collected >= goal.cents;
   }
   const goalSats = row.goalSats;
   return typeof goalSats === 'number' && goalSats > 0 && row.sats >= goalSats;
+}
+
+/**
+ * The typed goal of a fiat ask in cents, and its collected-total column.
+ *
+ * @param row - Top-level note.
+ * @returns Null for a BTC or legacy ask, and for a fiat ask whose
+ *   `goalAmount` is null, empty, or does not parse (see {@link goalReached}).
+ */
+function typedFiatGoal(
+  row: MessageRow,
+): { cents: bigint; collected: (typeof GOAL_FIAT_COLLECTED)[GoalFiatCode] } | null {
+  const currency = row.goalCurrency;
+  if (currency === null || currency === undefined || currency === 'BTC') {
+    return null;
+  }
+  const cents = fiatAmountToCents(row.goalAmount ?? '');
+  return cents === null ? null : { cents, collected: GOAL_FIAT_COLLECTED[currency] };
 }
 
 /**
@@ -230,7 +242,8 @@ function goalReached(row: MessageRow): boolean {
  * totals after one gift: that gift's sats, and its fiat delta only when the
  * gift has sats (the same fold as `foldFiatColumn` and the `fiat_*` updates).
  * A null fiat column or delta adds 0. The fiat goal is `ROUND(goal_amount, 2)`,
- * which rounds half up like `fiatAmountToCents`.
+ * which rounds half up like `fiatAmountToCents`. A NULL `goal_amount` is the
+ * in-memory null, empty, or unparsable `goalAmount`: the sat rule applies.
  *
  * @param m - Qualifier of the `message` row (`message` or an alias).
  * @param added - SQL expressions of the gift being added, or null.

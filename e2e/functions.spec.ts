@@ -1800,6 +1800,21 @@ test('Function: shownFiatFromBody — invoice without a session is 401', async (
   expect(res.status()).toBe(401);
 });
 
+test('Function: checkShownFiatAgainstSpot — pinned invoice is 401', async ({ request }) => {
+  // The session gate runs before the shown amounts are checked against the spot quote,
+  // so even an amount far above the value of 21 sats is not reported as above spot.
+  const res = await request.post('/messages/00000000-0000-4000-8000-000000000001/invoice', {
+    data: {
+      sats: 21,
+      amountUsd: '999999.00',
+      amountChf: null,
+      amountEur: null,
+      amountPhp: '999999.00',
+    },
+  });
+  expect(res.status()).toBe(401);
+});
+
 test('Function: normalizeAmountUsd — empty stats skip USD conversion', async ({ request }) => {
   const res = await request.get('/gifts/stats');
   expect(res.status()).toBe(200);

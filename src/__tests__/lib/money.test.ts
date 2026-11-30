@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
   SATS_PER_BTC,
+  SHOWN_FIAT_SPOT_TOLERANCE_PERCENT,
+  checkShownFiatAgainstSpot,
   crossForPaymentDay,
+  type FiatAmounts,
   fiatFromSats,
   fiatFromUsd,
   normalizeAmountUsd,
@@ -70,6 +73,64 @@ describe('shownFiatFromBody', () => {
     expect(shownFiatFromBody({ amountUsd: '100000.01' })).toBeNull();
     expect(shownFiatFromBody({ amountChf: '1.001' })).toBeNull();
     expect(shownFiatFromBody({ amountEur: '9007199254740993' })).toBeNull();
+  });
+});
+
+describe('checkShownFiatAgainstSpot', () => {
+  const rates = { USD: '50000.00', CHF: '45000', EUR: '46000.0', PHP: '2800000.00' };
+  const fiat = (over: Partial<FiatAmounts>): FiatAmounts => ({
+    usd: null,
+    chf: null,
+    eur: null,
+    php: null,
+    ...over,
+  });
+
+  it('uses a 10 percent tolerance', () => {
+    expect(SHOWN_FIAT_SPOT_TOLERANCE_PERCENT).toBe(10);
+  });
+
+  it('allows each currency up to the spot value plus the tolerance, rounded up to a cent', () => {
+    // 1000 sats: 0.50 USD, 0.45 CHF, 0.46 EUR, 28.00 PHP.
+    expect(
+      checkShownFiatAgainstSpot(
+        fiat({ usd: '0.55', chf: '0.50', eur: '0.51', php: '30.80' }),
+        1000,
+        rates,
+      ),
+    ).toBe('within');
+    expect(checkShownFiatAgainstSpot(fiat({ usd: '0.56' }), 1000, rates)).toBe('above');
+    expect(checkShownFiatAgainstSpot(fiat({ chf: '0.51' }), 1000, rates)).toBe('above');
+    expect(checkShownFiatAgainstSpot(fiat({ php: '30.81' }), 1000, rates)).toBe('above');
+  });
+
+  it('flags 1 sat that claims a large amount, and lets it show one cent', () => {
+    expect(checkShownFiatAgainstSpot(fiat({ php: '999999.00' }), 1, rates)).toBe('above');
+    expect(checkShownFiatAgainstSpot(fiat({ usd: '0.01' }), 1, rates)).toBe('within');
+    expect(checkShownFiatAgainstSpot(fiat({ usd: '0.02' }), 1, rates)).toBe('above');
+  });
+
+  it('needs no rate for an amount that claims nothing', () => {
+    expect(checkShownFiatAgainstSpot(fiat({ usd: '0.00' }), 1, null)).toBe('within');
+    expect(checkShownFiatAgainstSpot(fiat({}), 1, null)).toBe('within');
+    expect(checkShownFiatAgainstSpot(fiat({ usd: 'nope' }), 1, null)).toBe('within');
+  });
+
+  it('is unchecked without a quote, without a rate, or with an unusable rate', () => {
+    expect(checkShownFiatAgainstSpot(fiat({ usd: '0.50' }), 1000, null)).toBe('unchecked');
+    expect(checkShownFiatAgainstSpot(fiat({ php: '28.00' }), 1000, { USD: '50000' })).toBe(
+      'unchecked',
+    );
+    expect(checkShownFiatAgainstSpot(fiat({ usd: '0.50' }), 1000, { USD: '050000' })).toBe(
+      'unchecked',
+    );
+    expect(checkShownFiatAgainstSpot(fiat({ usd: '0.50' }), 1000, { USD: '0' })).toBe('unchecked');
+  });
+
+  it('reports above even when another currency is unchecked', () => {
+    expect(
+      checkShownFiatAgainstSpot(fiat({ usd: '0.50', php: '999999.00' }), 1000, { PHP: '2800000' }),
+    ).toBe('above');
   });
 });
 

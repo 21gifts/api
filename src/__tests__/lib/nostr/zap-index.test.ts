@@ -10806,6 +10806,117 @@ describe('indexOpenZapReceipts', () => {
     ]);
   });
 
+  it('does not fund a fiat credit from shown amounts the server did not spot-check', async () => {
+    // POST /messages/:id/invoice keeps unchecked shown amounts for display
+    // with fiatPinned false. Settlement must price the gift from the server
+    // spot, so a 1-sat gift showing PHP 999999.00 leaves the PHP loan open.
+    const store = new InMemoryMessageStore();
+    const auth = new InMemoryAuthStore();
+    await auth.createAccount({
+      id: 'acc-unchecked-pin',
+      linkingKey: null,
+      role: 'basis',
+      name: 'Ada',
+      username: 'unchecked-pin',
+      walletRequired: true,
+      location: null,
+      forumLawsDismissed: false,
+      viewKey: viewKeyFor('acc-unchecked-pin'),
+      createdAt: 1,
+      rulesAgreedAt: null,
+    });
+    await verifyWallet(auth, 'acc-unchecked-pin', 'unchecked-pin');
+    await auth.createAccount({
+      id: 'payer-unchecked-pin',
+      linkingKey: null,
+      role: 'basis',
+      name: 'Pat',
+      location: null,
+      forumLawsDismissed: false,
+      viewKey: viewKeyFor('payer-unchecked-pin'),
+      createdAt: 2,
+      rulesAgreedAt: null,
+    });
+    await store.create({
+      id: 'm-unchecked-pin',
+      accountId: 'acc-unchecked-pin',
+      name: 'Ada',
+      text: 'loan',
+      createdAt: new Date('2026-11-12T00:00:00.000Z'),
+      hasPhoto: false,
+      ...unsignedNostrDefaults(),
+      eventId: NOTE_EVENT_ID,
+      goalSats: 100,
+      goalRepayable: true,
+      goalTermDays: 1,
+      goalFundedAt: null,
+      goalCurrency: 'PHP',
+      goalAmount: '100.00',
+    });
+    await store.recordInvoiceAttempt({
+      id: 'inv-unchecked-pin',
+      createdAt: new Date('2026-11-12T00:00:00.000Z'),
+      messageId: 'm-unchecked-pin',
+      payerAccountId: 'payer-unchecked-pin',
+      authorAccountId: 'acc-unchecked-pin',
+      amountSats: 1,
+      lightningAddress: null,
+      zapRequest: { content: 'claimed gift' },
+      result: 'ok',
+      httpStatus: 200,
+      pr: 'lnbc-unchecked-pin',
+      paymentHash: 'c7'.repeat(32),
+      description: null,
+      descriptionHash: null,
+      isNip57Invoice: true,
+      lnurlResponse: null,
+      fiatPinned: false,
+      amountUsd: null,
+      amountChf: null,
+      amountEur: null,
+      amountPhp: '999999.00',
+    });
+    const querier = new RecordingQuerier();
+    querier.events = [
+      {
+        id: 'r-unchecked-pin',
+        pubkey: PROVIDER_PUBKEY,
+        kind: 9735,
+        tags: [
+          ['e', NOTE_EVENT_ID],
+          ['bolt11', 'lnbc-unchecked-pin'],
+        ],
+      },
+    ];
+    mockedDecode.mockReturnValue({ paymentHash: 'c7'.repeat(32), amountMsat: 1_000 });
+    const fetchImpl: FetchFn = async (input, init) => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('coinbase.com')) {
+        return new Response(JSON.stringify({ data: { amount: '1000000.00' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return lnurlFetch(PROVIDER_PUBKEY)(input, init);
+    };
+
+    await ingest({
+      store,
+      auth,
+      querier,
+      urls: URLS,
+      timeoutMs: 50,
+      now: () => Date.parse('2026-11-12T12:00:00.000Z'),
+      fetchImpl,
+    });
+
+    const loan = await store.getById('m-unchecked-pin');
+    expect(loan?.sats).toBe(1);
+    expect(loan?.amountPhp).toBeNull();
+    expect(loan?.goalFundedAt).toBeNull();
+  });
+
   it('credits a heart receipt to repayable debt, skips gift-reply and notifyZap, and notifies the author', async () => {
     const store = new InMemoryMessageStore();
     const auth = new InMemoryAuthStore();

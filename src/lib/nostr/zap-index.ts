@@ -497,7 +497,12 @@ function zapIngestCatchFields(error: unknown): LogFields {
  *
  * @param args - Outcome fields plus the receipt frame.
  */
-/** Stored amounts from an invoice the payer already priced. Undefined when not pinned. */
+/**
+ * Stored amounts from an invoice the payer already priced. Undefined when not
+ * pinned. A forum invoice is pinned only after `POST /messages/:id/invoice`
+ * bounded the shown amounts by the stored spot; unchecked shown amounts are
+ * stored with `fiatPinned: false` and never reach a settlement delta.
+ */
 function pinnedInvoiceFiat(invoice: MessageInvoiceAttempt | undefined): FiatAmounts | undefined {
   if (invoice?.fiatPinned !== true) {
     return undefined;

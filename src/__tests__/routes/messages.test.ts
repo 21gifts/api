@@ -6,7 +6,11 @@ import { tmpdir } from 'node:os';
 import { Hono } from 'hono';
 import type { FxSpotQuote } from '@/lib/fx-spot';
 import { InMemoryAuthStore, type Account } from '@/lib/auth/store';
-import { InMemoryMessageStore, type MessageStore } from '@/lib/message-store';
+import {
+  InMemoryMessageStore,
+  type MessageInvoiceAttempt,
+  type MessageStore,
+} from '@/lib/message-store';
 import { InMemoryNotificationStore } from '@/lib/notification-store';
 import {
   MESSAGE_MAX_LENGTH,
@@ -440,6 +444,100 @@ describe('GET /messages', () => {
       goalRepayable: true,
       goalClosedAt: closedAt.toISOString(),
     });
+  });
+
+  it('exposes the stored goalFundedAt in list and single JSON, never on replies', async () => {
+    const fundedId = '18181818-1818-4181-8181-181818181818';
+    const collectingId = '19191919-1919-4191-8191-191919191919';
+    const plainId = '1a1a1a1a-1a1a-41a1-81a1-1a1a1a1a1a1a';
+    const replyId = '1b1b1b1b-1b1b-41b1-81b1-1b1b1b1b1b1b';
+    const fundedAt = new Date('2026-11-10T08:09:10.123Z');
+    // The funded fiat credit collected less than its typed amount today: the
+    // stored stamp (set under the old sats rule) still wins, never a recount.
+    const messageStore = new InMemoryMessageStore([
+      {
+        id: fundedId,
+        accountId: 'acc',
+        name: 'Ada',
+        text: 'funded credit',
+        createdAt: new Date(now()),
+        hasPhoto: false,
+        ...unsignedNostrDefaults(),
+        sats: 1000,
+        amountUsd: '0.50',
+        goalSats: 1000,
+        goalCurrency: 'USD',
+        goalAmount: '10.00',
+        goalRepayable: true,
+        goalTermDays: 30,
+        goalFundedAt: fundedAt,
+      },
+      {
+        id: collectingId,
+        accountId: 'acc',
+        name: 'Ada',
+        text: 'collecting credit',
+        createdAt: new Date(now() + 1),
+        hasPhoto: false,
+        ...unsignedNostrDefaults(),
+        goalSats: 1000,
+        goalRepayable: true,
+        goalTermDays: 30,
+        goalFundedAt: null,
+      },
+      {
+        id: plainId,
+        accountId: 'acc',
+        name: 'Ada',
+        text: 'no ask',
+        createdAt: new Date(now() + 2),
+        hasPhoto: false,
+        ...unsignedNostrDefaults(),
+      },
+      {
+        id: replyId,
+        accountId: 'acc',
+        name: 'Ada',
+        text: 'reply',
+        createdAt: new Date(now() + 3),
+        hasPhoto: false,
+        ...unsignedNostrDefaults(),
+        parentId: fundedId,
+        sats: 21,
+      },
+    ]);
+    const app = mount(await rulesStore(), messageStore);
+
+    const listed = await app.request('/messages', { headers: AUTH });
+    expect(listed.status).toBe(200);
+    const listBody = (await listed.json()) as {
+      messages: Array<{ id: string; goalFundedAt?: string }>;
+    };
+    expect(listBody.messages.find((row) => row.id === fundedId)?.goalFundedAt).toBe(
+      fundedAt.toISOString(),
+    );
+    expect(listBody.messages.find((row) => row.id === collectingId)).not.toHaveProperty(
+      'goalFundedAt',
+    );
+    expect(listBody.messages.find((row) => row.id === plainId)).not.toHaveProperty('goalFundedAt');
+
+    const single = await app.request(`/messages/${fundedId}`);
+    expect(single.status).toBe(200);
+    expect(await single.json()).toMatchObject({
+      id: fundedId,
+      goalRepayable: true,
+      goalCurrency: 'USD',
+      goalFundedAt: fundedAt.toISOString(),
+    });
+    const collecting = await app.request(`/messages/${collectingId}`);
+    expect(collecting.status).toBe(200);
+    expect(await collecting.json()).not.toHaveProperty('goalFundedAt');
+
+    const replies = await app.request(`/messages/${fundedId}/replies`);
+    expect(replies.status).toBe(200);
+    const replyBody = (await replies.json()) as { messages: Array<{ id: string }> };
+    expect(replyBody.messages.map((row) => row.id)).toEqual([replyId]);
+    expect(replyBody.messages[0]).not.toHaveProperty('goalFundedAt');
   });
 
   it('drops missing-file video notes from the list', async () => {
@@ -5597,6 +5695,126 @@ describe('POST /messages/:id/invoice', () => {
     expect(attempt?.result).toBe('bad_body');
     expect(attempt?.fiatPinned).toBe(false);
     expect(attempt?.amountUsd).toBeNull();
+  });
+
+  describe('shown amounts against the stored spot', () => {
+    // 1 BTC = 50 000 USD = 45 000 CHF = 46 000 EUR = 2 800 000 PHP.
+    const quote: FxSpotQuote = {
+      asOf: '2026-11-28T12:00:00.000Z',
+      source: 'test',
+      rates: { USD: '50000.00', CHF: '45000.00', EUR: '46000.00', PHP: '2800000.00' },
+    };
+    const missingId = '11111111-1111-4111-8111-111111111111';
+
+    async function invoice(
+      body: Record<string, unknown>,
+      fxSpot: MessagesRouteDeps['fxSpot'],
+    ): Promise<{ res: Response; attempt: MessageInvoiceAttempt | undefined }> {
+      const messageStore = new InMemoryMessageStore();
+      const app = mount(
+        await namedStore('Ada'),
+        messageStore,
+        fxSpot === undefined ? {} : { fxSpot },
+      );
+      const res = await app.request(`/messages/${missingId}/invoice`, {
+        method: 'POST',
+        headers: { ...AUTH, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      return { res, attempt: (await messageStore.listInvoiceAttempts(1))[0] };
+    }
+
+    it('rejects 1 sat whose shown PHP is far above its spot value, so no invoice can fund a credit', async () => {
+      const latest = vi.fn(async () => quote);
+      const { res, attempt } = await invoice({ sats: 1, amountPhp: '999999.00' }, { latest });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: 'Shown amount is above the current price' });
+      expect(latest).toHaveBeenCalledTimes(1);
+      expect(attempt).toMatchObject({
+        result: 'bad_body',
+        httpStatus: 400,
+        amountSats: 1,
+        pr: null,
+        paymentHash: null,
+        fiatPinned: true,
+        amountPhp: '999999.00',
+      });
+    });
+
+    it('pins amounts up to the spot value plus 10 percent, rounded up to a cent', async () => {
+      // 1000 sats = 0.50 USD, 0.45 CHF, 0.46 EUR, 28.00 PHP; plus 10 %.
+      const { res, attempt } = await invoice(
+        {
+          sats: 1000,
+          amountUsd: '0.55',
+          amountChf: '0.49',
+          amountEur: '0.50',
+          amountPhp: '30.80',
+        },
+        { latest: async () => quote },
+      );
+      expect(res.status).toBe(404);
+      expect(attempt).toMatchObject({
+        result: 'not_found',
+        fiatPinned: true,
+        amountUsd: '0.55',
+        amountChf: '0.49',
+        amountEur: '0.50',
+        amountPhp: '30.80',
+      });
+    });
+
+    it('rejects one cent above the tolerance', async () => {
+      const { res, attempt } = await invoice(
+        { sats: 1000, amountUsd: '0.56' },
+        { latest: async () => quote },
+      );
+      expect(res.status).toBe(400);
+      expect(attempt?.result).toBe('bad_body');
+    });
+
+    it('lets 1 sat show one cent', async () => {
+      // 1 sat = 0.0005 USD; plus 10 % rounds up to 0.01.
+      const { attempt } = await invoice(
+        { sats: 1, amountUsd: '0.01', amountChf: '0.00', amountEur: null },
+        { latest: async () => quote },
+      );
+      expect(attempt).toMatchObject({ result: 'not_found', fiatPinned: true, amountUsd: '0.01' });
+    });
+
+    it('keeps the shown amounts for display only when no spot quote is stored', async () => {
+      const { res, attempt } = await invoice(
+        { sats: 1, amountPhp: '999999.00' },
+        { latest: async () => null },
+      );
+      expect(res.status).toBe(404);
+      expect(attempt).toMatchObject({
+        result: 'not_found',
+        fiatPinned: false,
+        amountPhp: '999999.00',
+      });
+    });
+
+    it('keeps the shown amounts for display only without a spot reader', async () => {
+      const { attempt } = await invoice({ sats: 21, amountUsd: '5.00' }, undefined);
+      expect(attempt).toMatchObject({ fiatPinned: false, amountUsd: '5.00' });
+    });
+
+    it('keeps the shown amounts for display only when the spot read throws', async () => {
+      const { attempt } = await invoice(
+        { sats: 1000, amountUsd: '0.50' },
+        { latest: () => Promise.reject(new Error('spot down')) },
+      );
+      expect(attempt).toMatchObject({ fiatPinned: false, amountUsd: '0.50' });
+    });
+
+    it('keeps the shown amounts for display only when the quote lacks a shown currency', async () => {
+      const { attempt } = await invoice(
+        { sats: 1000, amountUsd: '0.50', amountPhp: '28.00' },
+        { latest: async () => ({ ...quote, rates: { USD: '50000.00' } }) },
+      );
+      expect(attempt).toMatchObject({ fiatPinned: false, amountUsd: '0.50', amountPhp: '28.00' });
+    });
   });
 
   it('returns 401 without a session', async () => {

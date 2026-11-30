@@ -336,6 +336,12 @@ export interface PublicMessage {
    */
   goalRepayable?: true;
   /**
+   * ISO-8601 timestamp when the ask first counted as funded (stored
+   * `goal_funded_at`). Included only when that column is set; omitted
+   * otherwise. Clients take "funded" from this key instead of recomputing it.
+   */
+  goalFundedAt?: string;
+  /**
    * ISO-8601 timestamp when the author ended collecting. Included only when
    * the stored close timestamp is set; omitted otherwise.
    */
@@ -502,6 +508,19 @@ function publicGoalSats(row: MessageRow): number | undefined {
  */
 function publicGoalRepayable(row: MessageRow): true | undefined {
   return row.goalRepayable === true ? true : undefined;
+}
+
+/**
+ * Public/debug/hidden JSON `goalFundedAt` when the stored `goal_funded_at`
+ * is set on a top-level note. Omitted when null or unset, and on replies
+ * (a reply carries no ask). The stored value never moves, so this is the
+ * api's answer to "funded", not a recomputation from the totals.
+ */
+function publicGoalFundedAt(row: MessageRow): string | undefined {
+  if (row.parentId !== null) {
+    return undefined;
+  }
+  return row.goalFundedAt instanceof Date ? row.goalFundedAt.toISOString() : undefined;
 }
 
 /**
@@ -753,6 +772,7 @@ export function messagePay(
  * `row.parentId !== null`; optional `mentions` (`{ username, accountId }[]`) when `includeAccountId` is true and the stored list is non-empty; optional `goalSats` when the stored value is a
  * positive integer on a top-level note; optional `goalRepayable: true` when
  * the stored column is true (omitted when null; never false); optional
+ * `goalFundedAt` ISO-8601 when the stored `goal_funded_at` is set; optional
  * `goalClosedAt` ISO-8601 when the stored close timestamp is set; optional
  * `goalTermDays` when the stored column is not null (omitted when null);
  * optional currency-ask keys when `goalCurrency` is stored; optional `place` when stored;
@@ -763,6 +783,7 @@ export function messagePay(
  * never includes `contentFp`. Omits the `parentId` key on top-level notes.
  * Omits `goalSats` on replies and when the stored value is null, 0, or unset.
  * Omits `goalRepayable` when the stored column is null.
+ * Omits `goalFundedAt` when the stored `goal_funded_at` is null or unset.
  * Omits `goalClosedAt` when the stored timestamp is null or unset.
  * Omits `goalTermDays` when the stored column is null.
  * Omits `goalCurrency` / `goalAmount` / `goalAmountUsd` / `goalAmountChf` /
@@ -843,6 +864,10 @@ export function serializeMessage(
   if (goalRepayable !== undefined) {
     body.goalRepayable = goalRepayable;
   }
+  const goalFundedAt = publicGoalFundedAt(row);
+  if (goalFundedAt !== undefined) {
+    body.goalFundedAt = goalFundedAt;
+  }
   const goalClosedAt = publicGoalClosedAt(row);
   if (goalClosedAt !== undefined) {
     body.goalClosedAt = goalClosedAt;
@@ -907,7 +932,8 @@ export interface DebugMessagePhotoMeta {
  *   otherwise); `createdAt` / `deletedAt` ISO-8601 (`deletedAt` null when
  *   live). `goalSats` is the stored column (JSON `null` when unset).
  *   `goalRepayable` is included only when the stored column is true (omitted
- *   when null; never false). `goalClosedAt` is the stored timestamp as
+ *   when null; never false). `goalFundedAt` is the stored `goal_funded_at`
+ *   as ISO-8601 and is omitted when null. `goalClosedAt` is the stored timestamp as
  *   ISO-8601 and is omitted when null. `goalTermDays` is included only when
  *   the stored column is not null (omitted when null). Currency-ask keys are
  *   included only when `goalCurrency` is stored. Always includes `placeLat` / `placeLng` /
@@ -924,6 +950,7 @@ export function serializeDebugMessage(
   const deletedAt = row.deletedAt ?? null;
   const taken = photoTakenJson(row);
   const goalCurrency = publicGoalCurrency(row);
+  const goalFundedAt = publicGoalFundedAt(row);
   const goalClosedAt = publicGoalClosedAt(row);
   return {
     id: row.id,
@@ -956,6 +983,7 @@ export function serializeDebugMessage(
     accountId: row.accountId ?? null,
     goalSats: row.goalSats ?? null,
     ...(row.goalRepayable === true ? { goalRepayable: true } : {}),
+    ...(goalFundedAt === undefined ? {} : { goalFundedAt }),
     ...(goalClosedAt === undefined ? {} : { goalClosedAt }),
     ...(typeof row.goalTermDays === 'number' && Number.isInteger(row.goalTermDays)
       ? { goalTermDays: row.goalTermDays }
@@ -1006,7 +1034,8 @@ export function serializeDebugMessage(
  *   photoCount === 1 (equal to slot 0, null allowed; omitted otherwise),
  *   `parentId`, `deletedAt`, `deletedBy`, optional `via`, optional
  *   `goalSats`, optional `goalRepayable: true` when the stored column is true
- *   (omitted when null; never false), optional `goalClosedAt` ISO-8601 when
+ *   (omitted when null; never false), optional `goalFundedAt` ISO-8601 when
+ *   the stored `goal_funded_at` is set, optional `goalClosedAt` ISO-8601 when
  *   the stored close timestamp is set, optional `goalTermDays` when the stored
  *   column is not null (omitted when null), optional currency-ask keys, and optional
  *   `place`); `createdAt` / `deletedAt` are
@@ -1025,6 +1054,7 @@ export function serializeHiddenMessage(
   const deletedAt = row.deletedAt ?? null;
   const goalSats = publicGoalSats(row);
   const goalRepayable = publicGoalRepayable(row);
+  const goalFundedAt = publicGoalFundedAt(row);
   const goalClosedAt = publicGoalClosedAt(row);
   const goalTermDays = publicGoalTermDays(row);
   const goalCurrency = publicGoalCurrency(row);
@@ -1052,6 +1082,7 @@ export function serializeHiddenMessage(
     deletedBy,
     ...(goalSats === undefined ? {} : { goalSats }),
     ...(goalRepayable === undefined ? {} : { goalRepayable }),
+    ...(goalFundedAt === undefined ? {} : { goalFundedAt }),
     ...(goalClosedAt === undefined ? {} : { goalClosedAt }),
     ...(goalTermDays === undefined ? {} : { goalTermDays }),
     ...(goalCurrency === undefined

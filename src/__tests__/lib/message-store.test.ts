@@ -3654,6 +3654,44 @@ describe('InMemoryMessageStore', () => {
     await store.addSats('fiat-untyped', 100, null);
     expect((await store.getById('fiat-untyped'))?.goalFundedAt).toBeInstanceOf(Date);
 
+    // An empty or unparsable typed amount is no typed amount (SQL can only
+    // hold NULL there): the sat rule decides, and a fiat snapshot alone does not.
+    for (const goalAmount of ['', 'abc']) {
+      const id = `fiat-unparsable-${goalAmount === '' ? 'empty' : goalAmount}`;
+      await store.create({
+        ...LATE,
+        id,
+        goalSats: 100,
+        goalCurrency: 'EUR',
+        goalAmount,
+        goalRepayable: true,
+        goalTermDays: 1,
+      });
+      await store.addSats(id, 99, { usd: null, chf: null, eur: '999.00', php: null });
+      expect((await store.getById(id))?.goalFundedAt).toBeNull();
+      await store.addSats(id, 1, null);
+      expect((await store.getById(id))?.goalFundedAt).toBeInstanceOf(Date);
+    }
+
+    // A collected total that does not parse reaches nothing.
+    await store.create(
+      {
+        ...LATE,
+        id: 'fiat-bad-total',
+        goalSats: 1,
+        goalCurrency: 'USD',
+        goalAmount: '1.00',
+        goalRepayable: true,
+        goalTermDays: 1,
+      },
+      undefined,
+      undefined,
+      undefined,
+      usd('n/a'),
+    );
+    await store.addSats('fiat-bad-total', 5, null);
+    expect((await store.getById('fiat-bad-total'))?.goalFundedAt).toBeNull();
+
     // A BTC ask keeps the sat rule.
     await store.create({
       ...LATE,

@@ -21,6 +21,7 @@ import type { GiftStore } from '@/lib/gift-store';
 import { attachHeartStats } from '@/lib/heart-stats';
 import { logEvent } from '@/lib/log';
 import {
+  checkShownFiatAgainstSpot,
   parseUsdPerBtc,
   satsToUsdCents,
   shownFiatFromBody,
@@ -238,10 +239,14 @@ function invoiceAttemptBase(args: {
   descriptionHash: string | null;
   isNip57Invoice: boolean;
   lnurlResponse?: Record<string, unknown> | null;
-  shown?: { pinned: false } | { pinned: true; fiat: FiatAmounts };
+  /**
+   * Amounts the payer was shown. `pinned: true` is the settlement snapshot.
+   * `pinned: false` with `fiat` keeps the shown amounts for display only.
+   */
+  shown?: ShownInvoiceFiat;
   heart?: boolean;
 }): MessageInvoiceAttempt {
-  const shown = args.shown?.pinned === true ? args.shown : undefined;
+  const fiat = args.shown?.fiat;
   return {
     id: crypto.randomUUID(),
     createdAt: new Date(),
@@ -261,13 +266,54 @@ function invoiceAttemptBase(args: {
     lnurlResponse: args.lnurlResponse ?? null,
     conversationId: null,
     conversationMessageId: null,
-    fiatPinned: shown !== undefined,
-    amountUsd: shown?.fiat.usd ?? null,
-    amountChf: shown?.fiat.chf ?? null,
-    amountEur: shown?.fiat.eur ?? null,
-    amountPhp: shown?.fiat.php ?? null,
+    fiatPinned: args.shown?.pinned === true,
+    amountUsd: fiat?.usd ?? null,
+    amountChf: fiat?.chf ?? null,
+    amountEur: fiat?.eur ?? null,
+    amountPhp: fiat?.php ?? null,
     heart: args.heart === true,
   };
+}
+
+/** Shown amounts on a forum invoice attempt (see {@link invoiceAttemptBase}). */
+type ShownInvoiceFiat = { pinned: false; fiat?: FiatAmounts } | { pinned: true; fiat: FiatAmounts };
+
+/** 400 text when a shown amount is above the server spot value of the invoice sats. */
+const SHOWN_ABOVE_SPOT_ERROR = 'Shown amount is above the current price';
+
+/**
+ * Decide whether the amounts a payer was shown may be the gift's settlement
+ * snapshot. That snapshot is what a fiat credit counts toward its goal and
+ * what each giver is repaid, so the payer must not be able to claim more
+ * than the sats are worth.
+ *
+ * The stored spot quote is read once. Shown amounts within
+ * `SHOWN_FIAT_SPOT_TOLERANCE_PERCENT` of the spot stay pinned. An amount
+ * above it is `above` (the route answers 400). Without a quote, when the read
+ * throws, or without a rate for a shown currency, the amounts are kept for
+ * display only (`pinned: false`), and settlement prices the gift from the
+ * server spot as for an unpinned invoice.
+ *
+ * @param deps - Route deps (`fxSpot`).
+ * @param shown - Parsed shown amounts.
+ * @param sats - Invoice sats.
+ * @returns The shown amounts to store, or `above`.
+ */
+async function spotCheckedShown(
+  deps: MessagesRouteDeps,
+  shown: ShownInvoiceFiat,
+  sats: number,
+): Promise<ShownInvoiceFiat | 'above'> {
+  if (!shown.pinned) {
+    return shown;
+  }
+  const spot = await readAskSpot(deps);
+  const rates = spot.ok && spot.quote !== null ? spot.quote.rates : null;
+  const check = checkShownFiatAgainstSpot(shown.fiat, sats, rates);
+  if (check === 'above') {
+    return 'above';
+  }
+  return check === 'within' ? shown : { pinned: false, fiat: shown.fiat };
 }
 
 /**
@@ -3486,9 +3532,11 @@ export function messagesRoutes(deps: MessagesRouteDeps): Hono {
       }
       const messageId = messageIdParam.toLowerCase();
       const parsed = invoiceBody.safeParse(await c.req.json().catch(() => null));
-      const shown = parsed.success ? shownFiatFromBody(parsed.data) : { pinned: false as const };
+      const bodyShown = parsed.success
+        ? shownFiatFromBody(parsed.data)
+        : { pinned: false as const };
       const heart = parsed.success && parsed.data.heart === true;
-      if (!parsed.success || shown === null) {
+      if (!parsed.success || bodyShown === null) {
         await persistInvoiceAttempt(
           deps.store,
           invoiceAttemptBase({
@@ -3521,7 +3569,7 @@ export function messagesRoutes(deps: MessagesRouteDeps): Hono {
             heart,
             authorAccountId: UNKNOWN_ACCOUNT_ID,
             amountSats: parsed.data.sats,
-            shown,
+            shown: bodyShown,
             lightningAddress: null,
             zapRequest: null,
             result: 'bad_body',
@@ -3557,6 +3605,33 @@ export function messagesRoutes(deps: MessagesRouteDeps): Hono {
         );
         return c.json({ error: POSITIVE_SATS_BODY_ERROR }, 400);
       }
+      // A pinned amount becomes the gift's settlement snapshot, which funds a
+      // fiat credit and sets each giver's claim. Bound it by the server spot.
+      const checkedShown = await spotCheckedShown(deps, bodyShown, parsed.data.sats);
+      if (checkedShown === 'above') {
+        await persistInvoiceAttempt(
+          deps.store,
+          invoiceAttemptBase({
+            messageId,
+            payerAccountId: account.id,
+            heart,
+            authorAccountId: UNKNOWN_ACCOUNT_ID,
+            amountSats: parsed.data.sats,
+            shown: bodyShown,
+            lightningAddress: null,
+            zapRequest: null,
+            result: 'bad_body',
+            httpStatus: 400,
+            pr: null,
+            paymentHash: null,
+            description: null,
+            descriptionHash: null,
+            isNip57Invoice: false,
+          }),
+        );
+        return c.json({ error: SHOWN_ABOVE_SPOT_ERROR }, 400);
+      }
+      const shown = checkedShown;
       const issueInvoice = async (lockedStore: MessageStore): Promise<Response> => {
         // The session was resolved before a potentially slow invoice mint. A
         // merge that won the account lock may have deleted this identity, so
