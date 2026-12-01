@@ -230,8 +230,9 @@ it still cannot open a share: the box key, the sealing and the box format are
 unchanged.
 
 - **Where it comes from.** `PUT /me/held-shares/:id` takes an optional
-  `ownerAccountId` and stores it with the box. A box stored without one keeps
-  no label. `PUT /me/held-shares/:id/owner` labels a box the caller already
+  `ownerAccountId` and stores it with the box. A new box stored without one
+  has no label; replacing a box without one keeps its stored label.
+  `PUT /me/held-shares/:id/owner` labels a box the caller already
   stores: the holder's app opens the box, reads the owner's account id from
   the share code and sends it, one small request per box, in the background.
   Released apps send no owner id; the app change is separate work.
