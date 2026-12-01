@@ -3783,6 +3783,8 @@ describe('InMemoryAuthStore social recovery', () => {
       await recoverable(store, 'third', 'cy', NEW);
       expect(await putOwned(store, 'acc', BOX_B, 1, 'owner', NOW)).toBe('created');
       expect(await putBox(store, 'acc', BOX_A, 2, NOW)).toBe('created');
+      // Same creation time, inserted after a smaller id: the id breaks the tie both ways.
+      expect(await putBox(store, 'acc', 'f'.repeat(32), 6, NOW)).toBe('created');
       expect(await putOwned(store, 'third', BOX_C, 3, 'acc', NOW + 1)).toBe('created');
       expect(await putBox(store, 'third', 'd'.repeat(32), 4, NOW + 2)).toBe('created');
       expect(await putBox(store, 'owner', 'e'.repeat(32), 5, NOW + 3)).toBe('created');
@@ -3791,6 +3793,7 @@ describe('InMemoryAuthStore social recovery', () => {
         holds: [
           { id: BOX_A, holderAccountId: 'acc', ownerAccountId: null, createdAt: NOW },
           { id: BOX_B, holderAccountId: 'acc', ownerAccountId: 'owner', createdAt: NOW },
+          { id: 'f'.repeat(32), holderAccountId: 'acc', ownerAccountId: null, createdAt: NOW },
         ],
         heldBy: [
           { id: BOX_C, holderAccountId: 'third', ownerAccountId: 'acc', createdAt: NOW + 1 },
@@ -3807,7 +3810,7 @@ describe('InMemoryAuthStore social recovery', () => {
           },
         ],
         heldBy: [{ id: BOX_B, holderAccountId: 'acc', ownerAccountId: 'owner', createdAt: NOW }],
-        unlabelledElsewhere: 2,
+        unlabelledElsewhere: 3,
       });
     });
   });
