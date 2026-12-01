@@ -471,6 +471,19 @@ describe('debugPaymentsRoutes', () => {
       amountEur: null,
       amountPhp: null,
     });
+    // Pinned before the spot check (fiat_spot_checked NULL): the payer chose the CHF.
+    const uncheckedHash = 'e7'.repeat(32);
+    await store.recordInvoiceAttempt({
+      ...invoice,
+      id: 'credit-unchecked',
+      pr: 'lnbc-credit-unchecked',
+      paymentHash: uncheckedHash,
+      fiatPinned: true,
+      amountUsd: null,
+      amountChf: '999999.00',
+      amountEur: null,
+      amountPhp: null,
+    });
     // The stored quote is older than the 10-minute window.
     const app = mount(store, OP_LOGIN, {
       fxSpotStore: {
@@ -496,9 +509,15 @@ describe('debugPaymentsRoutes', () => {
     expect(await pinned.json()).toEqual({
       error: 'A gift to this credit needs an amount in its currency',
     });
+    const unchecked = await settle(uncheckedHash);
+    expect(unchecked.status).toBe(409);
+    expect(await unchecked.json()).toEqual({
+      error: 'A gift to this credit needs a checked amount',
+    });
     expect((await store.getById('credit-message'))?.sats).toBe(0);
     expect(await store.zapPaymentReceiptId(unpinnedHash)).toBeUndefined();
     expect(await store.zapPaymentReceiptId(pinnedHash)).toBeUndefined();
+    expect(await store.zapPaymentReceiptId(uncheckedHash)).toBeUndefined();
   });
 
   it('settles with optional preimage and rejects a second settle', async () => {

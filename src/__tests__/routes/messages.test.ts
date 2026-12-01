@@ -6171,11 +6171,13 @@ describe('POST /messages/:id/invoice', () => {
         expect(res.status).toBe(200);
       });
       // The ok row settles with these amounts (`pinnedInvoiceFiat`), not with
-      // sats priced again at settlement.
+      // sats priced again at settlement. The server checked them, so a
+      // collecting credit counts them (`fiat_spot_checked`).
       expect(await messageStore.listInvoiceAttemptsForMessage(messageId)).toEqual([
         expect.objectContaining({
           result: 'ok',
           fiatPinned: true,
+          fiatSpotChecked: true,
           amountUsd: '0.50',
           amountChf: '0.45',
           amountEur: '0.46',

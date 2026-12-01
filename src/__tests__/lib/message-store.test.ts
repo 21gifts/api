@@ -232,6 +232,10 @@ describe('MESSAGE_SCHEMA_SQL', () => {
     expect(MESSAGE_SCHEMA_SQL.join('\n')).toMatch(
       /ALTER TABLE message_invoice ADD COLUMN IF NOT EXISTS heart boolean NOT NULL DEFAULT false/,
     );
+    // Nullable without default: rows before the column stay NULL, i.e. unchecked.
+    expect(MESSAGE_SCHEMA_SQL).toContain(
+      'ALTER TABLE message_invoice ADD COLUMN IF NOT EXISTS fiat_spot_checked boolean',
+    );
     expect(MESSAGE_SCHEMA_SQL.join('\n')).toMatch(
       /CREATE TABLE IF NOT EXISTS message_translation/i,
     );
@@ -10611,6 +10615,37 @@ describe('PostgresMessageStore', () => {
     expect(sql.executes[0]?.params[15]).toStrictEqual(row.lnurlResponse);
     expect(sql.executes[0]?.text).toMatch(/heart/);
     expect(sql.executes[0]?.params[23]).toBe(false);
+    // A new row always writes the check mark; only rows before the column are NULL.
+    expect(sql.executes[0]?.text).toMatch(/fiat_spot_checked/);
+    expect(sql.executes[0]?.params[24]).toBe(false);
+  });
+
+  it('recordInvoiceAttempt binds fiat_spot_checked true for a spot-checked pin', async () => {
+    const sql = new MockSql();
+    const store = new PostgresMessageStore(sql);
+    await store.recordInvoiceAttempt({
+      id: 'inv-checked',
+      createdAt: new Date('2026-08-28T00:00:00.000Z'),
+      messageId: 'm1',
+      payerAccountId: 'payer',
+      authorAccountId: 'author',
+      amountSats: 1,
+      lightningAddress: null,
+      zapRequest: null,
+      result: 'ok',
+      httpStatus: 200,
+      pr: 'lnbc1',
+      paymentHash: 'aa'.repeat(32),
+      description: null,
+      descriptionHash: null,
+      isNip57Invoice: true,
+      lnurlResponse: null,
+      fiatPinned: true,
+      fiatSpotChecked: true,
+      amountChf: '0.01',
+    });
+    expect(sql.executes[0]?.params[18]).toBe(true);
+    expect(sql.executes[0]?.params[24]).toBe(true);
   });
 
   it('recordInvoiceAttempt binds heart true', async () => {
@@ -10691,6 +10726,7 @@ describe('PostgresMessageStore', () => {
       amountChf: '4.00',
       amountEur: '4.50',
       amountPhp: '280.00',
+      fiatSpotChecked: true,
     };
     await store.recordInvoiceAttempt(row);
     expect(sql.executes[0]?.params.slice(18)).toEqual([
@@ -10700,6 +10736,7 @@ describe('PostgresMessageStore', () => {
       '4.50',
       '280.00',
       false,
+      true,
     ]);
   });
 
@@ -10818,6 +10855,7 @@ describe('PostgresMessageStore', () => {
         fiat_chf: '4.00',
         fiat_eur: '4.50',
         fiat_php: '280.00',
+        fiat_spot_checked: true,
       },
       {
         id: 'inv-pin-null',
@@ -10871,6 +10909,10 @@ describe('PostgresMessageStore', () => {
     expect(listed[5]?.amountChf).toBe('4.00');
     expect(listed[5]?.amountEur).toBe('4.50');
     expect(listed[5]?.amountPhp).toBe('280.00');
+    expect(listed[5]?.fiatSpotChecked).toBe(true);
+    // A row without the column (NULL, before it existed) reads as unchecked.
+    expect(listed[0]?.fiatSpotChecked).toBeUndefined();
+    expect(sql.queries[0]?.text).toMatch(/fiat_spot_checked/);
     expect(listed[6]?.fiatPinned).toBe(false);
     expect(listed[6]?.amountUsd).toBeNull();
     expect(listed[6]?.amountPhp).toBeNull();

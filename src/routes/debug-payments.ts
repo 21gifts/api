@@ -254,6 +254,8 @@ export function debugPaymentsRoutes(deps: DebugPaymentsRouteDeps): Hono {
             return c.json({ error: 'Price unavailable' }, 503);
           case 'credit_currency':
             return c.json({ error: 'A gift to this credit needs an amount in its currency' }, 409);
+          case 'fiat_unchecked':
+            return c.json({ error: 'A gift to this credit needs a checked amount' }, 409);
         }
       } catch {
         logEvent('debug.invoices.settle_failed');

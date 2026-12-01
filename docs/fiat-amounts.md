@@ -60,7 +60,13 @@ of a zap alike.
 A gift that has no such amount when it would be stored is not stored while
 the credit collects. It is not stored with a missing amount and filled in
 later. A committed amount without the credit currency stays as it is; it is
-not filled from a spot. A gift that is no giver of the credit, such as a Fond
+not filled from a spot. A committed amount the server never checked, such as a
+forum invoice pinned before the spot check existed, is not such an amount
+either: the payer chose it. Such a gift is not stored while the credit
+collects, and its amount is not priced again. Each invoice records whether
+the server checked its amount when it was minted
+(`message_invoice.fiat_spot_checked`); an invoice without that record counts
+as unchecked. A gift that is no giver of the credit, such as a Fond
 payout, adds its sats but no amount in any currency to the credit.
 
 ## What may use the rate of now

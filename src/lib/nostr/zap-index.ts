@@ -518,19 +518,20 @@ function zapIngestCatchFields(error: unknown): LogFields {
  * stored spot; when it cannot (above the spot, or no usable spot) it mints
  * nothing. A gift sent without amounts to a fiat credit that is still
  * collecting is pinned by the server at that spot, rounded down to a cent,
- * or not minted. A forum `ok` row minted before that check, and every conversation
- * invoice (`routes/conversations.ts`), may still be pinned with amounts that
- * were never checked; the row does not say which. Settlement has no age limit
- * (`findOkInvoiceByPaymentHash`) and a full ingest pass reads receipts without
- * `since`, so such an older forum invoice that is paid, or whose receipt is
- * indexed, after the release still adds its shown amounts to the note's
- * totals. Those amounts are committed and are not priced again
- * (`docs/fiat-amounts.md`). On a fiat credit that is still collecting,
- * settlement holds every gift to the mint rule once more
- * ({@link collectingCreditSettlementFiat}): a gift without an invoice, or with
- * one minted unpinned before that rule, is priced at the fresh stored spot or
- * not stored yet, and a pinned invoice without the credit currency is not
- * stored while the credit collects.
+ * or not minted. Such a row is marked `fiatSpotChecked`. A forum `ok` row
+ * minted before that check (its `fiat_spot_checked` is NULL), and every
+ * conversation invoice (`routes/conversations.ts`), may still be pinned with
+ * amounts that were never checked; they carry no mark. Settlement has no age
+ * limit (`findOkInvoiceByPaymentHash`) and a full ingest pass reads receipts
+ * without `since`, so such an older forum invoice can be paid, or its receipt
+ * indexed, long after the release. On any note but a fiat credit that is still
+ * collecting it then adds its shown amounts to the note's totals. Those
+ * amounts are committed and are not priced again (`docs/fiat-amounts.md`). On
+ * a fiat credit that is still collecting, settlement holds every gift to the
+ * mint rule once more ({@link collectingCreditSettlementFiat}): a gift without
+ * an invoice, or with one minted unpinned before that rule, is priced at the
+ * fresh stored spot or not stored yet, and a pinned invoice without the credit
+ * currency, or without the mark, is not stored while the credit collects.
  */
 function pinnedInvoiceFiat(invoice: MessageInvoiceAttempt | undefined): FiatAmounts | undefined {
   if (invoice?.fiatPinned !== true) {
@@ -542,6 +543,18 @@ function pinnedInvoiceFiat(invoice: MessageInvoiceAttempt | undefined): FiatAmou
     eur: invoice.amountEur ?? null,
     php: invoice.amountPhp ?? null,
   };
+}
+
+/**
+ * Whether `invoice` is pinned with amounts the server never checked at mint:
+ * pinned, but not marked `fiatSpotChecked` (a forum invoice minted before the
+ * spot check, whose column is NULL, or a conversation invoice).
+ *
+ * @param invoice - Invoice read under the message lock, if any.
+ * @returns True only for such a pinned invoice.
+ */
+function uncheckedPinnedInvoice(invoice: MessageInvoiceAttempt | undefined): boolean {
+  return invoice?.fiatPinned === true && invoice.fiatSpotChecked !== true;
 }
 
 /**
@@ -585,9 +598,11 @@ async function snapshotSatsFiat(args: {
  * Why a gift to a fiat credit that is still collecting is not settled now:
  * `spot_unavailable` when a gift without committed amounts cannot be priced in
  * the credit currency at a fresh stored spot, `credit_currency` when its
- * committed amounts have none in that currency.
+ * committed amounts have none in that currency, `fiat_unchecked` when they come
+ * from an invoice pinned with amounts the server never checked
+ * ({@link uncheckedPinnedInvoice}).
  */
-type CreditFiatRefusal = 'spot_unavailable' | 'credit_currency';
+type CreditFiatRefusal = 'spot_unavailable' | 'credit_currency' | 'fiat_unchecked';
 
 /**
  * Settlement amounts of a forum gift, held to the rule of a fiat credit that is
@@ -601,10 +616,14 @@ type CreditFiatRefusal = 'spot_unavailable' | 'credit_currency';
  * others. So no gift is stored on such a credit without an amount in the
  * credit currency that the server pinned:
  *
- * - Committed amounts (a pinned invoice) are kept when they have one. When they
- *   have none (only an invoice pinned before `POST /messages/:id/invoice`
- *   checked the credit currency), the gift is refused with `credit_currency`;
- *   a committed amount is never filled from a spot (`docs/fiat-amounts.md`).
+ * - Committed amounts (a pinned invoice) are kept when they have one and the
+ *   server checked them at mint. When they have none (only an invoice pinned
+ *   before `POST /messages/:id/invoice` checked the credit currency), the gift
+ *   is refused with `credit_currency`. When they have one but the server never
+ *   checked them (`committedUnchecked`: an invoice pinned before the spot
+ *   check, or a conversation invoice), the payer chose that amount, so the gift
+ *   is refused with `fiat_unchecked`. A committed amount is never filled or
+ *   replaced from a spot (`docs/fiat-amounts.md`).
  * - A gift without committed amounts (a zap without an invoice, an invoice
  *   minted unpinned before the mint rule) is priced like a gift the route
  *   pins itself: its sats at the fresh stored spot
@@ -620,7 +639,8 @@ type CreditFiatRefusal = 'spot_unavailable' | 'credit_currency';
  * other note keeps the committed amounts, or else the unpriced snapshot.
  *
  * @param args - Locked store, note, receipt id, payment hash, sats, committed
- *   amounts, the settlement-time snapshot, spot reader, and clock.
+ *   amounts and whether the server never checked them, the settlement-time
+ *   snapshot, spot reader, and clock.
  * @returns The amounts to store with the gift, or the refusal.
  */
 async function collectingCreditSettlementFiat(args: {
@@ -630,6 +650,8 @@ async function collectingCreditSettlementFiat(args: {
   paymentHash: string | undefined;
   sats: number;
   committed: FiatAmounts | undefined;
+  /** True when `committed` comes from an {@link uncheckedPinnedInvoice}. */
+  committedUnchecked: boolean;
   unpriced: FiatAmounts | null;
   fxSpot: Pick<FxSpotStore, 'latest'> | undefined;
   nowMs: number;
@@ -650,8 +672,11 @@ async function collectingCreditSettlementFiat(args: {
   }
   const field = FIAT_CENTS[currency];
   if (args.committed !== undefined) {
-    return args.committed[field] === null
-      ? { ok: false, reason: 'credit_currency' }
+    if (args.committed[field] === null) {
+      return { ok: false, reason: 'credit_currency' };
+    }
+    return args.committedUnchecked
+      ? { ok: false, reason: 'fiat_unchecked' }
       : { ok: true, fiat: args.committed };
   }
   const rates = await readFreshSpotRates(args.fxSpot, args.nowMs);
@@ -721,9 +746,9 @@ function zapIngestRow(args: {
  * A fresh normal credit to a fiat credit that is still collecting is held to
  * {@link collectingCreditSettlementFiat} under the message lock: an unpinned
  * invoice is priced at the fresh stored spot (`fxSpot`), and a refusal
- * (`spot_unavailable`, `credit_currency`) stores and claims nothing, so the
- * operator can settle again once the spot is fresh or the credit stopped
- * collecting.
+ * (`spot_unavailable`, `credit_currency`, `fiat_unchecked`) stores and claims
+ * nothing, so the operator can settle again once the spot is fresh or the
+ * credit stopped collecting.
  * On a member note, fans out `notifyZap` and attempts the payer gift-reply
  * unless the settled invoice is a heart (`heart === true`): then credits
  * sats, calls `notifyHeart`, and skips `notifyZap` and the gift-reply.
@@ -910,6 +935,7 @@ export async function settleInvoiceManually(args: {
       paymentHash,
       sats: lockedInvoice.amountSats,
       committed: pinnedInvoiceFiat(lockedInvoice),
+      committedUnchecked: uncheckedPinnedInvoice(lockedInvoice),
       unpriced: spotDelta,
       fxSpot: args.fxSpot,
       nowMs: args.now(),
@@ -1187,8 +1213,8 @@ const INVOICE_LESS_PAYER_LOCK_ATTEMPTS = 3;
  *
  * A gift that {@link collectingCreditSettlementFiat} refuses on a fiat credit
  * that is still collecting is persisted as `rejected` with reason
- * `spot_unavailable` or `credit_currency`. It adds no sats, stores no receipt,
- * and leaves the payment hash unclaimed. Like every rejection but `duplicate`
+ * `spot_unavailable`, `credit_currency`, or `fiat_unchecked`. It adds no sats,
+ * stores no receipt, and leaves the payment hash unclaimed. Like every rejection but `duplicate`
  * it is checked again on each ingest of the receipt (every full pass while the
  * note is among the scanned notes, a hot pass for its note, the Spark
  * invoice worker). It is stored once a fresh spot prices it, or, after the
@@ -1274,6 +1300,7 @@ async function indexZapReceiptSettlement(
   const creditFiat = (
     store: MessageStore,
     committed: FiatAmounts | undefined,
+    committedUnchecked = false,
   ): ReturnType<typeof collectingCreditSettlementFiat> =>
     collectingCreditSettlementFiat({
       store,
@@ -1282,6 +1309,7 @@ async function indexZapReceiptSettlement(
       paymentHash: args.paymentHash,
       sats: args.amountSats,
       committed,
+      committedUnchecked,
       unpriced: baseDelta,
       fxSpot: args.fxSpot,
       nowMs: now(),
@@ -1393,10 +1421,11 @@ async function indexZapReceiptSettlement(
           payerAccountId: undefined,
         } as const;
       }
-      const credit = await creditFiat(
-        lockedStore,
-        pinnedInvoiceFiat(lockedInvoice) ?? committedFiat,
-      );
+      const lockedPinned = pinnedInvoiceFiat(lockedInvoice);
+      const credit =
+        lockedPinned === undefined
+          ? await creditFiat(lockedStore, committedFiat)
+          : await creditFiat(lockedStore, lockedPinned, uncheckedPinnedInvoice(lockedInvoice));
       const delta = credit.ok ? credit.fiat : null;
       const settled = receiptSettlement(lockedStore, delta, lockedInvoice, lockedPayerAccountId);
       if (!credit.ok) {
@@ -1472,7 +1501,8 @@ async function indexZapReceiptSettlement(
     if (
       settlement.kind === 'settled' ||
       settlement.kind === 'spot_unavailable' ||
-      settlement.kind === 'credit_currency'
+      settlement.kind === 'credit_currency' ||
+      settlement.kind === 'fiat_unchecked'
     ) {
       logEvent('nostr.zap.rejected', { reason: settlement.kind });
     }

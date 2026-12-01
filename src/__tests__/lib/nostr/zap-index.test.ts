@@ -10574,6 +10574,7 @@ describe('indexOpenZapReceipts', () => {
       isNip57Invoice: true,
       lnurlResponse: null,
       fiatPinned: true,
+      fiatSpotChecked: true,
       amountUsd: '0.21',
       amountChf: null,
       amountEur: null,
@@ -16573,6 +16574,151 @@ describe('gifts to a fiat credit that is still collecting', () => {
       }),
     ).resolves.toEqual({ ok: false, reason: 'credit_currency' });
     expect(await pinnedStore.zapPaymentReceiptId(pinnedHash)).toBeUndefined();
+  });
+
+  it('refuses a manual settle of an invoice pinned before the spot check, and keeps a checked one', async () => {
+    const auth = new InMemoryAuthStore();
+    const fetchImpl = vi.fn(async () => new Response('no', { status: 500 }));
+    const fxSpot = storedSpot(FRESH_SPOT_AS_OF, { CHF: '100000' });
+    const settle = (
+      store: InMemoryMessageStore,
+      paymentHash: string,
+    ): ReturnType<typeof settleInvoiceManually> =>
+      settleInvoiceManually({
+        store,
+        auth,
+        now: () => CREDIT_NOW,
+        paymentHash,
+        note: 'n',
+        fetchImpl,
+        fxSpot,
+      });
+
+    // Checked at mint: its committed CHF counts as it is, not the 210.00 of the spot.
+    const checkedStore = new InMemoryMessageStore();
+    await seedStore({
+      store: checkedStore,
+      auth,
+      accountId: 'manual-author',
+      messageId: 'manual-unused',
+    });
+    await createChfCredit(checkedStore, 'manual-message', 'manual-author');
+    const checkedHash = 'f2'.repeat(32);
+    await seedManualInvoice(checkedStore, checkedHash, {
+      fiatPinned: true,
+      fiatSpotChecked: true,
+      amountUsd: null,
+      amountChf: '50.00',
+      amountEur: null,
+      amountPhp: null,
+    });
+    await expect(settle(checkedStore, checkedHash)).resolves.toMatchObject({ ok: true });
+    expect(await checkedStore.listCreditPayers('manual-message')).toEqual([
+      { accountId: 'manual-payer', sats: 210_000, usd: null, chf: '50.00', eur: null, php: null },
+    ]);
+
+    // Review example: minted before the check (fiat_spot_checked NULL), the payer
+    // chose 999999.00 CHF. It neither funds the credit nor is priced again.
+    const legacyStore = new InMemoryMessageStore();
+    await createChfCredit(legacyStore, 'manual-message', 'manual-author');
+    const legacyHash = 'f3'.repeat(32);
+    await seedManualInvoice(legacyStore, legacyHash, {
+      fiatPinned: true,
+      amountUsd: null,
+      amountChf: '999999.00',
+      amountEur: null,
+      amountPhp: null,
+    });
+    await expect(settle(legacyStore, legacyHash)).resolves.toEqual({
+      ok: false,
+      reason: 'fiat_unchecked',
+    });
+    expect(await legacyStore.zapPaymentReceiptId(legacyHash)).toBeUndefined();
+    const legacyNote = await legacyStore.getById('manual-message');
+    expect(legacyNote?.sats).toBe(0);
+    expect(legacyNote?.goalFundedAt ?? null).toBeNull();
+    expect(await legacyStore.listCreditPayers('manual-message')).toEqual([]);
+  });
+
+  it('does not count a receipt of an invoice pinned before the spot check while the credit collects', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(CREDIT_NOW);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const store = new InMemoryMessageStore();
+      await createChfCredit(store, 'credit-legacy');
+      const legacyHash = 'f4'.repeat(32);
+      await store.recordInvoiceAttempt({
+        id: 'inv-legacy',
+        createdAt: new Date('2026-11-01T00:00:00.000Z'),
+        messageId: 'credit-legacy',
+        payerAccountId: 'legacy-payer',
+        authorAccountId: 'credit-author',
+        amountSats: 1,
+        lightningAddress: null,
+        zapRequest: null,
+        result: 'ok',
+        httpStatus: 200,
+        pr: 'lnbc-legacy',
+        paymentHash: legacyHash,
+        description: null,
+        descriptionHash: null,
+        isNip57Invoice: true,
+        lnurlResponse: null,
+        fiatPinned: true,
+        amountUsd: null,
+        amountChf: '999999.00',
+        amountEur: null,
+        amountPhp: null,
+      });
+      const ingest = (): Promise<boolean> =>
+        indexZapReceipt({
+          store,
+          messageId: 'credit-legacy',
+          receipt: { id: 'r-legacy', pubkey: PROVIDER_PUBKEY, tags: [] },
+          providerPubkey: PROVIDER_PUBKEY,
+          amountSats: 1,
+          now: () => Date.now(),
+          paymentHash: legacyHash,
+          unpinnedFiat: null,
+          fxSpot: storedSpot(FRESH_SPOT_AS_OF, { CHF: '100000' }),
+          rereadInvoice: true,
+        });
+
+      await expect(ingest()).resolves.toBe(false);
+      expect(await rejectionOf(store, 'r-legacy')).toBe('fiat_unchecked');
+      expect(loggedEvents(warn)).toContainEqual(
+        expect.objectContaining({ event: 'nostr.zap.rejected', reason: 'fiat_unchecked' }),
+      );
+      expect(await store.getZapReceiptGift('r-legacy')).toBeUndefined();
+      expect(await store.zapPaymentReceiptId(legacyHash)).toBeUndefined();
+      expect((await store.getById('credit-legacy'))?.goalFundedAt ?? null).toBeNull();
+
+      // A checked gift funds the credit; the late receipt is then stored like
+      // a gift to any other note, past goal_funded_at, so it is no giver.
+      vi.setSystemTime(Date.now() + 1_000);
+      await expect(
+        creditGift(store, {
+          messageId: 'credit-legacy',
+          receiptId: 'r-legacy-giver',
+          paymentHash: 'f5'.repeat(32),
+          payer: 'giver-b',
+          sats: 100_000,
+          fiat: chfOnly('100.00'),
+        }),
+      ).resolves.toBe(true);
+      expect((await store.getById('credit-legacy'))?.goalFundedAt).toBeInstanceOf(Date);
+      vi.setSystemTime(Date.now() + 60_000);
+      await expect(ingest()).resolves.toBe(true);
+      expect(await store.zapPaymentReceiptId(legacyHash)).toBe('r-legacy');
+      const payers = await store.listCreditPayers('credit-legacy');
+      expect(payerDebtUnits('CHF', '100.00', payers)).toEqual([
+        { accountId: 'giver-b', units: 10_000n },
+      ]);
+    } finally {
+      warn.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it('holds the Postgres store to the same rule', async () => {

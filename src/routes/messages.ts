@@ -278,6 +278,8 @@ function invoiceAttemptBase(args: {
     conversationId: null,
     conversationMessageId: null,
     fiatPinned: args.shown?.pinned === true,
+    // Pinned here only after the spot check, so the server checked these amounts.
+    ...(args.shown?.pinned === true ? { fiatSpotChecked: true } : {}),
     amountUsd: fiat?.usd ?? null,
     amountChf: fiat?.chf ?? null,
     amountEur: fiat?.eur ?? null,
