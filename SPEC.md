@@ -357,7 +357,7 @@ that rank or higher. Permission text names the minimum rank only. Do not write
 "moderator or initiator" or „Moderator oder Initiator“. Permission checks use
 `roleAtLeast` (`src/lib/auth/roles.ts`); an equality test on the caller's role
 is a defect. The one named exception is `earnsModeratorGroupPay` (no
-moderator-group payout for `software_developer` and `director`); `forumRateLimitExempt` is a
+moderator-group payout for `software_developer`); `forumRateLimitExempt` is a
 normal minimum (`roleAtLeast(role, 'software_developer')`). The daily payout roster is `roleAtLeast(role, 'initiator')`, so the
 software developer, fond, moderator, and director are excluded.
 
@@ -367,7 +367,9 @@ closed Moderators group (`isModeratorGroupMember` is
 moderator: every "Bearer (moderator+)" route and every staff tool stays
 `roleAtLeast(role, 'moderator')`, so a director has exactly the rights of
 `verified` plus the group (reading and writing `moderator_group`, its unread
-badge pin, and its Web Push). A director earns no moderator-group payout: no
+badge pin, and its Web Push). A director earns no moderator-group payout
+(`earnsModeratorGroupPay` also requires `roleAtLeast(role, 'moderator')`, a
+normal minimum, so the director needs no second named exception): no
 spend ping for a group message, no stipend invoice for a `groupMessageId`, no
 stipend in the `/debug/spend-ping` window replay, and
 `POST /funding/daily-roster/moderators` refuses a director (400 Invalid person

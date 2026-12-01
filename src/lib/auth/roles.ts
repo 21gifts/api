@@ -42,7 +42,8 @@ export function roleRank(role: AccountRole): number {
  * minimum role and uses this function; an equality test on the caller's
  * role is a defect. The one named exception is
  * {@link earnsModeratorGroupPay} (no moderator-group payout for
- * `software_developer` and `director`). The roster permission is
+ * `software_developer`); that function excludes the `director` with the
+ * normal minimum `roleAtLeast(role, 'moderator')`. The roster permission is
  * {@link canEditDailyPayoutRoster}.
  *
  * @param role - Caller's live role.
@@ -102,15 +103,16 @@ export function isModeratorGroupMember(account: {
  *
  * The software developer is a member of the closed Moderators group with
  * every moderator permission, but is not paid for moderator-group messages
- * (user decision 2026-11-09). The director is a member of the group without
- * moderator permissions and is not paid for group messages either (user
- * decision 2026-12-01). This is the one named exception: no moderator-group
- * payout for `software_developer` and `director`. Every other
- * {@link isModeratorGroupMember} earns it.
+ * (user decision 2026-11-09). This is the one named exception: no
+ * moderator-group payout for `software_developer`. The director is a member
+ * of the group without moderator permissions and is not paid for group
+ * messages either (user decision 2026-12-01); the normal minimum
+ * `roleAtLeast(role, 'moderator')` excludes it, so no second equality test is
+ * needed. Every other {@link isModeratorGroupMember} earns it.
  *
  * @param account - Role plus optional platform flag.
- * @returns `true` for a non-platform group member except `software_developer`
- *   and `director`.
+ * @returns `true` for a non-platform account at least `moderator`, except
+ *   `software_developer`.
  */
 export function earnsModeratorGroupPay(account: {
   role: AccountRole;
@@ -118,8 +120,8 @@ export function earnsModeratorGroupPay(account: {
 }): boolean {
   return (
     isModeratorGroupMember(account) &&
-    account.role !== 'software_developer' &&
-    account.role !== 'director'
+    roleAtLeast(account.role, 'moderator') &&
+    account.role !== 'software_developer'
   );
 }
 

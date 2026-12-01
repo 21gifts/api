@@ -393,7 +393,7 @@ function compareTrustEdgesOldestFirst(a: TrustEdge, b: TrustEdge): number {
 }
 
 /**
- * Founder, initiator, software developer, fond, moderator, verified (descending
+ * Founder, initiator, software developer, fond, moderator, director, verified (descending
  * `roleRank`); then oldest `createdAt`, then `id`.
  */
 function compareChainAccounts(a: Account, b: Account): number {
