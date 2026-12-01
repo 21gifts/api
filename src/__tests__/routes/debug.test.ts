@@ -857,6 +857,45 @@ describe('debugRoutes', () => {
     ).toBe(true);
   });
 
+  it('PATCH sets the role to director and back to verified', async () => {
+    const store = new InMemoryAuthStore();
+    await store.createAccount({
+      id: 'acc',
+      linkingKey: null,
+      role: 'verified',
+      name: null,
+      forumLawsDismissed: false,
+      location: null,
+      viewKey: 'b'.repeat(64),
+      createdAt: 1,
+      rulesAgreedAt: null,
+    });
+    const app = new Hono().route(
+      '/debug/accounts',
+      debugRoutes({ store, operatorLogin: OP_KEYS.operatorLogin }),
+    );
+    const res = await app.request('/debug/accounts/acc', {
+      method: 'PATCH',
+      headers: { authorization: `Bearer ${OP_ADMIN}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ role: 'director' }),
+    });
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { role: string }).role).toBe('director');
+    expect((await store.getAccount('acc'))?.role).toBe('director');
+    expect(
+      parsedEvents(warn).some(
+        (e) => e['event'] === 'debug.accounts.role_set' && e['role'] === 'director',
+      ),
+    ).toBe(true);
+    const back = await app.request('/debug/accounts/acc', {
+      method: 'PATCH',
+      headers: { authorization: `Bearer ${OP_ADMIN}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ role: 'verified' }),
+    });
+    expect(back.status).toBe(200);
+    expect((await store.getAccount('acc'))?.role).toBe('verified');
+  });
+
   it('PATCH sets the role to fond', async () => {
     const store = new InMemoryAuthStore();
     await store.createAccount({

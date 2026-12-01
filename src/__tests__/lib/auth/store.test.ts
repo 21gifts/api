@@ -2366,7 +2366,19 @@ describe('InMemoryAuthStore', () => {
       createdAt: 4,
       rulesAgreedAt: null,
     });
+    await store.createAccount({
+      id: 'director-1',
+      linkingKey: null,
+      role: 'director',
+      name: 'Director',
+      forumLawsDismissed: false,
+      location: null,
+      viewKey: '9'.repeat(64),
+      createdAt: 7,
+      rulesAgreedAt: null,
+    });
     const ids = await store.listStaffAccountIds();
+    // The director is in the Moderators group but is not staff.
     expect(ids.sort()).toEqual(['developer-1', 'founder-1', 'initiator-1', 'mod-1']);
   });
 

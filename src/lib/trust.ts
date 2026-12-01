@@ -45,13 +45,7 @@ export interface TrustChainNode {
   name: string | null;
   /** Forum display role on the chain. */
   role:
-    | 'verified'
-    | 'director'
-    | 'moderator'
-    | 'software_developer'
-    | 'fond'
-    | 'initiator'
-    | 'founder';
+    'verified' | 'director' | 'moderator' | 'software_developer' | 'fond' | 'initiator' | 'founder';
 }
 
 /** Public graph edge (stored only; actor → subject). */
