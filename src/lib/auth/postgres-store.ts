@@ -1641,11 +1641,15 @@ LIMIT $2`,
     ownerAccountId: string;
   }): Promise<HeldShareBoxLabelResult> {
     return this.#recoveryTransactions().begin(async (tx) => {
-      // The holder lock serializes the label with the account's PUT and DELETE of the box.
+      // The holder lock serializes the label with the account's PUT of the box.
+      // `DELETE /me/held-shares/:id` takes no account lock, so the box row
+      // itself is locked: a delete waits for this transaction, or, when it
+      // committed first, the read finds no row.
       const ownerExists = await lockHolderAndOwner(tx, input.accountId, input.ownerAccountId);
       const boxes = await tx.query<{ owner_account_id: string | null }>(
         `SELECT owner_account_id::text AS owner_account_id FROM held_share_box
-         WHERE id = $1 AND account_id = $2`,
+         WHERE id = $1 AND account_id = $2
+         FOR UPDATE`,
         [input.id, input.accountId],
       );
       const box = boxes[0];
@@ -1661,13 +1665,15 @@ LIMIT $2`,
       if (box.owner_account_id !== null) {
         return 'labeled_other';
       }
-      // Only the label: the ciphertext and both times stay as they are.
-      await tx.query(
+      // Only the label: the ciphertext and both times stay as they are. The
+      // answer follows the row the update returns, never the earlier read.
+      const written = await tx.query<{ id: string }>(
         `UPDATE held_share_box SET owner_account_id = $3::uuid
-         WHERE id = $1 AND account_id = $2 AND owner_account_id IS NULL`,
+         WHERE id = $1 AND account_id = $2 AND owner_account_id IS NULL
+         RETURNING id`,
         [input.id, input.accountId, input.ownerAccountId],
       );
-      return 'labeled';
+      return written.length === 0 ? 'missing' : 'labeled';
     });
   }
 
@@ -1852,7 +1858,9 @@ async function lockRecoveryAccount(
  * Lock a held-share holder's account row as {@link lockRecoveryAccount} does
  * and, when given, the owner's account row `FOR KEY SHARE`, so the owner
  * cannot be deleted before the write commits. Both rows are locked in account
- * id order, so two holders who label boxes with each other cannot deadlock.
+ * id order (lowercase ids, so the string order is the uuid order that
+ * `mergeAccounts` locks its two rows in), so two holders who label boxes with
+ * each other, or a label and a merge of the same two accounts, cannot deadlock.
  *
  * @param tx - Open transaction.
  * @param holderId - Holder account id.

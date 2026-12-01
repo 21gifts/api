@@ -328,6 +328,7 @@ export async function mergeAccounts(db: MergeDb, input: MergeInput): Promise<Mer
       `SELECT id, is_platform, role, profile_message_id
        FROM account
        WHERE id = $1::uuid OR id = $2::uuid
+       ORDER BY id
        FOR UPDATE`,
       accountParams,
     );

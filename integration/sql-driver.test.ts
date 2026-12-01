@@ -2050,6 +2050,57 @@ describe('PostgresAuthStore social recovery', () => {
     }
   });
 
+  test('held-share label: a delete that commits while the label waits answers missing, not a label without a write', async () => {
+    const { client, mergeDb, sql, store } = await setup();
+    try {
+      const holder = await recoverable(store, walletKey());
+      const owner = await recoverable(store, walletKey());
+      const box = hex64().slice(0, 32);
+      const bytes = new Uint8Array(40).fill(4);
+      bytes[0] = 1;
+      expect(
+        await store.putHeldShareBox({
+          accountId: holder.id,
+          id: box,
+          ciphertext: bytes,
+          now: Date.now(),
+          limit: 50,
+        }),
+      ).toBe('created');
+      const waitingOnLocks = async (): Promise<number> =>
+        (
+          await client.query<{ n: number }>(
+            `SELECT count(*)::int AS n FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'`,
+          )
+        )[0]?.n ?? 0;
+      let labeled: Promise<string> | undefined;
+      // A second connection deletes the box and keeps the row lock until commit.
+      await mergeDb.begin(async (tx) => {
+        await tx.query('DELETE FROM held_share_box WHERE id = $1', [box]);
+        labeled = store.labelHeldShareBox({
+          accountId: holder.id,
+          id: box,
+          ownerAccountId: owner.id,
+        });
+        // The label must be blocked on that row before the delete commits.
+        const deadline = Date.now() + 5_000;
+        while ((await waitingOnLocks()) === 0 && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        expect(await waitingOnLocks()).toBeGreaterThan(0);
+      });
+      expect(await labeled).toBe('missing');
+      const left = await client.query<{ n: number }>(
+        'SELECT count(*)::int AS n FROM held_share_box WHERE id = $1',
+        [box],
+      );
+      expect(left[0]?.n).toBe(0);
+    } finally {
+      await closeIfPossible(sql);
+    }
+  });
+
   test('mergeAccounts deletes the merged account social recovery rows', async () => {
     const { client, mergeDb, sql } = createBunSqlClient(databaseUrl);
     try {

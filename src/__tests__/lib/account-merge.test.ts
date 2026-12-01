@@ -1307,6 +1307,19 @@ describe('mergeAccounts', () => {
     expect(deleted).toBeLessThan(moved);
   });
 
+  it('locks the two account rows in id order, as a held-share label does', async () => {
+    const { db, queries } = fakeDatabase();
+
+    await mergeAccounts(db, { from: FROM, into: INTO, verify: 'into' });
+
+    const lock = queries.find(
+      (query) => query.text.includes('FROM account') && query.text.includes('FOR UPDATE'),
+    );
+    expect(lock?.text.replace(/\s+/g, ' ')).toContain(
+      'WHERE id = $1::uuid OR id = $2::uuid ORDER BY id FOR UPDATE',
+    );
+  });
+
   it('clears owner labels naming the source before the catalog loop could move them to the survivor', async () => {
     const { db, queries } = fakeDatabase({
       columns: [

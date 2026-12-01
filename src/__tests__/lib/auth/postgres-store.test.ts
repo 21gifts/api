@@ -3233,9 +3233,9 @@ describe('PostgresAuthStore social recovery', () => {
 
     describe('owner label', () => {
       const SELECT_BOX =
-        'SELECT owner_account_id::text AS owner_account_id FROM held_share_box WHERE id = $1 AND account_id = $2';
+        'SELECT owner_account_id::text AS owner_account_id FROM held_share_box WHERE id = $1 AND account_id = $2 FOR UPDATE';
       const UPDATE_LABEL =
-        'UPDATE held_share_box SET owner_account_id = $3::uuid WHERE id = $1 AND account_id = $2 AND owner_account_id IS NULL';
+        'UPDATE held_share_box SET owner_account_id = $3::uuid WHERE id = $1 AND account_id = $2 AND owner_account_id IS NULL RETURNING id';
       const label = (script: unknown[][], ownerAccountId = OWNER_AFTER) => {
         const tx = transactions(script);
         const store = new PostgresAuthStore(new MockSql(), tx.db);
@@ -3263,7 +3263,7 @@ describe('PostgresAuthStore social recovery', () => {
           [holder()],
           [{ id: OWNER_AFTER }],
           [{ owner_account_id: null }],
-          [],
+          [{ id: BOX }],
         ]);
         expect(await labeled.result).toBe('labeled');
         const texts = labeled.texts();
@@ -3275,6 +3275,12 @@ describe('PostgresAuthStore social recovery', () => {
         expect(labeled.tx.queries[3]?.params).toEqual([BOX, 'acc', OWNER_AFTER]);
         // Neither the ciphertext nor either time is written.
         expect(texts[3]).not.toMatch(/ciphertext|updated_at|created_at/);
+      });
+
+      it('answers missing when the update writes no row (the box went away after the read)', async () => {
+        const gone = label([[holder()], [{ id: OWNER_AFTER }], [{ owner_account_id: null }], []]);
+        expect(await gone.result).toBe('missing');
+        expect(gone.texts()[3]).toBe(UPDATE_LABEL);
       });
 
       it('answers missing, unknown_owner, same, and labeled_other without a write', async () => {

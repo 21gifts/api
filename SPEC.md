@@ -961,7 +961,8 @@ Bad JSON, another shape, or an `ownerAccountId` that is not a UUID →
 own id → **Response** `400` `{ "error": "The owner must be another account" }`.
 
 No box with that id under the caller's account (also another account's box,
-which stays unchanged) → **Response** `404` `{ "error": "Not found" }`.
+which stays unchanged, and a box a concurrent `DELETE` removed before the label
+was written) → **Response** `404` `{ "error": "Not found" }`.
 
 `ownerAccountId` names no existing account → **Response** `404`
 `{ "error": "No account with that id" }`.
