@@ -1745,4 +1745,102 @@ describe('debugRoutes', () => {
     expect(event).toBeDefined();
     expect(event !== undefined && !('sqlState' in event)).toBe(true);
   });
+
+  describe('GET /debug/accounts/:id/held-shares', () => {
+    const BOX_HELD = 'a'.repeat(32);
+    const BOX_UNLABELED = 'b'.repeat(32);
+    const BOX_FOR = 'c'.repeat(32);
+    const BOX_ELSEWHERE = 'd'.repeat(32);
+    const CIPHERTEXT = Uint8Array.from({ length: 29 }, (_, i) => (i === 0 ? 1 : 7));
+
+    async function seeded(): Promise<InMemoryAuthStore> {
+      const store = new InMemoryAuthStore();
+      await createMergeAccount(store, MERGE_FROM, '1'.repeat(64));
+      await createMergeAccount(store, MERGE_INTO, '2'.repeat(64));
+      await createMergeAccount(store, MERGE_MISSING, '3'.repeat(64));
+      const put = (accountId: string, id: string, now: number, ownerAccountId?: string) =>
+        store.putHeldShareBox({
+          accountId,
+          id,
+          ciphertext: CIPHERTEXT,
+          now,
+          limit: 50,
+          ...(ownerAccountId === undefined ? {} : { ownerAccountId }),
+        });
+      await put(MERGE_FROM, BOX_HELD, 1_000, MERGE_INTO);
+      await put(MERGE_FROM, BOX_UNLABELED, 2_000);
+      await put(MERGE_INTO, BOX_FOR, 3_000, MERGE_FROM);
+      await put(MERGE_MISSING, BOX_ELSEWHERE, 4_000);
+      return store;
+    }
+
+    const read = (app: Hono, id: string, token = OP_READ): Promise<Response> =>
+      Promise.resolve(
+        app.request(`/debug/accounts/${id}/held-shares`, {
+          headers: { authorization: `Bearer ${token}` },
+        }),
+      );
+
+    it('answers both directions for a read key token, never with a ciphertext', async () => {
+      const app = mountDebug(await seeded(), { operatorLogin: OP_KEYS.operatorLogin });
+      const res = await read(app, MERGE_FROM.toUpperCase());
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body).toEqual({
+        accountId: MERGE_FROM,
+        holds: [
+          {
+            boxId: BOX_HELD,
+            holderAccountId: MERGE_FROM,
+            ownerAccountId: MERGE_INTO,
+            createdAt: '1970-01-01T00:00:01.000Z',
+          },
+          {
+            boxId: BOX_UNLABELED,
+            holderAccountId: MERGE_FROM,
+            ownerAccountId: null,
+            createdAt: '1970-01-01T00:00:02.000Z',
+          },
+        ],
+        heldBy: [
+          {
+            boxId: BOX_FOR,
+            holderAccountId: MERGE_INTO,
+            ownerAccountId: MERGE_FROM,
+            createdAt: '1970-01-01T00:00:03.000Z',
+          },
+        ],
+        unlabeledElsewhere: 1,
+      });
+      expect(JSON.stringify(body)).not.toContain(Buffer.from(CIPHERTEXT).toString('base64url'));
+      expect(JSON.stringify(body)).not.toContain('ciphertext');
+      const events = parsedEvents(warn).filter(
+        (e) => e['event'] === 'debug.accounts.held_shares.shown',
+      );
+      expect(events).toEqual([
+        expect.objectContaining({ accountId: MERGE_FROM, holds: 2, heldBy: 1 }),
+      ]);
+      // The log carries counts, never a box id.
+      const logged = warn.mock.calls.map((call) => String(call[0])).join('\n');
+      for (const id of [BOX_HELD, BOX_UNLABELED, BOX_FOR, BOX_ELSEWHERE]) {
+        expect(logged).not.toContain(id);
+      }
+    });
+
+    it('answers 404 for a malformed or unknown account id', async () => {
+      const app = mountDebug(await seeded(), { operatorLogin: OP_KEYS.operatorLogin });
+      for (const id of ['acc', 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee']) {
+        const res = await read(app, id);
+        expect(res.status).toBe(404);
+        expect(await res.json()).toEqual({ error: 'Not found' });
+      }
+    });
+
+    it('needs an operator key token', async () => {
+      const app = mountDebug(await seeded(), { operatorLogin: OP_KEYS.operatorLogin });
+      const res = await read(app, MERGE_FROM, 'nope');
+      expect(res.status).toBe(401);
+      expect(await res.json()).toEqual({ error: 'Unauthorized' });
+    });
+  });
 });
