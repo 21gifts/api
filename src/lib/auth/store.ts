@@ -24,10 +24,19 @@ import { encodeSparkAddress } from '@/lib/spark-address';
  * and does not write edges. New passkey accounts stay `basis`.
  * `verified` is a moderator confirming this person in real
  * life (forum badge), not a verified wallet. `software_developer` is a
- * staff feature role in the Moderators group.
+ * staff feature role in the Moderators group. `director` (film director) is
+ * a member of the Moderators group with only `verified` rights otherwise;
+ * only `PATCH /debug/accounts/:id` sets it.
  */
 export type AccountRole =
-  'basis' | 'verified' | 'moderator' | 'software_developer' | 'fond' | 'initiator' | 'founder';
+  | 'basis'
+  | 'verified'
+  | 'director'
+  | 'moderator'
+  | 'software_developer'
+  | 'fond'
+  | 'initiator'
+  | 'founder';
 
 /**
  * Owner fan-out filter. Omitted / unknown → `all`.

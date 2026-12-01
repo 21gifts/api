@@ -44,7 +44,14 @@ export interface TrustChainNode {
   /** Display name, or `null` when unset. */
   name: string | null;
   /** Forum display role on the chain. */
-  role: 'verified' | 'moderator' | 'software_developer' | 'fond' | 'initiator' | 'founder';
+  role:
+    | 'verified'
+    | 'director'
+    | 'moderator'
+    | 'software_developer'
+    | 'fond'
+    | 'initiator'
+    | 'founder';
 }
 
 /** Public graph edge (stored only; actor → subject). */
@@ -59,7 +66,7 @@ export interface TrustChainEdge {
 
 /** Public trust graph. */
 export interface TrustChain {
-  /** Chain nodes (founder, initiator, software developer, fond, moderator, then verified). */
+  /** Chain nodes (founder, initiator, software developer, fond, moderator, director, then verified). */
   nodes: TrustChainNode[];
   /** Stored public edges whose endpoints are in `nodes`. */
   edges: TrustChainEdge[];
@@ -131,13 +138,15 @@ export function isStaffRole(role: AccountRole): boolean {
  * Project stored accounts and edges to the public trust graph.
  *
  * Nodes are accounts at least verified (never `basis`), sorted founder →
- * initiator → software developer → fond → moderator → verified, then oldest
- * `createdAt`, then `id`.
+ * initiator → software developer → fond → moderator → director → verified,
+ * then oldest `createdAt`, then `id`.
  * Groups stored edges by `subjectId` and projects
  * at most one incoming edge per subject: the oldest eligible sibling
  * (`createdAt` then `id`), skipping a non-chain oldest sibling so a later
  * displayable contact can show. Eligible: `verify`, `moderator_appoint`, and
- * `moderator_propose` only when the live subject is at least a moderator.
+ * `moderator_propose` only when the live subject is at least a moderator
+ * (a `director` is not a confirmed moderator, so a propose edge on a
+ * director stays private).
  * `moderator_confirm` and `moderator_reject` never. A pending propose
  * (subject still `verified`) stays private. Later appoint, confirm, or
  * propose do not replace an earlier eligible contact. Actor and subject

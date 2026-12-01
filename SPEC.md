@@ -193,7 +193,7 @@ Public base URLs used in examples:
 | POST   | `/funding/daily-roster/recipients`                   | Bearer, at least initiator (moderator and software developer 403) | 401 no session, then 403, then `{ accountId, amountUsd }` or `{ username, amountUsd }`. Route loads the account; the wallet does not matter. Unknown account → 400 Unknown person. Store load failure → 502 Daily roster is unavailable. The API store lists the account id. Success 200 is only `{ comment, paymentsEnabled, defaultAmountUsd, recipients: [{ address, amountUsd, accountId, username, name }], moderatorPaymentsEnabled, moderators: [{ address, amountUsd, accountId, username, name }] }`. Local bad body → Invalid person or amount. |
 | POST   | `/funding/daily-roster/recipients/update`            | Bearer, at least initiator (moderator and software developer 403) | 401 no session, then 403, then `{ username, amountUsd }` (or `{ address, amountUsd }` with the row's edit key). Success 200 is only `{ comment, paymentsEnabled, defaultAmountUsd, recipients: [{ address, amountUsd, accountId, username, name }], moderatorPaymentsEnabled, moderators: [{ address, amountUsd, accountId, username, name }] }`. `defaultAmountUsd` is always 1. 502 Daily roster is unavailable. String key + bad amount → Invalid address or amount; otherwise, or no such account, Unknown address.                                   |
 | POST   | `/funding/daily-roster/recipients/delete`            | Bearer, at least initiator (moderator and software developer 403) | 401 no session, then 403, then `{ username }` (or `{ address }` with the row's edit key). Success 200 is only `{ comment, paymentsEnabled, defaultAmountUsd, recipients: [{ address, amountUsd, accountId, username, name }], moderatorPaymentsEnabled, moderators: [{ address, amountUsd, accountId, username, name }] }`. `defaultAmountUsd` is always 1. 502 Daily roster is unavailable. Local bad body or no such account → Unknown address.                                                                                                         |
-| POST   | `/funding/daily-roster/moderators`                   | Bearer, at least initiator (moderator and software developer 403) | 401 no session, then 403, then `{ accountId, amountUsd }` or `{ username, amountUsd }`. Route loads the account; the wallet does not matter. Unknown account → 400 Unknown person. Store load failure → 502 Daily roster is unavailable. The API store lists the account id. Success 200 includes `moderatorPaymentsEnabled` and `moderators`. Moderator rows stay out of `recipients`. Local bad body → Invalid person or amount.                                                                                                                        |
+| POST   | `/funding/daily-roster/moderators`                   | Bearer, at least initiator (moderator and software developer 403) | 401 no session, then 403, then `{ accountId, amountUsd }` or `{ username, amountUsd }`. Route loads the account; the wallet does not matter. Unknown account → 400 Unknown person. A group member who earns no moderator-group pay (`software_developer`, `director`) → 400 Invalid person or amount. Store load failure → 502 Daily roster is unavailable. The API store lists the account id. Success 200 includes `moderatorPaymentsEnabled` and `moderators`. Moderator rows stay out of `recipients`. Local bad body → Invalid person or amount.                                                                                                                        |
 | POST   | `/funding/daily-roster/moderators/update`            | Bearer, at least initiator (moderator and software developer 403) | 401 no session, then 403, then `{ username, amountUsd }` (or `{ address, amountUsd }` with the row's edit key) updates a stipend. Success 200 includes `moderatorPaymentsEnabled` and `moderators`. String key + bad amount → Invalid address or amount; otherwise, or no such account, Unknown address.                                                                                                                                                                                                                                                  |
 | POST   | `/funding/daily-roster/moderators/delete`            | Bearer, at least initiator (moderator and software developer 403) | 401 no session, then 403, then `{ username }` (or `{ address }` with the row's edit key) deletes a stipend. Success 200 includes `moderatorPaymentsEnabled` and `moderators`. Local bad body or no such account → Unknown address.                                                                                                                                                                                                                                                                                                                        |
 | POST   | `/funding/daily-roster/moderators/payments`          | Bearer, at least initiator (moderator and software developer 403) | 401 no session, then 403, then `{ enabled: boolean }` sets `moderatorPaymentsEnabled` only. Success 200 includes `moderatorPaymentsEnabled` and `moderators`. Non-boolean enabled → Invalid payments switch.                                                                                                                                                                                                                                                                                                                                              |
@@ -232,7 +232,7 @@ Public base URLs used in examples:
 | POST   | `/pos`                                               | Bearer                                                            | Pin one whole-sat amount for five minutes; ends the account's open shop payment                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | DELETE | `/pos`                                               | Bearer                                                            | Cancel every unexpired pending till charge and its open shop payment                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | GET    | `/conversations`                                     | Bearer                                                            | List visible private threads (per-row `unreadMessageCount`; envelope `unreadCount` is thread count)                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| GET    | `/conversations/moderator-group`                     | Bearer (moderator+)                                               | Open/ensure closed moderator-group tool                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| GET    | `/conversations/moderator-group`                     | Bearer (director+)                                                | Open/ensure closed moderator-group tool (group members: at least director, not the platform account)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | POST   | `/conversations`                                     | Bearer                                                            | Open thread from a forum note (`forumMessageId`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | GET    | `/conversations/:id`                                 | Bearer                                                            | Oldest-first messages (`?sinceMessageId=` long-polls until that id exists)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | GET    | `/conversations/:id/messages/:messageId/photo`       | Bearer                                                            | Private photo 0 bytes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -347,8 +347,9 @@ memory otherwise (a memory boot always starts from `LOGINS_OPEN_DEFAULT`).
 
 ## Role hierarchy
 
-Roles have explicit ranks: `basis` 0, `verified` 1, `moderator` 2,
-`fond` 3, `software_developer` 4, `initiator` 5, `founder` 6. A higher rank
+Roles have explicit ranks: `basis` 0, `verified` 1, `director` 2,
+`moderator` 3, `fond` 4, `software_developer` 5, `initiator` 6, `founder` 7.
+A higher rank
 can always do and see everything a lower rank can; equal ranks can do the
 same things. Every route that names a role names the **minimum** role:
 "Bearer (moderator+)" means that rank or higher, "Bearer (verified+)" means
@@ -356,21 +357,42 @@ that rank or higher. Permission text names the minimum rank only. Do not write
 "moderator or initiator" or „Moderator oder Initiator“. Permission checks use
 `roleAtLeast` (`src/lib/auth/roles.ts`); an equality test on the caller's role
 is a defect. The one named exception is `earnsModeratorGroupPay` (no
-moderator-group payout for `software_developer`); `forumRateLimitExempt` is a
+moderator-group payout for `software_developer` and `director`); `forumRateLimitExempt` is a
 normal minimum (`roleAtLeast(role, 'software_developer')`). The daily payout roster is `roleAtLeast(role, 'initiator')`, so the
-software developer, fond, and moderator are excluded. A state check on the
+software developer, fond, moderator, and director are excluded.
+
+The `director` (film director, user decision 2026-12-01) is a member of the
+closed Moderators group (`isModeratorGroupMember` is
+`roleAtLeast(role, 'director')`, platform account excluded) but not a
+moderator: every "Bearer (moderator+)" route and every staff tool stays
+`roleAtLeast(role, 'moderator')`, so a director has exactly the rights of
+`verified` plus the group (reading and writing `moderator_group`, its unread
+badge pin, and its Web Push). A director earns no moderator-group payout: no
+spend ping for a group message, no stipend invoice for a `groupMessageId`, no
+stipend in the `/debug/spend-ping` window replay, and
+`POST /funding/daily-roster/moderators` refuses a director (400 Invalid person
+or amount).
+
+A state check on the
 _subject_ of an action
 names its minimum too when the rule is cumulative: a
 subject already at or above moderator standing is
 `roleAtLeast(subject.role, 'moderator')`, so confirm, appoint, and the public
 propose edge never demote or hide an initiator, software developer, fond, or
-founder. The exact "subject is still `verified`" pending-proposal rule stays
-exact. Initiator and software developer are not created by propose, confirm,
+founder. A director is not at moderator standing: the public propose edge of
+a director stays private, and a confirm replay on a director answers 409
+instead of the already-moderator 200. Appoint refuses a subject at or above
+director standing that is not yet a moderator (`roleAtLeast(subject.role,
+'director')` → 409), so appoint never overwrites a director. The exact
+"subject is still `verified`" pending-proposal rule stays
+exact, so propose, confirm, and reject answer 409 for a director. Initiator,
+software developer, and director are not created by propose, confirm,
 or appoint. Only the boot UPDATE and operator `PATCH /debug/accounts/:id` set
-them. The boot migration runs under a fixed advisory lock. When the old
+them (the director only `PATCH /debug/accounts/:id`). The boot migration runs under a fixed advisory lock. When the old
 `account.staff_tag` column exists, it sets `role = 'software_developer'` for
 rows labelled `software_developer` whose role is `basis`, `verified`,
-`moderator`, or `fond` (every rank below software developer), then drops the
+`moderator`, or `fond` (every rank below software developer that existed
+then), then drops the
 column. An `initiator` or `founder` with that label keeps its role.
 
 ### `GET /healthz`
@@ -2972,7 +2994,7 @@ stays `null`)).
 | --------------------------------- | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `id`                              | string          | Opaque account id                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `linkingKey`                      | string \| null  | Historical LNURL-auth linking key (hex), or `null` for passkey accounts                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `role`                            | string          | `basis`, `verified`, `moderator`, `fond`, `software_developer`, `initiator`, or `founder`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `role`                            | string          | `basis`, `verified`, `director`, `moderator`, `fond`, `software_developer`, `initiator`, or `founder`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `name`                            | string \| null  | Display name, or `null` until set                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `username`                        | string \| null  | Unique LUD-16 / NIP-05 local-part (`a-z0-9-_.`, no trailing `.`, no `..`), or `null` until set. Cannot skip. Fixed once the wallet is verified.                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `location`                        | string \| null  | Free-text location set by the owner, or `null` when unset. Not unique. Not a setup step.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
@@ -3600,7 +3622,9 @@ completes the role write and returns **200**. If the caller already stored
 that edge and the subject is at least a moderator (`roleAtLeast(subject.role,
 'moderator')`, including `software_developer`, `fond`, `initiator`, and
 `founder`), returns **200** with the stored role unchanged; a founder subject
-with the caller-owned confirm edge therefore stays `founder`. Without that
+with the caller-owned confirm edge therefore stays `founder`. A `director` is
+not at that rank and not `verified`, so a confirm on a director is **409** with
+or without that edge and the role stays `director`. Without that
 edge, a new grant still requires a `verified` subject. Same
 401/403/404/409/503 JSON shapes (409 when a confirm
 edge belongs to someone else). **400**
@@ -3641,14 +3665,17 @@ for the reject itself. Same 401/403/404/409/503 JSON shapes as
 
 Bearer session. Body `{ "accountId": "<uuid>" }`. Caller must be `founder`
 (moderators → **403**). Subject must not be self, not `founder`, and not
-already at least a moderator; subject may be `basis` or `verified`. Inserts
+already at least a director (`roleAtLeast(subject.role, 'director')`);
+subject may be `basis` or `verified`. Inserts
 `moderator_appoint` then sets role to `moderator`, logs
 `trust.moderator_appointed`. If the caller already stored `moderator_appoint`
 and the subject is at least a moderator (`roleAtLeast(subject.role,
 'moderator')`, including `software_developer`, `fond`, and `initiator`),
 returns **200** with the stored role unchanged. If that edge exists and the
-subject is below that rank, completes the role write and returns **200**. A
-subject already at least a moderator with no caller-owned appoint edge is
+subject is a `director`, returns **409** and the role stays `director` (only
+the operator sets or clears it). If that edge exists and the
+subject is below director, completes the role write and returns **200**. A
+subject already at least a director with no caller-owned appoint edge is
 **409** (a founder subject is always **409** and stays `founder`).
 Same 401/403/404/409/503 shapes as `POST /trust/verify` (403
 when the caller is not a founder). **400**
@@ -5181,7 +5208,7 @@ second call:
 { "username": "tondo-fond-lost" }
 ```
 
-`role` must be one of `basis`, `verified`, `moderator`, `fond`, `software_developer`, `initiator`, or `founder`.
+`role` must be one of `basis`, `verified`, `director`, `moderator`, `fond`, `software_developer`, `initiator`, or `founder`. This route is the only writer of `director`.
 `platform` is a
 boolean; `true` clears any other platform flag (at most one `isPlatform`
 account) and, when a conversation store is wired, points every
@@ -9472,9 +9499,10 @@ The same row shape is returned by `POST /conversations` and
 
 ### `GET /conversations/moderator-group`
 
-Bearer session required. A session that is at least moderator (`roleAtLeast`
-`moderator`; the platform account is never a member of the group, whatever
-role it carries) opens or inserts the closed singleton and receives it as
+Bearer session required. A group member (`isModeratorGroupMember`: at least
+director, `roleAtLeast` `director`; the platform account is never a member of
+the group, whatever role it carries) opens or inserts the closed singleton and
+receives it as
 `{ "conversation": { ... } }` (same public row as a list item, `kind`
 `moderator_group`, `name` `Moderators`, `unread` / `unreadMessageCount` from
 `countUnread`). Verified, basis
@@ -9511,8 +9539,8 @@ optional `giftFor`: the id of the group message that triggered it
 **404** `{ "error": "Not found" }` when the id is not a UUID, the thread is
 missing, or the session may not see it. Kind includes `moderator_group`;
 verified, basis and the platform account get **404**
-`{ "error": "Not found" }` on that id (no existence leak). A moderator
-(`isModeratorGroupMember`) gets **200**.
+`{ "error": "Not found" }` on that id (no existence leak). A group member
+(`isModeratorGroupMember`, at least director) gets **200**.
 
 A stipend row in `moderator_group` (a settled Fond moderator payout with
 `groupMessageId`) has no actor and the Fond account as sender, so it is
@@ -9713,7 +9741,7 @@ Bearer session required. `:id` and `:messageId` are UUIDs. Body is only
 hit on `conversation_message_translation` for that text returns
 `{ "translatedText", "cached": true }` with no upstream call. Access matches
 `GET /conversations/:id` (`moderator_group` only for a moderator-group
-member; every account at least moderator can read it).
+member; every account at least director can read it).
 
 Missing or invalid bearer → **401** `{ "error": "Unauthorized" }`.
 Non-uuid `:id` or `:messageId`, missing thread, no access, missing message,

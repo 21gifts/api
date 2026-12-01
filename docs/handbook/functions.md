@@ -3966,43 +3966,43 @@ Reads the country of a map pin from its coordinates with the offline boundary da
 
 ## Function: roleRank
 
-- **Purpose:** Integer rank of an `AccountRole` from the rank map (`basis` = 0, `verified` = 1, `moderator` = 2, `fond` = 3, `software_developer` = 4, `initiator` = 5, `founder` = 6). `ROLE_ORDER` is the identity list in the same order.
-- **Inputs:** `role` (`AccountRole`: `basis` \| `verified` \| `moderator` \| `fond` \| `software_developer` \| `initiator` \| `founder`).
-- **Returns / side effects:** Integer 0–6. No I/O.
+- **Purpose:** Integer rank of an `AccountRole` from the rank map (`basis` = 0, `verified` = 1, `director` = 2, `moderator` = 3, `fond` = 4, `software_developer` = 5, `initiator` = 6, `founder` = 7). `ROLE_ORDER` is the identity list in the same order.
+- **Inputs:** `role` (`AccountRole`: `basis` \| `verified` \| `director` \| `moderator` \| `fond` \| `software_developer` \| `initiator` \| `founder`).
+- **Returns / side effects:** Integer 0–7. No I/O.
 - **Used by:** `roleAtLeast` and `compareChainAccounts` in `buildTrustChain`.
 
 ## Function: roleAtLeast
 
-- **Purpose:** Whether a caller's live role meets a minimum, including equal rank. True when `roleRank(role)` is ≥ `roleRank(min)`. Every role inherits every right of the ranks below it; `software_developer` and `fond` inherit every moderator right. Every permission names a minimum role; an equality test on the caller's role is a defect. The one named exception is `earnsModeratorGroupPay` (no moderator-group payout for `software_developer`); `forumRateLimitExempt` is a normal minimum (`roleAtLeast(role, 'software_developer')`).
+- **Purpose:** Whether a caller's live role meets a minimum, including equal rank. True when `roleRank(role)` is ≥ `roleRank(min)`. Every role inherits every right of the ranks below it; `software_developer` and `fond` inherit every moderator right. `director` (rank 2) sits below `moderator`, so every `roleAtLeast(role, 'moderator')` check refuses it; it only adds the closed Moderators group (`isModeratorGroupMember`). Every permission names a minimum role; an equality test on the caller's role is a defect. The one named exception is `earnsModeratorGroupPay` (no moderator-group payout for `software_developer` and `director`); `forumRateLimitExempt` is a normal minimum (`roleAtLeast(role, 'software_developer')`).
 - **Inputs:** `role` (caller's live `AccountRole`), `min` (minimum `AccountRole` that may proceed).
 - **Returns / side effects:** boolean (`roleRank(role) >= roleRank(min)`). No I/O.
-- **Used by:** `isStaffRole`, `isStaffAccount`, `isChainAccount`, `conversationRoutes`, `messagesRoutes`, `trustRoutes` (`POST /trust/appoint-moderator`), `inboxUnreadCountFor`, `isModeratorGroupMember`, `forumRateLimitExempt`, `canEditDailyPayoutRoster`.
+- **Used by:** `isStaffRole`, `isStaffAccount`, `isChainAccount`, `conversationRoutes`, `messagesRoutes`, `trustRoutes` (`POST /trust/appoint-moderator`, including the `roleAtLeast(subject.role, 'director')` 409), `inboxUnreadCountFor`, `isModeratorGroupMember`, `forumRateLimitExempt`, `canEditDailyPayoutRoster`.
 
 ## Function: canEditDailyPayoutRoster
 
-- **Purpose:** Whether the caller may read and edit the daily payout roster. True for at least `initiator`; every lower rank, including `software_developer`, `fond` and `moderator`, cannot read or edit the roster.
+- **Purpose:** Whether the caller may read and edit the daily payout roster. True for at least `initiator`; every lower rank, including `software_developer`, `fond`, `moderator` and `director`, cannot read or edit the roster.
 - **Inputs:** `role` (caller's live `AccountRole`).
 - **Returns / side effects:** boolean (`roleAtLeast(role, 'initiator')`). No I/O.
 - **Used by:** `fundingRoutes` daily-roster routes.
 
 ## Function: isModeratorGroupMember
 
-- **Purpose:** Whether an account belongs to the closed Moderators group: at least a moderator on the role hierarchy and not the platform account. The platform account is a house identity, not a person in the staff room, whatever role it carries.
+- **Purpose:** Whether an account belongs to the closed Moderators group: at least a director on the role hierarchy and not the platform account. The director (film director, user decision 2026-12-01) is a group member without any moderator permission; every moderator permission stays `roleAtLeast(role, 'moderator')`. The platform account is a house identity, not a person in the staff room, whatever role it carries.
 - **Inputs:** `{ role: AccountRole, isPlatform?: boolean }`.
-- **Returns / side effects:** boolean (`isPlatform !== true && roleAtLeast(role, 'moderator')`). No I/O.
-- **Used by:** `conversationRoutes` (`canAccess` on `moderator_group`, `GET /conversations/moderator-group`), `inboxUnreadCountFor` (group pin in the badge count), `notifyConversationMessage` (group push recipients), `earnsModeratorGroupPay`, and `issueGiftInvoice` (groupMessageId gate).
+- **Returns / side effects:** boolean (`isPlatform !== true && roleAtLeast(role, 'director')`). No I/O.
+- **Used by:** `conversationRoutes` (`canAccess` on `moderator_group`, `GET /conversations/moderator-group`), `inboxUnreadCountFor` (group pin in the badge count), `notifyConversationMessage` (group push recipients), `earnsModeratorGroupPay`, `issueGiftInvoice` (groupMessageId gate), and `fundingRoutes` `POST /funding/daily-roster/moderators` (no stipend row for a member who earns no group pay).
 
 ## Function: earnsModeratorGroupPay
 
-- **Purpose:** Whether an account earns the moderator-group payout. It gates both the moderator-group spend ping and the `issueGiftInvoice` stipend for a group message. True for a non-platform account that is at least moderator, except `software_developer`. The software developer is in the closed Moderators group with every moderator permission but is not paid for group messages (user decision 2026-11-09). This is the one named exception: no moderator-group payout for `software_developer`.
+- **Purpose:** Whether an account earns the moderator-group payout. It gates both the moderator-group spend ping and the `issueGiftInvoice` stipend for a group message. True for a non-platform group member (at least director), except `software_developer` and `director`. The software developer is in the closed Moderators group with every moderator permission but is not paid for group messages (user decision 2026-11-09). The director is in the group without moderator permissions and is not paid for group messages either (user decision 2026-12-01). This is the one named exception: no moderator-group payout for `software_developer` and `director`.
 - **Inputs:** `{ role: AccountRole, isPlatform?: boolean }`.
-- **Returns / side effects:** boolean (`isModeratorGroupMember(account) && account.role !== 'software_developer'`). No I/O.
-- **Used by:** `conversationRoutes` (moderator-group message ping), `replayPayoutWindow` (`payout === 'moderator'`), `issueGiftInvoice` (groupMessageId gate).
+- **Returns / side effects:** boolean (`isModeratorGroupMember(account) && account.role !== 'software_developer' && account.role !== 'director'`). No I/O.
+- **Used by:** `conversationRoutes` (moderator-group message ping), `replayPayoutWindow` (`payout === 'moderator'`), `issueGiftInvoice` (groupMessageId gate), `fundingRoutes` `POST /funding/daily-roster/moderators` (400 Invalid person or amount for a group member who earns no group pay).
 
 ## Function: isStaffRole
 
-- **Purpose:** True when `account.role` may run staff trust routes. Delegates to `roleAtLeast(role, 'moderator')`. `basis` and `verified` return false; `moderator`, `software_developer`, `fond`, `initiator`, and `founder` return true. Used before `GET /trust/proposals`, `POST /trust/verify`, `POST /trust/propose-moderator`, `POST /trust/confirm-moderator`, and `POST /trust/reject-moderator` (appoint requires founder separately via `roleAtLeast(..., 'founder')`).
-- **Inputs:** `AccountRole` (`basis` \| `verified` \| `moderator` \| `fond` \| `software_developer` \| `initiator` \| `founder`).
+- **Purpose:** True when `account.role` may run staff trust routes. Delegates to `roleAtLeast(role, 'moderator')`. `basis`, `verified`, and `director` return false; `moderator`, `software_developer`, `fond`, `initiator`, and `founder` return true. Used before `GET /trust/proposals`, `POST /trust/verify`, `POST /trust/propose-moderator`, `POST /trust/confirm-moderator`, and `POST /trust/reject-moderator` (appoint requires founder separately via `roleAtLeast(..., 'founder')`).
+- **Inputs:** `AccountRole` (`basis` \| `verified` \| `director` \| `moderator` \| `fond` \| `software_developer` \| `initiator` \| `founder`).
 - **Returns / side effects:** boolean. No I/O.
 - **Used by:** `trustRoutes`, `requireStaff`.
 

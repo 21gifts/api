@@ -25,9 +25,10 @@ import type { PushOutboxRow, PushStore } from '@/lib/push-store';
  * Inbox unread callback for forum/zap fan-out.
  *
  * Staff comes from `getAccount` + `roleAtLeast(role, 'moderator')`, the
- * `moderator` flag from `isModeratorGroupMember` (at least moderator and not
+ * `moderator` flag from `isModeratorGroupMember` (at least director and not
  * the platform account), so any account that is at least a moderator is
- * treated alike. GET `/conversations` never lists `moderator_group` (fifth
+ * treated alike as staff and every group member, the director included,
+ * gets the group pin. GET `/conversations` never lists `moderator_group` (fifth
  * argument always false); this helper still pins that thread in the badge
  * unread count for every group member. Platform id from `listAccounts` /
  * `isPlatform`. Lookup failure yields staff false, `moderator` false, and
