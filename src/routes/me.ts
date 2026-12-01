@@ -11,7 +11,13 @@ import { encryptRecoveryShare, RECOVERY_SHARE_TEXT } from '@/lib/auth/recovery-s
 import { MISSING_REQUIREMENTS_ERROR } from '@/lib/auth/requirements';
 import { roleAtLeast } from '@/lib/auth/roles';
 import { resolveSession } from '@/lib/auth/service';
-import type { Account, AuthStore, HeldShareBoxPutResult, PreviousWallet } from '@/lib/auth/store';
+import type {
+  Account,
+  AuthStore,
+  HeldShareBoxLabelResult,
+  HeldShareBoxPutResult,
+  PreviousWallet,
+} from '@/lib/auth/store';
 import { isWrongAccount, WRONG_ACCOUNT_ERROR } from '@/lib/auth/wrong-account';
 import { HEART_SATS_MAX, SESSION_TTL_MS, type LnurlServerConfig } from '@/lib/config';
 import { InMemoryBtcUsdStore, type BtcUsdRateBook } from '@/lib/btc-usd-store';
@@ -62,7 +68,7 @@ import type { PushStore } from '@/lib/push-store';
  * previous wallets of a social recovery (`GET /previous-wallets`,
  * `DELETE /previous-wallets/:sparkPubkey`); always, the holder's own encrypted
  * held-share boxes (`GET /held-shares`, `PUT /held-shares/:id`,
- * `DELETE /held-shares/:id`). The verified wallet is the
+ * `PUT /held-shares/:id/owner`, `DELETE /held-shares/:id`). The verified wallet is the
  * member's only receiving address. Shares the {@link AuthStore} instance with
  * `/auth`.
  */
@@ -235,14 +241,55 @@ const HELD_SHARE_VERSION = 0x01;
 /** Unpadded base64url of at most {@link HELD_SHARE_MAX_BYTES} bytes. */
 const HELD_SHARE_BASE64URL = /^[A-Za-z0-9_-]{1,1366}$/;
 
-/** Body schema for storing a held-share box. Unknown keys are 400. */
-const heldShareBody = z.object({ ciphertext: z.string() }).strict();
+/**
+ * Body schema for storing a held-share box, with the optional owner account
+ * id the holder's app reports. Unknown keys are 400.
+ */
+const heldShareBody = z
+  .object({ ciphertext: z.string(), ownerAccountId: z.string().optional() })
+  .strict();
 
 /** Single 400 copy for a missing or invalid held-share box body. */
 const HELD_SHARE_BODY_ERROR = 'Expected a JSON body with a held share ciphertext';
 
 /** 503 copy when the held-share store fails. */
 const HELD_SHARES_UNAVAILABLE = 'Held shares are unavailable';
+
+/** An account id (UUID); the same pattern as `MESSAGE_ID_RE`, which `@/routes/messages` cannot lend here (it imports this module). */
+const HELD_SHARE_OWNER_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Body schema for labelling a stored held-share box with its owner. Unknown keys are 400. */
+const heldShareOwnerBody = z.object({ ownerAccountId: z.string() }).strict();
+
+/** 400 copy for a missing or malformed owner account id. */
+const HELD_SHARE_OWNER_ERROR = 'Expected an owner account id';
+
+/** 400 copy when the owner account id is the caller's own. */
+const HELD_SHARE_OWNER_SELF_ERROR = 'The owner must be another account';
+
+/** 404 copy when the owner account does not exist (as `No account with that username`). */
+const HELD_SHARE_OWNER_UNKNOWN_ERROR = 'No account with that id';
+
+/**
+ * Check an owner account id the holder's app reports for one of its boxes.
+ *
+ * @param ownerAccountId - The reported id.
+ * @param holderAccountId - The caller's account id.
+ * @returns The id in lowercase, or the 400 copy for a malformed id or the caller's own id.
+ */
+function heldShareOwner(
+  ownerAccountId: string,
+  holderAccountId: string,
+): { ok: true; ownerAccountId: string } | { ok: false; error: string } {
+  if (!HELD_SHARE_OWNER_ID.test(ownerAccountId)) {
+    return { ok: false, error: HELD_SHARE_OWNER_ERROR };
+  }
+  const owner = ownerAccountId.toLowerCase();
+  if (owner === holderAccountId.toLowerCase()) {
+    return { ok: false, error: HELD_SHARE_OWNER_SELF_ERROR };
+  }
+  return { ok: true, ownerAccountId: owner };
+}
 
 /**
  * Decode a held-share ciphertext from canonical unpadded base64url and check
@@ -1585,8 +1632,9 @@ export function meRoutes(deps: MeRouteDeps): Hono {
   }
 
   // Held-share boxes need no LNURL server: the api keeps opaque bytes for the
-  // holder and never learns whose share a box holds. Logs carry neither a box
-  // id nor a ciphertext.
+  // holder, plus the owner account id the holder's app reports, which the api
+  // cannot check against the ciphertext. Logs carry neither a box id, a
+  // ciphertext, nor the owner account id.
   app.get('/held-shares', async (c) => {
     const account = await authedAccount(deps, c.req.header('authorization'));
     if (account === null) {
@@ -1599,6 +1647,7 @@ export function meRoutes(deps: MeRouteDeps): Hono {
           boxes: boxes.map((box) => ({
             id: box.id,
             ciphertext: Buffer.from(box.ciphertext).toString('base64url'),
+            ownerAccountId: box.ownerAccountId,
             updatedAt: new Date(box.updatedAt).toISOString(),
           })),
         },
@@ -1621,8 +1670,14 @@ export function meRoutes(deps: MeRouteDeps): Hono {
     }
     const parsed = heldShareBody.safeParse(await c.req.json().catch(() => null));
     const ciphertext = parsed.success ? decodeHeldShareCiphertext(parsed.data.ciphertext) : null;
-    if (ciphertext === null) {
+    if (!parsed.success || ciphertext === null) {
       return c.json({ error: HELD_SHARE_BODY_ERROR }, 400);
+    }
+    const reportedOwner = parsed.data.ownerAccountId;
+    const owner =
+      reportedOwner === undefined ? undefined : heldShareOwner(reportedOwner, account.id);
+    if (owner !== undefined && !owner.ok) {
+      return c.json({ error: owner.error }, 400);
     }
     const nowMs = deps.now();
     let result: HeldShareBoxPutResult;
@@ -1633,6 +1688,7 @@ export function meRoutes(deps: MeRouteDeps): Hono {
         ciphertext,
         now: nowMs,
         limit: HELD_SHARE_BOX_LIMIT,
+        ...(owner === undefined ? {} : { ownerAccountId: owner.ownerAccountId }),
       });
     } catch (error) {
       logEvent('account.held_shares.failed', { accountId: account.id, ...errorLogFields(error) });
@@ -1644,6 +1700,9 @@ export function meRoutes(deps: MeRouteDeps): Hono {
     if (result === 'full') {
       return c.json({ error: 'Too many held shares' }, 409);
     }
+    if (result === 'unknown_owner') {
+      return c.json({ error: HELD_SHARE_OWNER_UNKNOWN_ERROR }, 404);
+    }
     logEvent('account.held_share.stored', {
       accountId: account.id,
       replaced: result === 'replaced',
@@ -1652,6 +1711,54 @@ export function meRoutes(deps: MeRouteDeps): Hono {
       { id, updatedAt: new Date(nowMs).toISOString() },
       result === 'created' ? 201 : 200,
     );
+  });
+
+  // Labels a box the caller already stores with the owner account id its app
+  // read from inside the box. It writes only that label, never the ciphertext
+  // or `updatedAt`, so an app can label its existing boxes in the background,
+  // one request per box.
+  app.put('/held-shares/:id/owner', async (c) => {
+    const account = await authedAccount(deps, c.req.header('authorization'));
+    if (account === null) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+    const id = c.req.param('id');
+    if (!HELD_SHARE_BOX_ID.test(id)) {
+      return c.json({ error: HELD_SHARE_BOX_ID_ERROR }, 400);
+    }
+    const parsed = heldShareOwnerBody.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json({ error: HELD_SHARE_OWNER_ERROR }, 400);
+    }
+    const owner = heldShareOwner(parsed.data.ownerAccountId, account.id);
+    if (!owner.ok) {
+      return c.json({ error: owner.error }, 400);
+    }
+    let result: HeldShareBoxLabelResult;
+    try {
+      result = await deps.store.labelHeldShareBox({
+        accountId: account.id,
+        id,
+        ownerAccountId: owner.ownerAccountId,
+      });
+    } catch (error) {
+      logEvent('account.held_shares.failed', { accountId: account.id, ...errorLogFields(error) });
+      return c.json({ error: HELD_SHARES_UNAVAILABLE }, 503);
+    }
+    if (result === 'missing') {
+      return c.json({ error: 'Not found' }, 404);
+    }
+    if (result === 'unknown_owner') {
+      return c.json({ error: HELD_SHARE_OWNER_UNKNOWN_ERROR }, 404);
+    }
+    if (result === 'labelled_other') {
+      return c.json({ error: 'Box has another owner' }, 409);
+    }
+    logEvent('account.held_share.labelled', {
+      accountId: account.id,
+      changed: result === 'labelled',
+    });
+    return c.json({ id, ownerAccountId: owner.ownerAccountId }, 200);
   });
 
   app.delete('/held-shares/:id', async (c) => {

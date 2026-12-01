@@ -95,8 +95,9 @@ Public base URLs used in examples:
 | GET    | `/me/previous-wallets`                               | Bearer                                                            | Wallets the account had before a social recovery commit, each with its explorer soft balance or `null` (information only) (mounted only when `LNURL_SERVER_URL` and `PUBLIC_BASE_URL` resolve)                                                                                                                                                                                                                                                                                                                                                            |
 | DELETE | `/me/previous-wallets/:sparkPubkey`                  | Bearer                                                            | Drop one previous wallet together with its 21.gifts share; 204 (mounted only when `LNURL_SERVER_URL` and `PUBLIC_BASE_URL` resolve)                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | PUT    | `/fond/deposit-address`                              | Bearer (Fond account)                                             | Register the on-chain deposit address of the Fond wallet that `GET /fond/summary` publishes as `onchainAddress`; Bitcoin mainnet only (checksum verified), 400 otherwise; when `PAYOUT_SIGNER=fond`, otherwise 404                                                                                                                                                                                                                                                                                                                                        |
-| GET    | `/me/held-shares`                                    | Bearer                                                            | The caller's own held-share boxes (opaque ciphertext encrypted in the holder's browser), oldest first; always mounted                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| PUT    | `/me/held-shares/:id`                                | Bearer                                                            | Create (201) or replace (200) one of the caller's held-share boxes; 400 bad id or ciphertext; 409 `Box id in use` or `Too many held shares`; always mounted                                                                                                                                                                                                                                                                                                                                                                                               |
+| GET    | `/me/held-shares`                                    | Bearer                                                            | The caller's own held-share boxes (opaque ciphertext encrypted in the holder's browser, and the owner account id or null), oldest first; always mounted                                                                                                                                                                                                                                                                                                                                                                                                   |
+| PUT    | `/me/held-shares/:id`                                | Bearer                                                            | Create (201) or replace (200) one of the caller's held-share boxes, with an optional owner account id; 400 bad id, ciphertext, or owner; 404 unknown owner; 409 `Box id in use` or `Too many held shares`; always mounted                                                                                                                                                                                                                                                                                                                                 |
+| PUT    | `/me/held-shares/:id/owner`                          | Bearer                                                            | Label one of the caller's stored boxes with its owner account id; writes only the label; 200 also for the same owner again; 404 unknown box or owner; 409 another owner already set; always mounted                                                                                                                                                                                                                                                                                                                                                       |
 | DELETE | `/me/held-shares/:id`                                | Bearer                                                            | Delete one of the caller's held-share boxes; 204, idempotent; always mounted                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | POST   | `/lnurlpay/:pubkey`                                  | none                                                              | Forward wallet name registration (mounted only when `LNURL_SERVER_URL` and `PUBLIC_BASE_URL` resolve)                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | POST   | `/lnurlpay/:pubkey/transfer`                         | none                                                              | Forward the Lightning address transfer of a social recovery and commit the recovery on upstream 2xx (mounted only when `LNURL_SERVER_URL` and `PUBLIC_BASE_URL` resolve)                                                                                                                                                                                                                                                                                                                                                                                  |
@@ -251,6 +252,7 @@ Public base URLs used in examples:
 | POST   | `/debug/auth`                                        | none (signed challenge)                                           | Operator login with SSH keys: `{ challenge, signature }` → 15-minute key token of level `read`, `write`, or `admin`                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | GET    | `/debug/accounts`                                    | `Authorization: Bearer`                                           | Operator account listing (operator key token)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | GET    | `/debug/accounts/:id`                                | `Authorization: Bearer`                                           | Operator one-account detail (operator key token)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| GET    | `/debug/accounts/:id/held-shares`                    | `Authorization: Bearer`                                           | Operator read of the held-share boxes an account keeps and the boxes labelled with it, never a ciphertext (operator key token)                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | POST   | `/debug/accounts`                                    | `Authorization: Bearer`                                           | Operator provision name + optional username (operator key token)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | PATCH  | `/debug/accounts/:id`                                | `Authorization: Bearer`                                           | Operator set `role` / `username` / `platform` / `sessionRefused`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | POST   | `/debug/accounts/:id/session`                        | `Authorization: Bearer`                                           | Operator mint of a member bearer (operator key token)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -866,8 +868,9 @@ that account's wallet, which the survivor does not take over.
 Bearer session. The caller's own held-share boxes: social recovery shares
 this member keeps for other members, each encrypted in the holder's browser
 under a key from the holder's own 12 words (docs/social-recovery.md,
-Held-share boxes). The api never opens a box and does not know whose share it
-holds. Always mounted, also without the LNURL server.
+Held-share boxes). The api never opens a box. It returns the owner account id
+the holder's app reported for each box, which it cannot check against the
+ciphertext. Always mounted, also without the LNURL server.
 
 Missing/invalid bearer, or a `session_refused` account → **Response** `401`
 `{ "error": "Unauthorized" }`.
@@ -876,17 +879,22 @@ Store throw → **Response** `503` `{ "error": "Held shares are unavailable" }`
 and `account.held_shares.failed` `{ accountId }` with the error name and code.
 
 Success → **Response** `200`
-`{ "boxes": [ { "id", "ciphertext", "updatedAt" } ] }`, oldest first
-(creation time, then id). `id` is 32 lowercase hex, `ciphertext` the stored
-bytes as base64url without padding, `updatedAt` ISO 8601. No boxes →
+`{ "boxes": [ { "id", "ciphertext", "ownerAccountId", "updatedAt" } ] }`,
+oldest first (creation time, then id). `id` is 32 lowercase hex, `ciphertext`
+the stored bytes as base64url without padding, `ownerAccountId` the owner
+label (lowercase UUID) or `null` when the box has none, `updatedAt` ISO 8601
+(the last write of the ciphertext; labelling does not change it). No boxes →
 `{ "boxes": [] }`.
 
 ### `PUT /me/held-shares/:id`
 
 Bearer session. Creates or replaces one of the caller's boxes. `:id` is the
 box id the app chose (16 random bytes as 32 lowercase hex). Body
-`{ "ciphertext": "<base64url without padding>" }`; unknown keys are refused.
-Always mounted.
+`{ "ciphertext": "<base64url without padding>", "ownerAccountId"?: "<account id>" }`;
+unknown keys are refused. `ownerAccountId` is optional: without it the request
+works as before (a new box has no label, a replace keeps the stored label);
+with it the box's owner label is set to that account, also over a different
+stored label. Always mounted.
 
 Missing/invalid bearer → **Response** `401` `{ "error": "Unauthorized" }`.
 
@@ -894,11 +902,19 @@ Missing/invalid bearer → **Response** `401` `{ "error": "Unauthorized" }`.
 `{ "error": "Expected a box id of 32 lowercase hex characters" }`.
 
 Bad JSON, another shape, text that is not canonical base64url without
-padding, decoded bytes outside 29–1024, or a first byte other than `0x01` →
+padding, decoded bytes outside 29–1024, a first byte other than `0x01`, or an
+`ownerAccountId` that is not a string →
 **Response** `400` `{ "error": "Expected a JSON body with a held share ciphertext" }`.
+
+`ownerAccountId` is not a UUID → **Response** `400`
+`{ "error": "Expected an owner account id" }`; it is the caller's own id →
+**Response** `400` `{ "error": "The owner must be another account" }`.
 
 The id belongs to another account → **Response** `409`
 `{ "error": "Box id in use" }`; nothing changes.
+
+`ownerAccountId` names no existing account → **Response** `404`
+`{ "error": "No account with that id" }`; nothing changes.
 
 A new id while the account already has 50 boxes → **Response** `409`
 `{ "error": "Too many held shares" }`. Replacing one of the 50 is allowed.
@@ -913,12 +929,54 @@ box id or the ciphertext.
 
 **Storage.** `held_share_box` (`docs/schema/held_share_box.sql`): primary key
 `id`, `account_id` (foreign key to `account` with `ON DELETE CASCADE`,
-indexed), `ciphertext`, `created_at`, `updated_at`. `ciphertext` is a secret
-column: `db_change` keeps only its SHA-256 and `GET /debug/db` only its
-length. Written in one locked step per account. A recovery commit keeps the
-account id and so the boxes; an account merge deletes the merged-away
-account's boxes. Migrated with the auth schema when `DATABASE_URL` is set and covered
-by `db_change`; in memory otherwise.
+indexed), `ciphertext`, `created_at`, `updated_at`, and nullable
+`owner_account_id` (foreign key to `account` with `ON DELETE SET NULL`).
+`ciphertext` is a secret column: `db_change` keeps only its SHA-256 and
+`GET /debug/db` only its length; `owner_account_id` stays plaintext there
+like any other column. Written in one locked step per account, which also
+locks the owner's account row so it cannot be deleted before the write
+commits. A recovery commit keeps the account id and so the boxes; an account
+merge deletes the merged-away account's boxes and sets the owner label to
+NULL on every box labelled with the merged-away account; deleting the owner
+account keeps the box and sets its label to NULL. Migrated with the auth
+schema when `DATABASE_URL` is set and covered by `db_change`; in memory
+otherwise.
+
+### `PUT /me/held-shares/:id/owner`
+
+Bearer session. Labels one of the caller's stored boxes with the owner account
+id the holder's app read from inside it, so an app can label its existing
+boxes in the background, one request per box. Body
+`{ "ownerAccountId": "<account id>" }`; unknown keys are refused. It writes
+only the label: never the ciphertext, the creation time or `updatedAt`.
+Always mounted.
+
+Missing/invalid bearer → **Response** `401` `{ "error": "Unauthorized" }`.
+
+`:id` does not match `^[0-9a-f]{32}$` → **Response** `400`
+`{ "error": "Expected a box id of 32 lowercase hex characters" }`.
+
+Bad JSON, another shape, or an `ownerAccountId` that is not a UUID →
+**Response** `400` `{ "error": "Expected an owner account id" }`. The caller's
+own id → **Response** `400` `{ "error": "The owner must be another account" }`.
+
+No box with that id under the caller's account (also another account's box,
+which stays unchanged) → **Response** `404` `{ "error": "Not found" }`.
+
+`ownerAccountId` names no existing account → **Response** `404`
+`{ "error": "No account with that id" }`.
+
+The box already names a different owner → **Response** `409`
+`{ "error": "Box has another owner" }`; nothing changes. Storing the box
+again with `PUT /me/held-shares/:id` and an `ownerAccountId` sets it anew.
+
+Store throw → **Response** `503` `{ "error": "Held shares are unavailable" }`
+and `account.held_shares.failed` `{ accountId }`.
+
+Success (label stored, or the same owner already stored) → **Response** `200`
+`{ "id", "ownerAccountId" }` (lowercase UUID). Logs
+`account.held_share.labelled` `{ accountId, changed }`; never the box id or the
+owner account id.
 
 ### `DELETE /me/held-shares/:id`
 
@@ -5036,6 +5094,23 @@ wallet) when the LNURL server is configured. Session tokens are plaintext. nsec 
 envelope hex, never decrypted. Unknown or non-UUID id → **Response** `404`.
 Same operator gate as `GET /debug/accounts` (a key token of level `read` or higher).
 
+### `GET /debug/accounts/:id/held-shares`
+
+Operator read of who holds social recovery shares for whom
+(docs/social-recovery.md, The owner label). Same operator gate as
+`GET /debug/accounts/:id` (a key token of level `read` or higher). Unknown or
+non-UUID id → **Response** `404` `{ "error": "Not found" }`.
+
+Success → **Response** `200`
+`{ "accountId", "holds": [ … ], "heldBy": [ … ], "unlabelledElsewhere" }`.
+`holds` are the boxes this account keeps for others, labelled or not;
+`heldBy` the boxes other accounts keep labelled with this account. Each entry
+is `{ "boxId", "holderAccountId", "ownerAccountId", "createdAt" }`, oldest
+first; `ownerAccountId` is `null` for a box without a label, `createdAt` ISO 8601. Never a ciphertext. `unlabelledElsewhere` counts other holders' boxes
+without a label, any of which may hold a share of this account. Logs
+`debug.accounts.held_shares.shown` `{ accountId, holds, heldBy }` (counts,
+never a box id).
+
 ### `GET /debug/accounts/:id/wallet`
 
 Operator read of one account's wallet, read-only: the newest snapshot for its
@@ -5250,7 +5325,10 @@ its `previous_wallet` rows, and its `recovery` passkey challenges. They
 belong to the source's wallets, which go with the source row, and a share's
 additional data is the source id. The source's `held_share_box` rows are
 deleted too: each is sealed to the source id and the source's words, so the
-survivor could never open them. Messages, invoice rows, edit
+survivor could never open them. Every box labelled with the source as its
+owner keeps its holder and bytes, and its `owner_account_id` is set to NULL
+instead of moved: it holds a share of the source's words, and the survivor
+keeps its own wallet. Messages, invoice rows, edit
 history, contacts, push subscriptions, and the other foreign keys to
 `account(id)` are moved. Those foreign keys are read from the catalog
 inside the transaction, so a later table is moved too. A conversation

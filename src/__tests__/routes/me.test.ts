@@ -3577,6 +3577,26 @@ describe('held-share boxes', () => {
     return Promise.resolve(app.request('/me/held-shares', { headers }));
   }
 
+  /** Owner, caller (when an account with a UUID id is needed), and a missing account. */
+  const OWNER = '11111111-1111-4111-8111-111111111111';
+  const SELF = '33333333-3333-4333-8333-333333333333';
+  const UNKNOWN = '44444444-4444-4444-8444-444444444444';
+
+  function label(
+    app: Hono,
+    id: string,
+    body: unknown,
+    headers: Record<string, string> = AUTH,
+  ): Promise<Response> {
+    return Promise.resolve(
+      app.request(`/me/held-shares/${id}/owner`, {
+        method: 'PUT',
+        headers: { ...headers, 'content-type': 'application/json' },
+        body: typeof body === 'string' ? body : JSON.stringify(body),
+      }),
+    );
+  }
+
   function remove(
     app: Hono,
     id: string,
@@ -3695,9 +3715,24 @@ describe('held-share boxes', () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({
       boxes: [
-        { id: BOX_2, ciphertext: replacement, updatedAt: '2026-10-30T10:00:03.000Z' },
-        { id: BOX, ciphertext: CIPHERTEXT, updatedAt: '2026-10-30T10:00:01.000Z' },
-        { id: MIDDLE, ciphertext: CIPHERTEXT, updatedAt: '2026-10-30T10:00:02.000Z' },
+        {
+          id: BOX_2,
+          ciphertext: replacement,
+          ownerAccountId: null,
+          updatedAt: '2026-10-30T10:00:03.000Z',
+        },
+        {
+          id: BOX,
+          ciphertext: CIPHERTEXT,
+          ownerAccountId: null,
+          updatedAt: '2026-10-30T10:00:01.000Z',
+        },
+        {
+          id: MIDDLE,
+          ciphertext: CIPHERTEXT,
+          ownerAccountId: null,
+          updatedAt: '2026-10-30T10:00:02.000Z',
+        },
       ],
     });
     const events = parsedEvents(warn).filter((e) => e['event'] === 'account.held_share.stored');
@@ -3791,7 +3826,13 @@ describe('held-share boxes', () => {
     expect((await remove(app, BOX)).status).toBe(204);
     expect(await (await list(app)).json()).toEqual({ boxes: [] });
     expect(await store.listHeldShareBoxes('other')).toEqual([
-      { id: BOX, ciphertext: Uint8Array.of(1, 2), createdAt: 1, updatedAt: 1 },
+      {
+        id: BOX,
+        ciphertext: Uint8Array.of(1, 2),
+        ownerAccountId: null,
+        createdAt: 1,
+        updatedAt: 1,
+      },
     ]);
     expectNoBoxInLogs();
   });
@@ -3848,20 +3889,277 @@ describe('held-share boxes', () => {
     vi.spyOn(store, 'listHeldShareBoxes').mockRejectedValue(new Error('db down'));
     vi.spyOn(store, 'putHeldShareBox').mockRejectedValue(new Error('db down'));
     vi.spyOn(store, 'deleteHeldShareBox').mockRejectedValue(new Error('db down'));
+    vi.spyOn(store, 'labelHeldShareBox').mockRejectedValue(new Error('db down'));
     const app = mount(store);
     for (const res of [
       await list(app),
       await put(app, BOX, { ciphertext: CIPHERTEXT }),
       await remove(app, BOX),
+      await label(app, BOX, { ownerAccountId: OWNER }),
     ]) {
       expect(res.status).toBe(503);
       expect(await res.json()).toEqual({ error: 'Held shares are unavailable' });
     }
     const events = parsedEvents(warn).map((e) => e['event']);
-    expect(events.filter((e) => e === 'account.held_shares.failed')).toHaveLength(3);
+    expect(events.filter((e) => e === 'account.held_shares.failed')).toHaveLength(4);
     expect(events).not.toContain('account.held_share.stored');
     expect(events).not.toContain('account.held_share.deleted');
+    expect(events).not.toContain('account.held_share.labelled');
     expectNoBoxInLogs();
+  });
+
+  describe('owner label', () => {
+    const OWNER_2 = '22222222-2222-4222-8222-222222222222';
+
+    async function withOwners(store: InMemoryAuthStore): Promise<void> {
+      for (const [id, fill] of [
+        [OWNER, 'd'],
+        [OWNER_2, 'e'],
+      ] as const) {
+        await store.createAccount({
+          id,
+          linkingKey: null,
+          role: 'basis',
+          name: null,
+          forumLawsDismissed: false,
+          location: null,
+          viewKey: fill.repeat(64),
+          createdAt: 1_000_000,
+          rulesAgreedAt: null,
+        });
+      }
+    }
+
+    /** Every logged line must also stay free of the owner account ids. */
+    function expectNoOwnerInLogs(): void {
+      expectNoBoxInLogs([OWNER, OWNER_2]);
+    }
+
+    it('keeps a PUT without an owner exactly as before: no label, same answer', async () => {
+      const store = await seededStore();
+      await withOwners(store);
+      const app = mount(store);
+      const created = await put(app, BOX, { ciphertext: CIPHERTEXT });
+      expect(created.status).toBe(201);
+      expect(Object.keys((await created.json()) as object)).toEqual(['id', 'updatedAt']);
+      expect((await store.listHeldShareBoxes('acc'))[0]?.ownerAccountId).toBeNull();
+    });
+
+    it('stores the owner with a PUT, keeps it on a PUT without one, and sets it anew with another', async () => {
+      const store = await seededStore();
+      await withOwners(store);
+      const app = mount(store);
+      const created = await put(app, BOX, {
+        ciphertext: CIPHERTEXT,
+        ownerAccountId: OWNER.toUpperCase(),
+      });
+      expect(created.status).toBe(201);
+      expect(Object.keys((await created.json()) as object)).toEqual(['id', 'updatedAt']);
+      const listed = (await (await list(app)).json()) as {
+        boxes: Array<{ ownerAccountId: string | null }>;
+      };
+      // Stored in lowercase, as Postgres returns a uuid.
+      expect(listed.boxes[0]?.ownerAccountId).toBe(OWNER);
+      expect((await put(app, BOX, { ciphertext: CIPHERTEXT })).status).toBe(200);
+      expect((await store.listHeldShareBoxes('acc'))[0]?.ownerAccountId).toBe(OWNER);
+      expect(
+        (await put(app, BOX, { ciphertext: CIPHERTEXT, ownerAccountId: OWNER_2 })).status,
+      ).toBe(200);
+      expect((await store.listHeldShareBoxes('acc'))[0]?.ownerAccountId).toBe(OWNER_2);
+      expectNoOwnerInLogs();
+    });
+
+    it('refuses a malformed, own, or unknown owner on PUT without writing', async () => {
+      const store = await seededStore();
+      await withOwners(store);
+      await store.createAccount({
+        id: SELF,
+        linkingKey: null,
+        role: 'basis',
+        name: null,
+        forumLawsDismissed: false,
+        location: null,
+        viewKey: 'f'.repeat(64),
+        createdAt: 1_000_000,
+        rulesAgreedAt: null,
+      });
+      await store.createSession({ token: 'self', accountId: SELF, createdAt: 1_000_000 });
+      const app = mount(store);
+      for (const ownerAccountId of ['acc', '', `${OWNER}x`]) {
+        const res = await put(app, BOX, { ciphertext: CIPHERTEXT, ownerAccountId });
+        expect(res.status).toBe(400);
+        expect(await res.json()).toEqual({ error: 'Expected an owner account id' });
+      }
+      const nonString = await put(app, BOX, { ciphertext: CIPHERTEXT, ownerAccountId: null });
+      expect(nonString.status).toBe(400);
+      expect(await nonString.json()).toEqual({
+        error: 'Expected a JSON body with a held share ciphertext',
+      });
+      const self = await put(
+        app,
+        BOX,
+        { ciphertext: CIPHERTEXT, ownerAccountId: SELF.toUpperCase() },
+        { authorization: 'Bearer self' },
+      );
+      expect(self.status).toBe(400);
+      expect(await self.json()).toEqual({ error: 'The owner must be another account' });
+      const unknown = await put(app, BOX, { ciphertext: CIPHERTEXT, ownerAccountId: UNKNOWN });
+      expect(unknown.status).toBe(404);
+      expect(await unknown.json()).toEqual({ error: 'No account with that id' });
+      expect(await store.listHeldShareBoxes('acc')).toEqual([]);
+      expect(await store.listHeldShareBoxes(SELF)).toEqual([]);
+      expectNoOwnerInLogs();
+    });
+
+    it('labels an own box once, accepts the same owner again, and refuses another', async () => {
+      let clock = Date.parse('2026-12-01T10:00:00.000Z');
+      const store = await seededStore();
+      await store.createSession({ token: 'tok', accountId: 'acc', createdAt: clock });
+      await withOwners(store);
+      const app = mount(store, { clock: () => clock });
+      expect((await put(app, BOX, { ciphertext: CIPHERTEXT })).status).toBe(201);
+      const before = await store.listHeldShareBoxes('acc');
+      clock += 60_000;
+
+      const labelled = await label(app, BOX, { ownerAccountId: OWNER });
+      expect(labelled.status).toBe(200);
+      expect(await labelled.json()).toEqual({ id: BOX, ownerAccountId: OWNER });
+      const again = await label(app, BOX, { ownerAccountId: OWNER.toUpperCase() });
+      expect(again.status).toBe(200);
+      expect(await again.json()).toEqual({ id: BOX, ownerAccountId: OWNER });
+      const other = await label(app, BOX, { ownerAccountId: OWNER_2 });
+      expect(other.status).toBe(409);
+      expect(await other.json()).toEqual({ error: 'Box has another owner' });
+
+      // The ciphertext is byte-identical and both times are unchanged.
+      const after = await store.listHeldShareBoxes('acc');
+      expect(after).toEqual([{ ...before[0], ownerAccountId: OWNER }]);
+      expect(Buffer.from(after[0]!.ciphertext).equals(Buffer.from(BYTES))).toBe(true);
+      expect(await (await list(app)).json()).toEqual({
+        boxes: [
+          {
+            id: BOX,
+            ciphertext: CIPHERTEXT,
+            ownerAccountId: OWNER,
+            updatedAt: '2026-12-01T10:00:00.000Z',
+          },
+        ],
+      });
+      const events = parsedEvents(warn).filter((e) => e['event'] === 'account.held_share.labelled');
+      expect(events).toEqual([
+        expect.objectContaining({ accountId: 'acc', changed: true }),
+        expect.objectContaining({ accountId: 'acc', changed: false }),
+      ]);
+      // A later PUT may set the label anew.
+      expect(
+        (await put(app, BOX, { ciphertext: CIPHERTEXT, ownerAccountId: OWNER_2 })).status,
+      ).toBe(200);
+      expect((await store.listHeldShareBoxes('acc'))[0]?.ownerAccountId).toBe(OWNER_2);
+      expectNoOwnerInLogs();
+    });
+
+    it('refuses a label on another account’s box or an unknown box with 404', async () => {
+      const store = await seededStore();
+      await withOther(store);
+      await withOwners(store);
+      await store.putHeldShareBox({
+        accountId: 'other',
+        id: BOX,
+        ciphertext: Uint8Array.of(1, 2),
+        now: 1,
+        limit: 50,
+      });
+      const app = mount(store);
+      for (const id of [BOX, BOX_2]) {
+        const res = await label(app, id, { ownerAccountId: OWNER });
+        expect(res.status).toBe(404);
+        expect(await res.json()).toEqual({ error: 'Not found' });
+      }
+      expect(await store.listHeldShareBoxes('other')).toEqual([
+        {
+          id: BOX,
+          ciphertext: Uint8Array.of(1, 2),
+          ownerAccountId: null,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ]);
+      expectNoOwnerInLogs();
+    });
+
+    it('refuses a bad id, a bad body, the caller’s own id, and an unknown owner', async () => {
+      const store = await seededStore();
+      await withOwners(store);
+      await store.createAccount({
+        id: SELF,
+        linkingKey: null,
+        role: 'basis',
+        name: null,
+        forumLawsDismissed: false,
+        location: null,
+        viewKey: 'f'.repeat(64),
+        createdAt: 1_000_000,
+        rulesAgreedAt: null,
+      });
+      await store.createSession({ token: 'self', accountId: SELF, createdAt: 1_000_000 });
+      await store.putHeldShareBox({
+        accountId: SELF,
+        id: BOX,
+        ciphertext: BYTES,
+        now: 1,
+        limit: 50,
+      });
+      const app = mount(store);
+      const selfAuth = { authorization: 'Bearer self' };
+
+      const badId = await label(app, 'A'.repeat(32), { ownerAccountId: OWNER }, selfAuth);
+      expect(badId.status).toBe(400);
+      expect(await badId.json()).toEqual({
+        error: 'Expected a box id of 32 lowercase hex characters',
+      });
+      for (const body of [
+        'not json',
+        {},
+        { ownerAccountId: 1 },
+        { ownerAccountId: OWNER, x: 1 },
+        { ownerAccountId: 'acc' },
+      ]) {
+        const res = await label(app, BOX, body, selfAuth);
+        expect(res.status).toBe(400);
+        expect(await res.json()).toEqual({ error: 'Expected an owner account id' });
+      }
+      const self = await label(app, BOX, { ownerAccountId: SELF }, selfAuth);
+      expect(self.status).toBe(400);
+      expect(await self.json()).toEqual({ error: 'The owner must be another account' });
+      const unknown = await label(app, BOX, { ownerAccountId: UNKNOWN }, selfAuth);
+      expect(unknown.status).toBe(404);
+      expect(await unknown.json()).toEqual({ error: 'No account with that id' });
+      expect((await store.listHeldShareBoxes(SELF))[0]?.ownerAccountId).toBeNull();
+      const unauthorized = await label(app, BOX, { ownerAccountId: OWNER }, {});
+      expect(unauthorized.status).toBe(401);
+      expect(await unauthorized.json()).toEqual({ error: 'Unauthorized' });
+      expectNoOwnerInLogs();
+    });
+
+    it('keeps the box without a label when the owner account is deleted', async () => {
+      const store = await seededStore();
+      await withOwners(store);
+      const app = mount(store);
+      expect((await put(app, BOX, { ciphertext: CIPHERTEXT, ownerAccountId: OWNER })).status).toBe(
+        201,
+      );
+      await store.deleteAccount(OWNER);
+      expect(await (await list(app)).json()).toEqual({
+        boxes: [
+          {
+            id: BOX,
+            ciphertext: CIPHERTEXT,
+            ownerAccountId: null,
+            updatedAt: expect.any(String),
+          },
+        ],
+      });
+    });
   });
 });
 

@@ -18,6 +18,9 @@ import {
   type AccountRole,
   type AuthStore,
   type HeldShareBox,
+  type HeldShareBoxLabelResult,
+  type HeldShareBoxLink,
+  type HeldShareBoxLinks,
   type HeldShareBoxPutResult,
   type NostrKeyListRow,
   type NostrKeyRecord,
@@ -131,8 +134,17 @@ interface PreviousWalletRow {
 interface HeldShareBoxRow {
   id: string;
   ciphertext: Uint8Array;
+  owner_account_id: string | null;
   created_at: Date | string;
   updated_at: Date | string;
+}
+
+/** Row shape of the operator read of `held_share_box`, without `ciphertext`. */
+interface HeldShareBoxLinkRow {
+  id: string;
+  account_id: string;
+  owner_account_id: string | null;
+  created_at: Date | string;
 }
 
 /** The account row a social recovery step locks first. */
@@ -1553,13 +1565,15 @@ LIMIT $2`,
 
   async listHeldShareBoxes(accountId: string): Promise<HeldShareBox[]> {
     const rows = await this.#sql.query<HeldShareBoxRow>(
-      `SELECT id, ciphertext, created_at, updated_at FROM held_share_box WHERE account_id = $1
+      `SELECT id, ciphertext, owner_account_id::text AS owner_account_id, created_at, updated_at
+       FROM held_share_box WHERE account_id = $1
        ORDER BY created_at ASC, id COLLATE "C" ASC`,
       [accountId],
     );
     return rows.map((row) => ({
       id: row.id,
       ciphertext: new Uint8Array(row.ciphertext),
+      ownerAccountId: row.owner_account_id,
       createdAt: epochMs(row.created_at),
       updatedAt: epochMs(row.updated_at),
     }));
@@ -1571,10 +1585,11 @@ LIMIT $2`,
     ciphertext: Uint8Array;
     now: number;
     limit: number;
+    ownerAccountId?: string;
   }): Promise<HeldShareBoxPutResult> {
     return this.#recoveryTransactions().begin(async (tx) => {
       // The account lock serializes the count check with the account's other creates.
-      await lockRecoveryAccount(tx, input.accountId);
+      const ownerExists = await lockHolderAndOwner(tx, input.accountId, input.ownerAccountId);
       const existing = await tx.query<{ account_id: string }>(
         'SELECT account_id FROM held_share_box WHERE id = $1',
         [input.id],
@@ -1582,6 +1597,9 @@ LIMIT $2`,
       const owner = existing[0]?.account_id;
       if (owner !== undefined && owner !== input.accountId) {
         return 'taken';
+      }
+      if (!ownerExists) {
+        return 'unknown_owner';
       }
       if (owner === undefined) {
         const counted = await tx.query<{ boxes: number | string }>(
@@ -1593,21 +1611,84 @@ LIMIT $2`,
         }
       }
       // Another account's create of the same id in between leaves the row
-      // unchanged: the conditional update returns no row.
+      // unchanged: the conditional update returns no row. Without an owner a
+      // replace keeps the stored label.
       const written = await tx.query<{ id: string }>(
-        `INSERT INTO held_share_box (id, account_id, ciphertext, created_at, updated_at)
-         VALUES ($1, $2, $3, to_timestamp($4::double precision / 1000.0), to_timestamp($4::double precision / 1000.0))
+        `INSERT INTO held_share_box (id, account_id, ciphertext, created_at, updated_at, owner_account_id)
+         VALUES ($1, $2, $3, to_timestamp($4::double precision / 1000.0), to_timestamp($4::double precision / 1000.0), $5::uuid)
          ON CONFLICT (id) DO UPDATE
-           SET ciphertext = EXCLUDED.ciphertext, updated_at = EXCLUDED.updated_at
+           SET ciphertext = EXCLUDED.ciphertext, updated_at = EXCLUDED.updated_at,
+               owner_account_id = COALESCE(EXCLUDED.owner_account_id, held_share_box.owner_account_id)
            WHERE held_share_box.account_id = EXCLUDED.account_id
          RETURNING id`,
-        [input.id, input.accountId, input.ciphertext, input.now],
+        [input.id, input.accountId, input.ciphertext, input.now, input.ownerAccountId ?? null],
       );
       if (written.length === 0) {
         return 'taken';
       }
       return owner === undefined ? 'created' : 'replaced';
     });
+  }
+
+  async labelHeldShareBox(input: {
+    accountId: string;
+    id: string;
+    ownerAccountId: string;
+  }): Promise<HeldShareBoxLabelResult> {
+    return this.#recoveryTransactions().begin(async (tx) => {
+      // The holder lock serializes the label with the account's PUT and DELETE of the box.
+      const ownerExists = await lockHolderAndOwner(tx, input.accountId, input.ownerAccountId);
+      const boxes = await tx.query<{ owner_account_id: string | null }>(
+        `SELECT owner_account_id::text AS owner_account_id FROM held_share_box
+         WHERE id = $1 AND account_id = $2`,
+        [input.id, input.accountId],
+      );
+      const box = boxes[0];
+      if (box === undefined) {
+        return 'missing';
+      }
+      if (!ownerExists) {
+        return 'unknown_owner';
+      }
+      if (box.owner_account_id === input.ownerAccountId) {
+        return 'same';
+      }
+      if (box.owner_account_id !== null) {
+        return 'labelled_other';
+      }
+      // Only the label: the ciphertext and both times stay as they are.
+      await tx.query(
+        `UPDATE held_share_box SET owner_account_id = $3::uuid
+         WHERE id = $1 AND account_id = $2 AND owner_account_id IS NULL`,
+        [input.id, input.accountId, input.ownerAccountId],
+      );
+      return 'labelled';
+    });
+  }
+
+  async listHeldShareBoxLinks(accountId: string): Promise<HeldShareBoxLinks> {
+    const rows = await this.#sql.query<HeldShareBoxLinkRow>(
+      `SELECT id, account_id::text AS account_id, owner_account_id::text AS owner_account_id, created_at
+       FROM held_share_box WHERE account_id = $1 OR owner_account_id = $1
+       ORDER BY created_at ASC, id COLLATE "C" ASC`,
+      [accountId],
+    );
+    const counted = await this.#sql.query<{ boxes: number | string }>(
+      `SELECT count(*)::int AS boxes FROM held_share_box
+       WHERE owner_account_id IS NULL AND account_id <> $1`,
+      [accountId],
+    );
+    const links: HeldShareBoxLink[] = rows.map((row) => ({
+      id: row.id,
+      holderAccountId: row.account_id,
+      ownerAccountId: row.owner_account_id,
+      createdAt: epochMs(row.created_at),
+    }));
+    return {
+      holds: links.filter((link) => link.holderAccountId === accountId),
+      heldBy: links.filter((link) => link.ownerAccountId === accountId),
+      unlabelledElsewhere: Number(counted[0]?.boxes ?? 0),
+    };
   }
 
   async deleteHeldShareBox(accountId: string, id: string): Promise<void> {
@@ -1753,6 +1834,37 @@ async function lockRecoveryAccount(
     [accountId],
   );
   return rows[0];
+}
+
+/**
+ * Lock a held-share holder's account row as {@link lockRecoveryAccount} does
+ * and, when given, the owner's account row `FOR KEY SHARE`, so the owner
+ * cannot be deleted before the write commits. Both rows are locked in account
+ * id order, so two holders who label boxes with each other cannot deadlock.
+ *
+ * @param tx - Open transaction.
+ * @param holderId - Holder account id.
+ * @param ownerId - Owner account id, or `undefined` for none.
+ * @returns Whether the owner account exists (`true` without an owner).
+ */
+async function lockHolderAndOwner(
+  tx: MergeTx,
+  holderId: string,
+  ownerId: string | undefined,
+): Promise<boolean> {
+  if (ownerId === undefined) {
+    await lockRecoveryAccount(tx, holderId);
+    return true;
+  }
+  const lockOwner = async (): Promise<boolean> =>
+    (await tx.query('SELECT id FROM account WHERE id = $1 FOR KEY SHARE', [ownerId])).length !== 0;
+  if (ownerId < holderId) {
+    const exists = await lockOwner();
+    await lockRecoveryAccount(tx, holderId);
+    return exists;
+  }
+  await lockRecoveryAccount(tx, holderId);
+  return lockOwner();
 }
 
 /** Whether the locked account holds `sparkPubkey` verified and is not session-refused. */

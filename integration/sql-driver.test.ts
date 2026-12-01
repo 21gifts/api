@@ -1829,8 +1829,20 @@ describe('PostgresAuthStore social recovery', () => {
       expect(await put(other.id, first, bytes(5), now)).toBe('taken');
       expect(await put(holder.id, box(), bytes(6), now, 2)).toBe('full');
       expect(await store.listHeldShareBoxes(holder.id)).toEqual([
-        { id: second, ciphertext: bytes(4), createdAt: now, updatedAt: now + 2 },
-        { id: first, ciphertext: bytes(3), createdAt: now + 1, updatedAt: now + 1 },
+        {
+          id: second,
+          ciphertext: bytes(4),
+          ownerAccountId: null,
+          createdAt: now,
+          updatedAt: now + 2,
+        },
+        {
+          id: first,
+          ciphertext: bytes(3),
+          ownerAccountId: null,
+          createdAt: now + 1,
+          updatedAt: now + 1,
+        },
       ]);
       expect(await store.listHeldShareBoxes(other.id)).toEqual([]);
       await store.deleteHeldShareBox(other.id, first);
@@ -1894,6 +1906,137 @@ describe('PostgresAuthStore social recovery', () => {
     }
   });
 
+  test('held-share owner labels: put, label, refusals, operator read, db_change, and owner delete', async () => {
+    const { client, sql, store } = await setup();
+    try {
+      const holder = await recoverable(store, walletKey());
+      const owner = await recoverable(store, walletKey());
+      const owner2 = await recoverable(store, walletKey());
+      const box = (): string => hex64().slice(0, 32);
+      const bytes = (fill: number): Uint8Array => {
+        const out = new Uint8Array(40).fill(fill);
+        out[0] = 1;
+        return out;
+      };
+      const raw = async (id: string) =>
+        (
+          await client.query<{
+            ciphertext: Uint8Array;
+            owner_account_id: string | null;
+            created_at: Date;
+            updated_at: Date;
+          }>(
+            'SELECT ciphertext, owner_account_id::text AS owner_account_id, created_at, updated_at FROM held_share_box WHERE id = $1',
+            [id],
+          )
+        )[0];
+      const now = Date.now();
+      const labelled = box();
+      const unlabelled = box();
+      const unknownOwner = '00000000-0000-4000-8000-000000000000';
+
+      // PUT without an owner works as before; with one it stores the label.
+      expect(
+        await store.putHeldShareBox({
+          accountId: holder.id,
+          id: unlabelled,
+          ciphertext: bytes(2),
+          now,
+          limit: 50,
+        }),
+      ).toBe('created');
+      expect((await raw(unlabelled))?.owner_account_id).toBeNull();
+      expect(
+        await store.putHeldShareBox({
+          accountId: holder.id,
+          id: labelled,
+          ciphertext: bytes(3),
+          now: now + 1,
+          limit: 50,
+          ownerAccountId: owner.id,
+        }),
+      ).toBe('created');
+      expect((await raw(labelled))?.owner_account_id).toBe(owner.id);
+      // A replace without an owner keeps the label.
+      expect(
+        await store.putHeldShareBox({
+          accountId: holder.id,
+          id: labelled,
+          ciphertext: bytes(4),
+          now: now + 2,
+          limit: 50,
+        }),
+      ).toBe('replaced');
+      expect((await raw(labelled))?.owner_account_id).toBe(owner.id);
+      expect(
+        await store.putHeldShareBox({
+          accountId: holder.id,
+          id: box(),
+          ciphertext: bytes(5),
+          now,
+          limit: 50,
+          ownerAccountId: unknownOwner,
+        }),
+      ).toBe('unknown_owner');
+      expect(await countRows(client, 'held_share_box', holder.id)).toBe(2);
+
+      // Labelling writes only the label: same bytes, same times.
+      const before = await raw(unlabelled);
+      const label = (accountId: string, id: string, ownerAccountId: string) =>
+        store.labelHeldShareBox({ accountId, id, ownerAccountId });
+      expect(await label(owner.id, unlabelled, owner2.id)).toBe('missing');
+      expect(await label(holder.id, box(), owner.id)).toBe('missing');
+      expect(await label(holder.id, unlabelled, unknownOwner)).toBe('unknown_owner');
+      expect((await raw(unlabelled))?.owner_account_id).toBeNull();
+      expect(await label(holder.id, unlabelled, owner2.id)).toBe('labelled');
+      expect(await label(holder.id, unlabelled, owner2.id)).toBe('same');
+      expect(await label(holder.id, unlabelled, owner.id)).toBe('labelled_other');
+      const after = await raw(unlabelled);
+      expect(after?.owner_account_id).toBe(owner2.id);
+      expect(Buffer.from(after!.ciphertext).equals(Buffer.from(before!.ciphertext))).toBe(true);
+      expect(after?.created_at.getTime()).toBe(before?.created_at.getTime());
+      expect(after?.updated_at.getTime()).toBe(before?.updated_at.getTime());
+
+      // The label change is in db_change in plaintext; the ciphertext only as its hash.
+      const changes = await client.query<{
+        before: Record<string, unknown> | null;
+        after: Record<string, unknown> | null;
+      }>(
+        `SELECT before, after FROM db_change
+         WHERE table_name = 'held_share_box' AND op = 'UPDATE' AND after ->> 'id' = $1
+         ORDER BY id DESC LIMIT 1`,
+        [unlabelled],
+      );
+      expect(changes[0]?.before?.['owner_account_id']).toBeNull();
+      expect(changes[0]?.after?.['owner_account_id']).toBe(owner2.id);
+      expect(changes[0]?.after?.['ciphertext']).toBe(changes[0]?.before?.['ciphertext']);
+      expect(JSON.stringify(changes)).not.toContain(Buffer.from(bytes(2)).toString('hex'));
+
+      // Operator read in both directions, without ciphertexts.
+      const links = await store.listHeldShareBoxLinks(owner.id);
+      expect(links.holds).toEqual([]);
+      expect(links.heldBy).toEqual([
+        { id: labelled, holderAccountId: holder.id, ownerAccountId: owner.id, createdAt: now + 1 },
+      ]);
+      expect(links.unlabelledElsewhere).toBeGreaterThanOrEqual(0);
+      const holding = await store.listHeldShareBoxLinks(holder.id);
+      expect(holding.holds.map((link) => [link.id, link.ownerAccountId])).toEqual([
+        [unlabelled, owner2.id],
+        [labelled, owner.id],
+      ]);
+
+      // Deleting the owner account keeps the box and clears its label.
+      const ciphertextBefore = (await raw(labelled))?.ciphertext;
+      await store.deleteAccount(owner.id);
+      const kept = await raw(labelled);
+      expect(kept?.owner_account_id).toBeNull();
+      expect(Buffer.from(kept!.ciphertext).equals(Buffer.from(ciphertextBefore!))).toBe(true);
+      expect(await countRows(client, 'held_share_box', holder.id)).toBe(2);
+    } finally {
+      await closeIfPossible(sql);
+    }
+  });
+
   test('mergeAccounts deletes the merged account social recovery rows', async () => {
     const { client, mergeDb, sql } = createBunSqlClient(databaseUrl);
     try {
@@ -1948,6 +2091,20 @@ describe('PostgresAuthStore social recovery', () => {
           ciphertext: boxBytes,
           now: now + 1,
           limit: 50,
+          ownerAccountId: from.id,
+        }),
+      ).toBe('created');
+      // A third holder keeps a share labelled with the merged account.
+      const third = await recoverable(store, walletKey());
+      const thirdBox = hex64().slice(0, 32);
+      expect(
+        await store.putHeldShareBox({
+          accountId: third.id,
+          id: thirdBox,
+          ciphertext: boxBytes,
+          now,
+          limit: 50,
+          ownerAccountId: from.id,
         }),
       ).toBe('created');
       for (const table of ['recovery_share', 'pending_recovery', 'previous_wallet']) {
@@ -1976,6 +2133,18 @@ describe('PostgresAuthStore social recovery', () => {
         [droppedBox],
       );
       expect(dropped[0]?.n).toBe(0);
+      // Labels naming the merged account are cleared, not moved to the
+      // survivor, which keeps its own wallet; the boxes and bytes stay.
+      expect((await store.listHeldShareBoxes(into.id))[0]?.ownerAccountId).toBeNull();
+      expect(await store.listHeldShareBoxes(third.id)).toEqual([
+        {
+          id: thirdBox,
+          ciphertext: boxBytes,
+          ownerAccountId: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ]);
       expect(await store.getAccount(from.id)).toBeUndefined();
     } finally {
       await closeIfPossible(sql);

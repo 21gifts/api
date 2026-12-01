@@ -3565,9 +3565,27 @@ describe('InMemoryAuthStore social recovery', () => {
       expect(await putBox(store, 'acc', BOX_C, 9, NOW + 5)).toBe('replaced');
       const listed = await store.listHeldShareBoxes('acc');
       expect(listed).toEqual([
-        { id: BOX_B, ciphertext: Uint8Array.of(1, 2), createdAt: NOW, updatedAt: NOW },
-        { id: BOX_C, ciphertext: Uint8Array.of(1, 9), createdAt: NOW, updatedAt: NOW + 5 },
-        { id: BOX_A, ciphertext: Uint8Array.of(1, 1), createdAt: NOW + 1, updatedAt: NOW + 1 },
+        {
+          id: BOX_B,
+          ciphertext: Uint8Array.of(1, 2),
+          ownerAccountId: null,
+          createdAt: NOW,
+          updatedAt: NOW,
+        },
+        {
+          id: BOX_C,
+          ciphertext: Uint8Array.of(1, 9),
+          ownerAccountId: null,
+          createdAt: NOW,
+          updatedAt: NOW + 5,
+        },
+        {
+          id: BOX_A,
+          ciphertext: Uint8Array.of(1, 1),
+          ownerAccountId: null,
+          createdAt: NOW + 1,
+          updatedAt: NOW + 1,
+        },
       ]);
       // A listed copy cannot change the stored bytes.
       listed[0]!.ciphertext[1] = 0;
@@ -3623,7 +3641,13 @@ describe('InMemoryAuthStore social recovery', () => {
       ).toBe('committed');
       expect((await store.getAccount('acc'))?.sparkPubkey).toBe(NEW);
       expect(await store.listHeldShareBoxes('acc')).toEqual([
-        { id: BOX_A, ciphertext: Uint8Array.of(1, 1), createdAt: NOW, updatedAt: NOW },
+        {
+          id: BOX_A,
+          ciphertext: Uint8Array.of(1, 1),
+          ownerAccountId: null,
+          createdAt: NOW,
+          updatedAt: NOW,
+        },
       ]);
     });
 
@@ -3638,6 +3662,153 @@ describe('InMemoryAuthStore social recovery', () => {
       expect((await store.listHeldShareBoxes('other')).map((box) => box.id)).toEqual([BOX_B]);
       // The id is free again.
       expect(await putBox(store, 'other', BOX_A, 3)).toBe('created');
+    });
+
+    function putOwned(
+      store: InMemoryAuthStore,
+      accountId: string,
+      id: string,
+      byte: number,
+      ownerAccountId: string,
+      now = NOW,
+    ): Promise<string> {
+      return store.putHeldShareBox({
+        accountId,
+        id,
+        ciphertext: Uint8Array.of(1, byte),
+        now,
+        limit: 50,
+        ownerAccountId,
+      });
+    }
+
+    it('stores an owner label with a box, keeps it on a replace without one, and sets it anew with one', async () => {
+      const store = new InMemoryAuthStore();
+      await recoverable(store, 'acc', 'ada');
+      await recoverable(store, 'owner', 'bob', THIRD);
+      await recoverable(store, 'owner2', 'cy', NEW);
+      expect(await putOwned(store, 'acc', BOX_A, 1, 'owner')).toBe('created');
+      expect(await putBox(store, 'acc', BOX_A, 2, NOW + 1)).toBe('replaced');
+      expect(await store.listHeldShareBoxes('acc')).toEqual([
+        {
+          id: BOX_A,
+          ciphertext: Uint8Array.of(1, 2),
+          ownerAccountId: 'owner',
+          createdAt: NOW,
+          updatedAt: NOW + 1,
+        },
+      ]);
+      expect(await putOwned(store, 'acc', BOX_A, 3, 'owner2', NOW + 2)).toBe('replaced');
+      expect((await store.listHeldShareBoxes('acc'))[0]?.ownerAccountId).toBe('owner2');
+    });
+
+    it('refuses an unknown owner on PUT without writing', async () => {
+      const store = new InMemoryAuthStore();
+      await recoverable(store, 'acc', 'ada');
+      expect(await putOwned(store, 'acc', BOX_A, 1, 'nobody')).toBe('unknown_owner');
+      expect(await store.listHeldShareBoxes('acc')).toEqual([]);
+      expect(await putBox(store, 'acc', BOX_A, 1)).toBe('created');
+      expect(await putOwned(store, 'acc', BOX_A, 9, 'nobody', NOW + 1)).toBe('unknown_owner');
+      expect(await store.listHeldShareBoxes('acc')).toEqual([
+        {
+          id: BOX_A,
+          ciphertext: Uint8Array.of(1, 1),
+          ownerAccountId: null,
+          createdAt: NOW,
+          updatedAt: NOW,
+        },
+      ]);
+      // Another account's id stays `taken`, also with an unknown owner.
+      await recoverable(store, 'other', 'bob', THIRD);
+      expect(await putOwned(store, 'other', BOX_A, 2, 'nobody')).toBe('taken');
+    });
+
+    it('labels only an unlabelled own box, accepts the same owner again, and refuses another', async () => {
+      const store = new InMemoryAuthStore();
+      await recoverable(store, 'acc', 'ada');
+      await recoverable(store, 'other', 'bob', THIRD);
+      await recoverable(store, 'owner', 'cy', NEW);
+      expect(await putBox(store, 'acc', BOX_A, 1)).toBe('created');
+      expect(await putBox(store, 'other', BOX_B, 2)).toBe('created');
+      const before = await store.listHeldShareBoxes('acc');
+
+      const label = (accountId: string, id: string, ownerAccountId: string): Promise<string> =>
+        store.labelHeldShareBox({ accountId, id, ownerAccountId });
+      expect(await label('acc', BOX_C, 'owner')).toBe('missing');
+      // Another account's box cannot be labelled by the caller.
+      expect(await label('acc', BOX_B, 'owner')).toBe('missing');
+      expect((await store.listHeldShareBoxes('other'))[0]?.ownerAccountId).toBeNull();
+      expect(await label('acc', BOX_A, 'nobody')).toBe('unknown_owner');
+      expect(await label('acc', BOX_A, 'owner')).toBe('labelled');
+      expect(await label('acc', BOX_A, 'owner')).toBe('same');
+      expect(await label('acc', BOX_A, 'other')).toBe('labelled_other');
+
+      // Only the label changed: same bytes, same creation and update time.
+      const after = await store.listHeldShareBoxes('acc');
+      expect(after).toEqual([{ ...before[0], ownerAccountId: 'owner' }]);
+      expect(Buffer.from(after[0]!.ciphertext).equals(Buffer.from(before[0]!.ciphertext))).toBe(
+        true,
+      );
+    });
+
+    it('keeps a box without a label when its owner account is deleted', async () => {
+      const store = new InMemoryAuthStore();
+      await recoverable(store, 'acc', 'ada');
+      await recoverable(store, 'owner', 'bob', THIRD);
+      expect(await putOwned(store, 'acc', BOX_A, 1, 'owner')).toBe('created');
+      expect(await putBox(store, 'acc', BOX_B, 2)).toBe('created');
+      await store.deleteAccount('owner');
+      expect(await store.listHeldShareBoxes('acc')).toEqual([
+        {
+          id: BOX_A,
+          ciphertext: Uint8Array.of(1, 1),
+          ownerAccountId: null,
+          createdAt: NOW,
+          updatedAt: NOW,
+        },
+        {
+          id: BOX_B,
+          ciphertext: Uint8Array.of(1, 2),
+          ownerAccountId: null,
+          createdAt: NOW,
+          updatedAt: NOW,
+        },
+      ]);
+    });
+
+    it('lists the boxes an account keeps and the boxes labelled with it, without ciphertexts', async () => {
+      const store = new InMemoryAuthStore();
+      await recoverable(store, 'acc', 'ada');
+      await recoverable(store, 'owner', 'bob', THIRD);
+      await recoverable(store, 'third', 'cy', NEW);
+      expect(await putOwned(store, 'acc', BOX_B, 1, 'owner', NOW)).toBe('created');
+      expect(await putBox(store, 'acc', BOX_A, 2, NOW)).toBe('created');
+      expect(await putOwned(store, 'third', BOX_C, 3, 'acc', NOW + 1)).toBe('created');
+      expect(await putBox(store, 'third', 'd'.repeat(32), 4, NOW + 2)).toBe('created');
+      expect(await putBox(store, 'owner', 'e'.repeat(32), 5, NOW + 3)).toBe('created');
+
+      expect(await store.listHeldShareBoxLinks('acc')).toEqual({
+        holds: [
+          { id: BOX_A, holderAccountId: 'acc', ownerAccountId: null, createdAt: NOW },
+          { id: BOX_B, holderAccountId: 'acc', ownerAccountId: 'owner', createdAt: NOW },
+        ],
+        heldBy: [
+          { id: BOX_C, holderAccountId: 'third', ownerAccountId: 'acc', createdAt: NOW + 1 },
+        ],
+        unlabelledElsewhere: 2,
+      });
+      expect(await store.listHeldShareBoxLinks('owner')).toEqual({
+        holds: [
+          {
+            id: 'e'.repeat(32),
+            holderAccountId: 'owner',
+            ownerAccountId: null,
+            createdAt: NOW + 3,
+          },
+        ],
+        heldBy: [{ id: BOX_B, holderAccountId: 'acc', ownerAccountId: 'owner', createdAt: NOW }],
+        unlabelledElsewhere: 2,
+      });
     });
   });
 });
