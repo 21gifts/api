@@ -139,12 +139,17 @@ interface HeldShareBoxRow {
   updated_at: Date | string;
 }
 
-/** Row shape of the operator read of `held_share_box`, without `ciphertext`. */
+/**
+ * Row shape of the operator read of `held_share_box`, without `ciphertext`:
+ * the box columns (all NULL on the one row of an account without boxes) and
+ * the count of other holders' unlabeled boxes, the same on every row.
+ */
 interface HeldShareBoxLinkRow {
-  id: string;
-  account_id: string;
+  id: string | null;
+  account_id: string | null;
   owner_account_id: string | null;
-  created_at: Date | string;
+  created_at: Date | string | null;
+  boxes: number | string;
 }
 
 /** The account row a social recovery step locks first. */
@@ -1654,7 +1659,7 @@ LIMIT $2`,
         return 'same';
       }
       if (box.owner_account_id !== null) {
-        return 'labelled_other';
+        return 'labeled_other';
       }
       // Only the label: the ciphertext and both times stay as they are.
       await tx.query(
@@ -1662,32 +1667,39 @@ LIMIT $2`,
          WHERE id = $1 AND account_id = $2 AND owner_account_id IS NULL`,
         [input.id, input.accountId, input.ownerAccountId],
       );
-      return 'labelled';
+      return 'labeled';
     });
   }
 
   async listHeldShareBoxLinks(accountId: string): Promise<HeldShareBoxLinks> {
+    // One statement, so the lists and the unlabeled count come from one
+    // snapshot: a label committed in between cannot drop a box from both.
+    // The count row is always there; without a box its link columns are NULL.
     const rows = await this.#sql.query<HeldShareBoxLinkRow>(
-      `SELECT id, account_id::text AS account_id, owner_account_id::text AS owner_account_id, created_at
-       FROM held_share_box WHERE account_id = $1 OR owner_account_id = $1
-       ORDER BY created_at ASC, id COLLATE "C" ASC`,
+      `SELECT b.id, b.account_id::text AS account_id, b.owner_account_id::text AS owner_account_id,
+              b.created_at, counted.boxes
+       FROM (SELECT count(*)::int AS boxes FROM held_share_box
+             WHERE owner_account_id IS NULL AND account_id <> $1) AS counted
+       LEFT JOIN held_share_box AS b ON b.account_id = $1 OR b.owner_account_id = $1
+       ORDER BY b.created_at ASC, b.id COLLATE "C" ASC`,
       [accountId],
     );
-    const counted = await this.#sql.query<{ boxes: number | string }>(
-      `SELECT count(*)::int AS boxes FROM held_share_box
-       WHERE owner_account_id IS NULL AND account_id <> $1`,
-      [accountId],
-    );
-    const links: HeldShareBoxLink[] = rows.map((row) => ({
-      id: row.id,
-      holderAccountId: row.account_id,
-      ownerAccountId: row.owner_account_id,
-      createdAt: epochMs(row.created_at),
-    }));
+    const links: HeldShareBoxLink[] = [];
+    for (const row of rows) {
+      // `account_id` and `created_at` are NOT NULL, so a row with a box id has both.
+      if (row.id !== null) {
+        links.push({
+          id: row.id,
+          holderAccountId: row.account_id as string,
+          ownerAccountId: row.owner_account_id,
+          createdAt: epochMs(row.created_at as Date | string),
+        });
+      }
+    }
     return {
       holds: links.filter((link) => link.holderAccountId === accountId),
       heldBy: links.filter((link) => link.ownerAccountId === accountId),
-      unlabelledElsewhere: Number(counted[0]?.boxes ?? 0),
+      unlabeledElsewhere: Number(rows[0]?.boxes ?? 0),
     };
   }
 

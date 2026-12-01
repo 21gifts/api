@@ -243,10 +243,12 @@ const HELD_SHARE_BASE64URL = /^[A-Za-z0-9_-]{1,1366}$/;
 
 /**
  * Body schema for storing a held-share box, with the optional owner account
- * id the holder's app reports. Unknown keys are 400.
+ * id the holder's app reports. Unknown keys are 400. The owner id is checked
+ * by {@link heldShareOwner}, so a present value of another type gets the
+ * owner error, as on the label route.
  */
 const heldShareBody = z
-  .object({ ciphertext: z.string(), ownerAccountId: z.string().optional() })
+  .object({ ciphertext: z.string(), ownerAccountId: z.unknown().optional() })
   .strict();
 
 /** Single 400 copy for a missing or invalid held-share box body. */
@@ -273,15 +275,16 @@ const HELD_SHARE_OWNER_UNKNOWN_ERROR = 'No account with that id';
 /**
  * Check an owner account id the holder's app reports for one of its boxes.
  *
- * @param ownerAccountId - The reported id.
+ * @param ownerAccountId - The reported value.
  * @param holderAccountId - The caller's account id.
- * @returns The id in lowercase, or the 400 copy for a malformed id or the caller's own id.
+ * @returns The id in lowercase, or the 400 copy for a value that is not a
+ *   UUID string or for the caller's own id.
  */
 function heldShareOwner(
-  ownerAccountId: string,
+  ownerAccountId: unknown,
   holderAccountId: string,
 ): { ok: true; ownerAccountId: string } | { ok: false; error: string } {
-  if (!HELD_SHARE_OWNER_ID.test(ownerAccountId)) {
+  if (typeof ownerAccountId !== 'string' || !HELD_SHARE_OWNER_ID.test(ownerAccountId)) {
     return { ok: false, error: HELD_SHARE_OWNER_ERROR };
   }
   const owner = ownerAccountId.toLowerCase();
@@ -1751,12 +1754,12 @@ export function meRoutes(deps: MeRouteDeps): Hono {
     if (result === 'unknown_owner') {
       return c.json({ error: HELD_SHARE_OWNER_UNKNOWN_ERROR }, 404);
     }
-    if (result === 'labelled_other') {
+    if (result === 'labeled_other') {
       return c.json({ error: 'Box has another owner' }, 409);
     }
-    logEvent('account.held_share.labelled', {
+    logEvent('account.held_share.labeled', {
       accountId: account.id,
-      changed: result === 'labelled',
+      changed: result === 'labeled',
     });
     return c.json({ id, ownerAccountId: owner.ownerAccountId }, 200);
   });

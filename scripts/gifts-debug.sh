@@ -53,7 +53,7 @@
 #   gifts-debug account <id>         # GET /debug/accounts/:id JSON
 #   gifts-debug held-shares <account-id> [--raw]
 #                                    # held-share boxes the account keeps for others and those
-#                                    # labelled with it (ids and times, never a ciphertext);
+#                                    # labeled with it (ids and times, never a ciphertext);
 #                                    # a box without a label shows "(no label)"
 #   gifts-debug wallet <account-id|username> [--limit N] [--all]
 #                                    # balance with age and payment history
@@ -399,9 +399,9 @@ def rows(title, items):
         print("%s\t%s\t%s\t%s" % (row.get("boxId", ""), row.get("holderAccountId", ""), owner, row.get("createdAt", "")))
 rows("holds (boxes this account keeps for others)", data.get("holds") or [])
 print()
-rows("heldBy (boxes other accounts keep labelled with this account)", data.get("heldBy") or [])
+rows("heldBy (boxes other accounts keep labeled with this account)", data.get("heldBy") or [])
 print()
-print("unlabelledElsewhere\t%s" % data.get("unlabelledElsewhere", ""))
+print("unlabeledElsewhere\t%s" % data.get("unlabeledElsewhere", ""))
 '
 }
 

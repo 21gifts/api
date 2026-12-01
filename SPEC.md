@@ -902,11 +902,11 @@ Missing/invalid bearer → **Response** `401` `{ "error": "Unauthorized" }`.
 `{ "error": "Expected a box id of 32 lowercase hex characters" }`.
 
 Bad JSON, another shape, text that is not canonical base64url without
-padding, decoded bytes outside 29–1024, a first byte other than `0x01`, or an
-`ownerAccountId` that is not a string →
+padding, decoded bytes outside 29–1024, or a first byte other than `0x01` →
 **Response** `400` `{ "error": "Expected a JSON body with a held share ciphertext" }`.
 
-`ownerAccountId` is not a UUID → **Response** `400`
+`ownerAccountId` is present but not a UUID string (also `null`, a number, or
+an array) → **Response** `400`
 `{ "error": "Expected an owner account id" }`; it is the caller's own id →
 **Response** `400` `{ "error": "The owner must be another account" }`.
 
@@ -975,7 +975,7 @@ and `account.held_shares.failed` `{ accountId }`.
 
 Success (label stored, or the same owner already stored) → **Response** `200`
 `{ "id", "ownerAccountId" }` (lowercase UUID). Logs
-`account.held_share.labelled` `{ accountId, changed }`; never the box id or the
+`account.held_share.labeled` `{ accountId, changed }`; never the box id or the
 owner account id.
 
 ### `DELETE /me/held-shares/:id`
@@ -5102,11 +5102,11 @@ Operator read of who holds social recovery shares for whom
 non-UUID id → **Response** `404` `{ "error": "Not found" }`.
 
 Success → **Response** `200`
-`{ "accountId", "holds": [ … ], "heldBy": [ … ], "unlabelledElsewhere" }`.
+`{ "accountId", "holds": [ … ], "heldBy": [ … ], "unlabeledElsewhere" }`.
 `holds` are the boxes this account keeps for others, labelled or not;
 `heldBy` the boxes other accounts keep labelled with this account. Each entry
 is `{ "boxId", "holderAccountId", "ownerAccountId", "createdAt" }`, oldest
-first; `ownerAccountId` is `null` for a box without a label, `createdAt` ISO 8601. Never a ciphertext. `unlabelledElsewhere` counts other holders' boxes
+first; `ownerAccountId` is `null` for a box without a label, `createdAt` ISO 8601. Never a ciphertext. `unlabeledElsewhere` counts other holders' boxes
 without a label, any of which may hold a share of this account. Logs
 `debug.accounts.held_shares.shown` `{ accountId, holds, heldBy }` (counts,
 never a box id).

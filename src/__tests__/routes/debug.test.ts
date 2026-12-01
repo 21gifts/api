@@ -1748,7 +1748,7 @@ describe('debugRoutes', () => {
 
   describe('GET /debug/accounts/:id/held-shares', () => {
     const BOX_HELD = 'a'.repeat(32);
-    const BOX_UNLABELLED = 'b'.repeat(32);
+    const BOX_UNLABELED = 'b'.repeat(32);
     const BOX_FOR = 'c'.repeat(32);
     const BOX_ELSEWHERE = 'd'.repeat(32);
     const CIPHERTEXT = Uint8Array.from({ length: 29 }, (_, i) => (i === 0 ? 1 : 7));
@@ -1768,7 +1768,7 @@ describe('debugRoutes', () => {
           ...(ownerAccountId === undefined ? {} : { ownerAccountId }),
         });
       await put(MERGE_FROM, BOX_HELD, 1_000, MERGE_INTO);
-      await put(MERGE_FROM, BOX_UNLABELLED, 2_000);
+      await put(MERGE_FROM, BOX_UNLABELED, 2_000);
       await put(MERGE_INTO, BOX_FOR, 3_000, MERGE_FROM);
       await put(MERGE_MISSING, BOX_ELSEWHERE, 4_000);
       return store;
@@ -1796,7 +1796,7 @@ describe('debugRoutes', () => {
             createdAt: '1970-01-01T00:00:01.000Z',
           },
           {
-            boxId: BOX_UNLABELLED,
+            boxId: BOX_UNLABELED,
             holderAccountId: MERGE_FROM,
             ownerAccountId: null,
             createdAt: '1970-01-01T00:00:02.000Z',
@@ -1810,7 +1810,7 @@ describe('debugRoutes', () => {
             createdAt: '1970-01-01T00:00:03.000Z',
           },
         ],
-        unlabelledElsewhere: 1,
+        unlabeledElsewhere: 1,
       });
       expect(JSON.stringify(body)).not.toContain(Buffer.from(CIPHERTEXT).toString('base64url'));
       expect(JSON.stringify(body)).not.toContain('ciphertext');
@@ -1822,7 +1822,7 @@ describe('debugRoutes', () => {
       ]);
       // The log carries counts, never a box id.
       const logged = warn.mock.calls.map((call) => String(call[0])).join('\n');
-      for (const id of [BOX_HELD, BOX_UNLABELLED, BOX_FOR, BOX_ELSEWHERE]) {
+      for (const id of [BOX_HELD, BOX_UNLABELED, BOX_FOR, BOX_ELSEWHERE]) {
         expect(logged).not.toContain(id);
       }
     });

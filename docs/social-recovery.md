@@ -252,7 +252,7 @@ unchanged.
   the account keeps for others (`holds`, labelled or not) and the boxes other
   accounts keep labelled with it (`heldBy`), each with box id, holder account
   id, owner account id (or `null` for no label) and creation time, never a
-  ciphertext. `unlabelledElsewhere` counts the other holders' boxes without a
+  ciphertext. `unlabeledElsewhere` counts the other holders' boxes without a
   label; any of them may hold a share of the account, so `heldBy` is complete
   only when it is 0.
 - **Merge.** A merge never keeps the merged-away account's wallet: its

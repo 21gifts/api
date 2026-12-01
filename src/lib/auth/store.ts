@@ -375,14 +375,14 @@ export interface HeldShareBox {
 export type HeldShareBoxPutResult = 'created' | 'replaced' | 'taken' | 'full' | 'unknown_owner';
 
 /**
- * Result of {@link AuthStore.labelHeldShareBox}: `labelled` stored the owner
+ * Result of {@link AuthStore.labelHeldShareBox}: `labeled` stored the owner
  * on a box without one, `same` found that owner already stored (no write),
- * `missing` means the caller has no box with that id, `labelled_other` that
+ * `missing` means the caller has no box with that id, `labeled_other` that
  * the box already names a different owner, and `unknown_owner` that the
  * owner account does not exist (no write for any of the last three).
  */
 export type HeldShareBoxLabelResult =
-  'labelled' | 'same' | 'missing' | 'labelled_other' | 'unknown_owner';
+  'labeled' | 'same' | 'missing' | 'labeled_other' | 'unknown_owner';
 
 /** One held-share box as the operator read shows it: ids and creation time, never the ciphertext. */
 export interface HeldShareBoxLink {
@@ -398,12 +398,12 @@ export interface HeldShareBoxLink {
 
 /** Answer of {@link AuthStore.listHeldShareBoxLinks} for one account. */
 export interface HeldShareBoxLinks {
-  /** Boxes this account keeps for others, labelled or not, oldest first. */
+  /** Boxes this account keeps for others, labeled or not, oldest first. */
   holds: HeldShareBoxLink[];
-  /** Boxes labelled with this account (kept by other accounts), oldest first. */
+  /** Boxes labeled with this account (kept by other accounts), oldest first. */
   heldBy: HeldShareBoxLink[];
   /** Boxes of other holders without a label; any of them may hold a share of this account. */
-  unlabelledElsewhere: number;
+  unlabeledElsewhere: number;
 }
 
 /** Stage of a passkey renew ceremony. */
@@ -1091,7 +1091,7 @@ export interface AuthStore {
   }): Promise<HeldShareBoxLabelResult>;
   /**
    * Operator read: the boxes the account keeps for others and the boxes
-   * other accounts keep labelled with it, without ciphertexts.
+   * other accounts keep labeled with it, without ciphertexts.
    *
    * @param accountId - Account id.
    * @returns Both lists oldest first (creation time, then id) and the count of
@@ -2300,10 +2300,10 @@ export class InMemoryAuthStore implements AuthStore {
       return 'same';
     }
     if (box.ownerAccountId !== null) {
-      return 'labelled_other';
+      return 'labeled_other';
     }
     box.ownerAccountId = input.ownerAccountId;
-    return 'labelled';
+    return 'labeled';
   }
 
   async listHeldShareBoxLinks(accountId: string): Promise<HeldShareBoxLinks> {
@@ -2318,7 +2318,7 @@ export class InMemoryAuthStore implements AuthStore {
     return {
       holds: links.filter((link) => link.holderAccountId === accountId),
       heldBy: links.filter((link) => link.ownerAccountId === accountId),
-      unlabelledElsewhere: links.filter(
+      unlabeledElsewhere: links.filter(
         (link) => link.ownerAccountId === null && link.holderAccountId !== accountId,
       ).length,
     };

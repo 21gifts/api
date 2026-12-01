@@ -3723,7 +3723,7 @@ describe('InMemoryAuthStore social recovery', () => {
       expect(await putOwned(store, 'other', BOX_A, 2, 'nobody')).toBe('taken');
     });
 
-    it('labels only an unlabelled own box, accepts the same owner again, and refuses another', async () => {
+    it('labels only an unlabeled own box, accepts the same owner again, and refuses another', async () => {
       const store = new InMemoryAuthStore();
       await recoverable(store, 'acc', 'ada');
       await recoverable(store, 'other', 'bob', THIRD);
@@ -3735,13 +3735,13 @@ describe('InMemoryAuthStore social recovery', () => {
       const label = (accountId: string, id: string, ownerAccountId: string): Promise<string> =>
         store.labelHeldShareBox({ accountId, id, ownerAccountId });
       expect(await label('acc', BOX_C, 'owner')).toBe('missing');
-      // Another account's box cannot be labelled by the caller.
+      // Another account's box cannot be labeled by the caller.
       expect(await label('acc', BOX_B, 'owner')).toBe('missing');
       expect((await store.listHeldShareBoxes('other'))[0]?.ownerAccountId).toBeNull();
       expect(await label('acc', BOX_A, 'nobody')).toBe('unknown_owner');
-      expect(await label('acc', BOX_A, 'owner')).toBe('labelled');
+      expect(await label('acc', BOX_A, 'owner')).toBe('labeled');
       expect(await label('acc', BOX_A, 'owner')).toBe('same');
-      expect(await label('acc', BOX_A, 'other')).toBe('labelled_other');
+      expect(await label('acc', BOX_A, 'other')).toBe('labeled_other');
 
       // Only the label changed: same bytes, same creation and update time.
       const after = await store.listHeldShareBoxes('acc');
@@ -3776,7 +3776,7 @@ describe('InMemoryAuthStore social recovery', () => {
       ]);
     });
 
-    it('lists the boxes an account keeps and the boxes labelled with it, without ciphertexts', async () => {
+    it('lists the boxes an account keeps and the boxes labeled with it, without ciphertexts', async () => {
       const store = new InMemoryAuthStore();
       await recoverable(store, 'acc', 'ada');
       await recoverable(store, 'owner', 'bob', THIRD);
@@ -3798,7 +3798,7 @@ describe('InMemoryAuthStore social recovery', () => {
         heldBy: [
           { id: BOX_C, holderAccountId: 'third', ownerAccountId: 'acc', createdAt: NOW + 1 },
         ],
-        unlabelledElsewhere: 2,
+        unlabeledElsewhere: 2,
       });
       expect(await store.listHeldShareBoxLinks('owner')).toEqual({
         holds: [
@@ -3810,7 +3810,7 @@ describe('InMemoryAuthStore social recovery', () => {
           },
         ],
         heldBy: [{ id: BOX_B, holderAccountId: 'acc', ownerAccountId: 'owner', createdAt: NOW }],
-        unlabelledElsewhere: 3,
+        unlabeledElsewhere: 3,
       });
     });
   });

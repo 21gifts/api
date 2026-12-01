@@ -3258,26 +3258,26 @@ describe('PostgresAuthStore social recovery', () => {
         expect(sql.queries).toEqual([]);
       });
 
-      it('writes only the label of an unlabelled own box', async () => {
-        const labelled = label([
+      it('writes only the label of an unlabeled own box', async () => {
+        const labeled = label([
           [holder()],
           [{ id: OWNER_AFTER }],
           [{ owner_account_id: null }],
           [],
         ]);
-        expect(await labelled.result).toBe('labelled');
-        const texts = labelled.texts();
+        expect(await labeled.result).toBe('labeled');
+        const texts = labeled.texts();
         expect(texts[0]).toContain('FOR UPDATE');
         expect(texts[1]).toBe(OWNER_LOCK);
         expect(texts[2]).toBe(SELECT_BOX);
-        expect(labelled.tx.queries[2]?.params).toEqual([BOX, 'acc']);
+        expect(labeled.tx.queries[2]?.params).toEqual([BOX, 'acc']);
         expect(texts[3]).toBe(UPDATE_LABEL);
-        expect(labelled.tx.queries[3]?.params).toEqual([BOX, 'acc', OWNER_AFTER]);
+        expect(labeled.tx.queries[3]?.params).toEqual([BOX, 'acc', OWNER_AFTER]);
         // Neither the ciphertext nor either time is written.
         expect(texts[3]).not.toMatch(/ciphertext|updated_at|created_at/);
       });
 
-      it('answers missing, unknown_owner, same, and labelled_other without a write', async () => {
+      it('answers missing, unknown_owner, same, and labeled_other without a write', async () => {
         const missing = label([[holder()], [{ id: OWNER_AFTER }], []]);
         expect(await missing.result).toBe('missing');
         expect(missing.tx.queries).toHaveLength(3);
@@ -3297,7 +3297,7 @@ describe('PostgresAuthStore social recovery', () => {
           [{ id: OWNER_AFTER }],
           [{ owner_account_id: OWNER_BEFORE }],
         ]);
-        expect(await other.result).toBe('labelled_other');
+        expect(await other.result).toBe('labeled_other');
         expect(other.tx.queries).toHaveLength(3);
       });
     });
@@ -3312,33 +3312,45 @@ describe('PostgresAuthStore social recovery', () => {
             account_id: 'acc',
             owner_account_id: null,
             created_at: new Date(NOW),
+            boxes: '3',
           },
           {
             id: 'b'.repeat(32),
             account_id: 'other',
             owner_account_id: 'acc',
             created_at: '1970-01-01T00:00:01.000Z',
+            boxes: '3',
           },
         ],
-        [{ boxes: '3' }],
       ];
       expect(await store.listHeldShareBoxLinks('acc')).toEqual({
         holds: [{ id: BOX, holderAccountId: 'acc', ownerAccountId: null, createdAt: NOW }],
         heldBy: [
           { id: 'b'.repeat(32), holderAccountId: 'other', ownerAccountId: 'acc', createdAt: 1000 },
         ],
-        unlabelledElsewhere: 3,
+        unlabeledElsewhere: 3,
       });
+      // Exactly one statement: the lists and the count share one snapshot, so a
+      // label committed between two reads cannot drop a box from both.
       const texts = sql.queries.map((query) => query.text.replace(/\s+/g, ' '));
       expect(texts).toEqual([
-        'SELECT id, account_id::text AS account_id, owner_account_id::text AS owner_account_id, created_at FROM held_share_box WHERE account_id = $1 OR owner_account_id = $1 ORDER BY created_at ASC, id COLLATE "C" ASC',
-        'SELECT count(*)::int AS boxes FROM held_share_box WHERE owner_account_id IS NULL AND account_id <> $1',
+        'SELECT b.id, b.account_id::text AS account_id, b.owner_account_id::text AS owner_account_id, b.created_at, counted.boxes FROM (SELECT count(*)::int AS boxes FROM held_share_box WHERE owner_account_id IS NULL AND account_id <> $1) AS counted LEFT JOIN held_share_box AS b ON b.account_id = $1 OR b.owner_account_id = $1 ORDER BY b.created_at ASC, b.id COLLATE "C" ASC',
       ]);
       expect(texts.join(' ')).not.toContain('ciphertext');
-      expect(sql.queries.map((query) => query.params)).toEqual([['acc'], ['acc']]);
-      // No count row reads as zero.
-      sql.nextQueryRows = [[], []];
-      expect((await store.listHeldShareBoxLinks('acc')).unlabelledElsewhere).toBe(0);
+      expect(sql.queries.map((query) => query.params)).toEqual([['acc']]);
+
+      // An account without boxes gets the one count row with NULL box columns.
+      sql.nextQueryRows = [
+        [{ id: null, account_id: null, owner_account_id: null, created_at: null, boxes: 2 }],
+      ];
+      expect(await store.listHeldShareBoxLinks('none')).toEqual({
+        holds: [],
+        heldBy: [],
+        unlabeledElsewhere: 2,
+      });
+      // No row at all reads as zero.
+      sql.nextQueryRows = [[]];
+      expect((await store.listHeldShareBoxLinks('acc')).unlabeledElsewhere).toBe(0);
     });
 
     it('lists oldest first and deletes only by id and account', async () => {

@@ -219,7 +219,7 @@ function quoteIdentifier(identifier: string): string {
  * to the merged account's wallets, which go with its row. It also deletes the
  * merged account's `held_share_box` rows: each box is sealed to the merged
  * account's id and words, so the surviving account could never open it. It
- * sets `owner_account_id` to NULL on every box labelled with the merged
+ * sets `owner_account_id` to NULL on every box labeled with the merged
  * account: such a box holds a share of the merged account's words, and the
  * surviving account keeps its own wallet, not that one.
  * Frozen credit snapshots are combined by message. Before either identity is

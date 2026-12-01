@@ -32,7 +32,7 @@ import { MESSAGE_ID_RE } from '@/routes/messages';
  * Authenticated by an operator key token of the SSH key login (Bearer), not by an end-user session.
  * Exposes `GET /` (list), `GET /:id` (detail with nested auth rows),
  * `GET /:id/held-shares` (held-share boxes the account keeps and those
- * labelled with it, never a ciphertext),
+ * labeled with it, never a ciphertext),
  * `POST /` (provision), `PATCH /:id`
  * (set role, username alone, the official platform flag, or sessionRefused),
  * `POST /:id/session` (mint a member bearer), and `POST /merge` (fold accounts).
@@ -276,7 +276,7 @@ export function debugRoutes(deps: DebugRouteDeps): Hono {
           accountId: id,
           holds: links.holds.map(serialize),
           heldBy: links.heldBy.map(serialize),
-          unlabelledElsewhere: links.unlabelledElsewhere,
+          unlabeledElsewhere: links.unlabeledElsewhere,
         },
         200,
       );

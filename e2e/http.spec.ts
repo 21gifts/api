@@ -359,11 +359,11 @@ test('held-share owner labels: PUT with owner, label route, refusals, list, and 
   });
   expect(plain.status()).toBe(201);
   expect(Object.keys((await plain.json()) as object).sort()).toEqual(['id', 'updatedAt']);
-  const labelledPut = await request.put(`/me/held-shares/${withOwner}`, {
+  const labeledPut = await request.put(`/me/held-shares/${withOwner}`, {
     headers: holder.headers,
     data: { ciphertext: box(3), ownerAccountId: owner.id },
   });
-  expect(labelledPut.status()).toBe(201);
+  expect(labeledPut.status()).toBe(201);
   const self = await request.put(`/me/held-shares/${newId()}`, {
     headers: holder.headers,
     data: { ciphertext: box(4), ownerAccountId: holder.id },
@@ -393,19 +393,19 @@ test('held-share owner labels: PUT with owner, label route, refusals, list, and 
     [withOwner]: owner.id,
   });
 
-  // Label the unlabelled box: only the label changes.
+  // Label the unlabeled box: only the label changes.
   const foreign = await request.put(`/me/held-shares/${withoutOwner}/owner`, {
     headers: other.headers,
     data: { ownerAccountId: owner.id },
   });
   expect(foreign.status()).toBe(404);
   expect(await foreign.json()).toEqual({ error: 'Not found' });
-  const labelled = await request.put(`/me/held-shares/${withoutOwner}/owner`, {
+  const labeled = await request.put(`/me/held-shares/${withoutOwner}/owner`, {
     headers: holder.headers,
     data: { ownerAccountId: owner.id },
   });
-  expect(labelled.status()).toBe(200);
-  expect(await labelled.json()).toEqual({ id: withoutOwner, ownerAccountId: owner.id });
+  expect(labeled.status()).toBe(200);
+  expect(await labeled.json()).toEqual({ id: withoutOwner, ownerAccountId: owner.id });
   const again = await request.put(`/me/held-shares/${withoutOwner}/owner`, {
     headers: holder.headers,
     data: { ownerAccountId: owner.id },
@@ -433,7 +433,7 @@ test('held-share owner labels: PUT with owner, label route, refusals, list, and 
     accountId: string;
     holds: unknown[];
     heldBy: Array<{ boxId: string; holderAccountId: string; ownerAccountId: string | null }>;
-    unlabelledElsewhere: number;
+    unlabeledElsewhere: number;
   };
   expect(links.accountId).toBe(owner.id);
   expect(links.holds).toEqual([]);
@@ -447,7 +447,7 @@ test('held-share owner labels: PUT with owner, label route, refusals, list, and 
       [withOwner, holder.id, owner.id],
     ].sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
   );
-  expect(typeof links.unlabelledElsewhere).toBe('number');
+  expect(typeof links.unlabeledElsewhere).toBe('number');
   expect(JSON.stringify(links)).not.toContain(box(2));
   expect(JSON.stringify(links)).not.toContain('ciphertext');
 

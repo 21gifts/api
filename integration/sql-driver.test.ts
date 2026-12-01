@@ -1931,43 +1931,43 @@ describe('PostgresAuthStore social recovery', () => {
           )
         )[0];
       const now = Date.now();
-      const labelled = box();
-      const unlabelled = box();
+      const labeled = box();
+      const unlabeled = box();
       const unknownOwner = '00000000-0000-4000-8000-000000000000';
 
       // PUT without an owner works as before; with one it stores the label.
       expect(
         await store.putHeldShareBox({
           accountId: holder.id,
-          id: unlabelled,
+          id: unlabeled,
           ciphertext: bytes(2),
           now,
           limit: 50,
         }),
       ).toBe('created');
-      expect((await raw(unlabelled))?.owner_account_id).toBeNull();
+      expect((await raw(unlabeled))?.owner_account_id).toBeNull();
       expect(
         await store.putHeldShareBox({
           accountId: holder.id,
-          id: labelled,
+          id: labeled,
           ciphertext: bytes(3),
           now: now + 1,
           limit: 50,
           ownerAccountId: owner.id,
         }),
       ).toBe('created');
-      expect((await raw(labelled))?.owner_account_id).toBe(owner.id);
+      expect((await raw(labeled))?.owner_account_id).toBe(owner.id);
       // A replace without an owner keeps the label.
       expect(
         await store.putHeldShareBox({
           accountId: holder.id,
-          id: labelled,
+          id: labeled,
           ciphertext: bytes(4),
           now: now + 2,
           limit: 50,
         }),
       ).toBe('replaced');
-      expect((await raw(labelled))?.owner_account_id).toBe(owner.id);
+      expect((await raw(labeled))?.owner_account_id).toBe(owner.id);
       expect(
         await store.putHeldShareBox({
           accountId: holder.id,
@@ -1981,17 +1981,17 @@ describe('PostgresAuthStore social recovery', () => {
       expect(await countRows(client, 'held_share_box', holder.id)).toBe(2);
 
       // Labelling writes only the label: same bytes, same times.
-      const before = await raw(unlabelled);
+      const before = await raw(unlabeled);
       const label = (accountId: string, id: string, ownerAccountId: string) =>
         store.labelHeldShareBox({ accountId, id, ownerAccountId });
-      expect(await label(owner.id, unlabelled, owner2.id)).toBe('missing');
+      expect(await label(owner.id, unlabeled, owner2.id)).toBe('missing');
       expect(await label(holder.id, box(), owner.id)).toBe('missing');
-      expect(await label(holder.id, unlabelled, unknownOwner)).toBe('unknown_owner');
-      expect((await raw(unlabelled))?.owner_account_id).toBeNull();
-      expect(await label(holder.id, unlabelled, owner2.id)).toBe('labelled');
-      expect(await label(holder.id, unlabelled, owner2.id)).toBe('same');
-      expect(await label(holder.id, unlabelled, owner.id)).toBe('labelled_other');
-      const after = await raw(unlabelled);
+      expect(await label(holder.id, unlabeled, unknownOwner)).toBe('unknown_owner');
+      expect((await raw(unlabeled))?.owner_account_id).toBeNull();
+      expect(await label(holder.id, unlabeled, owner2.id)).toBe('labeled');
+      expect(await label(holder.id, unlabeled, owner2.id)).toBe('same');
+      expect(await label(holder.id, unlabeled, owner.id)).toBe('labeled_other');
+      const after = await raw(unlabeled);
       expect(after?.owner_account_id).toBe(owner2.id);
       expect(Buffer.from(after!.ciphertext).equals(Buffer.from(before!.ciphertext))).toBe(true);
       expect(after?.created_at.getTime()).toBe(before?.created_at.getTime());
@@ -2005,7 +2005,7 @@ describe('PostgresAuthStore social recovery', () => {
         `SELECT before, after FROM db_change
          WHERE table_name = 'held_share_box' AND op = 'UPDATE' AND after ->> 'id' = $1
          ORDER BY id DESC LIMIT 1`,
-        [unlabelled],
+        [unlabeled],
       );
       expect(changes[0]?.before?.['owner_account_id']).toBeNull();
       expect(changes[0]?.after?.['owner_account_id']).toBe(owner2.id);
@@ -2016,19 +2016,32 @@ describe('PostgresAuthStore social recovery', () => {
       const links = await store.listHeldShareBoxLinks(owner.id);
       expect(links.holds).toEqual([]);
       expect(links.heldBy).toEqual([
-        { id: labelled, holderAccountId: holder.id, ownerAccountId: owner.id, createdAt: now + 1 },
+        { id: labeled, holderAccountId: holder.id, ownerAccountId: owner.id, createdAt: now + 1 },
       ]);
-      expect(links.unlabelledElsewhere).toBeGreaterThanOrEqual(0);
+      expect(links.unlabeledElsewhere).toBeGreaterThanOrEqual(0);
+      // One statement: an account without boxes still gets the count, and it
+      // matches a separate count of other holders' unlabeled boxes.
+      const empty = await recoverable(store, walletKey());
+      const emptyLinks = await store.listHeldShareBoxLinks(empty.id);
+      const unlabeledCount = await client.query<{ n: number }>(
+        'SELECT count(*)::int AS n FROM held_share_box WHERE owner_account_id IS NULL AND account_id <> $1',
+        [empty.id],
+      );
+      expect(emptyLinks).toEqual({
+        holds: [],
+        heldBy: [],
+        unlabeledElsewhere: unlabeledCount[0]?.n ?? -1,
+      });
       const holding = await store.listHeldShareBoxLinks(holder.id);
       expect(holding.holds.map((link) => [link.id, link.ownerAccountId])).toEqual([
-        [unlabelled, owner2.id],
-        [labelled, owner.id],
+        [unlabeled, owner2.id],
+        [labeled, owner.id],
       ]);
 
       // Deleting the owner account keeps the box and clears its label.
-      const ciphertextBefore = (await raw(labelled))?.ciphertext;
+      const ciphertextBefore = (await raw(labeled))?.ciphertext;
       await store.deleteAccount(owner.id);
-      const kept = await raw(labelled);
+      const kept = await raw(labeled);
       expect(kept?.owner_account_id).toBeNull();
       expect(Buffer.from(kept!.ciphertext).equals(Buffer.from(ciphertextBefore!))).toBe(true);
       expect(await countRows(client, 'held_share_box', holder.id)).toBe(2);
@@ -2094,7 +2107,7 @@ describe('PostgresAuthStore social recovery', () => {
           ownerAccountId: from.id,
         }),
       ).toBe('created');
-      // A third holder keeps a share labelled with the merged account.
+      // A third holder keeps a share labeled with the merged account.
       const third = await recoverable(store, walletKey());
       const thirdBox = hex64().slice(0, 32);
       expect(

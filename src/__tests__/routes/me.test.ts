@@ -3904,7 +3904,7 @@ describe('held-share boxes', () => {
     expect(events.filter((e) => e === 'account.held_shares.failed')).toHaveLength(4);
     expect(events).not.toContain('account.held_share.stored');
     expect(events).not.toContain('account.held_share.deleted');
-    expect(events).not.toContain('account.held_share.labelled');
+    expect(events).not.toContain('account.held_share.labeled');
     expectNoBoxInLogs();
   });
 
@@ -3990,11 +3990,12 @@ describe('held-share boxes', () => {
         expect(res.status).toBe(400);
         expect(await res.json()).toEqual({ error: 'Expected an owner account id' });
       }
-      const nonString = await put(app, BOX, { ciphertext: CIPHERTEXT, ownerAccountId: null });
-      expect(nonString.status).toBe(400);
-      expect(await nonString.json()).toEqual({
-        error: 'Expected a JSON body with a held share ciphertext',
-      });
+      // A present owner of another type gets the owner error, as on the label route.
+      for (const ownerAccountId of [null, 1, [OWNER]]) {
+        const nonString = await put(app, BOX, { ciphertext: CIPHERTEXT, ownerAccountId });
+        expect(nonString.status).toBe(400);
+        expect(await nonString.json()).toEqual({ error: 'Expected an owner account id' });
+      }
       const self = await put(
         app,
         BOX,
@@ -4021,9 +4022,9 @@ describe('held-share boxes', () => {
       const before = await store.listHeldShareBoxes('acc');
       clock += 60_000;
 
-      const labelled = await label(app, BOX, { ownerAccountId: OWNER });
-      expect(labelled.status).toBe(200);
-      expect(await labelled.json()).toEqual({ id: BOX, ownerAccountId: OWNER });
+      const labeled = await label(app, BOX, { ownerAccountId: OWNER });
+      expect(labeled.status).toBe(200);
+      expect(await labeled.json()).toEqual({ id: BOX, ownerAccountId: OWNER });
       const again = await label(app, BOX, { ownerAccountId: OWNER.toUpperCase() });
       expect(again.status).toBe(200);
       expect(await again.json()).toEqual({ id: BOX, ownerAccountId: OWNER });
@@ -4045,7 +4046,7 @@ describe('held-share boxes', () => {
           },
         ],
       });
-      const events = parsedEvents(warn).filter((e) => e['event'] === 'account.held_share.labelled');
+      const events = parsedEvents(warn).filter((e) => e['event'] === 'account.held_share.labeled');
       expect(events).toEqual([
         expect.objectContaining({ accountId: 'acc', changed: true }),
         expect.objectContaining({ accountId: 'acc', changed: false }),
