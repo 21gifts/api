@@ -264,6 +264,51 @@ describe('inboxUnreadCountFor', () => {
     // The platform account is not in the staff room, whatever role it carries.
     expect(await unreadOf('plat')).toBe(await unreadOfWithoutGroup(conversations, 'plat'));
   });
+
+  it('pins the staff room for a director without the staff view of platform threads', async () => {
+    const conversations = new InMemoryConversationStore();
+    const auth = new InMemoryAuthStore();
+    await auth.createAccount({
+      id: 'dir',
+      linkingKey: null,
+      role: 'director',
+      name: 'Director',
+      forumLawsDismissed: false,
+      location: null,
+      viewKey: 'd'.repeat(64),
+      createdAt: 1,
+      rulesAgreedAt: null,
+    });
+    await auth.createAccount({
+      id: 'plat',
+      linkingKey: null,
+      role: 'founder',
+      name: '21.gifts',
+      forumLawsDismissed: false,
+      location: null,
+      viewKey: 'p'.repeat(64),
+      createdAt: 2,
+      rulesAgreedAt: null,
+      isPlatform: true,
+    });
+    const opened = await conversations.openMemberPlatform('mem', 'plat', NOW);
+    await conversations.appendMessage(
+      message({ conversationId: opened.id, senderAccountId: 'mem' }),
+    );
+    const unreadOf = inboxUnreadCountFor(conversations, auth);
+    // A member's platform thread is staff-only: the director does not count it.
+    expect(await unreadOf('dir')).toBe(0);
+    const group = await conversations.ensureModeratorGroup('plat', NOW);
+    await conversations.appendMessage(
+      message({
+        id: '33333333-3333-4333-8333-333333333333',
+        conversationId: group.id,
+        senderAccountId: 'someone-else',
+      }),
+    );
+    // A staff-room message from someone else counts for the director as a group member.
+    expect(await unreadOf('dir')).toBe(1);
+  });
 });
 
 describe('notifyConversationMessage', () => {
@@ -396,6 +441,60 @@ describe('notifyConversationMessage', () => {
     const afterFounder = await push.claimPending(10, NOW.getTime(), 60_000);
     expect(afterFounder.map((row) => row.accountId).sort()).toEqual(['mod-a', 'mod-b']);
     expect(afterFounder.every((row) => row.type === 'conversation')).toBe(true);
+  });
+
+  it('enqueues for a director on moderator_group and not for a verified member', async () => {
+    const conversations = new InMemoryConversationStore();
+    const group = await conversations.ensureModeratorGroup('plat', NOW);
+    const push = new InMemoryPushStore();
+    const auth = new InMemoryAuthStore();
+    const accounts: { id: string; role: 'moderator' | 'director' | 'verified' }[] = [
+      { id: 'mod-a', role: 'moderator' },
+      { id: 'dir-a', role: 'director' },
+      { id: 'ver-a', role: 'verified' },
+    ];
+    for (const item of accounts) {
+      await subscribe(push, item.id);
+      await auth.createAccount({
+        id: item.id,
+        linkingKey: null,
+        role: item.role,
+        name: item.id,
+        forumLawsDismissed: false,
+        location: null,
+        viewKey: `${item.id}-key`.padEnd(64, '0'),
+        createdAt: 1,
+        rulesAgreedAt: null,
+      });
+    }
+    await notifyConversationMessage({
+      pushStore: push,
+      conversations,
+      authStore: auth,
+      thread: group,
+      message: message({ conversationId: group.id, senderAccountId: 'mod-a' }),
+      nowMs: NOW.getTime(),
+    });
+    const afterModerator = await push.claimPending(10, NOW.getTime(), 60_000);
+    expect(afterModerator.map((row) => row.accountId)).toEqual(['dir-a']);
+    expect(JSON.parse(afterModerator[0]?.payload ?? '{}')).toMatchObject({
+      url: '/moderate/group',
+      tag: `conversation:${group.id}`,
+    });
+    await notifyConversationMessage({
+      pushStore: push,
+      conversations,
+      authStore: auth,
+      thread: group,
+      message: message({
+        id: '22222222-2222-4222-8222-222222222222',
+        conversationId: group.id,
+        senderAccountId: 'dir-a',
+      }),
+      nowMs: NOW.getTime(),
+    });
+    const afterDirector = await push.claimPending(10, NOW.getTime(), 60_000);
+    expect(afterDirector.map((row) => row.accountId)).toEqual(['mod-a']);
   });
 
   it('skips recipients with zero subscriptions', async () => {

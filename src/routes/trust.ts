@@ -612,6 +612,10 @@ export function trustRoutes(deps: TrustRouteDeps): Hono {
           await notifySubjectAppointed(deps, subject, caller);
           return c.json(accountSummary(subject), 200);
         }
+        // A director is set only by the operator; appoint never overwrites it.
+        if (roleAtLeast(subject.role, 'director')) {
+          return c.json({ error: 'Conflict' }, 409);
+        }
         const updated = { ...subject, role: 'moderator' as const };
         try {
           await deps.authStore.updateAccount(updated);
@@ -624,7 +628,7 @@ export function trustRoutes(deps: TrustRouteDeps): Hono {
         await notifySubjectAppointed(deps, subject, caller);
         return c.json(accountSummary(updated), 200);
       }
-      if (roleAtLeast(subject.role, 'moderator')) {
+      if (roleAtLeast(subject.role, 'director')) {
         return c.json({ error: 'Conflict' }, 409);
       }
       const updated = { ...subject, role: 'moderator' as const };

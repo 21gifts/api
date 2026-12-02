@@ -2381,6 +2381,7 @@ describe('isStaffAccount', () => {
     expect(isStaffAccount({ role: 'moderator' })).toBe(true);
     expect(isStaffAccount({ role: 'basis', isPlatform: true })).toBe(true);
     expect(isStaffAccount({ role: 'verified' })).toBe(false);
+    expect(isStaffAccount({ role: 'director' })).toBe(false);
     expect(isStaffAccount({ role: 'basis' })).toBe(false);
   });
 

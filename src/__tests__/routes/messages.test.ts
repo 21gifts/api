@@ -11726,6 +11726,35 @@ describe('DELETE /messages/:id', () => {
     expect(res.status).toBe(403);
   });
 
+  it('returns 403 for a director (Moderators group member without moderator rights)', async () => {
+    const auth = await namedStore('Ada');
+    const account = await auth.getAccount('acc');
+    expect(account).toBeDefined();
+    if (account === undefined) {
+      throw new Error('expected account');
+    }
+    await auth.updateAccount({ ...account, role: 'director' });
+    const messages = new InMemoryMessageStore();
+    await messages.create({
+      id: NOTE_ID,
+      accountId: 'other',
+      name: 'Bob',
+      text: 'not mine',
+      createdAt: new Date(now()),
+      hasPhoto: false,
+      ...unsignedNostrDefaults(),
+    });
+    const res = await mount(auth, messages).request(`/messages/${NOTE_ID}`, {
+      method: 'DELETE',
+      headers: AUTH,
+    });
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ error: 'Forbidden' });
+    expect((await messages.getById(NOTE_ID))?.deletedAt ?? null).toBeNull();
+    const hidden = await mount(auth, messages).request('/messages/hidden', { headers: AUTH });
+    expect(hidden.status).toBe(403);
+  });
+
   it('returns 404 for a non-uuid id', async () => {
     const { auth, messages } = await staffStore('founder');
     const res = await mount(auth, messages).request('/messages/not-a-uuid', {

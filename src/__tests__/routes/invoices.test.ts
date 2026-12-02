@@ -1584,51 +1584,54 @@ describe('issueGiftInvoice', () => {
     expect(store.get(invoice.id)?.comment).toBe('21gifts moderator');
   });
 
-  it('ignores a software developer groupMessageId and never records a moderator payout', async () => {
-    const authStore = new InMemoryAuthStore();
-    await seedPasskeyAndPlatform(authStore);
-    const sender = await authStore.getAccount('acc-alice');
-    if (sender === undefined) {
-      throw new Error('expected seeded sender');
-    }
-    await authStore.updateAccount({ ...sender, role: 'software_developer' });
-    const conversationStore = new InMemoryConversationStore();
-    await seedGroupTrigger(conversationStore);
-    const store = new InMemoryInvoiceStore();
-    const { giftRecorder, recorded } = capturingRecorder();
-    const overrides: Partial<GiftActionDeps> = {
-      authStore,
-      messageStore: uuidPostStore(),
-      fetchImpl: happyFetch(),
-      conversationStore,
-      now: () => NOW_MS,
-      giftRecorder,
-    };
-    const deps = actionDeps({ ...overrides, store });
-    const input = {
-      address: ADDRESS,
-      amountMsat: 1000,
-      groupMessageId: GROUP_MSG_ID,
-      comment: 'Welcome',
-    };
-    const invoice = issuedInvoice(await issueGiftInvoice(deps, input));
-    expect(store.get(invoice.id)?.groupMessageId).toBeUndefined();
-    expect(
-      parsedEvents(warn).some(
-        (e) => e['event'] === 'invoice.group_message_ignored' && e['addressRef'] === ADDRESS_REF,
-      ),
-    ).toBe(true);
-    await settleProvenGift(deps, invoice, NOW_MS, SOURCE_WALLET, null);
-    expect(recorded[0]?.kind).toBe('welcome');
-    expect(recorded.some((row) => row.kind === 'moderator')).toBe(false);
+  it.each(['software_developer', 'director'] as const)(
+    'ignores a %s groupMessageId and never records a moderator payout',
+    async (role) => {
+      const authStore = new InMemoryAuthStore();
+      await seedPasskeyAndPlatform(authStore);
+      const sender = await authStore.getAccount('acc-alice');
+      if (sender === undefined) {
+        throw new Error('expected seeded sender');
+      }
+      await authStore.updateAccount({ ...sender, role });
+      const conversationStore = new InMemoryConversationStore();
+      await seedGroupTrigger(conversationStore);
+      const store = new InMemoryInvoiceStore();
+      const { giftRecorder, recorded } = capturingRecorder();
+      const overrides: Partial<GiftActionDeps> = {
+        authStore,
+        messageStore: uuidPostStore(),
+        fetchImpl: happyFetch(),
+        conversationStore,
+        now: () => NOW_MS,
+        giftRecorder,
+      };
+      const deps = actionDeps({ ...overrides, store });
+      const input = {
+        address: ADDRESS,
+        amountMsat: 1000,
+        groupMessageId: GROUP_MSG_ID,
+        comment: 'Welcome',
+      };
+      const invoice = issuedInvoice(await issueGiftInvoice(deps, input));
+      expect(store.get(invoice.id)?.groupMessageId).toBeUndefined();
+      expect(
+        parsedEvents(warn).some(
+          (e) => e['event'] === 'invoice.group_message_ignored' && e['addressRef'] === ADDRESS_REF,
+        ),
+      ).toBe(true);
+      await settleProvenGift(deps, invoice, NOW_MS, SOURCE_WALLET, null);
+      expect(recorded[0]?.kind).toBe('welcome');
+      expect(recorded.some((row) => row.kind === 'moderator')).toBe(false);
 
-    const refused = await issueGiftInvoice(
-      actionDeps({ ...overrides, giftStore: new InMemoryGiftStore([PAID_WELCOME]) }),
-      input,
-    );
-    expect(refused).toEqual({ ok: false, status: 409, error: 'Welcome gift already paid' });
-    expect(recorded.some((row) => row.kind === 'moderator')).toBe(false);
-  });
+      const refused = await issueGiftInvoice(
+        actionDeps({ ...overrides, giftStore: new InMemoryGiftStore([PAID_WELCOME]) }),
+        input,
+      );
+      expect(refused).toEqual({ ok: false, status: 409, error: 'Welcome gift already paid' });
+      expect(recorded.some((row) => row.kind === 'moderator')).toBe(false);
+    },
+  );
 
   it('stores an empty comment when groupMessageId is set and comment is omitted', async () => {
     const authStore = new InMemoryAuthStore();

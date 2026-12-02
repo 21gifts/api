@@ -135,7 +135,7 @@ function mount(
 }
 
 async function seeded(
-  role: 'basis' | 'moderator' | 'software_developer' | 'founder' = 'basis',
+  role: 'basis' | 'director' | 'moderator' | 'software_developer' | 'founder' = 'basis',
 ): Promise<InMemoryAuthStore> {
   const store = new InMemoryAuthStore();
   await store.createAccount({
@@ -3022,6 +3022,110 @@ describe('moderator_group', () => {
     expect(rows[0]?.senderAccountId).toBe('acc');
     expect(rows[0]?.nostrPublishState).toBe('skipped');
     expect(rows[0]?.eventId).toBeNull();
+  });
+
+  it('lets a director open, read, post in, and mark read the moderator group', async () => {
+    const auth = await seeded('director');
+    await withPlatform(auth);
+    await withOther(auth);
+    await auth.updateAccount({ ...(await auth.getAccount('other'))!, role: 'moderator' });
+    await auth.createSession({ token: 'modtok', accountId: 'other', createdAt: now() });
+    const conversations = new InMemoryConversationStore();
+    const res = await mount(auth, conversations).request('/conversations/moderator-group', {
+      headers: AUTH,
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { conversation: { id: string; kind: string } };
+    expect(body.conversation.kind).toBe('moderator_group');
+    const fromMod = await mount(auth, conversations).request(
+      `/conversations/${body.conversation.id}`,
+      {
+        method: 'POST',
+        headers: { authorization: 'Bearer modtok', 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'welcome director' }),
+      },
+    );
+    expect(fromMod.status).toBe(200);
+    const unread = await mount(auth, conversations).request('/conversations/moderator-group', {
+      headers: AUTH,
+    });
+    expect(
+      ((await unread.json()) as { conversation: { unreadMessageCount: number } }).conversation
+        .unreadMessageCount,
+    ).toBe(1);
+    const get = await mount(auth, conversations).request(`/conversations/${body.conversation.id}`, {
+      headers: AUTH,
+    });
+    expect(get.status).toBe(200);
+    expect(
+      ((await get.json()) as { messages: Array<{ text: string }> }).messages.map((m) => m.text),
+    ).toEqual(['welcome director']);
+    const post = await mount(auth, conversations).request(
+      `/conversations/${body.conversation.id}`,
+      {
+        method: 'POST',
+        headers: { ...AUTH, 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'thanks' }),
+      },
+    );
+    expect(post.status).toBe(200);
+    expect(((await post.json()) as { fromMe: boolean }).fromMe).toBe(true);
+    const read = await mount(auth, conversations).request(
+      `/conversations/${body.conversation.id}/read`,
+      { method: 'POST', headers: AUTH },
+    );
+    expect(read.status).toBe(200);
+    const after = await mount(auth, conversations).request('/conversations/moderator-group', {
+      headers: AUTH,
+    });
+    expect(
+      ((await after.json()) as { conversation: { unreadMessageCount: number } }).conversation
+        .unreadMessageCount,
+    ).toBe(0);
+    const rows = await conversations.listMessages(body.conversation.id, 10);
+    expect(rows.map((row) => row.senderAccountId).sort()).toEqual(['acc', 'other']);
+  });
+
+  it('keeps a director out of the staff view of platform threads', async () => {
+    const auth = await seeded('director');
+    await withPlatform(auth);
+    await withOther(auth);
+    const conversations = new InMemoryConversationStore();
+    const thread = await conversations.openMemberPlatform('other', 'plat', new Date(now()));
+    const get = await mount(auth, conversations).request(`/conversations/${thread.id}`, {
+      headers: AUTH,
+    });
+    expect(get.status).toBe(404);
+    const post = await mount(auth, conversations).request(`/conversations/${thread.id}`, {
+      method: 'POST',
+      headers: { ...AUTH, 'content-type': 'application/json' },
+      body: JSON.stringify({ text: 'as platform' }),
+    });
+    expect(post.status).toBe(404);
+  });
+
+  it('does not ping a director for a moderator-group message', async () => {
+    const auth = await seeded('director');
+    await withPlatform(auth);
+    await verifyWallet(auth, 'acc', 'ada', ACC_PUBKEY);
+    const conversations = new InMemoryConversationStore();
+    const thread = await conversations.ensureModeratorGroup('plat', new Date(now()));
+    const spendPing = { ping: vi.fn(async () => undefined) };
+    const res = await mount(auth, conversations, livingRoomStore(), {
+      spendPing,
+      fundingStore: admittedFunding(),
+    }).request(`/conversations/${thread.id}`, {
+      method: 'POST',
+      headers: { ...AUTH, 'content-type': 'application/json' },
+      body: JSON.stringify({ text: 'hello mods' }),
+    });
+    expect(res.status).toBe(200);
+    expect(spendPing.ping).not.toHaveBeenCalled();
+    expect(
+      parsedEvents(warn).some(
+        (e) => e['event'] === 'spend.ping.skipped' && e['reason'] === 'not_eligible',
+      ),
+    ).toBe(true);
   });
 
   it('refuses moderator-group open, send, and mark-read on the device Sunday', async () => {

@@ -501,7 +501,8 @@ async function serveConversationPhoto(
 /**
  * Build the `/conversations` route group. `GET /` lists the inbox and never
  * pins `moderator_group`; `GET /moderator-group` is the closed-group tool
- * for anyone at least moderator. Photo GET routes and
+ * for every group member (`isModeratorGroupMember`: at least director, not
+ * the platform account). Photo GET routes and
  * `POST /:id/messages/:messageId/translate` register before `GET /:id`.
  *
  * @param deps - Stores, clock, optional spend ping, invoice collaborators, wait injects, optional push and notification stores, optional `translationStore` (default empty `InMemoryTranslationStore`), optional `env`, and the optional `lnurlServer` and `sparkInvoices` for wallet-backed counterparts.
