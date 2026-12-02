@@ -6013,7 +6013,13 @@ ingest atomically. Its ingest contains `manual=debug-settle` and the note (plus
 write leaves none of those rows visible, so a retry is fresh and returns
 `resumed: false`. Only a pre-existing legacy partial state in which the
 synthetic receipt was already credited but its ingest is absent is resumed;
-that repair does not credit again and returns `resumed: true`.
+that repair does not credit again and returns `resumed: true`. On a fiat
+credit that is still collecting, the resumed ingest row is the giver's amount,
+so the resume is held to the same rule as a fresh settle: it writes the row
+only with an invoice pinned with amounts the server checked at mint
+(`fiat_spot_checked` true) in the credit currency, never with an unchecked pin
+or the settle-time spot, and otherwise answers the same 409 and writes no
+claim, payer, or ingest row.
 
 For a `repay:<day>:<accountId>` invoice, the locked transaction stores the
 claim with a legacy full-share `message_repayment`; for a
@@ -6057,8 +6063,8 @@ Failures:
 - conversation invoice → `409 { "error": "Conversation invoices cannot be settled" }`
 - missing/hidden target message → `404 { "error": "Message not found" }`
 - already indexed/settled payment → `409 { "error": "Already settled" }`
-- a fresh normal credit to a fiat credit that is still collecting, held to the
-  receipt rule of that credit. The operator settles after the receipt window,
+- a normal credit to a fiat credit that is still collecting, fresh or resumed,
+  held to the receipt rule of that credit. The operator settles after the receipt window,
   so the payment was made some time before the settle and its time is not
   known; no stored spot, however fresh, prices it. An unpinned invoice
   (`fiatPinned: false`, e.g. minted before the mint rule) →
@@ -6071,7 +6077,8 @@ Failures:
   the column; `GET /debug/invoices` shows `fiatPinned` and `fiatSpotChecked`) →
   `409 { "error": "A gift to this credit needs a checked amount" }`.
   None of them stores, credits, or claims anything, so the settle can be repeated
-  once the credit stopped collecting.
+  once the credit stopped collecting. A refused resume keeps its already
+  credited receipt without payer or ingest row.
 - store failure, including the direct ingest write, or a thrown note-author lookup → `503 { "error": "Messages are unavailable" }`
 
 SSH key login not loaded returns 503; a missing or bad Bearer returns 401.

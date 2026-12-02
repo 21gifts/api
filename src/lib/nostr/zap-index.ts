@@ -671,13 +671,20 @@ type CreditFiatRefusal = 'spot_unavailable' | 'credit_currency' | 'fiat_unchecke
  * A refused gift is not stored and its payment hash is not claimed; the
  * caller retries it later (see {@link indexZapReceiptSettlement}). The rule is
  * skipped when the receipt is already stored or its payment hash is claimed by
- * another receipt, so those keep their `duplicate` / `settled` outcome. Any
- * other note keeps the committed amounts, or else the unpriced snapshot.
+ * another receipt, so those keep their `duplicate` / `settled` outcome. It is
+ * not skipped for a stored receipt that the caller resumes (`resumesStored`:
+ * {@link settleInvoiceManually} completing a legacy partial credit whose
+ * ingest row is missing). That row is the first `indexed` one and so carries
+ * the giver's amount (`listCreditPayers`), so it gets only an amount the rule
+ * would keep; without one the resume is refused like a fresh gift and the row
+ * stays missing. Any other note keeps the committed amounts, or else the
+ * unpriced snapshot.
  *
  * @param args - Locked store, note, receipt id, payment hash, sats, committed
  *   amounts and whether the server never checked them, the settlement-time
- *   snapshot, spot reader, and payment time (`paidAtMs`: the receipt's
- *   `created_at` via {@link receiptCreatedAt}, or null when it is not known).
+ *   snapshot, spot reader, payment time (`paidAtMs`: the receipt's
+ *   `created_at` via {@link receiptCreatedAt}, or null when it is not known),
+ *   and whether a stored receipt is being resumed (`resumesStored`).
  * @returns The amounts to store with the gift, or the refusal.
  */
 async function collectingCreditSettlementFiat(args: {
@@ -693,13 +700,18 @@ async function collectingCreditSettlementFiat(args: {
   fxSpot: Pick<FxSpotStore, 'latest'> | undefined;
   /** Payment time in epoch ms that the pricing quote must lie near; null when not known. */
   paidAtMs: number | null;
+  /** True when the caller completes the missing ingest row of an already stored receipt. */
+  resumesStored?: boolean;
 }): Promise<{ ok: true; fiat: FiatAmounts | null } | { ok: false; reason: CreditFiatRefusal }> {
   const note = await args.store.getById(args.messageId);
   const currency = note === undefined ? null : collectingFiatCreditCurrency(note);
   if (currency === null) {
     return { ok: true, fiat: args.committed ?? args.unpriced };
   }
-  if ((await args.store.getZapReceiptGift(args.receiptId)) !== undefined) {
+  if (
+    args.resumesStored !== true &&
+    (await args.store.getZapReceiptGift(args.receiptId)) !== undefined
+  ) {
     return { ok: true, fiat: args.committed ?? args.unpriced };
   }
   if (args.paymentHash !== undefined) {
@@ -784,13 +796,18 @@ function zapIngestRow(args: {
  * atomically and return `resumed: false`. Repayment claims and rows are atomic,
  * while their subsequent ingest write remains retryable. A fresh settle on a
  * hidden or missing note is refused.
- * A fresh normal credit to a fiat credit that is still collecting is held to
- * {@link collectingCreditSettlementFiat} under the message lock. The payment
- * came some time before the settle and its time is not known, so an unpinned
- * invoice is never priced at a spot and is refused with `spot_unavailable`.
+ * A normal credit to a fiat credit that is still collecting, fresh or
+ * resumed, is held to {@link collectingCreditSettlementFiat} under the
+ * message lock. The payment came some time before the settle and its time is
+ * not known, so an unpinned invoice is never priced at a spot and is refused
+ * with `spot_unavailable`. A resume writes the giver's first `indexed` ingest
+ * row, so it gets only a pin checked at the spot in the credit currency, never
+ * the unchecked pin or the settle-time snapshot; a row without amounts would
+ * make the named payer a giver without an amount, whose credit is then split
+ * by sat weight across all givers (`payerDebtUnits`).
  * A refusal (`spot_unavailable`, `credit_currency`, `fiat_unchecked`) stores
- * and claims nothing, so the operator can settle again once the credit
- * stopped collecting.
+ * and claims nothing (a resume keeps its stored receipt without ingest row),
+ * so the operator can settle again once the credit stopped collecting.
  * On a member note, fans out `notifyZap` and attempts the payer gift-reply
  * unless the settled invoice is a heart (`heart === true`): then credits
  * sats, calls `notifyHeart`, and skips `notifyZap` and the gift-reply.
@@ -982,6 +999,8 @@ export async function settleInvoiceManually(args: {
       fxSpot: args.fxSpot,
       // The operator settles after the receipt window; the payment came earlier, at a time not known.
       paidAtMs: null,
+      // A resumed ingest row is the giver's amount: hold it to the rule, too.
+      resumesStored: resumed,
     });
     if (!credit.ok) {
       return { kind: 'credit', reason: credit.reason } as const;

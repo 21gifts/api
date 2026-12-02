@@ -16659,6 +16659,108 @@ describe('gifts to a fiat credit that is still collecting', () => {
     expect(await legacyStore.listCreditPayers('manual-message')).toEqual([]);
   });
 
+  it('resumes a stored manual receipt on a collecting credit only with a checked pin', async () => {
+    const auth = new InMemoryAuthStore();
+    // The settle-time Coinbase spot would snapshot 210000 sats at 210.00 USD.
+    const fetchImpl = vi.fn(async () => Response.json({ data: { amount: '100000' } }));
+    const fxSpot = storedSpot(FRESH_SPOT_AS_OF, { USD: '100000', CHF: '100000' });
+    interface Resumed {
+      store: InMemoryMessageStore;
+      result: Awaited<ReturnType<typeof settleInvoiceManually>>;
+    }
+    const resume = async (
+      overrides: Partial<MessageInvoiceAttempt>,
+      paymentHash: string,
+    ): Promise<Resumed> => {
+      const store = new InMemoryMessageStore();
+      await seedStore({ store, auth, accountId: 'manual-author', messageId: 'manual-unused' });
+      await createChfCredit(store, 'manual-message', 'manual-author');
+      await seedManualInvoice(store, paymentHash, overrides);
+      // Legacy partial state: receipt credited, payer and ingest row missing.
+      await store.recordZapReceipt(
+        manualReceiptIdForPaymentHash(paymentHash),
+        'manual-message',
+        210_000,
+        null,
+      );
+      const result = await settleInvoiceManually({
+        store,
+        auth,
+        now: () => CREDIT_NOW,
+        paymentHash,
+        note: 'restore missing ingest',
+        fetchImpl,
+        fxSpot,
+      });
+      return { store, result };
+    };
+
+    // Review example: a pin the server never checked (999999.00 CHF chosen by
+    // the payer) and an unpinned invoice (only the settle-time spot) give the
+    // giver no amount. Their resume is refused and writes nothing: no claim,
+    // no payer, no ingest row that `listCreditPayers` would read.
+    const refusals: [Partial<MessageInvoiceAttempt>, string, string][] = [
+      [
+        {
+          fiatPinned: true,
+          amountUsd: null,
+          amountChf: '999999.00',
+          amountEur: null,
+          amountPhp: null,
+        },
+        'f7'.repeat(32),
+        'fiat_unchecked',
+      ],
+      [{ fiatPinned: false }, 'f8'.repeat(32), 'spot_unavailable'],
+      [
+        {
+          fiatPinned: true,
+          fiatSpotChecked: true,
+          amountUsd: '2.10',
+          amountChf: null,
+          amountEur: null,
+          amountPhp: null,
+        },
+        'f9'.repeat(32),
+        'credit_currency',
+      ],
+    ];
+    for (const [overrides, paymentHash, reason] of refusals) {
+      const { store, result } = await resume(overrides, paymentHash);
+      expect(result).toEqual({ ok: false, reason });
+      const receiptId = manualReceiptIdForPaymentHash(paymentHash);
+      expect(await store.zapPaymentReceiptId(paymentHash)).toBeUndefined();
+      expect(await store.getZapReceiptGift(receiptId)).toMatchObject({ payerAccountId: null });
+      expect(await store.listIndexedZapIngests()).toEqual([]);
+      expect(await store.listCreditPayers('manual-message')).toEqual([]);
+    }
+
+    // Checked at mint: the row gets the committed CHF, not the 210.00 of the spot.
+    const checkedHash = 'fa'.repeat(32);
+    const { store, result } = await resume(
+      {
+        fiatPinned: true,
+        fiatSpotChecked: true,
+        amountUsd: null,
+        amountChf: '50.00',
+        amountEur: null,
+        amountPhp: null,
+      },
+      checkedHash,
+    );
+    expect(result).toMatchObject({ ok: true, resumed: true });
+    expect(await store.listIndexedZapIngests()).toEqual([
+      expect.objectContaining({
+        receiptId: manualReceiptIdForPaymentHash(checkedHash),
+        amountUsd: null,
+        amountChf: '50.00',
+      }),
+    ]);
+    expect(await store.listCreditPayers('manual-message')).toEqual([
+      { accountId: 'manual-payer', sats: 210_000, usd: null, chf: '50.00', eur: null, php: null },
+    ]);
+  });
+
   it('does not count a receipt of an invoice pinned before the spot check while the credit collects', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(CREDIT_NOW);
@@ -16840,11 +16942,62 @@ describe('gifts to a fiat credit that is still collecting', () => {
     const creditId = '11111111-1111-4111-8111-111111111111';
     /** Payment hash of an unpinned `ok` invoice the manual settle reads. */
     const manualHash = 'f6'.repeat(32);
+    /** Payment hash of an `ok` invoice pinned unchecked whose manual receipt is stored without ingest row. */
+    const resumedHash = 'fb'.repeat(32);
     class RoutedSql implements SqlClient {
       readonly statements: { text: string; params: readonly unknown[] }[] = [];
 
       query<T>(text: string, params: readonly unknown[] = []): Promise<T[]> {
         this.statements.push({ text, params });
+        if (text.includes('FROM message_invoice') && params[0] === resumedHash) {
+          return Promise.resolve([
+            {
+              id: 'inv-pg-resumed',
+              created_at: new Date('2026-11-01T00:00:00.000Z'),
+              message_id: creditId,
+              payer_account_id: 'giver-a',
+              author_account_id: 'credit-author',
+              amount_sats: '21',
+              lightning_address: null,
+              zap_request: null,
+              result: 'ok',
+              http_status: 200,
+              pr: 'lnbc-pg-resumed',
+              payment_hash: resumedHash,
+              description: null,
+              description_hash: null,
+              is_nip57_invoice: true,
+              lnurl_response: null,
+              conversation_id: null,
+              conversation_message_id: null,
+              fiat_pinned: true,
+              fiat_usd: null,
+              fiat_chf: '999999.00',
+              fiat_eur: null,
+              fiat_php: null,
+              heart: false,
+              fiat_spot_checked: null,
+            },
+          ] as T[]);
+        }
+        if (
+          text.includes('FROM nostr_zap_receipt') &&
+          text.includes('gift_reply_id, comment') &&
+          params[0] === manualReceiptIdForPaymentHash(resumedHash)
+        ) {
+          return Promise.resolve([
+            {
+              event_id: params[0],
+              message_id: creditId,
+              sats: '21',
+              payer_account_id: null,
+              payer_pubkey: null,
+              zap_request_id: null,
+              gift_reply_id: null,
+              comment: null,
+            },
+          ] as T[]);
+        }
         if (text.includes('FROM message_invoice') && params[0] === manualHash) {
           return Promise.resolve([
             {
@@ -17005,5 +17158,26 @@ describe('gifts to a fiat credit that is still collecting', () => {
     expect(manualTexts.some((text) => text.includes('INSERT INTO nostr_zap_payment'))).toBe(false);
     expect(manualTexts.some((text) => text.includes('INSERT INTO nostr_zap_receipt'))).toBe(false);
     expect(manualTexts.some((text) => text.includes('INSERT INTO nostr_zap_ingest'))).toBe(false);
+
+    // A resume of a stored manual receipt whose invoice is pinned unchecked is
+    // refused as well: no claim, no payer, and no ingest row carrying the
+    // payer's 999999.00 CHF as the giver's amount.
+    const resumedSql = new RoutedSql();
+    await expect(
+      settleInvoiceManually({
+        store: new PostgresMessageStore(resumedSql),
+        auth: new InMemoryAuthStore(),
+        now: () => CREDIT_NOW,
+        paymentHash: resumedHash,
+        note: 'restore missing ingest',
+        fetchImpl: vi.fn(async () => new Response('no', { status: 500 })),
+        fxSpot: storedSpot(FRESH_SPOT_AS_OF, { USD: '100000', CHF: '100000' }),
+      }),
+    ).resolves.toEqual({ ok: false, reason: 'fiat_unchecked' });
+    const resumedTexts = resumedSql.statements.map((statement) => statement.text);
+    expect(resumedTexts.some((text) => text.includes('gift_reply_id, comment'))).toBe(true);
+    expect(resumedTexts.some((text) => text.includes('INSERT INTO nostr_zap_payment'))).toBe(false);
+    expect(resumedTexts.some((text) => text.includes('UPDATE nostr_zap_receipt'))).toBe(false);
+    expect(resumedTexts.some((text) => text.includes('INSERT INTO nostr_zap_ingest'))).toBe(false);
   });
 });

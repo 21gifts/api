@@ -63,7 +63,13 @@ less than ten minutes before or after the time the payment was made (the
 receipt's time). A spot from later, such as the one of a pass that finds the
 receipt hours afterwards, does not price it. When an operator settles a gift by
 hand, the payment was made some time before and its time is not known, so no
-spot prices it: such a gift is not stored while the credit collects.
+spot prices it: such a gift is not stored while the credit collects. This
+holds as well when the settle by hand only completes a gift whose sats an
+older release already stored without the record of its amount: that record is
+the giver's amount, so it is written only with an amount the server checked,
+and otherwise not at all while the credit collects. It is not written without
+an amount either, since a giver without an amount would share the credit with
+all other givers by sats.
 
 A gift that has no such amount when it would be stored is not stored while
 the credit collects. It is not stored with a missing amount and filled in
