@@ -23,7 +23,6 @@ import type { GiftStore } from '@/lib/gift-store';
 import type { SpendPing } from '@/lib/spend-ping';
 import type { TrustStore } from '@/lib/trust-store';
 import { welcomeSweepCandidates, type WelcomeSweepSwitch } from '@/lib/welcome-media';
-import { FOND_PRICE_UNAVAILABLE } from '@/routes/fond';
 import { MESSAGE_ID_RE, SHOWN_CREDIT_CURRENCY_ERROR } from '@/routes/messages';
 
 /**
@@ -75,6 +74,16 @@ export interface DebugPaymentsRouteDeps {
 }
 
 const DEBUG_LIST_LIMIT = 200;
+
+/**
+ * 409 of `POST /debug/invoices/settle` when a gift to a fiat credit that is
+ * still collecting has no amount in the credit currency that the server
+ * checked: an invoice pinned with amounts the server never checked
+ * (`fiat_unchecked`), or an unpinned invoice (`spot_unavailable`), which a
+ * manual settle never prices because the payment time is not known.
+ * `GET /debug/invoices` shows both marks (`fiatPinned`, `fiatSpotChecked`).
+ */
+const SETTLE_UNCHECKED_AMOUNT_ERROR = 'A gift to this credit needs a checked amount';
 
 /** Longest window `POST /spend-ping` replays in one call. */
 const REPLAY_WINDOW_MAX_MS = 48 * 60 * 60 * 1000;
@@ -253,11 +262,10 @@ export function debugPaymentsRoutes(deps: DebugPaymentsRouteDeps): Hono {
           case 'duplicate':
             return c.json({ error: 'Already settled' }, 409);
           case 'spot_unavailable':
-            return c.json({ error: FOND_PRICE_UNAVAILABLE }, 503);
+          case 'fiat_unchecked':
+            return c.json({ error: SETTLE_UNCHECKED_AMOUNT_ERROR }, 409);
           case 'credit_currency':
             return c.json({ error: SHOWN_CREDIT_CURRENCY_ERROR }, 409);
-          case 'fiat_unchecked':
-            return c.json({ error: 'A gift to this credit needs a checked amount' }, 409);
         }
       } catch {
         logEvent('debug.invoices.settle_failed');

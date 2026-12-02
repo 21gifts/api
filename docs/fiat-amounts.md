@@ -60,9 +60,10 @@ of a zap alike.
 A gift that reaches the credit already paid but without such an amount is
 priced only at a stored spot taken near its payment: the quote's time must lie
 less than ten minutes before or after the time the payment was made (the
-receipt's time, or the moment an operator settles it by hand). A spot from
-later, such as the one of a pass that finds the receipt hours afterwards, does
-not price it.
+receipt's time). A spot from later, such as the one of a pass that finds the
+receipt hours afterwards, does not price it. When an operator settles a gift by
+hand, the payment was made some time before and its time is not known, so no
+spot prices it: such a gift is not stored while the credit collects.
 
 A gift that has no such amount when it would be stored is not stored while
 the credit collects. It is not stored with a missing amount and filled in

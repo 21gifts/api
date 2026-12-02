@@ -16532,7 +16532,7 @@ describe('gifts to a fiat credit that is still collecting', () => {
     ).resolves.toBe(true);
   });
 
-  it('holds a manual settle to the rule and refuses without claiming', async () => {
+  it('refuses a manual settle of an unpinned invoice even at a fresh spot, without claiming', async () => {
     const auth = new InMemoryAuthStore();
     const store = new InMemoryMessageStore();
     await seedStore({ store, auth, accountId: 'manual-author', messageId: 'manual-unused' });
@@ -16553,19 +16553,23 @@ describe('gifts to a fiat credit that is still collecting', () => {
         fxSpot,
       });
 
-    await expect(settle(storedSpot(STALE_SPOT_AS_OF, { CHF: '100000' }))).resolves.toEqual({
-      ok: false,
-      reason: 'spot_unavailable',
-    });
+    // Review example: the operator settles after the receipt window, so the
+    // payment lies some time back. A quote fresh at the settle does not price it.
+    const latest = vi.fn(async () => ({
+      asOf: new Date(FRESH_SPOT_AS_OF).toISOString(),
+      source: 'test',
+      rates: { CHF: '100000' },
+    }));
+    for (const fxSpot of [storedSpot(STALE_SPOT_AS_OF, { CHF: '100000' }), { latest }]) {
+      await expect(settle(fxSpot)).resolves.toEqual({ ok: false, reason: 'spot_unavailable' });
+    }
+    expect(latest).not.toHaveBeenCalled();
     expect(await store.zapPaymentReceiptId(paymentHash)).toBeUndefined();
+    expect(
+      await store.getZapReceiptGift(manualReceiptIdForPaymentHash(paymentHash)),
+    ).toBeUndefined();
     expect((await store.getById('manual-message'))?.sats).toBe(0);
-
-    await expect(settle(storedSpot(FRESH_SPOT_AS_OF, { CHF: '100000' }))).resolves.toMatchObject({
-      ok: true,
-    });
-    expect(await store.listCreditPayers('manual-message')).toEqual([
-      { accountId: 'manual-payer', sats: 210_000, usd: null, chf: '210.00', eur: null, php: null },
-    ]);
+    expect(await store.listCreditPayers('manual-message')).toEqual([]);
 
     const pinnedStore = new InMemoryMessageStore();
     await createChfCredit(pinnedStore, 'manual-message', 'manual-author');
@@ -16834,11 +16838,44 @@ describe('gifts to a fiat credit that is still collecting', () => {
 
   it('holds the Postgres store to the same rule', async () => {
     const creditId = '11111111-1111-4111-8111-111111111111';
+    /** Payment hash of an unpinned `ok` invoice the manual settle reads. */
+    const manualHash = 'f6'.repeat(32);
     class RoutedSql implements SqlClient {
       readonly statements: { text: string; params: readonly unknown[] }[] = [];
 
       query<T>(text: string, params: readonly unknown[] = []): Promise<T[]> {
         this.statements.push({ text, params });
+        if (text.includes('FROM message_invoice') && params[0] === manualHash) {
+          return Promise.resolve([
+            {
+              id: 'inv-pg-manual',
+              created_at: new Date('2026-11-01T00:00:00.000Z'),
+              message_id: creditId,
+              payer_account_id: 'giver-a',
+              author_account_id: 'credit-author',
+              amount_sats: '21',
+              lightning_address: null,
+              zap_request: null,
+              result: 'ok',
+              http_status: 200,
+              pr: 'lnbc-pg-manual',
+              payment_hash: manualHash,
+              description: null,
+              description_hash: null,
+              is_nip57_invoice: true,
+              lnurl_response: null,
+              conversation_id: null,
+              conversation_message_id: null,
+              fiat_pinned: false,
+              fiat_usd: null,
+              fiat_chf: null,
+              fiat_eur: null,
+              fiat_php: null,
+              heart: false,
+              fiat_spot_checked: null,
+            },
+          ] as T[]);
+        }
         if (text.includes('FROM message WHERE id = $1')) {
           return Promise.resolve([
             {
@@ -16948,5 +16985,25 @@ describe('gifts to a fiat credit that is still collecting', () => {
       statement.text.includes('INSERT INTO nostr_zap_receipt'),
     );
     expect(nearStored?.params.slice(3, 7)).toEqual(['0.02', '0.02', null, null]);
+
+    // A manual settle of an unpinned invoice is refused even with a fresh
+    // quote, and writes no claim, receipt, or ingest row.
+    const manualSql = new RoutedSql();
+    await expect(
+      settleInvoiceManually({
+        store: new PostgresMessageStore(manualSql),
+        auth: new InMemoryAuthStore(),
+        now: () => CREDIT_NOW,
+        paymentHash: manualHash,
+        note: 'legacy unpinned gift',
+        fetchImpl: vi.fn(async () => new Response('no', { status: 500 })),
+        fxSpot: storedSpot(FRESH_SPOT_AS_OF, { USD: '100000', CHF: '100000' }),
+      }),
+    ).resolves.toEqual({ ok: false, reason: 'spot_unavailable' });
+    const manualTexts = manualSql.statements.map((statement) => statement.text);
+    expect(manualTexts.some((text) => text.includes('FROM message_invoice'))).toBe(true);
+    expect(manualTexts.some((text) => text.includes('INSERT INTO nostr_zap_payment'))).toBe(false);
+    expect(manualTexts.some((text) => text.includes('INSERT INTO nostr_zap_receipt'))).toBe(false);
+    expect(manualTexts.some((text) => text.includes('INSERT INTO nostr_zap_ingest'))).toBe(false);
   });
 });

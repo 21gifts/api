@@ -426,7 +426,7 @@ describe('debugPaymentsRoutes', () => {
     expect(await missingMessage.json()).toEqual({ error: 'Message not found' });
   });
 
-  it('maps a settle refused on a collecting fiat credit to 503 or 409 without crediting', async () => {
+  it('maps a settle refused on a collecting fiat credit to 409 without crediting', async () => {
     const store = new InMemoryMessageStore();
     await store.create({
       id: 'credit-message',
@@ -490,11 +490,12 @@ describe('debugPaymentsRoutes', () => {
       amountEur: null,
       amountPhp: null,
     });
-    // The stored quote is older than the 10-minute window.
+    // The stored quote is one minute old: a manual settle still does not price
+    // the unpinned invoice, because its payment time is not known.
     const app = mount(store, OP_LOGIN, {
       fxSpotStore: {
         latest: async () => ({
-          asOf: '2026-09-18T11:00:00.000Z',
+          asOf: '2026-09-18T11:59:00.000Z',
           source: 'test',
           rates: { CHF: '100000' },
         }),
@@ -508,8 +509,10 @@ describe('debugPaymentsRoutes', () => {
       });
 
     const unpriced = await settle(unpinnedHash);
-    expect(unpriced.status).toBe(503);
-    expect(await unpriced.json()).toEqual({ error: 'Price unavailable' });
+    expect(unpriced.status).toBe(409);
+    expect(await unpriced.json()).toEqual({
+      error: 'A gift to this credit needs a checked amount',
+    });
     const pinned = await settle(pinnedHash);
     expect(pinned.status).toBe(409);
     expect(await pinned.json()).toEqual({

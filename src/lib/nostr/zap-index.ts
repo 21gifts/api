@@ -27,7 +27,7 @@ import {
   type ZapReceiptSettlement,
 } from '@/lib/message-store';
 import { fiatFromSats, spotFiatFromSats, type FiatAmounts, type FiatCrossRates } from '@/lib/money';
-import { FX_SPOT_MAX_AGE_MS, type FxSpotQuote, type SpotRates } from '@/lib/fx-spot';
+import { readFreshSpotRates } from '@/lib/fx-spot';
 import type { FetchFn } from '@/lib/lnurlp';
 import type { FiatRateBook } from '@/lib/usd-fiat-store';
 import { resolveLnurlp } from '@/lib/lnurlp';
@@ -607,7 +607,8 @@ async function snapshotSatsFiat(args: {
  * Why a gift to a fiat credit that is still collecting is not settled now:
  * `spot_unavailable` when a gift without committed amounts cannot be priced in
  * the credit currency at a stored spot within `FX_SPOT_MAX_AGE_MS` of its
- * payment time ({@link spotRatesAtPayment}), `credit_currency` when its
+ * payment time (`readFreshSpotRates` anchored to `payment`), or its payment
+ * time is not known (a manual settle), `credit_currency` when its
  * committed amounts have none in that currency, `fiat_unchecked` when they come
  * from an invoice pinned with amounts the server never checked
  * ({@link uncheckedPinnedInvoice}).
@@ -632,42 +633,6 @@ function receiptPaidAtMs(frame: Record<string, unknown> | undefined, nowMs: numb
   return typeof createdAt === 'number' && Number.isFinite(createdAt)
     ? Math.min(createdAt * 1000, nowMs)
     : nowMs;
-}
-
-/**
- * Rates of the stored quote, read once, when they may price a gift paid at
- * `paidAtMs`: its `asOf` lies less than {@link FX_SPOT_MAX_AGE_MS} before or
- * after that payment time. The window is the one of every check against the
- * stored quote (`freshSpotAsOfMs`), anchored to the payment instead of to the
- * time of this read, so a gift that is stored late is never priced at a spot
- * from long after it was paid.
- *
- * @param fxSpot - Stored-quote reader, or undefined when none is wired.
- * @param paidAtMs - Payment time in epoch ms.
- * @returns Fiat per 1 BTC, or null: no reader, a read that throws, no quote,
- *   an unreadable `asOf`, or an `asOf` {@link FX_SPOT_MAX_AGE_MS} or more away
- *   from the payment time.
- */
-async function spotRatesAtPayment(
-  fxSpot: Pick<FxSpotStore, 'latest'> | undefined,
-  paidAtMs: number,
-): Promise<SpotRates | null> {
-  if (fxSpot === undefined) {
-    return null;
-  }
-  let quote: FxSpotQuote | null;
-  try {
-    quote = await fxSpot.latest();
-  } catch {
-    return null;
-  }
-  if (quote === null) {
-    return null;
-  }
-  const asOfMs = Date.parse(quote.asOf);
-  return Number.isFinite(asOfMs) && Math.abs(asOfMs - paidAtMs) < FX_SPOT_MAX_AGE_MS
-    ? quote.rates
-    : null;
 }
 
 /**
@@ -696,14 +661,17 @@ async function spotRatesAtPayment(
  *   pins itself: its sats at the stored spot, rounded down to a cent
  *   ({@link spotFiatFromSats}), all four currencies from that one quote, but
  *   only when the quote's `asOf` lies within `FX_SPOT_MAX_AGE_MS` of the
- *   payment time `paidAtMs` ({@link spotRatesAtPayment}), not of the time this
- *   settlement runs. Paid amounts are fixed when they are paid
- *   (`docs/fiat-amounts.md`), so a receipt stored hours after its payment is
- *   not priced at the spot of that later pass. Without such a quote, or
+ *   payment time `paidAtMs` (`readFreshSpotRates` anchored to `payment`), not
+ *   of the time this settlement runs. Paid amounts are fixed when they are
+ *   paid (`docs/fiat-amounts.md`), so a receipt stored hours after its payment
+ *   is not priced at the spot of that later pass. Without such a quote, or
  *   without a rate for the credit currency in it, it is refused with
  *   `spot_unavailable`. A later pass reads the newest quote, which only moves
  *   away from the payment, so once no quote within that window was stored
- *   this refusal holds until the credit stops collecting.
+ *   this refusal holds until the credit stops collecting. When the payment
+ *   time is not known (`paidAtMs` null: {@link settleInvoiceManually}, whose
+ *   operator settles a payment made some time before), no spot may price it
+ *   and it is refused with `spot_unavailable` as well.
  *
  * A refused gift is not stored and its payment hash is not claimed; the
  * caller retries it later (see {@link indexZapReceiptSettlement}). The rule is
@@ -714,8 +682,7 @@ async function spotRatesAtPayment(
  * @param args - Locked store, note, receipt id, payment hash, sats, committed
  *   amounts and whether the server never checked them, the settlement-time
  *   snapshot, spot reader, and payment time (`paidAtMs`: the receipt's
- *   `created_at` via {@link receiptPaidAtMs}, or the settle instant of
- *   {@link settleInvoiceManually}).
+ *   `created_at` via {@link receiptPaidAtMs}, or null when it is not known).
  * @returns The amounts to store with the gift, or the refusal.
  */
 async function collectingCreditSettlementFiat(args: {
@@ -729,8 +696,8 @@ async function collectingCreditSettlementFiat(args: {
   committedUnchecked: boolean;
   unpriced: FiatAmounts | null;
   fxSpot: Pick<FxSpotStore, 'latest'> | undefined;
-  /** Payment time in epoch ms that the pricing quote must lie near. */
-  paidAtMs: number;
+  /** Payment time in epoch ms that the pricing quote must lie near; null when not known. */
+  paidAtMs: number | null;
 }): Promise<{ ok: true; fiat: FiatAmounts | null } | { ok: false; reason: CreditFiatRefusal }> {
   const note = await args.store.getById(args.messageId);
   const currency = note === undefined ? null : collectingFiatCreditCurrency(note);
@@ -755,7 +722,10 @@ async function collectingCreditSettlementFiat(args: {
       ? { ok: false, reason: 'fiat_unchecked' }
       : { ok: true, fiat: args.committed };
   }
-  const rates = await spotRatesAtPayment(args.fxSpot, args.paidAtMs);
+  if (args.paidAtMs === null) {
+    return { ok: false, reason: 'spot_unavailable' };
+  }
+  const rates = await readFreshSpotRates(args.fxSpot, args.paidAtMs, 'payment');
   const fiat = rates === null ? null : spotFiatFromSats(args.sats, rates);
   return fiat === null || fiat[field] === null
     ? { ok: false, reason: 'spot_unavailable' }
@@ -820,12 +790,12 @@ function zapIngestRow(args: {
  * while their subsequent ingest write remains retryable. A fresh settle on a
  * hidden or missing note is refused.
  * A fresh normal credit to a fiat credit that is still collecting is held to
- * {@link collectingCreditSettlementFiat} under the message lock: an unpinned
- * invoice is priced at the stored spot (`fxSpot`) when its `asOf` lies within
- * `FX_SPOT_MAX_AGE_MS` of the settle instant, which is the payment time of a
- * manual settle, and a refusal (`spot_unavailable`, `credit_currency`,
- * `fiat_unchecked`) stores and claims nothing, so the operator can settle
- * again once the spot is fresh or the credit stopped collecting.
+ * {@link collectingCreditSettlementFiat} under the message lock. The payment
+ * came some time before the settle and its time is not known, so an unpinned
+ * invoice is never priced at a spot and is refused with `spot_unavailable`.
+ * A refusal (`spot_unavailable`, `credit_currency`, `fiat_unchecked`) stores
+ * and claims nothing, so the operator can settle again once the credit
+ * stopped collecting.
  * On a member note, fans out `notifyZap` and attempts the payer gift-reply
  * unless the settled invoice is a heart (`heart === true`): then credits
  * sats, calls `notifyHeart`, and skips `notifyZap` and the gift-reply.
@@ -1015,8 +985,8 @@ export async function settleInvoiceManually(args: {
       committedUnchecked: uncheckedPinnedInvoice(lockedInvoice),
       unpriced: spotDelta,
       fxSpot: args.fxSpot,
-      // The operator settles a payment observed now; its receipt carries this instant too.
-      paidAtMs: args.now(),
+      // The operator settles after the receipt window; the payment came earlier, at a time not known.
+      paidAtMs: null,
     });
     if (!credit.ok) {
       return { kind: 'credit', reason: credit.reason } as const;
