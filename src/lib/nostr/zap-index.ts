@@ -468,9 +468,24 @@ function storedReceiptFrame(value: Record<string, unknown>): NostrEventFrame | n
   };
 }
 
-/** Clamp a receipt timestamp to the ingest clock, falling back to that clock. */
-function receiptCreatedAt(event: NostrEventFrame, nowMs: number): Date {
-  const eventMs = typeof event.created_at === 'number' ? event.created_at * 1000 : Number.NaN;
+/**
+ * Clamp a receipt timestamp to the ingest clock, falling back to that clock.
+ *
+ * Also the payment time that a spot pricing a gift to a collecting fiat credit
+ * must lie near ({@link collectingCreditSettlementFiat}). A relay receipt
+ * carries the time its provider signed it. A Spark receipt (`buildZapReceipt`)
+ * carries the `created_at` of its zap request, so its payment came at that
+ * time or later.
+ *
+ * @param event - Receipt frame (`created_at` in seconds); undefined when the
+ *   caller has none.
+ * @param nowMs - Ingest clock in epoch ms.
+ * @returns The frame's `created_at`, never later than `nowMs`; `nowMs` when the
+ *   frame is missing or has no finite numeric `created_at`.
+ */
+function receiptCreatedAt(event: { created_at?: unknown } | undefined, nowMs: number): Date {
+  const createdAt = event?.created_at;
+  const eventMs = typeof createdAt === 'number' ? createdAt * 1000 : Number.NaN;
   return new Date(Number.isFinite(eventMs) ? Math.min(eventMs, nowMs) : nowMs);
 }
 
@@ -616,26 +631,6 @@ async function snapshotSatsFiat(args: {
 type CreditFiatRefusal = 'spot_unavailable' | 'credit_currency' | 'fiat_unchecked';
 
 /**
- * Payment time of a receipt for the spot that may price it: the frame's
- * `created_at` (seconds), never later than the ingest clock; the ingest clock
- * when the frame has no numeric `created_at` (a caller without a frame).
- *
- * A relay receipt carries the time its provider signed it. A Spark receipt
- * (`buildZapReceipt`) carries the `created_at` of its zap request, so its
- * payment came at that time or later.
- *
- * @param frame - Full kind:9735 frame, if the caller has one.
- * @param nowMs - Ingest clock in epoch ms.
- * @returns Payment time in epoch ms.
- */
-function receiptPaidAtMs(frame: Record<string, unknown> | undefined, nowMs: number): number {
-  const createdAt = frame?.['created_at'];
-  return typeof createdAt === 'number' && Number.isFinite(createdAt)
-    ? Math.min(createdAt * 1000, nowMs)
-    : nowMs;
-}
-
-/**
  * Settlement amounts of a forum gift, held to the rule of a fiat credit that is
  * still collecting ({@link collectingFiatCreditCurrency}). Runs under the
  * note's message lock, right before the gift is stored.
@@ -682,7 +677,7 @@ function receiptPaidAtMs(frame: Record<string, unknown> | undefined, nowMs: numb
  * @param args - Locked store, note, receipt id, payment hash, sats, committed
  *   amounts and whether the server never checked them, the settlement-time
  *   snapshot, spot reader, and payment time (`paidAtMs`: the receipt's
- *   `created_at` via {@link receiptPaidAtMs}, or null when it is not known).
+ *   `created_at` via {@link receiptCreatedAt}, or null when it is not known).
  * @returns The amounts to store with the gift, or the refusal.
  */
 async function collectingCreditSettlementFiat(args: {
@@ -1380,7 +1375,7 @@ async function indexZapReceiptSettlement(
       committedUnchecked,
       unpriced: baseDelta,
       fxSpot: args.fxSpot,
-      paidAtMs: receiptPaidAtMs(args.receiptEvent, now()),
+      paidAtMs: receiptCreatedAt(args.receiptEvent, now()).getTime(),
     });
   const paymentHash = args.paymentHash;
   let indexedIngest: ZapIngestRow;

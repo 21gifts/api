@@ -308,7 +308,7 @@
 - **Purpose:** The one read of the stored spot that may price a gift: at now for a gift about to be minted (the shown-amount check and the server's own pin of a gift to a fiat credit that is still collecting in `POST /messages/:id/invoice`), and at the payment time for a gift to such a credit that reaches the zap settlement without amounts, so a gift stored late is never priced at a later spot.
 - **Inputs:** A stored-quote reader (`fxSpot.latest()`) or undefined, a time in epoch ms, and an optional `anchor` (`SpotAnchor`, default `now`; `payment` when the time is a payment time), passed on to `freshSpotAsOfMs`.
 - **Returns / side effects:** The quote's rates (fiat per 1 BTC), or null when there is no reader, the read throws, there is no quote, or `freshSpotAsOfMs` refuses its `asOf` (unreadable, or outside its `FX_SPOT_MAX_AGE_MS` window for that anchor). One store read; never throws.
-- **Used by:** `messageRoutes` (`freshSpotRates`, for `checkShownFiatAgainstSpot` and `creditGiftShown` in `POST /messages/:id/invoice`, anchor `now`) and `collectingCreditSettlementFiat` in `src/lib/nostr/zap-index.ts` (anchor `payment`, the receipt's `created_at` via `receiptPaidAtMs`).
+- **Used by:** `messageRoutes` (`freshSpotRates`, for `checkShownFiatAgainstSpot` and `creditGiftShown` in `POST /messages/:id/invoice`, anchor `now`) and `collectingCreditSettlementFiat` in `src/lib/nostr/zap-index.ts` (anchor `payment`, the receipt's `created_at` capped at the ingest clock via `receiptCreatedAt`).
 
 ## Function: collectingFiatCreditCurrency
 
