@@ -14,7 +14,7 @@ import {
   payerDebtUnits,
   repaymentSchedule,
 } from '@/lib/credit-repayment';
-import { freshSpotAsOfMs, type FxSpotQuote } from '@/lib/fx-spot';
+import { readFreshSpotRates, type FxSpotQuote } from '@/lib/fx-spot';
 import { canonicalGoalAmount, type GoalCurrency, type GoalFiatCode } from '@/lib/goal-rate';
 import { effectiveStatus } from '@/lib/funding';
 import { InMemoryFundingStore, type FundingStore } from '@/lib/funding-store';
@@ -67,6 +67,7 @@ import {
   type MessageShopAccount,
 } from '@/lib/message';
 import {
+  collectingFiatCreditCurrency,
   textHasHashtagToken,
   typedFiatGoalCurrency,
   type MessageEditRow,
@@ -277,6 +278,8 @@ function invoiceAttemptBase(args: {
     conversationId: null,
     conversationMessageId: null,
     fiatPinned: args.shown?.pinned === true,
+    // Pinned here only after the spot check, so the server checked these amounts.
+    ...(args.shown?.pinned === true ? { fiatSpotChecked: true } : {}),
     amountUsd: fiat?.usd ?? null,
     amountChf: fiat?.chf ?? null,
     amountEur: fiat?.eur ?? null,
@@ -291,8 +294,12 @@ type ShownInvoiceFiat = { pinned: false; fiat?: FiatAmounts } | { pinned: true; 
 /** 400 text when a shown amount is above the server spot value of the invoice sats. */
 const SHOWN_ABOVE_SPOT_ERROR = 'Shown amount is above the current price';
 
-/** 400 text when a pinned gift on a collecting fiat credit has no amount in its currency. */
-const SHOWN_CREDIT_CURRENCY_ERROR = 'A gift to this credit needs an amount in its currency';
+/**
+ * Refusal text when a gift on a collecting fiat credit has no amount in its
+ * currency: the 400 here, and the 409 `credit_currency` of
+ * `POST /debug/invoices/settle` (`routes/debug-payments.ts`).
+ */
+export const SHOWN_CREDIT_CURRENCY_ERROR = 'A gift to this credit needs an amount in its currency';
 
 /** Outcome of {@link spotCheckedShown} and {@link creditGiftShown}. */
 type ShownSpotCheck =
@@ -313,7 +320,7 @@ type ShownSpotCheck =
  *
  * The stored spot quote is read once. A quote whose `asOf` is
  * `FX_SPOT_MAX_AGE_MS` or older (or unreadable) counts as no quote, as in
- * the shop price check ({@link freshSpotAsOfMs}).
+ * the shop price check ({@link readFreshSpotRates}).
  * Shown amounts within `SHOWN_FIAT_SPOT_TOLERANCE_PERCENT` of the exact spot
  * value stay pinned. An amount above it is a 400 refusal (`bad_body`).
  * Without a usable quote, when the read throws, or without a rate for a
@@ -368,10 +375,8 @@ async function spotCheckedShown(
  * @param deps - Route deps (`fxSpot`, `now`).
  * @returns Fiat per 1 BTC, or null.
  */
-async function freshSpotRates(deps: MessagesRouteDeps): Promise<FxSpotQuote['rates'] | null> {
-  const spot = await readAskSpot(deps);
-  const quote = spot.ok ? spot.quote : null;
-  return quote !== null && freshSpotAsOfMs(quote.asOf, deps.now()) !== null ? quote.rates : null;
+function freshSpotRates(deps: MessagesRouteDeps): Promise<FxSpotQuote['rates'] | null> {
+  return readFreshSpotRates(deps.fxSpot, deps.now());
 }
 
 /**
@@ -390,6 +395,11 @@ async function freshSpotRates(deps: MessagesRouteDeps): Promise<FxSpotQuote['rat
  *   refusal (`spot_unavailable`) and nothing is minted.
  *
  * Any other note keeps the amounts as they are, and reads no spot here.
+ * Gifts that never pass this route (a zap without a 21.gifts invoice, an
+ * invoice minted unpinned before this rule) are held to the same rule when
+ * they settle (`collectingCreditSettlementFiat` in `nostr/zap-index.ts`),
+ * priced at a stored quote whose `asOf` lies within `FX_SPOT_MAX_AGE_MS` of
+ * their payment time.
  *
  * @param deps - Route deps (`fxSpot`, `now`).
  * @param row - The note being paid, read under its lock.
@@ -403,10 +413,7 @@ async function creditGiftShown(
   shown: ShownInvoiceFiat,
   sats: number,
 ): Promise<ShownSpotCheck> {
-  const currency =
-    row.goalRepayable === true && !(row.goalFundedAt instanceof Date)
-      ? typedFiatGoalCurrency(row)
-      : null;
+  const currency = collectingFiatCreditCurrency(row);
   if (currency === null) {
     return { ok: true, shown };
   }

@@ -47,6 +47,45 @@ charge, on the paid charge, and on the history both sides keep of that
 payment. A response that carries only the sat count, so either side prices
 those sats, breaks this rule.
 
+## A gift to a fiat credit that is still collecting
+
+A fiat credit counts each gift toward its typed goal by the gift's amount in
+the credit currency, and repays each giver that amount. So a gift is stored on
+such a credit only with an amount in that currency that the server fixed:
+the payer's shown amount after the server checked it against the stored spot,
+or the gift's sats priced by the server at that stored spot, rounded down to a
+cent. This holds for every path a gift takes, the invoice and the settlement
+of a zap alike.
+
+A gift that reaches the credit already paid but without such an amount is
+priced only at a stored spot taken near its payment: the quote's time must lie
+less than ten minutes before or after the time the payment was made (the
+receipt's time). A spot from later, such as the one of a pass that finds the
+receipt hours afterwards, does not price it. When an operator settles a gift by
+hand, the payment was made some time before and its time is not known, so no
+spot prices it: such a gift is not stored while the credit collects. This
+holds as well when the settle by hand only completes a gift whose sats an
+older release already stored without the record of its amount: that record is
+the giver's amount, so it is written only with an amount the server checked,
+and otherwise not at all while the credit collects. It is not written without
+an amount either, since a giver without an amount would share the credit with
+all other givers by sats.
+
+A gift that has no such amount when it would be stored is not stored while
+the credit collects. It is not stored with a missing amount and filled in
+later. A committed amount without the credit currency stays as it is; it is
+not filled from a spot. A committed amount the server never checked, such as a
+forum invoice pinned before the spot check existed, is not such an amount
+either: the payer chose it. Such a gift is not stored while the credit
+collects, and its amount is not priced again. Each invoice records whether
+the server checked its amount when it was minted
+(`message_invoice.fiat_spot_checked`); an invoice without that record counts
+as unchecked. The check and that record reach production in the same
+release, and older invoices get no record afterwards, so every invoice minted
+before that release counts as unchecked, even where a test environment had
+already checked it. A gift that is no giver of the credit, such as a Fond
+payout, adds its sats but no amount in any currency to the credit.
+
 ## What may use the rate of now
 
 The current spot, served for what a holding is worth right now, is not a

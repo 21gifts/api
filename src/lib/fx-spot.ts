@@ -22,7 +22,9 @@ export const FX_SPOT_REFRESH_MS = 5 * 60_000;
 /**
  * A stored quote at least this old checks no price. Both price checks against
  * the stored quote use it: the shop offer check (`shop-payment.ts`) and the
- * shown amounts on a gift invoice (`routes/messages.ts`).
+ * shown amounts on a gift invoice (`routes/messages.ts`). The zap settlement
+ * of a gift to a collecting fiat credit (`nostr/zap-index.ts`) prices only at
+ * a quote whose `asOf` is less than this away from the payment time.
  */
 export const FX_SPOT_MAX_AGE_MS = 10 * 60_000;
 
@@ -48,16 +50,69 @@ export interface FxSpotQuote {
 const DECIMAL_RE = /^\d{1,24}(?:\.\d{1,24})?$/;
 
 /**
+ * What the time passed to {@link freshSpotAsOfMs} is: `now`, the time of the
+ * check (a quote from after it is a clock skew and still counts), or
+ * `payment`, the time a gift was paid (a quote must lie less than
+ * {@link FX_SPOT_MAX_AGE_MS} before or after it, so a quote taken long after
+ * the payment never prices it).
+ */
+export type SpotAnchor = 'now' | 'payment';
+
+/**
  * Read a stored quote's `asOf` when the quote may still check a price.
  *
  * @param asOf - The quote's `asOf` text.
- * @param nowMs - Current time in epoch ms.
- * @returns `asOf` in epoch ms when it is readable and younger than
- *   {@link FX_SPOT_MAX_AGE_MS}; otherwise `null`.
+ * @param atMs - Time the quote must lie near, in epoch ms (see `anchor`).
+ * @param anchor - `now` (default): `atMs` is the current time and the quote
+ *   must be younger than {@link FX_SPOT_MAX_AGE_MS}. `payment`: `atMs` is a
+ *   payment time and the quote must also not be that much later than it.
+ * @returns `asOf` in epoch ms when it is readable and inside that window;
+ *   otherwise `null`.
  */
-export function freshSpotAsOfMs(asOf: string, nowMs: number): number | null {
+export function freshSpotAsOfMs(
+  asOf: string,
+  atMs: number,
+  anchor: SpotAnchor = 'now',
+): number | null {
   const asOfMs = Date.parse(asOf);
-  return Number.isFinite(asOfMs) && nowMs - asOfMs < FX_SPOT_MAX_AGE_MS ? asOfMs : null;
+  if (!Number.isFinite(asOfMs) || atMs - asOfMs >= FX_SPOT_MAX_AGE_MS) {
+    return null;
+  }
+  return anchor === 'payment' && asOfMs - atMs >= FX_SPOT_MAX_AGE_MS ? null : asOfMs;
+}
+
+/**
+ * Rates of the stored quote, read once, when {@link freshSpotAsOfMs} accepts
+ * its `asOf`. `POST /messages/:id/invoice` reads the spot through this
+ * function at now when it checks shown amounts and when it pins a gift to a
+ * fiat credit that is still collecting. The zap settlement
+ * (`nostr/zap-index.ts`) prices a gift that reached such a credit without
+ * amounts through it as well, anchored to the gift's payment time
+ * (`anchor` `payment`).
+ *
+ * @param fxSpot - Stored-quote reader, or undefined when none is wired.
+ * @param atMs - Current time, or the payment time with `anchor` `payment`,
+ *   in epoch ms.
+ * @param anchor - Passed to {@link freshSpotAsOfMs}; default `now`.
+ * @returns Fiat per 1 BTC, or null: no reader, a read that throws, no quote,
+ *   or a quote whose `asOf` is unreadable or outside the window of
+ *   {@link freshSpotAsOfMs}.
+ */
+export async function readFreshSpotRates(
+  fxSpot: { latest(): Promise<FxSpotQuote | null> } | undefined,
+  atMs: number,
+  anchor: SpotAnchor = 'now',
+): Promise<SpotRates | null> {
+  if (fxSpot === undefined) {
+    return null;
+  }
+  let quote: FxSpotQuote | null;
+  try {
+    quote = await fxSpot.latest();
+  } catch {
+    return null;
+  }
+  return quote !== null && freshSpotAsOfMs(quote.asOf, atMs, anchor) !== null ? quote.rates : null;
 }
 
 /**

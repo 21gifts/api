@@ -256,6 +256,25 @@ export function typedFiatGoalCurrency(
 }
 
 /**
+ * The credit currency of a fiat credit that is still collecting: a repayable
+ * ask (`goalRepayable`) with a typed amount in USD, CHF, EUR, or PHP and no
+ * `goalFundedAt` (closing a credit stamps it too). Every gift such a note
+ * stores must carry an amount in that currency, pinned by the server
+ * (`docs/fiat-amounts.md`): `POST /messages/:id/invoice` checks it when it
+ * mints, and the zap settlement checks it again under the message lock.
+ *
+ * @param row - Top-level note, read under its lock where a decision depends on it.
+ * @returns USD, CHF, EUR, or PHP; null for any other note.
+ */
+export function collectingFiatCreditCurrency(
+  row: Pick<MessageRow, 'goalRepayable' | 'goalFundedAt' | 'goalCurrency' | 'goalAmount'>,
+): GoalFiatCode | null {
+  return row.goalRepayable === true && !(row.goalFundedAt instanceof Date)
+    ? typedFiatGoalCurrency(row)
+    : null;
+}
+
+/**
  * SQL form of {@link goalReached} for one `message` row. Change both together.
  *
  * Without `added`, it reads the stored totals. With `added`, it reads the
@@ -2208,6 +2227,19 @@ export interface MessageInvoiceAttempt {
    * A pinned snapshot is stored as-is, including nulls, and is not replaced by a later spot.
    */
   fiatPinned?: boolean;
+  /**
+   * True only when the server checked or priced the pinned amounts at mint:
+   * a forum invoice that passed the spot check, or that the server pinned at
+   * the spot itself (`fiat_spot_checked`). False or omitted when it did not:
+   * every conversation invoice, every unpinned row, and every row written
+   * before the column existed (stored as NULL, without a backfill: the spot
+   * check and this column reach production in the same release, so a row a
+   * develop environment checked before the column existed is unchecked too).
+   * On a fiat credit that is still
+   * collecting, a pinned invoice without this flag is not counted toward the
+   * goal (`fiat_unchecked`); its amounts are kept and never priced again.
+   */
+  fiatSpotChecked?: boolean;
   amountUsd?: string | null;
   amountChf?: string | null;
   amountEur?: string | null;
@@ -2456,6 +2488,10 @@ export const MESSAGE_SCHEMA_SQL: readonly string[] = [
   `ALTER TABLE message_invoice ADD COLUMN IF NOT EXISTS fiat_chf numeric(20, 2)`,
   `ALTER TABLE message_invoice ADD COLUMN IF NOT EXISTS fiat_eur numeric(20, 2)`,
   `ALTER TABLE message_invoice ADD COLUMN IF NOT EXISTS fiat_php numeric(20, 2)`,
+  // NULL on rows written before the column: their pinned amounts count as
+  // unchecked. No backfill: the spot check ships with this column, so no
+  // production row before it was checked, and no cut-off fits every environment.
+  `ALTER TABLE message_invoice ADD COLUMN IF NOT EXISTS fiat_spot_checked boolean`,
   `CREATE INDEX IF NOT EXISTS message_invoice_created_at_idx
   ON message_invoice (created_at DESC, id DESC)`,
   `CREATE INDEX IF NOT EXISTS message_invoice_message_id_idx
@@ -9752,10 +9788,10 @@ export class PostgresMessageStore implements MessageStore {
          amount_sats, lightning_address, zap_request, result, http_status,
          pr, payment_hash, description, description_hash, is_nip57_invoice,
          lnurl_response, conversation_id, conversation_message_id,
-         fiat_pinned, fiat_usd, fiat_chf, fiat_eur, fiat_php, heart
+         fiat_pinned, fiat_usd, fiat_chf, fiat_eur, fiat_php, heart, fiat_spot_checked
        ) VALUES (
          $1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17,$18,
-         $19,$20::numeric,$21::numeric,$22::numeric,$23::numeric,$24
+         $19,$20::numeric,$21::numeric,$22::numeric,$23::numeric,$24,$25
        )`,
       [
         row.id,
@@ -9782,6 +9818,7 @@ export class PostgresMessageStore implements MessageStore {
         row.amountEur ?? null,
         row.amountPhp ?? null,
         row.heart === true,
+        row.fiatSpotChecked === true,
       ],
     );
   }
@@ -9899,7 +9936,7 @@ export class PostgresMessageStore implements MessageStore {
               pr, payment_hash, description, description_hash, is_nip57_invoice,
               lnurl_response, conversation_id, conversation_message_id,
               fiat_pinned, fiat_usd::text AS fiat_usd, fiat_chf::text AS fiat_chf,
-              fiat_eur::text AS fiat_eur, fiat_php::text AS fiat_php, heart
+              fiat_eur::text AS fiat_eur, fiat_php::text AS fiat_php, heart, fiat_spot_checked
        FROM message_invoice
        ORDER BY created_at DESC, id DESC
        LIMIT $1`,
@@ -9915,7 +9952,7 @@ export class PostgresMessageStore implements MessageStore {
               pr, payment_hash, description, description_hash, is_nip57_invoice,
               lnurl_response, conversation_id, conversation_message_id,
               fiat_pinned, fiat_usd::text AS fiat_usd, fiat_chf::text AS fiat_chf,
-              fiat_eur::text AS fiat_eur, fiat_php::text AS fiat_php, heart
+              fiat_eur::text AS fiat_eur, fiat_php::text AS fiat_php, heart, fiat_spot_checked
        FROM message_invoice
        WHERE result = 'ok' AND created_at >= $1
        ORDER BY created_at DESC, id DESC
@@ -10061,7 +10098,7 @@ export class PostgresMessageStore implements MessageStore {
               pr, payment_hash, description, description_hash, is_nip57_invoice,
               lnurl_response, conversation_id, conversation_message_id,
               fiat_pinned, fiat_usd::text AS fiat_usd, fiat_chf::text AS fiat_chf,
-              fiat_eur::text AS fiat_eur, fiat_php::text AS fiat_php, heart
+              fiat_eur::text AS fiat_eur, fiat_php::text AS fiat_php, heart, fiat_spot_checked
        FROM message_invoice
        WHERE payer_account_id = $1
        ORDER BY created_at DESC, id DESC`,
@@ -10077,7 +10114,7 @@ export class PostgresMessageStore implements MessageStore {
               pr, payment_hash, description, description_hash, is_nip57_invoice,
               lnurl_response, conversation_id, conversation_message_id,
               fiat_pinned, fiat_usd::text AS fiat_usd, fiat_chf::text AS fiat_chf,
-              fiat_eur::text AS fiat_eur, fiat_php::text AS fiat_php, heart
+              fiat_eur::text AS fiat_eur, fiat_php::text AS fiat_php, heart, fiat_spot_checked
        FROM message_invoice
        WHERE message_id = $1::uuid
        ORDER BY created_at DESC, id DESC`,
@@ -10178,7 +10215,7 @@ export class PostgresMessageStore implements MessageStore {
               pr, payment_hash, description, description_hash, is_nip57_invoice,
               lnurl_response, conversation_id, conversation_message_id,
               fiat_pinned, fiat_usd::text AS fiat_usd, fiat_chf::text AS fiat_chf,
-              fiat_eur::text AS fiat_eur, fiat_php::text AS fiat_php, heart
+              fiat_eur::text AS fiat_eur, fiat_php::text AS fiat_php, heart, fiat_spot_checked
        FROM message_invoice
        WHERE payment_hash = $1 AND result = 'ok'
        ORDER BY created_at DESC, id DESC
@@ -10199,7 +10236,7 @@ export class PostgresMessageStore implements MessageStore {
               pr, payment_hash, description, description_hash, is_nip57_invoice,
               lnurl_response, conversation_id, conversation_message_id,
               fiat_pinned, fiat_usd::text AS fiat_usd, fiat_chf::text AS fiat_chf,
-              fiat_eur::text AS fiat_eur, fiat_php::text AS fiat_php, heart
+              fiat_eur::text AS fiat_eur, fiat_php::text AS fiat_php, heart, fiat_spot_checked
        FROM message_invoice
        WHERE message_id = $1 AND description = $2 AND result = 'ok' AND pr IS NOT NULL
        ORDER BY created_at DESC, id DESC
@@ -10217,7 +10254,7 @@ export class PostgresMessageStore implements MessageStore {
               pr, payment_hash, description, description_hash, is_nip57_invoice,
               lnurl_response, conversation_id, conversation_message_id,
               fiat_pinned, fiat_usd::text AS fiat_usd, fiat_chf::text AS fiat_chf,
-              fiat_eur::text AS fiat_eur, fiat_php::text AS fiat_php, heart
+              fiat_eur::text AS fiat_eur, fiat_php::text AS fiat_php, heart, fiat_spot_checked
        FROM message_invoice
        WHERE pr = $1 AND result = 'ok'
        ORDER BY created_at DESC, id DESC
@@ -10722,6 +10759,7 @@ interface MessageInvoiceSqlRow {
   fiat_eur?: string | number | null;
   fiat_php?: string | number | null;
   heart?: boolean | null;
+  fiat_spot_checked?: boolean | null;
 }
 
 /** SQL row shape for `nostr_zap_ingest`. */
@@ -10786,6 +10824,8 @@ function mapInvoiceAttemptRow(row: MessageInvoiceSqlRow): MessageInvoiceAttempt 
     conversationId: row.conversation_id ?? null,
     conversationMessageId: row.conversation_message_id ?? null,
     fiatPinned: row.fiat_pinned === true,
+    // NULL (rows before the column) and false both read as unchecked.
+    ...(row.fiat_spot_checked === true ? { fiatSpotChecked: true } : {}),
     amountUsd: row.fiat_usd === null || row.fiat_usd === undefined ? null : String(row.fiat_usd),
     amountChf: row.fiat_chf === null || row.fiat_chf === undefined ? null : String(row.fiat_chf),
     amountEur: row.fiat_eur === null || row.fiat_eur === undefined ? null : String(row.fiat_eur),
