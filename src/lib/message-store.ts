@@ -2232,7 +2232,10 @@ export interface MessageInvoiceAttempt {
    * a forum invoice that passed the spot check, or that the server pinned at
    * the spot itself (`fiat_spot_checked`). False or omitted when it did not:
    * every conversation invoice, every unpinned row, and every row written
-   * before the column existed (stored as NULL). On a fiat credit that is still
+   * before the column existed (stored as NULL, without a backfill: the spot
+   * check and this column reach production in the same release, so a row a
+   * develop environment checked before the column existed is unchecked too).
+   * On a fiat credit that is still
    * collecting, a pinned invoice without this flag is not counted toward the
    * goal (`fiat_unchecked`); its amounts are kept and never priced again.
    */
@@ -2485,7 +2488,9 @@ export const MESSAGE_SCHEMA_SQL: readonly string[] = [
   `ALTER TABLE message_invoice ADD COLUMN IF NOT EXISTS fiat_chf numeric(20, 2)`,
   `ALTER TABLE message_invoice ADD COLUMN IF NOT EXISTS fiat_eur numeric(20, 2)`,
   `ALTER TABLE message_invoice ADD COLUMN IF NOT EXISTS fiat_php numeric(20, 2)`,
-  // NULL on rows written before the column: their pinned amounts count as unchecked.
+  // NULL on rows written before the column: their pinned amounts count as
+  // unchecked. No backfill: the spot check ships with this column, so no
+  // production row before it was checked, and no cut-off fits every environment.
   `ALTER TABLE message_invoice ADD COLUMN IF NOT EXISTS fiat_spot_checked boolean`,
   `CREATE INDEX IF NOT EXISTS message_invoice_created_at_idx
   ON message_invoice (created_at DESC, id DESC)`,

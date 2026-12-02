@@ -27,7 +27,7 @@ import {
   type ZapReceiptSettlement,
 } from '@/lib/message-store';
 import { fiatFromSats, spotFiatFromSats, type FiatAmounts, type FiatCrossRates } from '@/lib/money';
-import { readFreshSpotRates } from '@/lib/fx-spot';
+import { FX_SPOT_MAX_AGE_MS, type FxSpotQuote, type SpotRates } from '@/lib/fx-spot';
 import type { FetchFn } from '@/lib/lnurlp';
 import type { FiatRateBook } from '@/lib/usd-fiat-store';
 import { resolveLnurlp } from '@/lib/lnurlp';
@@ -513,15 +513,20 @@ function zapIngestCatchFields(error: unknown): LogFields {
  */
 /**
  * Stored amounts from an invoice the payer already priced. Undefined when not
- * pinned. Since the spot check exists, `POST /messages/:id/invoice` mints a
- * forum invoice with shown amounts only after it bounded them by a fresh
- * stored spot; when it cannot (above the spot, or no usable spot) it mints
- * nothing. A gift sent without amounts to a fiat credit that is still
- * collecting is pinned by the server at that spot, rounded down to a cent,
- * or not minted. Such a row is marked `fiatSpotChecked`. A forum `ok` row
- * minted before that check (its `fiat_spot_checked` is NULL), and every
- * conversation invoice (`routes/conversations.ts`), may still be pinned with
- * amounts that were never checked; they carry no mark. Settlement has no age
+ * pinned. `POST /messages/:id/invoice` mints a forum invoice with shown
+ * amounts only after it bounded them by a fresh stored spot; when it cannot
+ * (above the spot, or no usable spot) it mints nothing. A gift sent without
+ * amounts to a fiat credit that is still collecting is pinned by the server at
+ * that spot, rounded down to a cent, or not minted. Such a row is marked
+ * `fiatSpotChecked`. The spot check and this mark reach production in the same
+ * release, and the column was added without a backfill: every row minted
+ * before that deploy has `fiat_spot_checked` NULL and counts as unchecked. That
+ * includes rows a non-production environment running develop already minted
+ * through the spot check before the column existed; they are treated as
+ * unchecked on purpose, because no cut-off time is right for every
+ * environment and in production none of them was checked. Such forum `ok`
+ * rows, and every conversation invoice (`routes/conversations.ts`), may be
+ * pinned with amounts that were never checked; they carry no mark. Settlement has no age
  * limit (`findOkInvoiceByPaymentHash`) and a full ingest pass reads receipts
  * without `since`, so such an older forum invoice can be paid, or its receipt
  * indexed, long after the release. On any note but a fiat credit that is still
@@ -529,9 +534,10 @@ function zapIngestCatchFields(error: unknown): LogFields {
  * amounts are committed and are not priced again (`docs/fiat-amounts.md`). On
  * a fiat credit that is still collecting, settlement holds every gift to the
  * mint rule once more ({@link collectingCreditSettlementFiat}): a gift without
- * an invoice, or with one minted unpinned before that rule, is priced at the
- * fresh stored spot or not stored yet, and a pinned invoice without the credit
- * currency, or without the mark, is not stored while the credit collects.
+ * an invoice, or with one minted unpinned before that rule, is priced at a
+ * stored spot taken near its payment time or not stored yet, and a pinned
+ * invoice without the credit currency, or without the mark, is not stored
+ * while the credit collects.
  */
 function pinnedInvoiceFiat(invoice: MessageInvoiceAttempt | undefined): FiatAmounts | undefined {
   if (invoice?.fiatPinned !== true) {
@@ -548,7 +554,10 @@ function pinnedInvoiceFiat(invoice: MessageInvoiceAttempt | undefined): FiatAmou
 /**
  * Whether `invoice` is pinned with amounts the server never checked at mint:
  * pinned, but not marked `fiatSpotChecked` (a forum invoice minted before the
- * spot check, whose column is NULL, or a conversation invoice).
+ * release that added the column, whose column is NULL, or a conversation
+ * invoice). NULL is never read as checked: the column has no backfill, so a
+ * row a non-production environment checked before that release is unchecked
+ * here as well (see {@link pinnedInvoiceFiat}).
  *
  * @param invoice - Invoice read under the message lock, if any.
  * @returns True only for such a pinned invoice.
@@ -597,12 +606,69 @@ async function snapshotSatsFiat(args: {
 /**
  * Why a gift to a fiat credit that is still collecting is not settled now:
  * `spot_unavailable` when a gift without committed amounts cannot be priced in
- * the credit currency at a fresh stored spot, `credit_currency` when its
+ * the credit currency at a stored spot within `FX_SPOT_MAX_AGE_MS` of its
+ * payment time ({@link spotRatesAtPayment}), `credit_currency` when its
  * committed amounts have none in that currency, `fiat_unchecked` when they come
  * from an invoice pinned with amounts the server never checked
  * ({@link uncheckedPinnedInvoice}).
  */
 type CreditFiatRefusal = 'spot_unavailable' | 'credit_currency' | 'fiat_unchecked';
+
+/**
+ * Payment time of a receipt for the spot that may price it: the frame's
+ * `created_at` (seconds), never later than the ingest clock; the ingest clock
+ * when the frame has no numeric `created_at` (a caller without a frame).
+ *
+ * A relay receipt carries the time its provider signed it. A Spark receipt
+ * (`buildZapReceipt`) carries the `created_at` of its zap request, so its
+ * payment came at that time or later.
+ *
+ * @param frame - Full kind:9735 frame, if the caller has one.
+ * @param nowMs - Ingest clock in epoch ms.
+ * @returns Payment time in epoch ms.
+ */
+function receiptPaidAtMs(frame: Record<string, unknown> | undefined, nowMs: number): number {
+  const createdAt = frame?.['created_at'];
+  return typeof createdAt === 'number' && Number.isFinite(createdAt)
+    ? Math.min(createdAt * 1000, nowMs)
+    : nowMs;
+}
+
+/**
+ * Rates of the stored quote, read once, when they may price a gift paid at
+ * `paidAtMs`: its `asOf` lies less than {@link FX_SPOT_MAX_AGE_MS} before or
+ * after that payment time. The window is the one of every check against the
+ * stored quote (`freshSpotAsOfMs`), anchored to the payment instead of to the
+ * time of this read, so a gift that is stored late is never priced at a spot
+ * from long after it was paid.
+ *
+ * @param fxSpot - Stored-quote reader, or undefined when none is wired.
+ * @param paidAtMs - Payment time in epoch ms.
+ * @returns Fiat per 1 BTC, or null: no reader, a read that throws, no quote,
+ *   an unreadable `asOf`, or an `asOf` {@link FX_SPOT_MAX_AGE_MS} or more away
+ *   from the payment time.
+ */
+async function spotRatesAtPayment(
+  fxSpot: Pick<FxSpotStore, 'latest'> | undefined,
+  paidAtMs: number,
+): Promise<SpotRates | null> {
+  if (fxSpot === undefined) {
+    return null;
+  }
+  let quote: FxSpotQuote | null;
+  try {
+    quote = await fxSpot.latest();
+  } catch {
+    return null;
+  }
+  if (quote === null) {
+    return null;
+  }
+  const asOfMs = Date.parse(quote.asOf);
+  return Number.isFinite(asOfMs) && Math.abs(asOfMs - paidAtMs) < FX_SPOT_MAX_AGE_MS
+    ? quote.rates
+    : null;
+}
 
 /**
  * Settlement amounts of a forum gift, held to the rule of a fiat credit that is
@@ -620,17 +686,24 @@ type CreditFiatRefusal = 'spot_unavailable' | 'credit_currency' | 'fiat_unchecke
  *   server checked them at mint. When they have none (only an invoice pinned
  *   before `POST /messages/:id/invoice` checked the credit currency), the gift
  *   is refused with `credit_currency`. When they have one but the server never
- *   checked them (`committedUnchecked`: an invoice pinned before the spot
- *   check, or a conversation invoice), the payer chose that amount, so the gift
+ *   checked them (`committedUnchecked`: an invoice pinned before the release
+ *   that added `fiat_spot_checked`, or a conversation invoice), the payer
+ *   chose that amount, so the gift
  *   is refused with `fiat_unchecked`. A committed amount is never filled or
  *   replaced from a spot (`docs/fiat-amounts.md`).
  * - A gift without committed amounts (a zap without an invoice, an invoice
  *   minted unpinned before the mint rule) is priced like a gift the route
- *   pins itself: its sats at the fresh stored spot
- *   ({@link readFreshSpotRates}, the same quote and the same age limit),
- *   rounded down to a cent ({@link spotFiatFromSats}), all four currencies
- *   from that one quote. Without a rate for the credit currency it is refused
- *   with `spot_unavailable`.
+ *   pins itself: its sats at the stored spot, rounded down to a cent
+ *   ({@link spotFiatFromSats}), all four currencies from that one quote, but
+ *   only when the quote's `asOf` lies within `FX_SPOT_MAX_AGE_MS` of the
+ *   payment time `paidAtMs` ({@link spotRatesAtPayment}), not of the time this
+ *   settlement runs. Paid amounts are fixed when they are paid
+ *   (`docs/fiat-amounts.md`), so a receipt stored hours after its payment is
+ *   not priced at the spot of that later pass. Without such a quote, or
+ *   without a rate for the credit currency in it, it is refused with
+ *   `spot_unavailable`. A later pass reads the newest quote, which only moves
+ *   away from the payment, so once no quote within that window was stored
+ *   this refusal holds until the credit stops collecting.
  *
  * A refused gift is not stored and its payment hash is not claimed; the
  * caller retries it later (see {@link indexZapReceiptSettlement}). The rule is
@@ -640,7 +713,9 @@ type CreditFiatRefusal = 'spot_unavailable' | 'credit_currency' | 'fiat_unchecke
  *
  * @param args - Locked store, note, receipt id, payment hash, sats, committed
  *   amounts and whether the server never checked them, the settlement-time
- *   snapshot, spot reader, and clock.
+ *   snapshot, spot reader, and payment time (`paidAtMs`: the receipt's
+ *   `created_at` via {@link receiptPaidAtMs}, or the settle instant of
+ *   {@link settleInvoiceManually}).
  * @returns The amounts to store with the gift, or the refusal.
  */
 async function collectingCreditSettlementFiat(args: {
@@ -654,7 +729,8 @@ async function collectingCreditSettlementFiat(args: {
   committedUnchecked: boolean;
   unpriced: FiatAmounts | null;
   fxSpot: Pick<FxSpotStore, 'latest'> | undefined;
-  nowMs: number;
+  /** Payment time in epoch ms that the pricing quote must lie near. */
+  paidAtMs: number;
 }): Promise<{ ok: true; fiat: FiatAmounts | null } | { ok: false; reason: CreditFiatRefusal }> {
   const note = await args.store.getById(args.messageId);
   const currency = note === undefined ? null : collectingFiatCreditCurrency(note);
@@ -679,7 +755,7 @@ async function collectingCreditSettlementFiat(args: {
       ? { ok: false, reason: 'fiat_unchecked' }
       : { ok: true, fiat: args.committed };
   }
-  const rates = await readFreshSpotRates(args.fxSpot, args.nowMs);
+  const rates = await spotRatesAtPayment(args.fxSpot, args.paidAtMs);
   const fiat = rates === null ? null : spotFiatFromSats(args.sats, rates);
   return fiat === null || fiat[field] === null
     ? { ok: false, reason: 'spot_unavailable' }
@@ -745,10 +821,11 @@ function zapIngestRow(args: {
  * hidden or missing note is refused.
  * A fresh normal credit to a fiat credit that is still collecting is held to
  * {@link collectingCreditSettlementFiat} under the message lock: an unpinned
- * invoice is priced at the fresh stored spot (`fxSpot`), and a refusal
- * (`spot_unavailable`, `credit_currency`, `fiat_unchecked`) stores and claims
- * nothing, so the operator can settle again once the spot is fresh or the
- * credit stopped collecting.
+ * invoice is priced at the stored spot (`fxSpot`) when its `asOf` lies within
+ * `FX_SPOT_MAX_AGE_MS` of the settle instant, which is the payment time of a
+ * manual settle, and a refusal (`spot_unavailable`, `credit_currency`,
+ * `fiat_unchecked`) stores and claims nothing, so the operator can settle
+ * again once the spot is fresh or the credit stopped collecting.
  * On a member note, fans out `notifyZap` and attempts the payer gift-reply
  * unless the settled invoice is a heart (`heart === true`): then credits
  * sats, calls `notifyHeart`, and skips `notifyZap` and the gift-reply.
@@ -938,7 +1015,8 @@ export async function settleInvoiceManually(args: {
       committedUnchecked: uncheckedPinnedInvoice(lockedInvoice),
       unpriced: spotDelta,
       fxSpot: args.fxSpot,
-      nowMs: args.now(),
+      // The operator settles a payment observed now; its receipt carries this instant too.
+      paidAtMs: args.now(),
     });
     if (!credit.ok) {
       return { kind: 'credit', reason: credit.reason } as const;
@@ -1143,7 +1221,9 @@ export async function settleInvoiceManually(args: {
  * A gift to a fiat credit that is still collecting is held to
  * {@link collectingCreditSettlementFiat} right before it is stored (under that
  * lock when `paymentHash` is supplied); a refusal stores nothing and returns
- * false.
+ * false. Without `paymentHash` that check and the store run without the
+ * message lock; no production caller takes that path, because
+ * `ingestOneReceipt` always passes the bolt11 payment hash.
  *
  * @returns Whether sats were added.
  */
@@ -1153,7 +1233,11 @@ export async function indexZapReceipt(args: {
   receipt: ZapReceipt;
   providerPubkey: string;
   amountSats: number;
-  /** Full kind:9735 frame for debug ingest rows. */
+  /**
+   * Full kind:9735 frame for debug ingest rows. Its `created_at` is the
+   * payment time that a spot pricing a gift to a collecting fiat credit must
+   * lie near; without a frame that time is the clock `now`.
+   */
   receiptEvent?: Record<string, unknown>;
   noteEventId?: string | null;
   /** Spot fetch. Default `fetch`. A failure does not reject the receipt. */
@@ -1177,8 +1261,9 @@ export async function indexZapReceipt(args: {
    * time snapshot; explicit `null` stores no snapshot. A pinned invoice found
    * by the locked re-read takes precedence over either choice. On a fiat
    * credit that is still collecting, non-null amounts count as committed;
-   * omission and `null` count as no amounts, so the gift is priced at the
-   * fresh stored spot or refused ({@link collectingCreditSettlementFiat}).
+   * omission and `null` count as no amounts, so the gift is priced at a
+   * stored spot near its payment time or refused
+   * ({@link collectingCreditSettlementFiat}).
    */
   fiat?: FiatAmounts | null;
   /**
@@ -1214,13 +1299,26 @@ const INVOICE_LESS_PAYER_LOCK_ATTEMPTS = 3;
  * A gift that {@link collectingCreditSettlementFiat} refuses on a fiat credit
  * that is still collecting is persisted as `rejected` with reason
  * `spot_unavailable`, `credit_currency`, or `fiat_unchecked`. It adds no sats,
- * stores no receipt, and leaves the payment hash unclaimed. Like every rejection but `duplicate`
- * it is checked again on each ingest of the receipt (every full pass while the
- * note is among the scanned notes, a hot pass for its note, the Spark
- * invoice worker). It is stored once a fresh spot prices it, or, after the
- * credit was funded or closed, like a gift to any other note: then it adds
- * its sats and amounts to the note, but it is past `goal_funded_at`, so it is
- * not a giver of the repayment plan.
+ * stores no receipt, and leaves the payment hash unclaimed. Like every
+ * rejection but `duplicate` it is checked again on each ingest of the receipt
+ * that still happens. It is stored once a stored spot near its payment time
+ * prices it, or, after the credit was funded or closed, like a gift to any
+ * other note: then it adds its sats and amounts to the note, but it is past
+ * `goal_funded_at`, so it is not a giver of the repayment plan.
+ *
+ * Which ingests still happen depends on how the receipt was paid:
+ *
+ * - A Lightning receipt the provider published is read again by every full
+ *   pass while its note is among the queried notes (`listLatest` and its
+ *   replies), and by a hot pass for its note. Once the note falls out of
+ *   those, nothing reads it again and it is never stored.
+ * - A Spark receipt (`spark-worker.ts`) exists only inside the Spark invoice
+ *   worker. The worker ingests it again on each tick while its invoice is
+ *   within `SPARK_INVOICE_WINDOW_MS` (1 hour) of issue, and publishes it only
+ *   after it was credited. A Spark receipt still refused when that window ends
+ *   is never ingested again, on any path: its sats reached the author, but the
+ *   note gets no receipt, no sats, and the payer no repayment claim. A credit
+ *   that is funded or closed within that hour still stores it as above.
  */
 async function indexZapReceiptSettlement(
   args: Parameters<typeof indexZapReceipt>[0] & {
@@ -1312,7 +1410,7 @@ async function indexZapReceiptSettlement(
       committedUnchecked,
       unpriced: baseDelta,
       fxSpot: args.fxSpot,
-      nowMs: now(),
+      paidAtMs: receiptPaidAtMs(args.receiptEvent, now()),
     });
   const paymentHash = args.paymentHash;
   let indexedIngest: ZapIngestRow;
@@ -2330,8 +2428,8 @@ async function ingestOneReceipt(
   // A null fallback avoids a spot fetch; indexZapReceipt replaces it only from
   // the invoice re-read while holding the message lock. This snapshot is not
   // committed: on a fiat credit that is still collecting, the locked
-  // settlement prices the gift at the fresh stored spot instead, or does not
-  // store it yet (collectingCreditSettlementFiat).
+  // settlement prices the gift at a stored spot near the receipt's created_at
+  // instead, or does not store it yet (collectingCreditSettlementFiat).
   const forumDelta =
     pinnedForum !== undefined
       ? null

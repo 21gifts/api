@@ -294,8 +294,12 @@ type ShownInvoiceFiat = { pinned: false; fiat?: FiatAmounts } | { pinned: true; 
 /** 400 text when a shown amount is above the server spot value of the invoice sats. */
 const SHOWN_ABOVE_SPOT_ERROR = 'Shown amount is above the current price';
 
-/** 400 text when a pinned gift on a collecting fiat credit has no amount in its currency. */
-const SHOWN_CREDIT_CURRENCY_ERROR = 'A gift to this credit needs an amount in its currency';
+/**
+ * Refusal text when a gift on a collecting fiat credit has no amount in its
+ * currency: the 400 here, and the 409 `credit_currency` of
+ * `POST /debug/invoices/settle` (`routes/debug-payments.ts`).
+ */
+export const SHOWN_CREDIT_CURRENCY_ERROR = 'A gift to this credit needs an amount in its currency';
 
 /** Outcome of {@link spotCheckedShown} and {@link creditGiftShown}. */
 type ShownSpotCheck =
@@ -393,7 +397,9 @@ function freshSpotRates(deps: MessagesRouteDeps): Promise<FxSpotQuote['rates'] |
  * Any other note keeps the amounts as they are, and reads no spot here.
  * Gifts that never pass this route (a zap without a 21.gifts invoice, an
  * invoice minted unpinned before this rule) are held to the same rule when
- * they settle (`collectingCreditSettlementFiat` in `nostr/zap-index.ts`).
+ * they settle (`collectingCreditSettlementFiat` in `nostr/zap-index.ts`),
+ * priced at a stored quote whose `asOf` lies within `FX_SPOT_MAX_AGE_MS` of
+ * their payment time.
  *
  * @param deps - Route deps (`fxSpot`, `now`).
  * @param row - The note being paid, read under its lock.

@@ -22,7 +22,9 @@ export const FX_SPOT_REFRESH_MS = 5 * 60_000;
 /**
  * A stored quote at least this old checks no price. Both price checks against
  * the stored quote use it: the shop offer check (`shop-payment.ts`) and the
- * shown amounts on a gift invoice (`routes/messages.ts`).
+ * shown amounts on a gift invoice (`routes/messages.ts`). The zap settlement
+ * of a gift to a collecting fiat credit (`nostr/zap-index.ts`) prices only at
+ * a quote whose `asOf` is less than this away from the payment time.
  */
 export const FX_SPOT_MAX_AGE_MS = 10 * 60_000;
 
@@ -61,11 +63,13 @@ export function freshSpotAsOfMs(asOf: string, nowMs: number): number | null {
 }
 
 /**
- * Rates of the stored quote, read once, when they may still price a gift.
- * Every place that pins the amount of a gift to a fiat credit that is still
- * collecting reads the spot through this function: `POST /messages/:id/invoice`
- * when it mints, and the zap settlement (`nostr/zap-index.ts`) for a gift that
- * reached the credit without amounts.
+ * Rates of the stored quote, read once, when they may still price a gift
+ * that is about to be minted. `POST /messages/:id/invoice` reads the spot
+ * through this function when it checks shown amounts and when it pins a gift
+ * to a fiat credit that is still collecting. The zap settlement
+ * (`nostr/zap-index.ts`) prices a gift that reached such a credit without
+ * amounts with the same window, but anchored to the gift's payment time
+ * instead of to now (`spotRatesAtPayment`).
  *
  * @param fxSpot - Stored-quote reader, or undefined when none is wired.
  * @param nowMs - Current time in epoch ms.

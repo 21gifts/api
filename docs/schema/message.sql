@@ -449,6 +449,13 @@ CREATE INDEX IF NOT EXISTS message_invoice_ok_payment_hash_idx
   ON message_invoice (payment_hash, created_at DESC, id DESC)
   WHERE result = 'ok';
 ALTER TABLE message_invoice ADD COLUMN IF NOT EXISTS heart boolean NOT NULL DEFAULT false;
+-- true: POST /messages/:id/invoice checked the pinned amounts against a fresh
+-- stored spot (or pinned them itself at that spot) when it minted the row.
+-- NULL = unchecked: every row minted before the release that added this
+-- column (no backfill, in every environment, including rows a develop
+-- environment had already checked). false = unchecked too: a later row the
+-- server did not check (unpinned, or a conversation invoice).
+ALTER TABLE message_invoice ADD COLUMN IF NOT EXISTS fiat_spot_checked boolean;
 -- Structured postal address on a pin; all five columns or none.
 ALTER TABLE message ADD COLUMN IF NOT EXISTS place_street text;
 ALTER TABLE message ADD COLUMN IF NOT EXISTS place_house_number text;

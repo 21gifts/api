@@ -268,6 +268,8 @@ describe('debugPaymentsRoutes', () => {
       httpStatus: 400,
       pr: null,
       isNip57Invoice: false,
+      fiatPinned: true,
+      fiatSpotChecked: true,
     };
     await store.recordInvoiceAttempt(early);
     await store.recordInvoiceAttempt(late);
@@ -287,6 +289,10 @@ describe('debugPaymentsRoutes', () => {
     expect(body.invoices[0]?.['isNip57Invoice']).toBe(false);
     expect(body.invoices[1]?.['pr']).toBe('lnbc21n1test');
     expect(body.invoices[1]?.['isNip57Invoice']).toBe(true);
+    // The operator sees whether the server checked the pinned amounts at mint
+    // (the 409 "needs a checked amount" of a manual settle reads this mark).
+    expect(body.invoices[0]?.['fiatSpotChecked']).toBe(true);
+    expect(body.invoices[1]?.['fiatSpotChecked']).toBe(false);
     expect(JSON.stringify(body)).not.toMatch(/nsec/i);
     expect(parsedEvents(warn).some((e) => e['event'] === 'debug.invoices.listed')).toBe(true);
   });

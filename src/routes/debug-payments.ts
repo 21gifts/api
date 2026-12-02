@@ -23,7 +23,8 @@ import type { GiftStore } from '@/lib/gift-store';
 import type { SpendPing } from '@/lib/spend-ping';
 import type { TrustStore } from '@/lib/trust-store';
 import { welcomeSweepCandidates, type WelcomeSweepSwitch } from '@/lib/welcome-media';
-import { MESSAGE_ID_RE } from '@/routes/messages';
+import { FOND_PRICE_UNAVAILABLE } from '@/routes/fond';
+import { MESSAGE_ID_RE, SHOWN_CREDIT_CURRENCY_ERROR } from '@/routes/messages';
 
 /**
  * Operator debug surface for `message_invoice` attempts (forum and
@@ -129,6 +130,7 @@ function serializeInvoice(row: MessageInvoiceAttempt): Record<string, unknown> {
     conversationId: row.conversationId ?? null,
     conversationMessageId: row.conversationMessageId ?? null,
     fiatPinned: row.fiatPinned === true,
+    fiatSpotChecked: row.fiatSpotChecked === true,
     amountUsd: row.amountUsd ?? null,
     amountChf: row.amountChf ?? null,
     amountEur: row.amountEur ?? null,
@@ -251,9 +253,9 @@ export function debugPaymentsRoutes(deps: DebugPaymentsRouteDeps): Hono {
           case 'duplicate':
             return c.json({ error: 'Already settled' }, 409);
           case 'spot_unavailable':
-            return c.json({ error: 'Price unavailable' }, 503);
+            return c.json({ error: FOND_PRICE_UNAVAILABLE }, 503);
           case 'credit_currency':
-            return c.json({ error: 'A gift to this credit needs an amount in its currency' }, 409);
+            return c.json({ error: SHOWN_CREDIT_CURRENCY_ERROR }, 409);
           case 'fiat_unchecked':
             return c.json({ error: 'A gift to this credit needs a checked amount' }, 409);
         }

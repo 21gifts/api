@@ -57,6 +57,13 @@ or the gift's sats priced by the server at that stored spot, rounded down to a
 cent. This holds for every path a gift takes, the invoice and the settlement
 of a zap alike.
 
+A gift that reaches the credit already paid but without such an amount is
+priced only at a stored spot taken near its payment: the quote's time must lie
+less than ten minutes before or after the time the payment was made (the
+receipt's time, or the moment an operator settles it by hand). A spot from
+later, such as the one of a pass that finds the receipt hours afterwards, does
+not price it.
+
 A gift that has no such amount when it would be stored is not stored while
 the credit collects. It is not stored with a missing amount and filled in
 later. A committed amount without the credit currency stays as it is; it is
@@ -66,7 +73,10 @@ either: the payer chose it. Such a gift is not stored while the credit
 collects, and its amount is not priced again. Each invoice records whether
 the server checked its amount when it was minted
 (`message_invoice.fiat_spot_checked`); an invoice without that record counts
-as unchecked. A gift that is no giver of the credit, such as a Fond
+as unchecked. The check and that record reach production in the same
+release, and older invoices get no record afterwards, so every invoice minted
+before that release counts as unchecked, even where a test environment had
+already checked it. A gift that is no giver of the credit, such as a Fond
 payout, adds its sats but no amount in any currency to the credit.
 
 ## What may use the rate of now

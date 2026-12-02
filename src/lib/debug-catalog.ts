@@ -142,6 +142,7 @@ function serializeInvoice(row: MessageInvoiceAttempt): Record<string, unknown> {
     conversationId: row.conversationId ?? null,
     conversationMessageId: row.conversationMessageId ?? null,
     fiatPinned: row.fiatPinned === true,
+    fiatSpotChecked: row.fiatSpotChecked === true,
     amountUsd: row.amountUsd ?? null,
     amountChf: row.amountChf ?? null,
     amountEur: row.amountEur ?? null,

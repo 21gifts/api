@@ -16277,6 +16277,8 @@ function creditGift(
     fiat?: FiatAmounts;
     unpinnedFiat?: FiatAmounts | null;
     fxSpot?: Pick<FxSpotStore, 'latest'>;
+    /** Receipt `created_at` in seconds (the payment time); omitted → no frame. */
+    createdAt?: number;
   },
 ): Promise<boolean> {
   return indexZapReceipt({
@@ -16287,6 +16289,19 @@ function creditGift(
     amountSats: args.sats,
     payerAccountId: args.payer,
     now: () => CREDIT_NOW,
+    ...(args.createdAt === undefined
+      ? {}
+      : {
+          receiptEvent: {
+            id: args.receiptId,
+            pubkey: PROVIDER_PUBKEY,
+            kind: 9735,
+            tags: [],
+            created_at: args.createdAt,
+            content: '',
+            sig: '',
+          },
+        }),
     ...(args.paymentHash === undefined ? {} : { paymentHash: args.paymentHash }),
     ...(args.fiat === undefined ? {} : { fiat: args.fiat }),
     ...(args.unpinnedFiat === undefined ? {} : { unpinnedFiat: args.unpinnedFiat }),
@@ -16721,6 +16736,102 @@ describe('gifts to a fiat credit that is still collecting', () => {
     }
   });
 
+  it('prices a gift without committed amounts only at a spot within 10 minutes of its payment', async () => {
+    const store = new InMemoryMessageStore();
+    await createChfCredit(store, 'credit-paid-at');
+    // The receipt says it was paid an hour before this pass.
+    const paidAtMs = CREDIT_NOW - 3_600_000;
+    const late = {
+      messageId: 'credit-paid-at',
+      receiptId: 'r-paid-late',
+      paymentHash: 'a5'.repeat(32),
+      payer: 'giver-a',
+      sats: 50_000,
+      unpinnedFiat: null,
+      createdAt: paidAtMs / 1000,
+    };
+    const rates = { CHF: '100000' };
+    // Fresh for this pass, but 59 minutes after the payment: a later spot.
+    await expect(
+      creditGift(store, { ...late, fxSpot: storedSpot(FRESH_SPOT_AS_OF, rates) }),
+    ).resolves.toBe(false);
+    expect(await rejectionOf(store, 'r-paid-late')).toBe('spot_unavailable');
+    // Exactly the window after or before the payment is outside it.
+    for (const asOfMs of [paidAtMs + 600_000, paidAtMs - 600_000]) {
+      await expect(creditGift(store, { ...late, fxSpot: storedSpot(asOfMs, rates) })).resolves.toBe(
+        false,
+      );
+    }
+    expect(await store.getZapReceiptGift('r-paid-late')).toBeUndefined();
+    expect(await store.zapPaymentReceiptId('a5'.repeat(32))).toBeUndefined();
+    expect((await store.getById('credit-paid-at'))?.sats).toBe(0);
+    // A quote taken just inside the window prices it, although this pass runs
+    // 50 minutes after that quote.
+    await expect(
+      creditGift(store, { ...late, fxSpot: storedSpot(paidAtMs + 599_000, rates) }),
+    ).resolves.toBe(true);
+
+    // A created_at after the ingest clock counts as paid now; so does a frame
+    // without a usable created_at.
+    const small = {
+      messageId: 'credit-paid-at',
+      sats: 21,
+      unpinnedFiat: null,
+      fxSpot: storedSpot(FRESH_SPOT_AS_OF, rates),
+    };
+    await expect(
+      creditGift(store, {
+        ...small,
+        receiptId: 'r-paid-future',
+        paymentHash: 'a6'.repeat(32),
+        payer: 'giver-b',
+        createdAt: (CREDIT_NOW + 3_600_000) / 1000,
+      }),
+    ).resolves.toBe(true);
+    await expect(
+      creditGift(store, {
+        ...small,
+        receiptId: 'r-paid-nan',
+        paymentHash: 'a7'.repeat(32),
+        payer: 'giver-c',
+        createdAt: Number.NaN,
+      }),
+    ).resolves.toBe(true);
+    const payers = await store.listCreditPayers('credit-paid-at');
+    expect(payers).toHaveLength(3);
+    expect(payers).toEqual(
+      expect.arrayContaining([
+        { accountId: 'giver-a', sats: 50_000, usd: null, chf: '50.00', eur: null, php: null },
+        { accountId: 'giver-b', sats: 21, usd: null, chf: '0.02', eur: null, php: null },
+        { accountId: 'giver-c', sats: 21, usd: null, chf: '0.02', eur: null, php: null },
+      ]),
+    );
+
+    // A quote that cannot be read, is missing, or has no readable asOf prices nothing.
+    const unreadable: Pick<FxSpotStore, 'latest'>[] = [
+      {
+        latest: async () => {
+          throw new Error('spot store down');
+        },
+      },
+      { latest: async () => null },
+      { latest: async () => ({ asOf: 'not a time', source: 'test', rates }) },
+    ];
+    for (const [index, fxSpot] of unreadable.entries()) {
+      const receiptId = `r-unreadable-${String(index)}`;
+      await expect(
+        creditGift(store, {
+          ...small,
+          receiptId,
+          paymentHash: `b${String(index)}`.repeat(32),
+          payer: 'giver-d',
+          fxSpot,
+        }),
+      ).resolves.toBe(false);
+      expect(await rejectionOf(store, receiptId)).toBe('spot_unavailable');
+    }
+  });
+
   it('holds the Postgres store to the same rule', async () => {
     const creditId = '11111111-1111-4111-8111-111111111111';
     class RoutedSql implements SqlClient {
@@ -16801,5 +16912,41 @@ describe('gifts to a fiat credit that is still collecting', () => {
     // The note delta ($4..$7) and the giver's indexed amounts ($20..$23).
     expect(stored?.params.slice(3, 7)).toEqual(['0.02', '0.02', null, null]);
     expect(stored?.params.slice(19, 23)).toEqual(['0.02', '0.02', null, null]);
+
+    // Paid an hour before this pass: a quote fresh now is a later spot, one
+    // just after the payment prices it.
+    const paidAtMs = CREDIT_NOW - 3_600_000;
+    const lateSql = new RoutedSql();
+    await expect(
+      creditGift(new PostgresMessageStore(lateSql), {
+        ...gift,
+        receiptId: 'r-pg-late',
+        paymentHash: 'f4'.repeat(32),
+        createdAt: paidAtMs / 1000,
+        fxSpot: storedSpot(FRESH_SPOT_AS_OF, { USD: '100000', CHF: '100000' }),
+      }),
+    ).resolves.toBe(false);
+    const lateTexts = lateSql.statements.map((statement) => statement.text);
+    expect(lateTexts.some((text) => text.includes('INSERT INTO nostr_zap_payment'))).toBe(false);
+    expect(lateTexts.some((text) => text.includes('INSERT INTO nostr_zap_receipt'))).toBe(false);
+    const lateRejected = lateSql.statements.find((statement) =>
+      statement.text.includes('INSERT INTO nostr_zap_ingest'),
+    );
+    expect(lateRejected?.params.slice(5, 7)).toEqual(['rejected', 'spot_unavailable']);
+
+    const nearSql = new RoutedSql();
+    await expect(
+      creditGift(new PostgresMessageStore(nearSql), {
+        ...gift,
+        receiptId: 'r-pg-near',
+        paymentHash: 'f5'.repeat(32),
+        createdAt: paidAtMs / 1000,
+        fxSpot: storedSpot(paidAtMs + 120_000, { USD: '100000', CHF: '100000' }),
+      }),
+    ).resolves.toBe(true);
+    const nearStored = nearSql.statements.find((statement) =>
+      statement.text.includes('INSERT INTO nostr_zap_receipt'),
+    );
+    expect(nearStored?.params.slice(3, 7)).toEqual(['0.02', '0.02', null, null]);
   });
 });
