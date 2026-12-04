@@ -687,6 +687,18 @@ describe('POST /trust/*', () => {
       expect(res.status).toBe(400);
     });
 
+    it('returns 409 for a director subject and writes no propose edge', async () => {
+      const { authStore, trustStore } = await staffed([
+        account({ id: SUBJECT, role: 'director', name: 'Dir' }),
+      ]);
+      const res = await post(mount(authStore, trustStore), '/trust/propose-moderator', 'mod', {
+        accountId: SUBJECT,
+      });
+      expect(res.status).toBe(409);
+      expect(await trustStore.listEdges()).toEqual([]);
+      expect((await authStore.getAccount(SUBJECT))?.role).toBe('director');
+    });
+
     it('returns 404 for a non-uuid and missing subject', async () => {
       const { authStore, trustStore } = await staffed();
       expect(
@@ -1956,6 +1968,60 @@ describe('POST /trust/*', () => {
           })
         ).status,
       ).toBe(404);
+    });
+
+    it('refuses a director subject with 409 with or without a caller-owned confirm edge', async () => {
+      const { authStore, trustStore } = await staffed([
+        account({ id: SUBJECT, role: 'director', name: 'Dir' }),
+      ]);
+      await trustStore.insertEdge({
+        id: 'propose',
+        subjectId: SUBJECT,
+        actorId: FOUNDER,
+        kind: 'moderator_propose',
+        createdAt: 1,
+      });
+      const fresh = await post(mount(authStore, trustStore), '/trust/confirm-moderator', 'mod', {
+        accountId: SUBJECT,
+      });
+      expect(fresh.status).toBe(409);
+      await trustStore.insertEdge({
+        id: 'confirm',
+        subjectId: SUBJECT,
+        actorId: MOD,
+        kind: 'moderator_confirm',
+        createdAt: 2,
+      });
+      const replay = await post(mount(authStore, trustStore), '/trust/confirm-moderator', 'mod', {
+        accountId: SUBJECT,
+      });
+      expect(replay.status).toBe(409);
+      expect((await authStore.getAccount(SUBJECT))?.role).toBe('director');
+      expect(
+        parsedEvents(warn).some((event) => event['event'] === 'trust.moderator_confirmed'),
+      ).toBe(false);
+    });
+
+    it('answers 403 to a director caller on every staff trust route', async () => {
+      const { authStore, trustStore } = await staffed([
+        account({ id: SUBJECT, role: 'verified', name: 'Sub' }),
+        account({ id: INITIATOR, role: 'director', name: 'Dir' }),
+      ]);
+      await authStore.createSession({ token: 'director', accountId: INITIATOR, createdAt: now() });
+      for (const path of [
+        '/trust/verify',
+        '/trust/propose-moderator',
+        '/trust/confirm-moderator',
+        '/trust/reject-moderator',
+        '/trust/appoint-moderator',
+      ]) {
+        const res = await post(mount(authStore, trustStore), path, 'director', {
+          accountId: SUBJECT,
+          confirmedName: 'Sub',
+        });
+        expect(res.status).toBe(403);
+      }
+      expect(await trustStore.listEdges()).toEqual([]);
     });
 
     it('returns 409 when confirming self, when not verified, when no propose exists, or when the caller proposed', async () => {
@@ -3442,6 +3508,37 @@ describe('POST /trust/*', () => {
       expect(res.status).toBe(200);
       expect(await res.json()).toEqual({ id: SUBJECT, name: 'Sub', role: 'moderator' });
       expect((await authStore.getAccount(SUBJECT))?.role).toBe('moderator');
+      expect((await trustStore.listEdges()).map((row) => row.id)).toEqual(['appoint']);
+    });
+
+    it('refuses a director subject with 409 and keeps the operator-set role', async () => {
+      const { authStore, trustStore } = await staffed([
+        account({ id: SUBJECT, role: 'director', name: 'Dir' }),
+      ]);
+      const res = await post(mount(authStore, trustStore), '/trust/appoint-moderator', 'founder', {
+        accountId: SUBJECT,
+      });
+      expect(res.status).toBe(409);
+      expect((await authStore.getAccount(SUBJECT))?.role).toBe('director');
+      expect(await trustStore.listEdges()).toEqual([]);
+    });
+
+    it('refuses a director subject with 409 even with a caller-owned appoint edge', async () => {
+      const { authStore, trustStore } = await staffed([
+        account({ id: SUBJECT, role: 'director', name: 'Dir' }),
+      ]);
+      await trustStore.insertEdge({
+        id: 'appoint',
+        subjectId: SUBJECT,
+        actorId: FOUNDER,
+        kind: 'moderator_appoint',
+        createdAt: 1,
+      });
+      const res = await post(mount(authStore, trustStore), '/trust/appoint-moderator', 'founder', {
+        accountId: SUBJECT,
+      });
+      expect(res.status).toBe(409);
+      expect((await authStore.getAccount(SUBJECT))?.role).toBe('director');
       expect((await trustStore.listEdges()).map((row) => row.id)).toEqual(['appoint']);
     });
 

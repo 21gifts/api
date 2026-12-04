@@ -81,6 +81,11 @@ export interface SparkWorkerDeps {
  * when no relay accepts the receipt (or the publisher throws) it logs
  * `spark.receipt.publish_failed`, and the row is still settled because the
  * credit is already done.
+ * A receipt the ingest refuses (for example a gift to a fiat credit that is
+ * still collecting without a checked amount, `fiat_unchecked`) is neither
+ * claimed nor published, so no relay pass can find it either; the row stays
+ * open and is retried only while it is within {@link SPARK_INVOICE_WINDOW_MS}
+ * of issue. After that it is never ingested again.
  *
  * @param deps - Worker collaborators.
  * @param row - The open row.

@@ -31,6 +31,7 @@ Source: [src/lib/message-store.ts](../../../src/lib/message-store.ts)
 | `fiat_chf`                | Decimal            | `numeric(20,2)`            | Yes      | –       | –          |
 | `fiat_eur`                | Decimal            | `numeric(20,2)`            | Yes      | –       | –          |
 | `fiat_php`                | Decimal            | `numeric(20,2)`            | Yes      | –       | –          |
+| `fiat_spot_checked`       | Boolean            | `boolean`                  | Yes      | –       | –          |
 | `heart`                   | Boolean            | `boolean`                  | No       | `false` | –          |
 
 ## Indexes

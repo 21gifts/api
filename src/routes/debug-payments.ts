@@ -23,7 +23,7 @@ import type { GiftStore } from '@/lib/gift-store';
 import type { SpendPing } from '@/lib/spend-ping';
 import type { TrustStore } from '@/lib/trust-store';
 import { welcomeSweepCandidates, type WelcomeSweepSwitch } from '@/lib/welcome-media';
-import { MESSAGE_ID_RE } from '@/routes/messages';
+import { MESSAGE_ID_RE, SHOWN_CREDIT_CURRENCY_ERROR } from '@/routes/messages';
 
 /**
  * Operator debug surface for `message_invoice` attempts (forum and
@@ -74,6 +74,16 @@ export interface DebugPaymentsRouteDeps {
 }
 
 const DEBUG_LIST_LIMIT = 200;
+
+/**
+ * 409 of `POST /debug/invoices/settle` when a gift to a fiat credit that is
+ * still collecting has no amount in the credit currency that the server
+ * checked: an invoice pinned with amounts the server never checked
+ * (`fiat_unchecked`), or an unpinned invoice (`spot_unavailable`), which a
+ * manual settle never prices because the payment time is not known.
+ * `GET /debug/invoices` shows both marks (`fiatPinned`, `fiatSpotChecked`).
+ */
+const SETTLE_UNCHECKED_AMOUNT_ERROR = 'A gift to this credit needs a checked amount';
 
 /** Longest window `POST /spend-ping` replays in one call. */
 const REPLAY_WINDOW_MAX_MS = 48 * 60 * 60 * 1000;
@@ -129,6 +139,7 @@ function serializeInvoice(row: MessageInvoiceAttempt): Record<string, unknown> {
     conversationId: row.conversationId ?? null,
     conversationMessageId: row.conversationMessageId ?? null,
     fiatPinned: row.fiatPinned === true,
+    fiatSpotChecked: row.fiatSpotChecked === true,
     amountUsd: row.amountUsd ?? null,
     amountChf: row.amountChf ?? null,
     amountEur: row.amountEur ?? null,
@@ -250,6 +261,11 @@ export function debugPaymentsRoutes(deps: DebugPaymentsRouteDeps): Hono {
             return c.json({ error: 'Message not found' }, 404);
           case 'duplicate':
             return c.json({ error: 'Already settled' }, 409);
+          case 'spot_unavailable':
+          case 'fiat_unchecked':
+            return c.json({ error: SETTLE_UNCHECKED_AMOUNT_ERROR }, 409);
+          case 'credit_currency':
+            return c.json({ error: SHOWN_CREDIT_CURRENCY_ERROR }, 409);
         }
       } catch {
         logEvent('debug.invoices.settle_failed');

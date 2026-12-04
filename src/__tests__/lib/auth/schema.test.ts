@@ -149,7 +149,7 @@ describe('AUTH_SCHEMA_SQL', () => {
       'ALTER TABLE account ADD COLUMN IF NOT EXISTS notify_hearts boolean NOT NULL DEFAULT true',
     );
     const tail = AUTH_SCHEMA_SQL.slice(notifyHeartsAt + 1);
-    expect(tail).toHaveLength(16);
+    expect(tail).toHaveLength(17);
     expect(tail.slice(0, 6)).toEqual([
       'ALTER TABLE account ADD COLUMN IF NOT EXISTS heart_sats integer NOT NULL DEFAULT 1',
       'ALTER TABLE account DROP CONSTRAINT IF EXISTS account_heart_sats_chk',
@@ -169,6 +169,7 @@ describe('AUTH_SCHEMA_SQL', () => {
       'CREATE INDEX IF NOT EXISTS previous_wallet_spark_pubkey_idx ON previous_wallet (spark_pubkey)',
       'CREATE TABLE IF NOT EXISTS held_share_box (',
       'CREATE INDEX IF NOT EXISTS held_share_box_account_idx ON held_share_box (account_id)',
+      'ALTER TABLE held_share_box ADD COLUMN IF NOT EXISTS owner_account_id uuid REFERENCES account (id) ON DELETE SET NULL',
       'CREATE INDEX IF NOT EXISTS passkey_challenge_open_account_type_idx',
       'CREATE TABLE IF NOT EXISTS welcome_invoice_reservation (',
     ]);
@@ -233,6 +234,12 @@ describe('AUTH_SCHEMA_SQL', () => {
     expect(boxes).toMatch(/held_share_box_id_chk CHECK \(id ~ '\^\[0-9a-f\]\{32\}\$'\)/);
     expect(boxes).toMatch(/octet_length\(ciphertext\) BETWEEN 29 AND 1024/);
     expect(boxes).toContain("substring(ciphertext FROM 1 FOR 1) = '\\x01'::bytea");
+    // The owner label is a nullable addition: no NOT NULL, no default, no
+    // value backfill, and the box stays when the owner account is deleted.
+    expect(AUTH_SCHEMA_SQL).toContain(
+      'ALTER TABLE held_share_box ADD COLUMN IF NOT EXISTS owner_account_id uuid REFERENCES account (id) ON DELETE SET NULL',
+    );
+    expect(joined).not.toMatch(/UPDATE held_share_box|owner_account_id uuid (NOT NULL|DEFAULT)/);
     expect(joined).not.toMatch(/composite|REFERENCES account \(id, /i);
   });
 
@@ -243,14 +250,14 @@ describe('AUTH_SCHEMA_SQL', () => {
     const statementsOf = (table: string): string[] =>
       AUTH_SCHEMA_SQL.filter((statement) =>
         new RegExp(
-          `^CREATE (TABLE IF NOT EXISTS|(UNIQUE )?INDEX IF NOT EXISTS \\w+ ON) ${table} `,
+          `^(CREATE (TABLE IF NOT EXISTS|(UNIQUE )?INDEX IF NOT EXISTS \\w+ ON)|ALTER TABLE) ${table} `,
         ).test(statement),
       );
     for (const [table, count] of [
       ['recovery_share', 1],
       ['pending_recovery', 3],
       ['previous_wallet', 2],
-      ['held_share_box', 2],
+      ['held_share_box', 3],
     ] as const) {
       const statements = statementsOf(table);
       expect(statements).toHaveLength(count);

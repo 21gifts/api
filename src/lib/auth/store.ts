@@ -24,10 +24,19 @@ import { encodeSparkAddress } from '@/lib/spark-address';
  * and does not write edges. New passkey accounts stay `basis`.
  * `verified` is a moderator confirming this person in real
  * life (forum badge), not a verified wallet. `software_developer` is a
- * staff feature role in the Moderators group.
+ * staff feature role in the Moderators group. `director` (film director) is
+ * a member of the Moderators group with only `verified` rights otherwise;
+ * only `PATCH /debug/accounts/:id` sets it.
  */
 export type AccountRole =
-  'basis' | 'verified' | 'moderator' | 'software_developer' | 'fond' | 'initiator' | 'founder';
+  | 'basis'
+  | 'verified'
+  | 'director'
+  | 'moderator'
+  | 'software_developer'
+  | 'fond'
+  | 'initiator'
+  | 'founder';
 
 /**
  * Owner fan-out filter. Omitted / unknown → `all`.
@@ -350,25 +359,61 @@ export type RecoveryShareResult = 'stored' | 'replaced' | 'changed';
 /**
  * One social recovery share a holder keeps for another member, as an opaque
  * box encrypted in the holder's browser (docs/social-recovery.md). The api
- * never reads its content and never learns whose share it holds.
+ * never reads its content. The owner label is what the holder's app
+ * reported; the api cannot check it against the ciphertext.
  */
 export interface HeldShareBox {
   /** Box id chosen by the app, 32 lowercase hex characters. */
   id: string;
   /** Opaque ciphertext bytes (version byte, IV, AES-GCM ciphertext and tag). */
   ciphertext: Uint8Array;
+  /** Account whose share the box holds, as the holder's app reported it, or `null` (no label). */
+  ownerAccountId: string | null;
   /** Creation time (epoch ms); the list order. */
   createdAt: number;
-  /** Time of the last create or replace (epoch ms). */
+  /** Time of the last create or replace of the ciphertext (epoch ms); labelling does not change it. */
   updatedAt: number;
 }
 
 /**
  * Result of {@link AuthStore.putHeldShareBox}: `created` or `replaced` wrote
- * the caller's box, `taken` means the id belongs to another account and
- * `full` that the account already has `limit` boxes (both without a write).
+ * the caller's box, `taken` means the id belongs to another account, `full`
+ * that the account already has `limit` boxes, and `unknown_owner` that the
+ * given owner account does not exist (all three without a write).
  */
-export type HeldShareBoxPutResult = 'created' | 'replaced' | 'taken' | 'full';
+export type HeldShareBoxPutResult = 'created' | 'replaced' | 'taken' | 'full' | 'unknown_owner';
+
+/**
+ * Result of {@link AuthStore.labelHeldShareBox}: `labeled` stored the owner
+ * on a box without one, `same` found that owner already stored (no write),
+ * `missing` means the caller has no box with that id, `labeled_other` that
+ * the box already names a different owner, and `unknown_owner` that the
+ * owner account does not exist (no write for any of the last three).
+ */
+export type HeldShareBoxLabelResult =
+  'labeled' | 'same' | 'missing' | 'labeled_other' | 'unknown_owner';
+
+/** One held-share box as the operator read shows it: ids and creation time, never the ciphertext. */
+export interface HeldShareBoxLink {
+  /** Box id. */
+  id: string;
+  /** Account that keeps the box. */
+  holderAccountId: string;
+  /** Account whose share the box holds, as the holder's app reported it, or `null` (no label). */
+  ownerAccountId: string | null;
+  /** Creation time (epoch ms). */
+  createdAt: number;
+}
+
+/** Answer of {@link AuthStore.listHeldShareBoxLinks} for one account. */
+export interface HeldShareBoxLinks {
+  /** Boxes this account keeps for others, labeled or not, oldest first. */
+  holds: HeldShareBoxLink[];
+  /** Boxes labeled with this account (kept by other accounts), oldest first. */
+  heldBy: HeldShareBoxLink[];
+  /** Boxes of other holders without a label; any of them may hold a share of this account. */
+  unlabeledElsewhere: number;
+}
 
 /** Stage of a passkey renew ceremony. */
 export type PasskeyRenewStage = 'begin' | 'ceremony' | 'finish';
@@ -1018,12 +1063,16 @@ export interface AuthStore {
   /**
    * Create or replace one held-share box of the account as one locked step
    * per account. A replace keeps the creation time and sets the update time
-   * to `now`.
+   * to `now`. With `ownerAccountId` the box's owner label is set to it (also
+   * over a different stored label); without it a new box has no label and a
+   * replace keeps the stored one.
    *
-   * @param input - Holder account, box id, ciphertext, epoch ms, and the
-   *   most boxes an account may have.
+   * @param input - Holder account, box id, ciphertext, epoch ms, the most
+   *   boxes an account may have, and the optional owner account id (the
+   *   caller has already refused the holder's own id).
    * @returns `created`, `replaced`, `taken` when another account has that id,
-   *   or `full` when a create would exceed `limit` (no write for either).
+   *   `full` when a create would exceed `limit`, or `unknown_owner` when the
+   *   owner account does not exist (no write for the last three).
    * @throws When the Postgres adapter has no transaction port.
    */
   putHeldShareBox(input: {
@@ -1032,7 +1081,32 @@ export interface AuthStore {
     ciphertext: Uint8Array;
     now: number;
     limit: number;
+    ownerAccountId?: string;
   }): Promise<HeldShareBoxPutResult>;
+  /**
+   * Set the owner label of one of the account's boxes as one locked step per
+   * account. Writes only `owner_account_id` of a box that has none: never the
+   * ciphertext, the creation time or the update time.
+   *
+   * @param input - Holder account, box id, and owner account id (the caller
+   *   has already refused the holder's own id).
+   * @returns See {@link HeldShareBoxLabelResult}.
+   * @throws When the Postgres adapter has no transaction port.
+   */
+  labelHeldShareBox(input: {
+    accountId: string;
+    id: string;
+    ownerAccountId: string;
+  }): Promise<HeldShareBoxLabelResult>;
+  /**
+   * Operator read: the boxes the account keeps for others and the boxes
+   * other accounts keep labeled with it, without ciphertexts.
+   *
+   * @param accountId - Account id.
+   * @returns Both lists oldest first (creation time, then id) and the count of
+   *   other holders' boxes without a label.
+   */
+  listHeldShareBoxLinks(accountId: string): Promise<HeldShareBoxLinks>;
   /**
    * Delete one held-share box of the account. A box of another account or an
    * unknown id changes nothing.
@@ -1473,6 +1547,9 @@ export class InMemoryAuthStore implements AuthStore {
     for (const box of this.#heldShareBoxes.values()) {
       if (box.accountId === id) {
         this.#heldShareBoxes.delete(box.id);
+      } else if (box.ownerAccountId === id) {
+        // As `ON DELETE SET NULL`: the box stays with its holder, without a label.
+        box.ownerAccountId = null;
       }
     }
     if (previous.linkingKey !== null) {
@@ -2173,6 +2250,7 @@ export class InMemoryAuthStore implements AuthStore {
       .map((box) => ({
         id: box.id,
         ciphertext: box.ciphertext.slice(),
+        ownerAccountId: box.ownerAccountId,
         createdAt: box.createdAt,
         updatedAt: box.updatedAt,
       }));
@@ -2184,10 +2262,14 @@ export class InMemoryAuthStore implements AuthStore {
     ciphertext: Uint8Array;
     now: number;
     limit: number;
+    ownerAccountId?: string;
   }): Promise<HeldShareBoxPutResult> {
     const existing = this.#heldShareBoxes.get(input.id);
     if (existing !== undefined && existing.accountId !== input.accountId) {
       return 'taken';
+    }
+    if (input.ownerAccountId !== undefined && !this.#accounts.has(input.ownerAccountId)) {
+      return 'unknown_owner';
     }
     if (existing === undefined) {
       let count = 0;
@@ -2204,10 +2286,51 @@ export class InMemoryAuthStore implements AuthStore {
       id: input.id,
       accountId: input.accountId,
       ciphertext: input.ciphertext.slice(),
+      ownerAccountId: input.ownerAccountId ?? existing?.ownerAccountId ?? null,
       createdAt: existing?.createdAt ?? input.now,
       updatedAt: input.now,
     });
     return existing === undefined ? 'created' : 'replaced';
+  }
+
+  async labelHeldShareBox(input: {
+    accountId: string;
+    id: string;
+    ownerAccountId: string;
+  }): Promise<HeldShareBoxLabelResult> {
+    const box = this.#heldShareBoxes.get(input.id);
+    if (box === undefined || box.accountId !== input.accountId) {
+      return 'missing';
+    }
+    if (!this.#accounts.has(input.ownerAccountId)) {
+      return 'unknown_owner';
+    }
+    if (box.ownerAccountId === input.ownerAccountId) {
+      return 'same';
+    }
+    if (box.ownerAccountId !== null) {
+      return 'labeled_other';
+    }
+    box.ownerAccountId = input.ownerAccountId;
+    return 'labeled';
+  }
+
+  async listHeldShareBoxLinks(accountId: string): Promise<HeldShareBoxLinks> {
+    const links = [...this.#heldShareBoxes.values()]
+      .sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1))
+      .map((box) => ({
+        id: box.id,
+        holderAccountId: box.accountId,
+        ownerAccountId: box.ownerAccountId,
+        createdAt: box.createdAt,
+      }));
+    return {
+      holds: links.filter((link) => link.holderAccountId === accountId),
+      heldBy: links.filter((link) => link.ownerAccountId === accountId),
+      unlabeledElsewhere: links.filter(
+        (link) => link.ownerAccountId === null && link.holderAccountId !== accountId,
+      ).length,
+    };
   }
 
   async deleteHeldShareBox(accountId: string, id: string): Promise<void> {

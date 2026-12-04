@@ -1584,51 +1584,54 @@ describe('issueGiftInvoice', () => {
     expect(store.get(invoice.id)?.comment).toBe('21gifts moderator');
   });
 
-  it('ignores a software developer groupMessageId and never records a moderator payout', async () => {
-    const authStore = new InMemoryAuthStore();
-    await seedPasskeyAndPlatform(authStore);
-    const sender = await authStore.getAccount('acc-alice');
-    if (sender === undefined) {
-      throw new Error('expected seeded sender');
-    }
-    await authStore.updateAccount({ ...sender, role: 'software_developer' });
-    const conversationStore = new InMemoryConversationStore();
-    await seedGroupTrigger(conversationStore);
-    const store = new InMemoryInvoiceStore();
-    const { giftRecorder, recorded } = capturingRecorder();
-    const overrides: Partial<GiftActionDeps> = {
-      authStore,
-      messageStore: uuidPostStore(),
-      fetchImpl: happyFetch(),
-      conversationStore,
-      now: () => NOW_MS,
-      giftRecorder,
-    };
-    const deps = actionDeps({ ...overrides, store });
-    const input = {
-      address: ADDRESS,
-      amountMsat: 1000,
-      groupMessageId: GROUP_MSG_ID,
-      comment: 'Welcome',
-    };
-    const invoice = issuedInvoice(await issueGiftInvoice(deps, input));
-    expect(store.get(invoice.id)?.groupMessageId).toBeUndefined();
-    expect(
-      parsedEvents(warn).some(
-        (e) => e['event'] === 'invoice.group_message_ignored' && e['addressRef'] === ADDRESS_REF,
-      ),
-    ).toBe(true);
-    await settleProvenGift(deps, invoice, NOW_MS, SOURCE_WALLET, null);
-    expect(recorded[0]?.kind).toBe('welcome');
-    expect(recorded.some((row) => row.kind === 'moderator')).toBe(false);
+  it.each(['software_developer', 'director'] as const)(
+    'ignores a %s groupMessageId and never records a moderator payout',
+    async (role) => {
+      const authStore = new InMemoryAuthStore();
+      await seedPasskeyAndPlatform(authStore);
+      const sender = await authStore.getAccount('acc-alice');
+      if (sender === undefined) {
+        throw new Error('expected seeded sender');
+      }
+      await authStore.updateAccount({ ...sender, role });
+      const conversationStore = new InMemoryConversationStore();
+      await seedGroupTrigger(conversationStore);
+      const store = new InMemoryInvoiceStore();
+      const { giftRecorder, recorded } = capturingRecorder();
+      const overrides: Partial<GiftActionDeps> = {
+        authStore,
+        messageStore: uuidPostStore(),
+        fetchImpl: happyFetch(),
+        conversationStore,
+        now: () => NOW_MS,
+        giftRecorder,
+      };
+      const deps = actionDeps({ ...overrides, store });
+      const input = {
+        address: ADDRESS,
+        amountMsat: 1000,
+        groupMessageId: GROUP_MSG_ID,
+        comment: 'Welcome',
+      };
+      const invoice = issuedInvoice(await issueGiftInvoice(deps, input));
+      expect(store.get(invoice.id)?.groupMessageId).toBeUndefined();
+      expect(
+        parsedEvents(warn).some(
+          (e) => e['event'] === 'invoice.group_message_ignored' && e['addressRef'] === ADDRESS_REF,
+        ),
+      ).toBe(true);
+      await settleProvenGift(deps, invoice, NOW_MS, SOURCE_WALLET, null);
+      expect(recorded[0]?.kind).toBe('welcome');
+      expect(recorded.some((row) => row.kind === 'moderator')).toBe(false);
 
-    const refused = await issueGiftInvoice(
-      actionDeps({ ...overrides, giftStore: new InMemoryGiftStore([PAID_WELCOME]) }),
-      input,
-    );
-    expect(refused).toEqual({ ok: false, status: 409, error: 'Welcome gift already paid' });
-    expect(recorded.some((row) => row.kind === 'moderator')).toBe(false);
-  });
+      const refused = await issueGiftInvoice(
+        actionDeps({ ...overrides, giftStore: new InMemoryGiftStore([PAID_WELCOME]) }),
+        input,
+      );
+      expect(refused).toEqual({ ok: false, status: 409, error: 'Welcome gift already paid' });
+      expect(recorded.some((row) => row.kind === 'moderator')).toBe(false);
+    },
+  );
 
   it('stores an empty comment when groupMessageId is set and comment is omitted', async () => {
     const authStore = new InMemoryAuthStore();
@@ -2179,6 +2182,85 @@ describe('settleProvenGift', () => {
     const post = await messageStore.getById(POST_ID);
     expect(post?.amountUsd).toBe('5.00');
     expect(post?.amountEur).toBe('4.50');
+  });
+
+  it('adds a payout to a collecting fiat credit as sats only, the same in every currency', async () => {
+    // The payout carries 5.00 USD. Before, that funded a 1.00 USD credit but
+    // never a CHF, EUR, or PHP one. Now it counts toward no fiat goal.
+    for (const currency of ['USD', 'CHF', 'EUR', 'PHP'] as const) {
+      const authStore = new InMemoryAuthStore();
+      await seedPasskeyAndPlatform(authStore);
+      const messageStore = new InMemoryMessageStore([
+        {
+          id: POST_ID,
+          accountId: 'acc-alice',
+          name: 'Ada',
+          text: 'credit',
+          createdAt: new Date('2026-08-01T00:00:00.000Z'),
+          hasPhoto: false,
+          ...unsignedNostrDefaults(),
+          goalSats: 1,
+          goalRepayable: true,
+          goalTermDays: 2,
+          goalFundedAt: null,
+          goalCurrency: currency,
+          goalAmount: '1.00',
+        },
+      ]);
+      const { giftRecorder, recorded } = capturingRecorder();
+      const fiat: FiatAmounts = { usd: '5.00', chf: '4.00', eur: '4.50', php: '250.00' };
+      await settleProvenGift(
+        actionDeps({ authStore, messageStore, giftRecorder }),
+        unpaid({ messageId: POST_ID, comment: 'gm', amountMsat: 1000 }),
+        PAID_AT_MS,
+        SOURCE_WALLET,
+        fiat,
+      );
+      const post = await messageStore.getById(POST_ID);
+      expect(post?.sats).toBe(1);
+      expect(post?.amountUsd ?? null).toBeNull();
+      expect(post?.amountChf ?? null).toBeNull();
+      expect(post?.amountEur ?? null).toBeNull();
+      expect(post?.amountPhp ?? null).toBeNull();
+      expect(post?.goalFundedAt).toBeNull();
+      // The gift row and the reply keep the payout's amounts.
+      expect(recorded[0]?.fiat).toEqual(fiat);
+      const reply = await messageStore.getById(spendGiftReplyId(unpaid().id));
+      expect(reply?.amountUsd).toBe('5.00');
+    }
+  });
+
+  it('still adds the payout amounts to a funded fiat credit', async () => {
+    const authStore = new InMemoryAuthStore();
+    await seedPasskeyAndPlatform(authStore);
+    const messageStore = new InMemoryMessageStore([
+      {
+        id: POST_ID,
+        accountId: 'acc-alice',
+        name: 'Ada',
+        text: 'funded credit',
+        createdAt: new Date('2026-08-01T00:00:00.000Z'),
+        hasPhoto: false,
+        ...unsignedNostrDefaults(),
+        goalSats: 1,
+        goalRepayable: true,
+        goalTermDays: 2,
+        goalFundedAt: new Date('2026-08-02T00:00:00.000Z'),
+        goalCurrency: 'CHF',
+        goalAmount: '1.00',
+      },
+    ]);
+    await settleProvenGift(
+      actionDeps({ authStore, messageStore }),
+      unpaid({ messageId: POST_ID, comment: 'gm', amountMsat: 1000 }),
+      PAID_AT_MS,
+      SOURCE_WALLET,
+      usdFiat('5.00'),
+    );
+    const post = await messageStore.getById(POST_ID);
+    expect(post?.sats).toBe(1);
+    expect(post?.amountUsd).toBe('5.00');
+    expect(post?.goalFundedAt).toEqual(new Date('2026-08-02T00:00:00.000Z'));
   });
 
   it('addReceivedSats a reply invoice without creating a nested gift-reply', async () => {

@@ -1076,6 +1076,59 @@ describe('daily payout roster routes', () => {
     expect(called).toBe(false);
   });
 
+  it('gives a director and a software developer no moderator stipend row', async () => {
+    let called = false;
+    const authStore = await seeded();
+    const ids = {
+      director: 'dededede-dede-4ded-8ded-dededededede',
+      software_developer: 'fefefefe-fefe-4fef-8fef-fefefefefefe',
+    } as const;
+    for (const [role, id] of Object.entries(ids) as Array<[keyof typeof ids, string]>) {
+      await authStore.createAccount(account({ id, role, name: role, username: role.slice(0, 8) }));
+    }
+    const app = mount(
+      authStore,
+      fakeStore({
+        addModerator: async () => {
+          called = true;
+          return DOCUMENT;
+        },
+      }),
+    );
+    for (const id of Object.values(ids)) {
+      const res = await post(app, '/funding/daily-roster/moderators', 'founder', {
+        accountId: id,
+        amountUsd: 5,
+      });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: 'Invalid person or amount' });
+    }
+    const byUsername = await post(app, '/funding/daily-roster/moderators', 'founder', {
+      username: 'director',
+      amountUsd: 5,
+    });
+    expect(byUsername.status).toBe(400);
+    expect(called).toBe(false);
+  });
+
+  it('still lists a director as an ordinary daily recipient', async () => {
+    const authStore = await seeded();
+    const memberId = 'dadadada-dada-4dad-8dad-dadadadadada';
+    await authStore.createAccount(
+      account({ id: memberId, role: 'director', name: 'Dir', username: 'dir' }),
+    );
+    const app = mount(authStore, new InMemoryDailyRosterStore());
+    const added = await post(app, '/funding/daily-roster/recipients', 'founder', {
+      accountId: memberId,
+      amountUsd: 2,
+    });
+    expect(added.status).toBe(200);
+    expect(await added.json()).toMatchObject({
+      recipients: [{ amountUsd: 2, accountId: memberId }],
+      moderators: [],
+    });
+  });
+
   it('returns 502 when loading a moderator person throws and logs moderator-add', async () => {
     const authStore = await seeded();
     const memberId = 'cdcdcdcd-cdcd-4cdc-8cdc-cdcdcdcdcdcd';

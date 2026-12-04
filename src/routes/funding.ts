@@ -26,7 +26,12 @@ import { logEvent } from '@/lib/log';
 import { MESSAGE_LIST_LIMIT, messagePay, serializeMessage, type MessageRow } from '@/lib/message';
 import type { MessageStore } from '@/lib/message-store';
 import type { SpendPing } from '@/lib/spend-ping';
-import { canEditDailyPayoutRoster, roleAtLeast } from '@/lib/auth/roles';
+import {
+  canEditDailyPayoutRoster,
+  earnsModeratorGroupPay,
+  isModeratorGroupMember,
+  roleAtLeast,
+} from '@/lib/auth/roles';
 import type { LnurlServerConfig } from '@/lib/config';
 import {
   DAILY_ROSTER_INVALID_ADDRESS,
@@ -1139,6 +1144,12 @@ export function fundingRoutes(deps: FundingRouteDeps): Hono {
       }
       if (account === undefined) {
         return c.json({ error: DAILY_ROSTER_UNKNOWN_PERSON }, 400);
+      }
+      // Same rule as the stipend gate of issueGiftInvoice: a group member who
+      // earns no moderator-group pay (software developer, director) gets no
+      // stipend row.
+      if (isModeratorGroupMember(account) && !earnsModeratorGroupPay(account)) {
+        return c.json({ error: DAILY_ROSTER_INVALID_PERSON }, 400);
       }
       const listedId = account.id;
       const result = await callRoster(deps, opened.caller, 'moderator-add', () =>

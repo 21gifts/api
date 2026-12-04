@@ -185,6 +185,14 @@ async function holderSession(
   request: APIRequestContext,
   tag: string,
 ): Promise<{ authorization: string }> {
+  return (await holderAccount(request, tag)).headers;
+}
+
+/** {@link holderSession} plus the account id. */
+async function holderAccount(
+  request: APIRequestContext,
+  tag: string,
+): Promise<{ id: string; headers: { authorization: string } }> {
   const name = `E2eHolder${tag}${Math.random().toString(16).slice(2, 12)}`;
   const provision = await request.post('/debug/accounts', {
     headers: await operatorHeaders(request, 'write'),
@@ -202,7 +210,10 @@ async function holderSession(
     headers: await operatorHeaders(request, 'admin'),
   });
   expect(session.status()).toBe(200);
-  return { authorization: `Bearer ${((await session.json()) as { token: string }).token}` };
+  return {
+    id: row?.id ?? '',
+    headers: { authorization: `Bearer ${((await session.json()) as { token: string }).token}` },
+  };
 }
 
 test('GET /me/held-shares is 401 without a session', async ({ request }) => {
@@ -291,6 +302,160 @@ test('held-share boxes: create, replace, list, foreign id, and idempotent delete
   expect(await (await request.get('/me/held-shares', { headers: holder })).json()).toEqual({
     boxes: [],
   });
+});
+
+test('PUT /me/held-shares/:id/owner refuses an id that is not 32 lowercase hex', async ({
+  request,
+}) => {
+  const auth = await memberSession(request);
+  const res = await request.put('/me/held-shares/:id/owner', {
+    headers: auth,
+    data: { ownerAccountId: '11111111-1111-4111-8111-111111111111' },
+  });
+  expect(res.status()).toBe(400);
+  expect(await res.json()).toEqual({ error: 'Expected a box id of 32 lowercase hex characters' });
+});
+
+test('GET /debug/accounts/:id/held-shares is 404 for an id that is not a UUID', async ({
+  request,
+}) => {
+  const res = await request.get('/debug/accounts/:id/held-shares', {
+    headers: await operatorHeaders(request, 'read'),
+  });
+  expect(res.status()).toBe(404);
+  expect(await res.json()).toEqual({ error: 'Not found' });
+});
+
+test('PUT /me/held-shares/:id/owner is 401 without a session', async ({ request }) => {
+  const res = await request.put(`/me/held-shares/${'a'.repeat(32)}/owner`, {
+    data: { ownerAccountId: '11111111-1111-4111-8111-111111111111' },
+  });
+  expect(res.status()).toBe(401);
+  expect(await res.json()).toEqual({ error: 'Unauthorized' });
+});
+
+test('held-share owner labels: PUT with owner, label route, refusals, list, and GET /debug/accounts/:id/held-shares', async ({
+  request,
+}) => {
+  const holder = await holderAccount(request, 'h');
+  const owner = await holderAccount(request, 'o');
+  const other = await holderAccount(request, 'x');
+  const newId = (): string =>
+    `${Date.now().toString(16)}${Math.random().toString(16).slice(2)}${Math.random().toString(16).slice(2)}`
+      .padEnd(32, '0')
+      .slice(0, 32);
+  const box = (fill: number): string =>
+    Buffer.from(Uint8Array.from({ length: 40 }, (_, i) => (i === 0 ? 1 : fill))).toString(
+      'base64url',
+    );
+  const unknown = '00000000-0000-4000-8000-000000000000';
+  const withOwner = newId();
+  const withoutOwner = newId();
+
+  // A PUT without an owner answers as before.
+  const plain = await request.put(`/me/held-shares/${withoutOwner}`, {
+    headers: holder.headers,
+    data: { ciphertext: box(2) },
+  });
+  expect(plain.status()).toBe(201);
+  expect(Object.keys((await plain.json()) as object).sort()).toEqual(['id', 'updatedAt']);
+  const labeledPut = await request.put(`/me/held-shares/${withOwner}`, {
+    headers: holder.headers,
+    data: { ciphertext: box(3), ownerAccountId: owner.id },
+  });
+  expect(labeledPut.status()).toBe(201);
+  const self = await request.put(`/me/held-shares/${newId()}`, {
+    headers: holder.headers,
+    data: { ciphertext: box(4), ownerAccountId: holder.id },
+  });
+  expect(self.status()).toBe(400);
+  expect(await self.json()).toEqual({ error: 'The owner must be another account' });
+  const unknownPut = await request.put(`/me/held-shares/${newId()}`, {
+    headers: holder.headers,
+    data: { ciphertext: box(4), ownerAccountId: unknown },
+  });
+  expect(unknownPut.status()).toBe(404);
+  expect(await unknownPut.json()).toEqual({ error: 'No account with that id' });
+
+  type Listed = {
+    boxes: Array<{
+      id: string;
+      ciphertext: string;
+      ownerAccountId: string | null;
+      updatedAt: string;
+    }>;
+  };
+  const before = (await (
+    await request.get('/me/held-shares', { headers: holder.headers })
+  ).json()) as Listed;
+  expect(Object.fromEntries(before.boxes.map((item) => [item.id, item.ownerAccountId]))).toEqual({
+    [withoutOwner]: null,
+    [withOwner]: owner.id,
+  });
+
+  // Label the unlabeled box: only the label changes.
+  const foreign = await request.put(`/me/held-shares/${withoutOwner}/owner`, {
+    headers: other.headers,
+    data: { ownerAccountId: owner.id },
+  });
+  expect(foreign.status()).toBe(404);
+  expect(await foreign.json()).toEqual({ error: 'Not found' });
+  const labeled = await request.put(`/me/held-shares/${withoutOwner}/owner`, {
+    headers: holder.headers,
+    data: { ownerAccountId: owner.id },
+  });
+  expect(labeled.status()).toBe(200);
+  expect(await labeled.json()).toEqual({ id: withoutOwner, ownerAccountId: owner.id });
+  const again = await request.put(`/me/held-shares/${withoutOwner}/owner`, {
+    headers: holder.headers,
+    data: { ownerAccountId: owner.id },
+  });
+  expect(again.status()).toBe(200);
+  const conflict = await request.put(`/me/held-shares/${withoutOwner}/owner`, {
+    headers: holder.headers,
+    data: { ownerAccountId: other.id },
+  });
+  expect(conflict.status()).toBe(409);
+  expect(await conflict.json()).toEqual({ error: 'Box has another owner' });
+  const after = (await (
+    await request.get('/me/held-shares', { headers: holder.headers })
+  ).json()) as Listed;
+  const beforeBox = before.boxes.find((item) => item.id === withoutOwner);
+  const afterBox = after.boxes.find((item) => item.id === withoutOwner);
+  expect(afterBox).toEqual({ ...beforeBox, ownerAccountId: owner.id });
+
+  // Operator read in both directions, never with a ciphertext.
+  const read = await request.get(`/debug/accounts/${owner.id}/held-shares`, {
+    headers: await operatorHeaders(request, 'read'),
+  });
+  expect(read.status()).toBe(200);
+  const links = (await read.json()) as {
+    accountId: string;
+    holds: unknown[];
+    heldBy: Array<{ boxId: string; holderAccountId: string; ownerAccountId: string | null }>;
+    unlabeledElsewhere: number;
+  };
+  expect(links.accountId).toBe(owner.id);
+  expect(links.holds).toEqual([]);
+  expect(
+    links.heldBy
+      .map((item) => [item.boxId, item.holderAccountId, item.ownerAccountId])
+      .sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+  ).toEqual(
+    [
+      [withoutOwner, holder.id, owner.id],
+      [withOwner, holder.id, owner.id],
+    ].sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+  );
+  expect(typeof links.unlabeledElsewhere).toBe('number');
+  expect(JSON.stringify(links)).not.toContain(box(2));
+  expect(JSON.stringify(links)).not.toContain('ciphertext');
+
+  for (const id of [withOwner, withoutOwner]) {
+    expect(
+      (await request.delete(`/me/held-shares/${id}`, { headers: holder.headers })).status(),
+    ).toBe(204);
+  }
 });
 
 test('POST /me/wallet/report without bearer is 401', async ({ request }) => {

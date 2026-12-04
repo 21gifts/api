@@ -7,7 +7,7 @@
 #               grant goal, staff funding/trust/forum reads, and
 #               full-table dump for 21.gifts
 #               (GET /debug/accounts, GET /debug/accounts/:id,
-#               GET /debug/accounts/:id/wallet,
+#               GET /debug/accounts/:id/wallet, GET /debug/accounts/:id/held-shares,
 #               PATCH /debug/accounts/:id,
 #               GET /debug/messages, GET /debug/messages/:id,
 #               GET /debug/api-log, GET /debug/db, GET /debug/external-pubkeys,
@@ -51,6 +51,10 @@
 #   gifts-debug auth                 # check token; print account count on stderr
 #   gifts-debug accounts [--raw]     # table (default) or JSON
 #   gifts-debug account <id>         # GET /debug/accounts/:id JSON
+#   gifts-debug held-shares <account-id> [--raw]
+#                                    # held-share boxes the account keeps for others and those
+#                                    # labeled with it (ids and times, never a ciphertext);
+#                                    # a box without a label shows "(no label)"
 #   gifts-debug wallet <account-id|username> [--limit N] [--all]
 #                                    # balance with age and payment history
 #   gifts-debug dump [table] [--raw] # GET /debug/dump or /debug/dump/:table JSON
@@ -100,6 +104,7 @@
 #   gifts-debug accounts
 #   gifts-debug accounts --raw
 #   gifts-debug account <account-id>
+#   gifts-debug held-shares <account-id>
 #   gifts-debug wallet <account-id|username>
 #   gifts-debug wallet <username> --limit 20 --all
 #   gifts-debug dump
@@ -373,6 +378,31 @@ cmd_account() {
   local id="${1:-}"
   [ -n "$id" ] || die "usage: gifts-debug account <account-id>"
   printf '%s\n' "$(debug_get "/debug/accounts/${id}")"
+}
+
+cmd_held_shares() {
+  local id="${1:-}" body
+  [ -n "$id" ] || die "usage: gifts-debug held-shares <account-id> [--raw]"
+  body=$(debug_get "/debug/accounts/${id}/held-shares")
+  if [ "$RAW" -eq 1 ]; then
+    printf '%s\n' "$body"
+    return
+  fi
+  printf '%s' "$body" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+def rows(title, items):
+    print(title)
+    print("boxId\tholderAccountId\townerAccountId\tcreatedAt")
+    for row in items:
+        owner = row.get("ownerAccountId") or "(no label)"
+        print("%s\t%s\t%s\t%s" % (row.get("boxId", ""), row.get("holderAccountId", ""), owner, row.get("createdAt", "")))
+rows("holds (boxes this account keeps for others)", data.get("holds") or [])
+print()
+rows("heldBy (boxes other accounts keep labeled with this account)", data.get("heldBy") or [])
+print()
+print("unlabeledElsewhere\t%s" % data.get("unlabeledElsewhere", ""))
+'
 }
 
 fetch_wallet() {
@@ -1100,6 +1130,7 @@ case "${1:-}" in
   auth) cmd_auth ;;
   accounts) cmd_accounts ;;
   account) shift; cmd_account "$@" ;;
+  held-shares) shift; cmd_held_shares "$@" ;;
   wallet) shift; cmd_wallet "$@" ;;
   dump) shift; cmd_dump "$@" ;;
   trust-edges) cmd_trust_edges ;;

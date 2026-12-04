@@ -25,7 +25,9 @@ import { WELCOME_INVOICE_RESERVATION_SCHEMA_SQL } from '@/lib/welcome-reservatio
  * `pending_recovery` (at most one per account), and `previous_wallet` (wallet
  * keys an account had before a recovery commit), `held_share_box` (opaque
  * encrypted boxes a holder keeps other members' shares in, deleted with the
- * account), plus the welcome-invoice reservation that account merges reconcile
+ * holder's account; nullable `owner_account_id` is added on databases created
+ * before it existed, with no value backfill, and is set to NULL when the owner
+ * account is deleted), plus the welcome-invoice reservation that account merges reconcile
  * and an index on the open passkey challenges of an account and type.
  * `locale` and `fiat` are backfilled as nullable (no value backfill of
  * existing rows).
@@ -282,6 +284,7 @@ export const AUTH_SCHEMA_SQL: readonly string[] = [
       octet_length(ciphertext) BETWEEN 29 AND 1024 AND substring(ciphertext FROM 1 FOR 1) = '\\x01'::bytea)
   )`,
   `CREATE INDEX IF NOT EXISTS held_share_box_account_idx ON held_share_box (account_id)`,
+  `ALTER TABLE held_share_box ADD COLUMN IF NOT EXISTS owner_account_id uuid REFERENCES account (id) ON DELETE SET NULL`,
   `CREATE INDEX IF NOT EXISTS passkey_challenge_open_account_type_idx
     ON passkey_challenge (account_id, type) WHERE consumed = false`,
   WELCOME_INVOICE_RESERVATION_SCHEMA_SQL,

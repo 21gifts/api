@@ -19,7 +19,7 @@ import type { FetchFn } from '@/lib/btc-usd-candles';
 import type { FiatAmounts } from '@/lib/money';
 import type { PostDayCount } from '@/lib/post-stats';
 import { postgresTextArrayLiteral } from '@/lib/postgres-text-array';
-import { canonicalGoalAmount, type GoalCurrency } from '@/lib/goal-rate';
+import { canonicalGoalAmount, type GoalCurrency, type GoalFiatCode } from '@/lib/goal-rate';
 import { logEvent } from '@/lib/log';
 import {
   forumContentFingerprint,
@@ -176,6 +176,138 @@ function foldFiatColumn(
     return delta;
   }
   return addStoredAmount(stored, delta);
+}
+
+/** Collected-total column of a top-level note per fiat ask currency. */
+const GOAL_FIAT_COLLECTED = {
+  USD: 'amountUsd',
+  CHF: 'amountChf',
+  EUR: 'amountEur',
+  PHP: 'amountPhp',
+} as const satisfies Record<GoalFiatCode, keyof MessageRow>;
+
+/**
+ * Whether a top-level ask has collected its goal. This rule exists twice: here
+ * for the in-memory store and in {@link goalReachedSql} for Postgres. Change both.
+ *
+ * A fiat ask (`goalCurrency` USD, CHF, EUR, or PHP with a typed `goalAmount`)
+ * is reached when the total collected in that currency (the gift-time
+ * snapshots on the note) reaches the typed amount rounded to cents. Sats do
+ * not count for it, and a gift without a snapshot adds nothing (no fiat figure
+ * is derived from sats). A typed amount that rounds to 0 cents is never reached.
+ * Any other ask (BTC or legacy, or a fiat ask with no typed amount) is reached
+ * when collected sats reach a positive `goalSats`.
+ *
+ * "Typed amount" means a decimal that parses to cents. A null, empty, or
+ * unparsable `goalAmount` counts as no typed amount, so the sat rule applies.
+ * That is the SQL rule too: `goal_amount` is numeric, so a value that does not
+ * parse can only be NULL there. A collected total that does not parse (it can
+ * only exist in memory) reaches nothing.
+ *
+ * @param row - Note after the latest gift was added.
+ * @returns True when the goal is reached.
+ */
+function goalReached(row: MessageRow): boolean {
+  const goal = typedFiatGoal(row);
+  if (goal !== null) {
+    const collected = fiatAmountToCents(row[goal.collected] ?? '0');
+    return goal.cents > 0n && collected !== null && collected >= goal.cents;
+  }
+  const goalSats = row.goalSats;
+  return typeof goalSats === 'number' && goalSats > 0 && row.sats >= goalSats;
+}
+
+/**
+ * The typed goal of a fiat ask in cents, and its collected-total column.
+ *
+ * @param row - Top-level note.
+ * @returns Null for a BTC or legacy ask, and for a fiat ask whose
+ *   `goalAmount` is null, empty, or does not parse (see {@link goalReached}).
+ */
+function typedFiatGoal(
+  row: MessageRow,
+): { cents: bigint; collected: (typeof GOAL_FIAT_COLLECTED)[GoalFiatCode] } | null {
+  const currency = typedFiatGoalCurrency(row);
+  if (currency === null) {
+    return null;
+  }
+  return {
+    cents: fiatAmountToCents(row.goalAmount as string) as bigint,
+    collected: GOAL_FIAT_COLLECTED[currency],
+  };
+}
+
+/**
+ * The currency of a fiat ask with a typed amount: the ask that
+ * {@link goalReached} decides by the collected amount in that currency.
+ *
+ * @param row - Top-level note (`goalCurrency` and `goalAmount`).
+ * @returns USD, CHF, EUR, or PHP; null for a BTC or legacy ask, and for a fiat
+ *   ask whose `goalAmount` is null, empty, or does not parse.
+ */
+export function typedFiatGoalCurrency(
+  row: Pick<MessageRow, 'goalCurrency' | 'goalAmount'>,
+): GoalFiatCode | null {
+  const currency = row.goalCurrency;
+  if (currency === null || currency === undefined || currency === 'BTC') {
+    return null;
+  }
+  return fiatAmountToCents(row.goalAmount ?? '') === null ? null : currency;
+}
+
+/**
+ * The credit currency of a fiat credit that is still collecting: a repayable
+ * ask (`goalRepayable`) with a typed amount in USD, CHF, EUR, or PHP and no
+ * `goalFundedAt` (closing a credit stamps it too). Every gift such a note
+ * stores must carry an amount in that currency, pinned by the server
+ * (`docs/fiat-amounts.md`): `POST /messages/:id/invoice` checks it when it
+ * mints, and the zap settlement checks it again under the message lock.
+ *
+ * @param row - Top-level note, read under its lock where a decision depends on it.
+ * @returns USD, CHF, EUR, or PHP; null for any other note.
+ */
+export function collectingFiatCreditCurrency(
+  row: Pick<MessageRow, 'goalRepayable' | 'goalFundedAt' | 'goalCurrency' | 'goalAmount'>,
+): GoalFiatCode | null {
+  return row.goalRepayable === true && !(row.goalFundedAt instanceof Date)
+    ? typedFiatGoalCurrency(row)
+    : null;
+}
+
+/**
+ * SQL form of {@link goalReached} for one `message` row. Change both together.
+ *
+ * Without `added`, it reads the stored totals. With `added`, it reads the
+ * totals after one gift: that gift's sats, and its fiat delta only when the
+ * gift has sats (the same fold as `foldFiatColumn` and the `fiat_*` updates).
+ * A null fiat column or delta adds 0. The fiat goal is `ROUND(goal_amount, 2)`,
+ * which rounds half up like `fiatAmountToCents`. A NULL `goal_amount` is the
+ * in-memory null, empty, or unparsable `goalAmount`: the sat rule applies.
+ *
+ * @param m - Qualifier of the `message` row (`message` or an alias).
+ * @param added - SQL expressions of the gift being added, or null.
+ * @returns A boolean SQL expression.
+ */
+function goalReachedSql(
+  m: string,
+  added: { sats: string; usd: string; chf: string; eur: string; php: string } | null,
+): string {
+  const total = (column: string, delta: string): string =>
+    added === null
+      ? `COALESCE(${m}.${column}, 0)`
+      : `COALESCE(${m}.${column}, 0) + CASE WHEN ${added.sats} = 0 THEN 0 ELSE COALESCE(${delta}, 0) END`;
+  const sats = added === null ? `${m}.sats` : `${m}.sats + ${added.sats}`;
+  return `(CASE
+             WHEN ${m}.goal_currency IN ('USD','CHF','EUR','PHP') AND ${m}.goal_amount IS NOT NULL
+             THEN ROUND(${m}.goal_amount, 2) > 0
+              AND (CASE ${m}.goal_currency
+                     WHEN 'USD' THEN ${total('fiat_usd', added?.usd ?? 'NULL')}
+                     WHEN 'CHF' THEN ${total('fiat_chf', added?.chf ?? 'NULL')}
+                     WHEN 'EUR' THEN ${total('fiat_eur', added?.eur ?? 'NULL')}
+                     ELSE ${total('fiat_php', added?.php ?? 'NULL')}
+                   END) >= ROUND(${m}.goal_amount, 2)
+             ELSE ${m}.goal_sats IS NOT NULL AND ${m}.goal_sats > 0 AND ${sats} >= ${m}.goal_sats
+           END)`;
 }
 
 /** Replies persist no ask. Top-level rows keep a legacy goalSats with null currency columns. */
@@ -2056,7 +2188,8 @@ export type MessageInvoiceResult =
   | 'credit_closed'
   | 'self_heart'
   | 'self_reply'
-  | 'heart_unavailable';
+  | 'heart_unavailable'
+  | 'spot_unavailable';
 
 /** One persisted invoice attempt for operator debug. */
 export interface MessageInvoiceAttempt {
@@ -2082,10 +2215,31 @@ export interface MessageInvoiceAttempt {
   /** Predetermined private-message row id; null/omitted for forum invoices. */
   conversationMessageId?: string | null;
   /**
-   * True when the payer sent the four amounts they were shown.
+   * True when the invoice carries a settlement snapshot: the four amounts the
+   * payer sent and, on a forum invoice, the server bounded by a fresh spot
+   * quote; or, on a gift without amounts to a fiat credit that is still
+   * collecting, the server's own spot value of the sats. A forum attempt
+   * refused before or by that check (invalid text, above the spot, no amount
+   * in the credit currency, no usable spot) keeps the sent amounts with
+   * `false`; it mints nothing. A later refusal (e.g. `not_found`, `no_author`)
+   * keeps the checked amounts as they were, `true`, and also mints nothing:
+   * only `ok` rows settle.
    * A pinned snapshot is stored as-is, including nulls, and is not replaced by a later spot.
    */
   fiatPinned?: boolean;
+  /**
+   * True only when the server checked or priced the pinned amounts at mint:
+   * a forum invoice that passed the spot check, or that the server pinned at
+   * the spot itself (`fiat_spot_checked`). False or omitted when it did not:
+   * every conversation invoice, every unpinned row, and every row written
+   * before the column existed (stored as NULL, without a backfill: the spot
+   * check and this column reach production in the same release, so a row a
+   * develop environment checked before the column existed is unchecked too).
+   * On a fiat credit that is still
+   * collecting, a pinned invoice without this flag is not counted toward the
+   * goal (`fiat_unchecked`); its amounts are kept and never priced again.
+   */
+  fiatSpotChecked?: boolean;
   amountUsd?: string | null;
   amountChf?: string | null;
   amountEur?: string | null;
@@ -2334,6 +2488,10 @@ export const MESSAGE_SCHEMA_SQL: readonly string[] = [
   `ALTER TABLE message_invoice ADD COLUMN IF NOT EXISTS fiat_chf numeric(20, 2)`,
   `ALTER TABLE message_invoice ADD COLUMN IF NOT EXISTS fiat_eur numeric(20, 2)`,
   `ALTER TABLE message_invoice ADD COLUMN IF NOT EXISTS fiat_php numeric(20, 2)`,
+  // NULL on rows written before the column: their pinned amounts count as
+  // unchecked. No backfill: the spot check ships with this column, so no
+  // production row before it was checked, and no cut-off fits every environment.
+  `ALTER TABLE message_invoice ADD COLUMN IF NOT EXISTS fiat_spot_checked boolean`,
   `CREATE INDEX IF NOT EXISTS message_invoice_created_at_idx
   ON message_invoice (created_at DESC, id DESC)`,
   `CREATE INDEX IF NOT EXISTS message_invoice_message_id_idx
@@ -2458,12 +2616,15 @@ $message_goal_currency$`,
   `ALTER TABLE message ADD COLUMN IF NOT EXISTS goal_funded_at timestamptz`,
   `ALTER TABLE message ADD COLUMN IF NOT EXISTS goal_closed_at timestamptz`,
   `ALTER TABLE message ADD COLUMN IF NOT EXISTS goal_debt_frozen boolean NOT NULL DEFAULT false`,
+  // Only stamps an ask that is still collecting (goal_funded_at IS NULL). A
+  // stored goal_funded_at is never rewritten, so no running plan changes its
+  // start day or its set of givers (receipts up to goal_funded_at). It writes
+  // no amount; each giver's units still come from payerDebtUnits on read.
   `UPDATE message
    SET goal_funded_at = now()
    WHERE goal_repayable IS TRUE
-     AND goal_sats IS NOT NULL
-     AND sats >= goal_sats
-     AND goal_funded_at IS NULL`,
+     AND goal_funded_at IS NULL
+     AND ${goalReachedSql('message', null)}`,
   `UPDATE nostr_zap_receipt AS r
    SET recorded_at = COALESCE(m.goal_funded_at, now())
    FROM message AS m
@@ -4521,14 +4682,7 @@ export class InMemoryMessageStore implements MessageStore {
       row.amountEur = foldFiatColumn(row.amountEur, delta?.eur ?? null, extraSats);
       row.amountPhp = foldFiatColumn(row.amountPhp, delta?.php ?? null, extraSats);
       row.sats += extraSats;
-      const goalSats = row.goalSats;
-      if (
-        row.goalRepayable === true &&
-        row.goalFundedAt === null &&
-        typeof goalSats === 'number' &&
-        goalSats > 0 &&
-        row.sats >= goalSats
-      ) {
+      if (row.goalRepayable === true && row.goalFundedAt === null && goalReached(row)) {
         row.goalFundedAt = new Date();
       }
     }
@@ -5307,16 +5461,22 @@ export class InMemoryMessageStore implements MessageStore {
           return byTime !== 0 ? byTime : b.id.localeCompare(a.id);
         })
         .slice(0, 200)
-        .map((row) => ({
-          accountId: row.payerAccountId,
-          name: null,
-          sats: row.amountSats,
-          amountUsd: row.amountUsd ?? null,
-          amountChf: row.amountChf ?? null,
-          amountEur: row.amountEur ?? null,
-          amountPhp: row.amountPhp ?? null,
-          createdAt: new Date(row.createdAt.getTime()),
-        })),
+        .map((row) => {
+          // Only a pinned amount is the heart's frozen figure, so an amount
+          // refused by the spot check is not public. A heart pinned before
+          // that check existed keeps its shown amount.
+          const pinned = row.fiatPinned === true;
+          return {
+            accountId: row.payerAccountId,
+            name: null,
+            sats: row.amountSats,
+            amountUsd: pinned ? (row.amountUsd ?? null) : null,
+            amountChf: pinned ? (row.amountChf ?? null) : null,
+            amountEur: pinned ? (row.amountEur ?? null) : null,
+            amountPhp: pinned ? (row.amountPhp ?? null) : null,
+            createdAt: new Date(row.createdAt.getTime()),
+          };
+        }),
     );
   }
 
@@ -8602,8 +8762,13 @@ export class PostgresMessageStore implements MessageStore {
            goal_funded_at = CASE
              WHEN goal_repayable IS TRUE
               AND goal_funded_at IS NULL
-              AND goal_sats IS NOT NULL
-              AND sats + $2::bigint >= goal_sats
+              AND ${goalReachedSql('message', {
+                sats: '$2::bigint',
+                usd: '$3::numeric',
+                chf: '$4::numeric',
+                eur: '$5::numeric',
+                php: '$6::numeric',
+              })}
              THEN now()
              ELSE goal_funded_at
            END
@@ -9581,8 +9746,13 @@ export class PostgresMessageStore implements MessageStore {
              WHEN message.parent_id IS NOT NULL THEN message.goal_funded_at
              WHEN message.goal_repayable IS TRUE
               AND message.goal_funded_at IS NULL
-              AND message.goal_sats IS NOT NULL
-              AND message.sats + inserted.sats >= message.goal_sats
+              AND ${goalReachedSql('message', {
+                sats: 'inserted.sats',
+                usd: '$4::numeric',
+                chf: '$5::numeric',
+                eur: '$6::numeric',
+                php: '$7::numeric',
+              })}
              THEN (SELECT at FROM settled_at)
              ELSE message.goal_funded_at
            END
@@ -9618,10 +9788,10 @@ export class PostgresMessageStore implements MessageStore {
          amount_sats, lightning_address, zap_request, result, http_status,
          pr, payment_hash, description, description_hash, is_nip57_invoice,
          lnurl_response, conversation_id, conversation_message_id,
-         fiat_pinned, fiat_usd, fiat_chf, fiat_eur, fiat_php, heart
+         fiat_pinned, fiat_usd, fiat_chf, fiat_eur, fiat_php, heart, fiat_spot_checked
        ) VALUES (
          $1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17,$18,
-         $19,$20::numeric,$21::numeric,$22::numeric,$23::numeric,$24
+         $19,$20::numeric,$21::numeric,$22::numeric,$23::numeric,$24,$25
        )`,
       [
         row.id,
@@ -9648,6 +9818,7 @@ export class PostgresMessageStore implements MessageStore {
         row.amountEur ?? null,
         row.amountPhp ?? null,
         row.heart === true,
+        row.fiatSpotChecked === true,
       ],
     );
   }
@@ -9726,10 +9897,10 @@ export class PostgresMessageStore implements MessageStore {
               a.username,
               a.role,
               i.amount_sats,
-              i.fiat_usd::text AS fiat_usd,
-              i.fiat_chf::text AS fiat_chf,
-              i.fiat_eur::text AS fiat_eur,
-              i.fiat_php::text AS fiat_php,
+              CASE WHEN i.fiat_pinned THEN i.fiat_usd::text END AS fiat_usd,
+              CASE WHEN i.fiat_pinned THEN i.fiat_chf::text END AS fiat_chf,
+              CASE WHEN i.fiat_pinned THEN i.fiat_eur::text END AS fiat_eur,
+              CASE WHEN i.fiat_pinned THEN i.fiat_php::text END AS fiat_php,
               i.created_at
        FROM message_invoice i
        INNER JOIN nostr_zap_payment p
@@ -9765,7 +9936,7 @@ export class PostgresMessageStore implements MessageStore {
               pr, payment_hash, description, description_hash, is_nip57_invoice,
               lnurl_response, conversation_id, conversation_message_id,
               fiat_pinned, fiat_usd::text AS fiat_usd, fiat_chf::text AS fiat_chf,
-              fiat_eur::text AS fiat_eur, fiat_php::text AS fiat_php, heart
+              fiat_eur::text AS fiat_eur, fiat_php::text AS fiat_php, heart, fiat_spot_checked
        FROM message_invoice
        ORDER BY created_at DESC, id DESC
        LIMIT $1`,
@@ -9781,7 +9952,7 @@ export class PostgresMessageStore implements MessageStore {
               pr, payment_hash, description, description_hash, is_nip57_invoice,
               lnurl_response, conversation_id, conversation_message_id,
               fiat_pinned, fiat_usd::text AS fiat_usd, fiat_chf::text AS fiat_chf,
-              fiat_eur::text AS fiat_eur, fiat_php::text AS fiat_php, heart
+              fiat_eur::text AS fiat_eur, fiat_php::text AS fiat_php, heart, fiat_spot_checked
        FROM message_invoice
        WHERE result = 'ok' AND created_at >= $1
        ORDER BY created_at DESC, id DESC
@@ -9927,7 +10098,7 @@ export class PostgresMessageStore implements MessageStore {
               pr, payment_hash, description, description_hash, is_nip57_invoice,
               lnurl_response, conversation_id, conversation_message_id,
               fiat_pinned, fiat_usd::text AS fiat_usd, fiat_chf::text AS fiat_chf,
-              fiat_eur::text AS fiat_eur, fiat_php::text AS fiat_php, heart
+              fiat_eur::text AS fiat_eur, fiat_php::text AS fiat_php, heart, fiat_spot_checked
        FROM message_invoice
        WHERE payer_account_id = $1
        ORDER BY created_at DESC, id DESC`,
@@ -9943,7 +10114,7 @@ export class PostgresMessageStore implements MessageStore {
               pr, payment_hash, description, description_hash, is_nip57_invoice,
               lnurl_response, conversation_id, conversation_message_id,
               fiat_pinned, fiat_usd::text AS fiat_usd, fiat_chf::text AS fiat_chf,
-              fiat_eur::text AS fiat_eur, fiat_php::text AS fiat_php, heart
+              fiat_eur::text AS fiat_eur, fiat_php::text AS fiat_php, heart, fiat_spot_checked
        FROM message_invoice
        WHERE message_id = $1::uuid
        ORDER BY created_at DESC, id DESC`,
@@ -10044,7 +10215,7 @@ export class PostgresMessageStore implements MessageStore {
               pr, payment_hash, description, description_hash, is_nip57_invoice,
               lnurl_response, conversation_id, conversation_message_id,
               fiat_pinned, fiat_usd::text AS fiat_usd, fiat_chf::text AS fiat_chf,
-              fiat_eur::text AS fiat_eur, fiat_php::text AS fiat_php, heart
+              fiat_eur::text AS fiat_eur, fiat_php::text AS fiat_php, heart, fiat_spot_checked
        FROM message_invoice
        WHERE payment_hash = $1 AND result = 'ok'
        ORDER BY created_at DESC, id DESC
@@ -10065,7 +10236,7 @@ export class PostgresMessageStore implements MessageStore {
               pr, payment_hash, description, description_hash, is_nip57_invoice,
               lnurl_response, conversation_id, conversation_message_id,
               fiat_pinned, fiat_usd::text AS fiat_usd, fiat_chf::text AS fiat_chf,
-              fiat_eur::text AS fiat_eur, fiat_php::text AS fiat_php, heart
+              fiat_eur::text AS fiat_eur, fiat_php::text AS fiat_php, heart, fiat_spot_checked
        FROM message_invoice
        WHERE message_id = $1 AND description = $2 AND result = 'ok' AND pr IS NOT NULL
        ORDER BY created_at DESC, id DESC
@@ -10083,7 +10254,7 @@ export class PostgresMessageStore implements MessageStore {
               pr, payment_hash, description, description_hash, is_nip57_invoice,
               lnurl_response, conversation_id, conversation_message_id,
               fiat_pinned, fiat_usd::text AS fiat_usd, fiat_chf::text AS fiat_chf,
-              fiat_eur::text AS fiat_eur, fiat_php::text AS fiat_php, heart
+              fiat_eur::text AS fiat_eur, fiat_php::text AS fiat_php, heart, fiat_spot_checked
        FROM message_invoice
        WHERE pr = $1 AND result = 'ok'
        ORDER BY created_at DESC, id DESC
@@ -10588,6 +10759,7 @@ interface MessageInvoiceSqlRow {
   fiat_eur?: string | number | null;
   fiat_php?: string | number | null;
   heart?: boolean | null;
+  fiat_spot_checked?: boolean | null;
 }
 
 /** SQL row shape for `nostr_zap_ingest`. */
@@ -10652,6 +10824,8 @@ function mapInvoiceAttemptRow(row: MessageInvoiceSqlRow): MessageInvoiceAttempt 
     conversationId: row.conversation_id ?? null,
     conversationMessageId: row.conversation_message_id ?? null,
     fiatPinned: row.fiat_pinned === true,
+    // NULL (rows before the column) and false both read as unchecked.
+    ...(row.fiat_spot_checked === true ? { fiatSpotChecked: true } : {}),
     amountUsd: row.fiat_usd === null || row.fiat_usd === undefined ? null : String(row.fiat_usd),
     amountChf: row.fiat_chf === null || row.fiat_chf === undefined ? null : String(row.fiat_chf),
     amountEur: row.fiat_eur === null || row.fiat_eur === undefined ? null : String(row.fiat_eur),
