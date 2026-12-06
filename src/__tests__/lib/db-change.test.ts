@@ -311,6 +311,9 @@ class ScriptSql implements SqlClient {
   minId: number | string = 0;
   transactions = 0;
   emptyMarker = false;
+  /** The waiter check (1-based) that finds a waiting lock request; 0: none. */
+  waitingAt = 0;
+  waiterChecks = 0;
 
   async transaction<T>(run: (tx: SqlClient) => Promise<T>): Promise<T> {
     this.transactions += 1;
@@ -346,6 +349,10 @@ class ScriptSql implements SqlClient {
     if (text.includes('AS done')) {
       this.polls += 1;
       return [{ done: this.polls > this.settleAfter }] as T[];
+    }
+    if (text.includes('AS waiting')) {
+      this.waiterChecks += 1;
+      return [{ waiting: this.waiterChecks === this.waitingAt }] as T[];
     }
     if (text.includes('to_regclass')) {
       return [{ ok: this.logTables.has(String(params[0]).replace('public.', '')) }] as T[];
@@ -496,6 +503,12 @@ describe('compactDbChangeHistory', () => {
     );
     expect(at('AS done')).toBeLessThan(at('COMMENT ON TABLE'));
     expect(at('COMMENT ON TABLE')).toBeLessThan(at('CREATE TEMP TABLE'));
+    // Its own transaction, bounded by a lock timeout, after the waiter check.
+    expect(sql.statements[at('COMMENT ON TABLE') - 1]).toBe("SET LOCAL lock_timeout = '2s'");
+    expect(at('AS waiting')).toBeLessThan(at('COMMENT ON TABLE'));
+    expect(sql.params[at('AS waiting')]).toEqual([
+      '{"public.db_change","public.api_log","public.diagnostic_event"}',
+    ]);
     // The zap keep set and the removal rule share the set-or-clear test.
     const keep = sql.statements[at('INSERT INTO db_change_zap_keep')] ?? '';
     expect(keep).toContain("(jsonb_typeof(d.before -> 'payer_account_id') = 'null')");
@@ -503,6 +516,39 @@ describe('compactDbChangeHistory', () => {
     expect(sql.statements[at('WITH src')]).toContain(
       "<> (jsonb_typeof(d.after -> 'payer_account_id') = 'null')",
     );
+  });
+
+  it('gives way to a lock request waiting on a table it reads, before the marker and before every batch', async () => {
+    const early = new ScriptSql();
+    early.waitingAt = 1;
+    expect(await compactDbChangeHistory(early)).toEqual({
+      status: 'waiting',
+      classes: [],
+      lockMs: 0,
+    });
+    // Before the marker: a later boot runs the cleanup again.
+    expect(early.statements.some((text) => text.startsWith('COMMENT ON TABLE'))).toBe(false);
+    expect(early.statements.some((text) => text.startsWith('CREATE TABLE'))).toBe(false);
+
+    const later = new ScriptSql();
+    later.waitingAt = 3;
+    expect((await compactDbChangeHistory(later, { batchIds: 3 })).status).toBe('waiting');
+    // Checked before each batch: the first batch ran, the second did not.
+    expect(later.statements.filter((text) => text.startsWith('WITH src'))).toHaveLength(1);
+    expect(later.statements.some((text) => text.startsWith('DO $swap$'))).toBe(false);
+  });
+
+  it('gives way when the attempt marker waits past its lock timeout, and rethrows other errors', async () => {
+    const blocked = new ScriptSql();
+    blocked.failOn = /^COMMENT ON TABLE/;
+    blocked.failWith = Object.assign(new Error('lock timeout'), { errno: '55P03' });
+    expect((await compactDbChangeHistory(blocked)).status).toBe('waiting');
+    expect(blocked.statements.some((text) => text.startsWith('CREATE TEMP TABLE'))).toBe(false);
+
+    const broken = new ScriptSql();
+    broken.failOn = /^COMMENT ON TABLE/;
+    broken.failWith = new Error('no comment');
+    await expect(compactDbChangeHistory(broken)).rejects.toThrow('no comment');
   });
 
   it('is unavailable without transactions, takes the boot key exclusively first, and stops when done meanwhile', async () => {

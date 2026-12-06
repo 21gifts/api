@@ -18,6 +18,7 @@
 
 import { sqlState, type SqlClient } from '@/lib/auth/sql';
 import { logEvent } from '@/lib/log';
+import { postgresTextArrayLiteral } from '@/lib/postgres-text-array';
 
 /** Idempotent SQL for the append-only change log (DDL, the stored-once and operational-column rules, the `log_db_change` trigger body that on UPDATE stores an unchanged and unredacted bytea column as a `{unchanged, sha256, bytes}` reference instead of the full value, and the one-time live `view_key` rewrite; matches `docs/schema/db_change.sql`). */
 export const DB_CHANGE_SCHEMA_SQL: readonly string[] = [
@@ -458,9 +459,12 @@ function single<T>(rows: readonly T[]): T {
  * application's triggers keep writing. It first takes the advisory key that
  * every boot holds in shared mode during its DDL ({@link holdDbChangeBootLock})
  * exclusively, waiting for running boots, so no boot DDL ever queues behind
- * the copy's locks. Right before the
+ * the copy's locks. A lock request that waits on a table it reads (DDL of a
+ * process that does not take that key, such as an older release) makes it give
+ * way before the marker and before every batch, as `waiting`. Right before the
  * copy it commits {@link DB_CHANGE_COMPACTION_ATTEMPT_MARKER} on a separate
- * connection, so a run that does not finish is never repeated by a boot alone.
+ * connection with a 2 s `lock_timeout` (`waiting` when it times out), so a run
+ * that does not finish is never repeated by a boot alone.
  * Then it takes the exclusive lock, copies the rows written meanwhile, checks
  * per class that kept + removed = before, swaps the tables (primary key, both
  * indexes and the check under their names, sequence ownership and default,
@@ -505,8 +509,9 @@ export async function compactDbChangeHistory(
   if (sql.transaction === undefined) {
     return none('unavailable');
   }
+  const transaction = sql.transaction.bind(sql);
   try {
-    return await sql.transaction(async (tx) => {
+    return await transaction(async (tx) => {
       // Exclusive for the whole transaction: waits until no boot holds the key
       // in shared mode (its DDL is done) and no other cleanup runs, and keeps
       // every later boot from starting its DDL until this transaction ends.
@@ -564,9 +569,41 @@ export async function compactDbChangeHistory(
         );
         if (found.ok) logTables.push(table);
       }
+      // A lock request that waits on a table this transaction reads (DDL of a
+      // boot that does not take the boot key, such as an older release, or an
+      // operator's statement) would hold every write behind it until the copy
+      // ends: give way before the marker and before every batch.
+      const readTables = postgresTextArrayLiteral(
+        ['db_change', ...logTables].map((table) => `public.${table}`),
+      );
+      const giveWayToWaiters = async (): Promise<void> => {
+        const { waiting } = single(
+          await tx.query<{ waiting: boolean }>(
+            `SELECT EXISTS (
+               SELECT 1 FROM pg_locks
+               WHERE locktype = 'relation' AND NOT granted
+                 AND relation = ANY ($1::text[]::regclass[])
+             ) AS waiting`,
+            [readTables],
+          ),
+        );
+        if (waiting) {
+          throw new CompactionDeferred('waiting');
+        }
+      };
+      await giveWayToWaiters();
       // Committed on its own connection before the copy writes anything: a
-      // run that does not finish is never started again by a boot alone.
-      await sql.execute(`COMMENT ON TABLE db_change IS '${DB_CHANGE_COMPACTION_ATTEMPT_MARKER}'`);
+      // run that does not finish is never started again by a boot alone. The
+      // lock timeout keeps it from waiting behind a long lock holder (or a
+      // request queued behind this transaction) without limit.
+      await transaction(async (mark) => {
+        await mark.execute("SET LOCAL lock_timeout = '2s'");
+        await mark.execute(
+          `COMMENT ON TABLE db_change IS '${DB_CHANGE_COMPACTION_ATTEMPT_MARKER}'`,
+        );
+      }).catch((error: unknown) => {
+        throw sqlState(error) === '55P03' ? new CompactionDeferred('waiting') : error;
+      });
       await tx.execute(
         'CREATE TEMP TABLE db_change_zap_keep (id bigint PRIMARY KEY) ON COMMIT DROP',
       );
@@ -630,6 +667,7 @@ FROM src GROUP BY table_name, op`;
         ).lo,
       );
       for (let lo = first; lo < cut; lo += batchIds) {
+        await giveWayToWaiters();
         await copy(lo, Math.min(lo + batchIds, cut));
       }
       await tx.execute(

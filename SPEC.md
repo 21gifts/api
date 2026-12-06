@@ -1858,7 +1858,9 @@ one of the BOLT11s above.
 overlap, separate from the charge watch's tick so that a slow Orchestra or
 RPC call never delays a till confirmation. Its duties run in this order,
 each with its own call budget per tick and a 5 s timeout per call, taking
-rows by their own next-try column, oldest first:
+rows by their own next-try column, oldest first (the settlement duty takes
+the next read the watcher keeps in memory instead, and `next_settle_at` for a
+payment not read yet):
 
 1. **End lapsed windows:** `open` payments whose `window_ends_at` passed
    end with `window`.

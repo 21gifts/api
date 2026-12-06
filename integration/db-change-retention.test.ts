@@ -861,6 +861,127 @@ describe('C: one-time cleanup of the stored history', () => {
     });
   });
 
+  test('gives way before the marker to DDL of a process without the boot key, and runs again later', async () => {
+    await withLog(async (client) => {
+      await seedHistory(client);
+      const before = await logRows(client);
+      let release: () => void = () => undefined;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let holding: () => void = () => undefined;
+      const held = new Promise<void>((resolve) => {
+        holding = resolve;
+      });
+      // An open writer keeps the cleanup in its writer wait.
+      const open = client.transaction!(async (tx) => {
+        await tx.execute(`INSERT INTO funding_grant VALUES ($1, 'late')`, [crypto.randomUUID()]);
+        holding();
+        await released;
+      });
+      await held;
+      // Stands in for the DDL of an older release: it takes no boot key.
+      let oldBoot: Promise<void> | undefined;
+      let polls = 0;
+      try {
+        const result = await compactDbChangeHistory(client, {
+          sleep: async () => {
+            polls += 1;
+            if (polls === 1) {
+              oldBoot = client.transaction!(async (tx) => {
+                await tx.execute('LOCK TABLE db_change IN ACCESS EXCLUSIVE MODE');
+              });
+              await new Promise((resolve) => setTimeout(resolve, 300));
+              release();
+            }
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          },
+        });
+        expect(result.status).toBe('waiting');
+        // The waiting DDL went through once the cleanup gave way.
+        await oldBoot;
+        await open;
+        expect((await logRows(client)).slice(0, before.length)).toEqual(before);
+        const [comment] = await client.query<{ c: string | null }>(
+          `SELECT obj_description('public.db_change'::regclass, 'pg_class') AS c`,
+        );
+        expect(comment?.c).toBeNull();
+        expect((await compactDbChangeHistory(client)).status).toBe('compacted');
+      } finally {
+        release();
+        await open;
+        await oldBoot;
+      }
+    });
+  });
+
+  test('gives way between batches to a lock request on db_change, leaving only the attempt marker', async () => {
+    await withLog(async (client) => {
+      await seedHistory(client);
+      await client.execute(
+        `INSERT INTO db_change (table_name, op, before, after)
+         SELECT 'funding_grant', 'UPDATE', jsonb_build_object('s', 'a'), jsonb_build_object('s', 'b')
+         FROM generate_series(1, 100000)`,
+      );
+      const before = await logRows(client);
+      const cleanup = compactDbChangeHistory(client, { batchIds: 10 });
+      // Once the marker is committed, the copy runs its batches.
+      for (;;) {
+        const [comment] = await client.query<{ c: string | null }>(
+          `SELECT obj_description('public.db_change'::regclass, 'pg_class') AS c`,
+        );
+        if (comment?.c === DB_CHANGE_COMPACTION_ATTEMPT_MARKER) break;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      const oldBoot = client.transaction!(async (tx) => {
+        await tx.execute('LOCK TABLE db_change IN ACCESS EXCLUSIVE MODE');
+      });
+      expect((await cleanup).status).toBe('waiting');
+      await oldBoot;
+      expect(await logRows(client)).toEqual(before);
+      expect(
+        (
+          await client.query<{ n: string }>(
+            `SELECT count(*)::text AS n FROM pg_tables WHERE tablename = 'db_change_compact'`,
+          )
+        )[0]?.n,
+      ).toBe('0');
+      expect((await compactDbChangeHistory(client)).status).toBe('attempted');
+    });
+  });
+
+  test('gives way when the attempt marker waits past its lock timeout, without a marker', async () => {
+    await withLog(async (client) => {
+      await seedHistory(client);
+      let release: () => void = () => undefined;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let holding: () => void = () => undefined;
+      const held = new Promise<void>((resolve) => {
+        holding = resolve;
+      });
+      // A long lock holder that conflicts with COMMENT ON TABLE, as an autovacuum would.
+      const holder = client.transaction!(async (tx) => {
+        await tx.execute('LOCK TABLE db_change IN SHARE UPDATE EXCLUSIVE MODE');
+        holding();
+        await released;
+      });
+      await held;
+      try {
+        expect((await compactDbChangeHistory(client)).status).toBe('waiting');
+        const [comment] = await client.query<{ c: string | null }>(
+          `SELECT obj_description('public.db_change'::regclass, 'pg_class') AS c`,
+        );
+        expect(comment?.c).toBeNull();
+      } finally {
+        release();
+        await holder;
+      }
+      expect((await compactDbChangeHistory(client)).status).toBe('compacted');
+    });
+  });
+
   test('two cleanups at once: the second waits and then finds the work done', async () => {
     await withLog(async (client) => {
       await seedHistory(client);
