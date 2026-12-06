@@ -99,9 +99,9 @@ const acceptedLongSeen = new WeakMap<ShopPayments, Set<string>>();
  * duty 2). The durable `next_settle_at` holds only the first read and is
  * cleared when the payment is paid or closed, so a read that observes nothing
  * new writes no row. The due query leaves out payments scheduled later and
- * orders the due ones by this time, so payments not read yet come first and
- * the others take turns. A restart reads every open payment once, then
- * follows this schedule again.
+ * orders the due ones by this time (a payment not read yet by its
+ * `next_settle_at`), so the payments take turns. A restart reads every open
+ * payment once, then follows this schedule again.
  */
 const settleSchedule = new WeakMap<ShopPayments, Map<string, number>>();
 

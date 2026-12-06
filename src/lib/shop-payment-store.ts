@@ -408,7 +408,8 @@ export interface ShopTx {
    * settlement duty, `nextReads` is the watcher's in-memory schedule (payment
    * id to the time of its next read): a payment scheduled after `nowMs` is left
    * out, and among the due ones the scheduled time replaces `next_settle_at` in
-   * the order, so payments not read yet come first and the others take turns.
+   * the order (a payment not read yet keeps its `next_settle_at`), so the
+   * payments take turns.
    */
   duePayments(
     duty: ShopPaymentDuty,

@@ -461,7 +461,8 @@ function single<T>(rows: readonly T[]): T {
  *
  * It copies the kept rows into a new table in id batches inside one
  * transaction that holds only ACCESS SHARE locks (which writers pass), so the
- * application's triggers keep writing. It first takes the advisory key that
+ * application's triggers keep writing. After reserving the marker's connection
+ * (below), it first takes the advisory key that
  * every boot holds in shared mode during its DDL ({@link holdDbChangeBootLock})
  * exclusively, waiting for running boots of this release, so their DDL never
  * queues behind the copy's locks. A relation lock request that it blocks (DDL
