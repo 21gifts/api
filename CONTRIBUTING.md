@@ -268,33 +268,37 @@ undeclared deviation and is rejected. CI runs `e2e:check` then `e2e`.
 ### Durable writes (hard requirement)
 
 When `DATABASE_URL` is set, every change a user or the business makes on a
-public Postgres table **must** be reconstructable, once, from append-only
+public Postgres table **must** be reconstructable, once: from append-only
 `db_change` with timestamp (`at`), operation (`op`: INSERT/UPDATE/DELETE),
-previous row (`before`; null on INSERT), and new row (`after`; null on DELETE).
+previous row (`before`; null on INSERT), and new row (`after`; null on DELETE),
+or, only for the INSERT of exception 1 below, from the row in its own table.
 Example: a display-name change (`POST /me/name`) **must** produce an UPDATE row
 with the old and new `name` in plaintext. Nothing a user did may be lost: a
 change that carries information about a user, a payment, a gift, a message, a
-status, a call, or a setting **must** be logged; when in doubt, a change is
-logged. Data is stored once, and only what carries information (owner decision
-2026-12-06, [CONCEPT.md](CONCEPT.md) decision log). Reviewers enforce this;
-`migrateDbChangeSchema` in `src/lib/db-change.ts` / `docs/schema/db_change.sql`
-is the attach path. Every INSERT, UPDATE, and DELETE writes a `db_change` row,
-apart from the no-op UPDATE (below), with at most these two exceptions, each
-decided in `docs/schema/db_change.sql`:
+status, a call, or a setting **must** be kept in this way, in `db_change`
+unless one of the two exceptions below applies; when in doubt, a change is
+logged in `db_change`. Data is stored once, and only what carries information
+(owner decision 2026-12-06, [CONCEPT.md](CONCEPT.md) decision log). Reviewers
+enforce this; `migrateDbChangeSchema` in `src/lib/db-change.ts` /
+`docs/schema/db_change.sql` is the attach path. Every INSERT, UPDATE, and
+DELETE writes a `db_change` row, apart from the no-op UPDATE (below), with at
+most these two exceptions, each decided in `docs/schema/db_change.sql`:
 
 1. **Log tables are stored once.** An INSERT into `api_log`, `diagnostic_event`,
    or `wallet_balance_snapshot` need not be copied, because the row persists
    unchanged in its own table. UPDATE and DELETE on these tables stay logged
    with full `before` / `after`, so a later change or removal is never silent.
+   These three tables are the complete list; adding a table is a change of
+   this rule, not of the schema file.
 2. **Operational columns.** An UPDATE whose changed columns (compared on the
    raw row images before redaction, like the no-op check) are all operational
    columns of its table need not write a row. An UPDATE that changes any other
    column is logged in full, operational columns included. The operational
    columns are one explicit, reviewed list per table and column, never a name
    pattern. A column is on it only if it is a worker lease, a poll schedule, or
-   a "last seen by our poller" time that no route returns as user-facing
-   history and no code reads back from `db_change`; adding one needs that proof
-   in the PR.
+   a "last seen by our poller" time, and in each of these cases no route
+   returns it as user-facing history and no code reads it back from
+   `db_change`; adding a column needs that proof in the PR.
 
 - Logging is done by Postgres AFTER INSERT OR UPDATE OR DELETE **row** triggers
   named `trg_db_change` on every `public` table except `db_change` itself — **not**
@@ -340,7 +344,8 @@ decided in `docs/schema/db_change.sql`:
 
 Weakening attach, logging from app code instead of triggers, omitting
 `before`/`after`, hashing `name`, dropping a public table from coverage, adding
-a table or column to either exception without the proof above, or landing a
+a column to exception 2 without the proof above, adding a table to exception 1
+outside a change of this rule, or landing a
 durable write without a `db_change` row in the **same PR** (other than a no-op
 UPDATE and the two exceptions) is an undeclared deviation and is rejected.
 
