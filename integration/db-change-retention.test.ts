@@ -950,6 +950,74 @@ describe('C: one-time cleanup of the stored history', () => {
     });
   });
 
+  test('gives way after the last batch, before the next exclusive-lock attempt, leaving only the attempt marker', async () => {
+    await withLog(async (client) => {
+      await seedHistory(client);
+      await client.execute(
+        `INSERT INTO db_change (table_name, op, before, after)
+         SELECT 'funding_grant', 'UPDATE', jsonb_build_object('s', 'a'), jsonb_build_object('s', 'b')
+         FROM generate_series(1, 20000)`,
+      );
+      const cleanup = compactDbChangeHistory(client, {
+        batchIds: 10,
+        sleep: async () => undefined,
+      });
+      const marker = async (): Promise<string | null | undefined> =>
+        (
+          await client.query<{ c: string | null }>(
+            `SELECT obj_description('public.db_change'::regclass, 'pg_class') AS c`,
+          )
+        )[0]?.c;
+      while ((await marker()) !== DB_CHANGE_COMPACTION_ATTEMPT_MARKER) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      // A writer that starts during the batches keeps the exclusive lock from being granted.
+      let release: () => void = () => undefined;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let holding: () => void = () => undefined;
+      const held = new Promise<void>((resolve) => {
+        holding = resolve;
+      });
+      const writer = client.transaction!(async (tx) => {
+        await tx.execute(`INSERT INTO funding_grant VALUES ($1, 'late')`, [crypto.randomUUID()]);
+        holding();
+        await released;
+      });
+      await held;
+      let oldBoot: Promise<void> | undefined;
+      try {
+        // The cleanup is past its last batch once its own exclusive request waits.
+        for (;;) {
+          const [row] = await client.query<{ n: string }>(
+            `SELECT count(*)::text AS n FROM pg_locks
+             WHERE relation = 'public.db_change'::regclass AND mode = 'AccessExclusiveLock' AND NOT granted`,
+          );
+          if (row?.n === '1') break;
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        // DDL of a process without the boot key arrives in that phase.
+        oldBoot = client.transaction!(async (tx) => {
+          await tx.execute('LOCK TABLE db_change IN ACCESS EXCLUSIVE MODE');
+        });
+        expect((await cleanup).status).toBe('waiting');
+        release();
+        await writer;
+        await oldBoot;
+        expect(await marker()).toBe(DB_CHANGE_COMPACTION_ATTEMPT_MARKER);
+        const [copyGone] = await client.query<{ n: string }>(
+          `SELECT count(*)::text AS n FROM pg_tables WHERE tablename = 'db_change_compact'`,
+        );
+        expect(copyGone?.n).toBe('0');
+      } finally {
+        release();
+        await writer;
+        await oldBoot;
+      }
+    });
+  });
+
   test('gives way when the attempt marker waits past its lock timeout, without a marker', async () => {
     await withLog(async (client) => {
       await seedHistory(client);

@@ -361,11 +361,13 @@ class ScriptSql implements SqlClient {
     if (text.startsWith('WITH src AS MATERIALIZED')) {
       return (this.batches.get(Number(params[0])) ?? []) as T[];
     }
+    // The seeded rows lie in the first id range; later ranges hold none.
+    const firstRange = Number(params[0]) === Number(this.minId);
     if (text.includes('count(*) AS n FROM db_change_compact')) {
-      return (params[1] === '9223372036854775807' ? [] : this.keptCounts) as T[];
+      return (firstRange ? this.keptCounts : []) as T[];
     }
     if (text.includes('count(*) AS n FROM db_change')) {
-      return (params[1] === '9223372036854775807' ? [] : this.beforeCounts) as T[];
+      return (firstRange ? this.beforeCounts : []) as T[];
     }
     return [];
   }
@@ -451,11 +453,40 @@ describe('compactDbChangeHistory', () => {
     expect(copySql).not.toContain('wallet_balance_snapshot');
     expect(copySql).toContain("'2026-09-14T00:00:00Z'::timestamptz");
     expect(copySql).toContain("'2026-11-11T00:00:00Z'::timestamptz");
-    // Order: wait, copy, indexes, lock, catch-up, swap, drop.
+    // Order: wait, indexes, copy with its counts per range, lock, catch-up, swap, drop.
     const at = (needle: string): number =>
       sql.statements.findIndex((text) => text.includes(needle));
     expect(at('AS done')).toBeLessThan(at('CREATE TABLE db_change_compact'));
-    expect(at('CREATE INDEX db_change_compact_at_idx')).toBeLessThan(at('ACCESS EXCLUSIVE'));
+    expect(at('CREATE INDEX db_change_compact_table_at_idx')).toBeLessThan(at('WITH src'));
+    // Each range is counted right after its copy, none after the last batch.
+    const kinds = sql.statements
+      .map((text) =>
+        text.startsWith('WITH src')
+          ? 'copy'
+          : text.includes('FROM db_change_compact\n')
+            ? 'kept'
+            : text.includes('AS waiting')
+              ? 'check'
+              : text.includes('ACCESS EXCLUSIVE')
+                ? 'lock'
+                : null,
+      )
+      .filter((kind) => kind !== null);
+    expect(kinds).toEqual([
+      'check',
+      'check',
+      'check',
+      'copy',
+      'kept',
+      'check',
+      'copy',
+      'kept',
+      'check',
+      'lock',
+      'copy',
+      'kept',
+    ]);
+    expect(sql.statements[at('AS waiting')]).toContain("mode = 'AccessExclusiveLock'");
     expect(at('ACCESS EXCLUSIVE')).toBeLessThan(at('DO $swap$'));
     // The table is locked by name in ACCESS SHARE mode right after the advisory key.
     expect(sql.statements[2]).toBe('LOCK TABLE db_change IN ACCESS SHARE MODE');
@@ -531,11 +562,21 @@ describe('compactDbChangeHistory', () => {
     expect(early.statements.some((text) => text.startsWith('CREATE TABLE'))).toBe(false);
 
     const later = new ScriptSql();
-    later.waitingAt = 3;
+    later.waitingAt = 4;
     expect((await compactDbChangeHistory(later, { batchIds: 3 })).status).toBe('waiting');
     // Checked before each batch: the first batch ran, the second did not.
     expect(later.statements.filter((text) => text.startsWith('WITH src'))).toHaveLength(1);
     expect(later.statements.some((text) => text.startsWith('DO $swap$'))).toBe(false);
+
+    // Checked before every exclusive-lock attempt, the retries included.
+    const locking = new ScriptSql();
+    locking.waitingAt = 6;
+    locking.lockTimeouts = 5;
+    expect(
+      (await compactDbChangeHistory(locking, { batchIds: 3, sleep: async () => undefined })).status,
+    ).toBe('waiting');
+    expect(locking.statements.filter((text) => text.includes('ACCESS EXCLUSIVE'))).toHaveLength(1);
+    expect(locking.statements.some((text) => text.startsWith('DO $swap$'))).toBe(false);
   });
 
   it('gives way when the attempt marker waits past its lock timeout, and rethrows other errors', async () => {

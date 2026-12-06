@@ -333,13 +333,17 @@ export interface DbChangeCompactionClass {
 /** Outcome of {@link compactDbChangeHistory}. */
 export interface DbChangeCompactionResult {
   /**
-   * `compacted`: the table was swapped. `already`: the done marker is set,
-   * nothing read. `attempted`: an earlier run started the copy and did not
-   * finish; nothing is done until an operator clears the attempt marker.
-   * `unavailable`: the client has no transactions. `waiting`: older writers did not end in time (before any
-   * copy; the next boot tries again), or the exclusive lock was not granted
-   * after the copy (the attempt marker stays). Nothing changed in every case
-   * but `compacted`.
+   * `compacted`: the table was swapped. `already`: the done marker is set
+   * (one catalog value read). `attempted`: an earlier run started the copy and
+   * did not finish; nothing is done until an operator clears the attempt
+   * marker. `unavailable`: the client has no transactions. `waiting`, before
+   * the copy and without a marker (a later boot runs the cleanup again):
+   * older writers did not end in time, a waiting ACCESS EXCLUSIVE request made
+   * it give way before the marker, or the marker hit its lock timeout.
+   * `waiting` after the copy started, leaving only the attempt marker: it gave
+   * way to such a request during the copy or before an exclusive-lock attempt,
+   * or the exclusive lock was not granted. Every status but `compacted`
+   * changes no row of `db_change`.
    */
   status: 'compacted' | 'already' | 'attempted' | 'unavailable' | 'waiting';
   classes: DbChangeCompactionClass[];
@@ -459,16 +463,19 @@ function single<T>(rows: readonly T[]): T {
  * application's triggers keep writing. It first takes the advisory key that
  * every boot holds in shared mode during its DDL ({@link holdDbChangeBootLock})
  * exclusively, waiting for running boots, so no boot DDL ever queues behind
- * the copy's locks. A lock request that waits on a table it reads (DDL of a
- * process that does not take that key, such as an older release) makes it give
- * way before the marker and before every batch, as `waiting`. Right before the
- * copy it commits {@link DB_CHANGE_COMPACTION_ATTEMPT_MARKER} on a separate
- * connection with a 2 s `lock_timeout` (`waiting` when it times out), so a run
- * that does not finish is never repeated by a boot alone.
+ * the copy's locks. An ACCESS EXCLUSIVE request that waits on a table it reads
+ * (DDL of a process that does not take that key, such as an older release)
+ * makes it give way as `waiting`: it checks before the marker, after the zap
+ * keep set, before every batch, and before every exclusive-lock attempt, and
+ * every step between two checks is short (the indexes of the copy exist before
+ * it, and each batch is counted right after its copy). Right before the copy it
+ * commits {@link DB_CHANGE_COMPACTION_ATTEMPT_MARKER} on a separate connection
+ * with a 2 s `lock_timeout` (`waiting` when it times out), so a run that does
+ * not finish is never repeated by a boot alone.
  * Then it takes the exclusive lock, copies the rows written meanwhile, checks
  * per class that kept + removed = before, swaps the tables (primary key, both
- * indexes and the check under their names, sequence ownership and default,
- * both immutability triggers, owner, privileges), marks the new table with
+ * indexes and the check under their names, owner first, sequence ownership
+ * and default, both immutability triggers, privileges), marks the new table with
  * {@link DB_CHANGE_COMPACTED_MARKER}, and drops the old table. A failed check
  * or any error rolls everything else back. With either marker set, it reads
  * one catalog value and returns.
@@ -569,10 +576,13 @@ export async function compactDbChangeHistory(
         );
         if (found.ok) logTables.push(table);
       }
-      // A lock request that waits on a table this transaction reads (DDL of a
-      // boot that does not take the boot key, such as an older release, or an
-      // operator's statement) would hold every write behind it until the copy
-      // ends: give way before the marker and before every batch.
+      // An ACCESS EXCLUSIVE request (the only mode the ACCESS SHARE locks of
+      // this transaction block) that waits on a table it reads, from DDL of a
+      // process that does not take the boot key (such as an older release) or
+      // an operator's statement, would hold every write behind it until this
+      // transaction ends. Every step after the writer wait is short, and the
+      // cleanup gives way between them: before the marker, after the zap keep
+      // set, before every batch, and before every exclusive-lock attempt.
       const readTables = postgresTextArrayLiteral(
         ['db_change', ...logTables].map((table) => `public.${table}`),
       );
@@ -581,7 +591,7 @@ export async function compactDbChangeHistory(
           await tx.query<{ waiting: boolean }>(
             `SELECT EXISTS (
                SELECT 1 FROM pg_locks
-               WHERE locktype = 'relation' AND NOT granted
+               WHERE locktype = 'relation' AND NOT granted AND mode = 'AccessExclusiveLock'
                  AND relation = ANY ($1::text[]::regclass[])
              ) AS waiting`,
             [readTables],
@@ -622,6 +632,9 @@ export async function compactDbChangeHistory(
          WHERE ${ZAP_FLIP_SQL}
          GROUP BY d.after ->> 'event_id'`,
       );
+      await giveWayToWaiters();
+      // The primary key and both indexes exist before the copy, so no long
+      // statement runs after the last batch.
       await tx.execute(`CREATE TABLE db_change_compact (
   id bigint NOT NULL,
   at timestamptz NOT NULL DEFAULT clock_timestamp(),
@@ -632,6 +645,13 @@ export async function compactDbChangeHistory(
   after jsonb,
   CONSTRAINT db_change_compact_op_check CHECK (op IN ('INSERT', 'UPDATE', 'DELETE'))
 )`);
+      await tx.execute(
+        'ALTER TABLE db_change_compact ADD CONSTRAINT db_change_compact_pkey PRIMARY KEY (id)',
+      );
+      await tx.execute('CREATE INDEX db_change_compact_at_idx ON db_change_compact (at)');
+      await tx.execute(
+        'CREATE INDEX db_change_compact_table_at_idx ON db_change_compact (table_name, at)',
+      );
       const copySql = `WITH src AS MATERIALIZED (
   SELECT d.id, d.at, d.txid, d.table_name, d.op, d.before, d.after,
     (${removableSql(logTables)}) AS removable
@@ -659,26 +679,8 @@ FROM src GROUP BY table_name, op`;
           throw new Error('db_change compaction copied a different number of rows');
         }
       };
-      const first = Number(
-        single(
-          await tx.query<{ lo: string | number }>(
-            'SELECT COALESCE(min(id), 1) - 1 AS lo FROM db_change',
-          ),
-        ).lo,
-      );
-      for (let lo = first; lo < cut; lo += batchIds) {
-        await giveWayToWaiters();
-        await copy(lo, Math.min(lo + batchIds, cut));
-      }
-      await tx.execute(
-        'ALTER TABLE db_change_compact ADD CONSTRAINT db_change_compact_pkey PRIMARY KEY (id)',
-      );
-      await tx.execute('CREATE INDEX db_change_compact_at_idx ON db_change_compact (at)');
-      await tx.execute(
-        'CREATE INDEX db_change_compact_table_at_idx ON db_change_compact (table_name, at)',
-      );
-      // Independent counts of the rows at or below the cut, before the lock:
-      // the old table is append-only and nothing else writes the copy.
+      // Independent counts of each id range in both tables, right after its
+      // copy: the old table is append-only and nothing else writes the copy.
       const before = new Map<string, number>();
       const kept = new Map<string, number>();
       const countBoth = async (lo: number | string, hi: number | string): Promise<void> => {
@@ -699,9 +701,22 @@ FROM src GROUP BY table_name, op`;
           ),
         );
       };
-      await countBoth(first, cut);
+      const first = Number(
+        single(
+          await tx.query<{ lo: string | number }>(
+            'SELECT COALESCE(min(id), 1) - 1 AS lo FROM db_change',
+          ),
+        ).lo,
+      );
+      for (let lo = first; lo < cut; lo += batchIds) {
+        const hi = Math.min(lo + batchIds, cut);
+        await giveWayToWaiters();
+        await copy(lo, hi);
+        await countBoth(lo, hi);
+      }
       let lockedAt = 0;
       for (let attempt = 1; ; attempt += 1) {
+        await giveWayToWaiters();
         await tx.execute('SAVEPOINT db_change_lock');
         try {
           await tx.execute("SET LOCAL lock_timeout = '2s'");
