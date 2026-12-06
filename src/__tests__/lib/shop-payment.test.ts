@@ -6072,15 +6072,14 @@ describe('charge watch settling and settlement cadence (Watcher duty 2, Rows)', 
 
   it('reads every 5 s for 15 min after creation, then every 30 s, and the final read 10 min after the BOLT11 expiry', async () => {
     const { h, payment } = await withPayment({ bolt11ExpiresAt: new Date(T0 + 1_020_000) });
-    await h.svc.applySettlement(payment.id, false, T0 + 10_000);
-    expect((await readPayment(h, payment.id)).nextSettleAt?.getTime()).toBe(T0 + 15_000);
-    await h.svc.applySettlement(payment.id, false, T0 + 900_000);
-    expect((await readPayment(h, payment.id)).nextSettleAt?.getTime()).toBe(T0 + 930_000);
+    const stored = (await readPayment(h, payment.id)).nextSettleAt;
+    expect(await h.svc.applySettlement(payment.id, false, T0 + 10_000)).toBe(T0 + 15_000);
+    expect(await h.svc.applySettlement(payment.id, false, T0 + 900_000)).toBe(T0 + 930_000);
     // Capped at the final read: T0 + 1020 s + 600 s.
-    await h.svc.applySettlement(payment.id, false, T0 + 1_610_000);
-    expect((await readPayment(h, payment.id)).nextSettleAt?.getTime()).toBe(T0 + 1_620_000);
-    await h.svc.applySettlement(payment.id, null, T0 + 1_000);
-    expect((await readPayment(h, payment.id)).nextSettleAt?.getTime()).toBe(T0 + 6_000);
+    expect(await h.svc.applySettlement(payment.id, false, T0 + 1_610_000)).toBe(T0 + 1_620_000);
+    expect(await h.svc.applySettlement(payment.id, null, T0 + 1_000)).toBe(T0 + 6_000);
+    // A read that observes nothing new writes nothing: the schedule is returned, not stored.
+    expect((await readPayment(h, payment.id)).nextSettleAt).toEqual(stored);
     expect(SHOP_SETTLE_FAST_INTERVAL_MS).toBe(5_000);
     expect(SHOP_SETTLE_SLOW_INTERVAL_MS).toBe(30_000);
   });
@@ -6088,11 +6087,8 @@ describe('charge watch settling and settlement cadence (Watcher duty 2, Rows)', 
   it('a failed final read is retried at the same cadence and does not close', async () => {
     const { h, payment } = await withPayment();
     const finalAt = T0 + 3_600_000 + 600_000;
-    await h.svc.applySettlement(payment.id, null, finalAt + 1);
-    expect(await readPayment(h, payment.id)).toMatchObject({
-      closedAt: null,
-      nextSettleAt: new Date(finalAt + 1 + 30_000),
-    });
+    expect(await h.svc.applySettlement(payment.id, null, finalAt + 1)).toBe(finalAt + 1 + 30_000);
+    expect(await readPayment(h, payment.id)).toMatchObject({ closedAt: null });
   });
 
   it('the final unpaid read closes: open ends with window, ended keeps its reason', async () => {

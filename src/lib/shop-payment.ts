@@ -3380,8 +3380,10 @@ export class ShopPayments {
 
   /**
    * Apply one settlement read of a payment's BOLT11 (watcher duty 2).
-   * Settled: `paid`, and `markPaid` for its charge. Unpaid: the next read is
-   * scheduled; the final read, 10 minutes after the BOLT11 expiry, closes the
+   * Settled: `paid`, and `markPaid` for its charge. Unpaid or failed: the
+   * time of the next read is returned and nothing is written, so a read that
+   * observes nothing new writes no row; the watcher keeps that time in
+   * memory. The final read, 10 minutes after the BOLT11 expiry, closes the
    * payment (an `accepted` one ends with `expired_unpaid`).
    *
    * Lock order (States): a charge-backed payment takes the account row lock
@@ -3397,43 +3399,48 @@ export class ShopPayments {
    * @param paymentId - Payment id.
    * @param settled - Read result: `true` settled, `false` unpaid, `null` failed.
    * @param nowMs - Clock.
+   * @returns Epoch ms of the next settlement read, or `null` when no read is
+   *   scheduled by this call (paid, closed, gone, or left for the next tick).
    */
-  async applySettlement(paymentId: string, settled: boolean | null, nowMs: number): Promise<void> {
-    await this.#deps.store.transaction(async (tx) => {
+  async applySettlement(
+    paymentId: string,
+    settled: boolean | null,
+    nowMs: number,
+  ): Promise<number | null> {
+    return this.#deps.store.transaction(async (tx) => {
       const peek = await tx.getPayment(paymentId);
       if (peek === null) {
-        return;
+        return null;
       }
       let charge: PosCharge | null = null;
       if (peek.posChargeId !== null) {
         if (!(await lockAccountOf(tx, paymentId, peek.accountId))) {
-          return;
+          return null;
         }
         charge = await tx.lockCharge(peek.posChargeId);
       }
       const payment = await tx.lockPayment(paymentId);
       /* v8 ignore next 3 -- the row was just read, and no path deletes a payment */
       if (payment === null) {
-        return;
+        return null;
       }
       if (payment.status === 'paid' || payment.closedAt !== null) {
-        return;
+        return null;
       }
       if (settled === true) {
         await markPaymentPaid(tx, payment, nowMs, { before: charge, marked: false });
-        return;
+        return null;
       }
       const finalAtMs = payment.bolt11ExpiresAt.getTime() + SHOP_FINAL_SETTLE_DELAY_MS;
       if (settled === false && nowMs >= finalAtMs) {
         await closePayment(tx, payment, nowMs);
-        return;
+        return null;
       }
       const cadence =
         nowMs - payment.createdAt.getTime() < SHOP_FAST_SETTLE_MS
           ? SHOP_SETTLE_FAST_INTERVAL_MS
           : SHOP_SETTLE_SLOW_INTERVAL_MS;
-      const next = nowMs >= finalAtMs ? nowMs + cadence : Math.min(nowMs + cadence, finalAtMs);
-      await tx.updatePayment(payment.id, {}, { nextSettleAt: new Date(next) });
+      return nowMs >= finalAtMs ? nowMs + cadence : Math.min(nowMs + cadence, finalAtMs);
     });
   }
 }

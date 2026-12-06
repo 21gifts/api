@@ -1707,6 +1707,16 @@ test('Function: migrateDbChangeSchema — default boot has no DATABASE_URL', asy
   expect(res.status()).toBe(200);
 });
 
+test('Function: holdDbChangeBootLock — default boot has no DATABASE_URL', async ({ request }) => {
+  const res = await request.get('/healthz');
+  expect(res.status()).toBe(200);
+});
+
+test('Function: compactDbChangeHistory — default boot has no DATABASE_URL', async ({ request }) => {
+  const res = await request.get('/healthz');
+  expect(res.status()).toBe(200);
+});
+
 test('Function: DB_CHANGE_SCHEMA_SQL — default boot has no DATABASE_URL', async ({ request }) => {
   const res = await request.get('/healthz');
   expect(res.status()).toBe(200);

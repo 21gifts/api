@@ -83,6 +83,7 @@ import {
   PostgresWalletTransferStore,
   type WalletTransferRecord,
 } from '@/lib/wallet-transfer-store';
+import { runWalletTransferTick } from '@/lib/wallet-transfer-worker';
 import {
   migrateWelcomeInvoiceReservationSchema,
   PostgresWelcomeInvoiceReservationStore,
@@ -3608,6 +3609,148 @@ describe('PostgresFxSpotStore', () => {
   });
 });
 
+describe('wallet transfer sync: a repeated full scan of the same day', () => {
+  // The loop of 2026-11-30: a wallet whose token inputs stay unresolved never
+  // records its full sync, so every tick of the day scans every transfer again.
+  test('re-reads every transfer each tick and writes no wallet_transfer row version', async () => {
+    const { client, sql } = createBunSqlClient(databaseUrl, { max: 2 });
+    const hex64 = (): string =>
+      `${crypto.randomUUID().replaceAll('-', '')}${crypto.randomUUID().replaceAll('-', '')}`;
+    const accountId = crypto.randomUUID();
+    const walletKey = `02${hex64()}`;
+    const counterpartyKey = `03${hex64()}`;
+    const transferIds = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()];
+    const warn = spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      await migrateAuthSchema(client);
+      await migrateMessageSchema(client);
+      await migrateWalletSchema(client);
+      await migrateDbChangeSchema(client);
+      await new PostgresAuthStore(client).createAccount({
+        id: accountId,
+        linkingKey: null,
+        role: 'verified',
+        name: null,
+        username: `scan_${accountId.slice(0, 8)}`,
+        location: null,
+        forumLawsDismissed: false,
+        viewKey: hex64(),
+        createdAt: Date.now(),
+        rulesAgreedAt: null,
+        walletRequired: true,
+      });
+      const store = new PostgresWalletTransferStore(client);
+      const wallet = { accountId, sparkPubkey: walletKey, sparkAddress: `spark1${hex64()}` };
+      // Only this wallet is synced; every other call goes to the real store.
+      const transfers = new Proxy(store, {
+        get(target, property) {
+          if (property === 'listWallets') return async () => [wallet];
+          const value: unknown = Reflect.get(target, property);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+      let nowMs = Date.UTC(2026, 10, 30, 0, 5);
+      let transferReads = 0;
+      const viewer = {
+        transfers: async () => {
+          transferReads += 1;
+          return {
+            transfers: transferIds.map((id, index) => ({
+              id,
+              senderIdentityPublicKey: Buffer.from(counterpartyKey, 'hex'),
+              receiverIdentityPublicKey: Buffer.from(walletKey, 'hex'),
+              status: 5,
+              totalValue: 21 + index,
+              createdTime: new Date(Date.UTC(2026, 10, 29, 12, index)),
+              updatedTime: new Date(Date.UTC(2026, 10, 29, 12, index, 30)),
+              type: 2,
+              sparkInvoice: '',
+              senders: [
+                { id: `s${index}`, identityPublicKey: Buffer.from(counterpartyKey, 'hex') },
+              ],
+              receivers: [
+                {
+                  id: `r${index}`,
+                  identityPublicKey: Buffer.from(walletKey, 'hex'),
+                  amountSats: 21 + index,
+                  status: 5,
+                },
+              ],
+              leaves: [{ value: 21 + index, senderId: `s${index}`, receiverId: `r${index}` }],
+            })),
+            offset: -1,
+            rawCount: transferIds.length,
+          };
+        },
+        // An input whose owner never resolves keeps the full sync unrecorded.
+        tokenTransactions: async () => ({
+          transactions: [
+            {
+              hash: hex64(),
+              tokenIdentifier: null,
+              direction: 'in' as const,
+              amount: '1',
+              counterpartyPubkeys: [],
+              inputCount: 1,
+              resolvedInputCount: 0,
+              sparkInvoices: [],
+              type: 'transfer' as const,
+              status: 2,
+              createdTime: new Date(Date.UTC(2026, 10, 29, 12)),
+              expiryTime: undefined,
+            },
+          ],
+          hasNextPage: false,
+          nextCursor: null,
+          rawCount: 1,
+        }),
+        balance: async () => 66,
+      };
+      const deps = {
+        viewer,
+        transfers,
+        balances: { recordBalance: async () => undefined },
+        auth: {
+          getAccount: async () => undefined,
+          hasRecoveryShareForVerifiedWallet: async () => false,
+        },
+        funding: { getByAccountId: async () => undefined },
+        ping: {} as unknown as Parameters<typeof runWalletTransferTick>[0]['ping'],
+        now: () => nowMs,
+      };
+      const versions = async (): Promise<string[]> =>
+        (
+          await client.query<{ v: string }>(
+            `SELECT transfer_id || ':' || xmin::text AS v FROM wallet_transfer
+             WHERE account_id = $1 ORDER BY transfer_id`,
+            [accountId],
+          )
+        ).map((row) => row.v);
+      await runWalletTransferTick(deps);
+      const stored = await versions();
+      expect(stored).toHaveLength(3);
+      expect((await store.syncState(accountId, walletKey)).lastFullSyncAt).toBeNull();
+      for (let tick = 0; tick < 3; tick += 1) {
+        nowMs += 60_000;
+        await runWalletTransferTick(deps);
+      }
+      // Every tick scanned all transfers again (the full scan was never recorded) ...
+      expect(transferReads).toBe(4);
+      // ... and none of those re-reads wrote a row.
+      expect(await versions()).toEqual(stored);
+      const updates = await client.query<{ n: string }>(
+        `SELECT count(*)::text AS n FROM db_change
+         WHERE table_name = 'wallet_transfer' AND op = 'UPDATE' AND after ->> 'account_id' = $1`,
+        [accountId],
+      );
+      expect(updates[0]?.n).toBe('0');
+    } finally {
+      warn.mockRestore();
+      await closeIfPossible(sql);
+    }
+  });
+});
+
 describe('PostgresWalletTransferStore re-read of an unchanged observation', () => {
   test('writes no row and no db_change row; a status change writes exactly one UPDATE', async () => {
     const { client, sql } = createBunSqlClient(databaseUrl, { max: 1 });
@@ -5042,11 +5185,14 @@ describe('PostgresWalletStore', () => {
          ORDER BY id ASC`,
         [snapshotId],
       );
-      expect(snapshotChanges).toHaveLength(1);
-      expect(snapshotChanges[0]?.op).toBe('INSERT');
-      expect(snapshotChanges[0]?.before).toBeNull();
-      expect(snapshotChanges[0]?.after?.['account_id']).toBe(accountId);
-      expect(Number(snapshotChanges[0]?.after?.['balance_sats'])).toBe(1000);
+      // A balance snapshot is stored once, in its own table: its INSERT is not copied.
+      expect(snapshotChanges).toHaveLength(0);
+      const [snapshotRow] = await client.query<{ account_id: string; balance_sats: string }>(
+        `SELECT account_id, balance_sats::text FROM wallet_balance_snapshot WHERE id = $1`,
+        [snapshotId],
+      );
+      expect(snapshotRow?.account_id).toBe(accountId);
+      expect(Number(snapshotRow?.balance_sats)).toBe(1000);
     } finally {
       await closeIfPossible(sql);
     }
@@ -9382,6 +9528,75 @@ describe('PostgresShopPaymentStore', () => {
       await closeIfPossible(sql);
     }
   });
+
+  test('an idle settlement poll writes no shop_payment row version and no db_change row', async () => {
+    const { client, sql, store, pos, newAccount } = await setup();
+    const warn = spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      // The watcher's clock lies before every row other tests left behind.
+      const clockMs = Date.UTC(2001, 0, 1);
+      let now = clockMs;
+      const payment = shopPayment(await newAccount(), clockMs - 3_600_000, {
+        nextSettleAt: new Date(clockMs - 1_000),
+        bolt11ExpiresAt: new Date(clockMs + 86_400_000),
+        windowEndsAt: new Date(clockMs + 86_400_000),
+      });
+      expect(await store.transaction((tx) => tx.insertPayment(payment))).toBe(true);
+      let reads = 0;
+      const shop = new ShopPayments({
+        store,
+        posStore: pos,
+        auth: new PostgresAuthStore(client),
+        lnurlServer: {
+          baseUrl: 'http://lnurl.test',
+          publicBaseUrl: 'https://example.test',
+          host: 'example.test',
+        },
+        config: null,
+        orchestra: {} as unknown as OrchestraClient,
+        fxSpot: new PostgresFxSpotStore(client),
+        // Every settlement read answers "not settled yet"; only reads of this
+        // payment count (an earlier run on the same database leaves its own).
+        fetchImpl: async (input) => {
+          if (String(input).endsWith(`/verify/${payment.paymentHash}`)) {
+            reads += 1;
+          }
+          return new Response(JSON.stringify({ settled: false }), { status: 200 });
+        },
+        now: () => now,
+      });
+      const version = async (): Promise<string | undefined> =>
+        (
+          await client.query<{ v: string }>(
+            'SELECT xmin::text AS v FROM shop_payment WHERE id = $1',
+            [payment.id],
+          )
+        )[0]?.v;
+      const logged = async (): Promise<string[]> =>
+        (
+          await client.query<{ op: string }>(
+            `SELECT op FROM db_change WHERE table_name = 'shop_payment' AND after ->> 'id' = $1 ORDER BY id`,
+            [payment.id],
+          )
+        ).map((row) => row.op);
+      const stored = await version();
+      expect(await logged()).toEqual(['INSERT']);
+      // Two reads 30 s apart (slow cadence: the payment is older than 15 min).
+      await runShopPaymentTick(shop, 2);
+      now += 30_000;
+      await runShopPaymentTick(shop, 2);
+      expect(reads).toBe(2);
+      expect(await version()).toBe(stored);
+      expect(await logged()).toEqual(['INSERT']);
+      // Not due again before the cadence: no read.
+      now += 10_000;
+      await runShopPaymentTick(shop, 2);
+      expect(reads).toBe(2);
+    } finally {
+      warn.mockRestore();
+      await closeIfPossible(sql);
+    }
+  });
 });
 
 describe('mergeAccounts and the shop payment rows', () => {
@@ -12578,6 +12793,88 @@ describe('PostgresWalletUsageStore', () => {
           postgresTextArrayLiteral(ids),
         ]);
       }
+      await closeIfPossible(sql);
+    }
+  });
+});
+
+describe('PostgresMessageStore.updateZapReceiptGift on an unchanged receipt', () => {
+  // The receipts that flipped payer_account_id: a patch that changes nothing
+  // must write neither a row version nor a db_change row.
+  test('writes only a patch that changes a column', async () => {
+    const { client, sql } = createBunSqlClient(databaseUrl, { max: 1 });
+    const authorId = crypto.randomUUID();
+    const payerId = crypto.randomUUID();
+    const messageId = crypto.randomUUID();
+    const receiptId = `receipt-${crypto.randomUUID()}`;
+    try {
+      await migrateAuthSchema(client);
+      await migrateBtcUsdSchema(client);
+      await migrateFiatSchema(client);
+      await migrateMessageSchema(client);
+      await migrateDbChangeSchema(client);
+      const auth = new PostgresAuthStore(client);
+      for (const [id, name, fill] of [
+        [authorId, 'Ada', 'a'],
+        [payerId, 'Bea', 'b'],
+      ] as const) {
+        await auth.createAccount({
+          id,
+          linkingKey: null,
+          role: 'verified',
+          name,
+          forumLawsDismissed: false,
+          location: null,
+          viewKey: id.replaceAll('-', '').padEnd(64, fill),
+          createdAt: 1,
+          rulesAgreedAt: null,
+        });
+      }
+      const store = new PostgresMessageStore(client);
+      await store.create({
+        accountId: authorId,
+        name: 'Ada',
+        createdAt: new Date(),
+        hasPhoto: false,
+        ...unsignedNostrDefaults(),
+        id: messageId,
+        text: 'note',
+      });
+      expect(await store.recordZapReceipt(receiptId, messageId, 21, null)).toBe(true);
+      const version = async (): Promise<string | undefined> =>
+        (
+          await client.query<{ v: string }>(
+            'SELECT xmin::text AS v FROM nostr_zap_receipt WHERE event_id = $1',
+            [receiptId],
+          )
+        )[0]?.v;
+      const updates = async (): Promise<number> =>
+        (
+          await client.query<{ id: string }>(
+            `SELECT id::text FROM db_change
+             WHERE table_name = 'nostr_zap_receipt' AND op = 'UPDATE' AND after ->> 'event_id' = $1`,
+            [receiptId],
+          )
+        ).length;
+      await store.updateZapReceiptGift(receiptId, { payerAccountId: payerId, comment: 'hi' });
+      expect(await updates()).toBe(1);
+      const set = await version();
+      await store.updateZapReceiptGift(receiptId, { payerAccountId: payerId, comment: 'hi' });
+      expect(await version()).toBe(set);
+      await store.updateZapReceiptGift(receiptId, { payerAccountId: null, comment: 'hi' });
+      expect(await updates()).toBe(2);
+      const cleared = await version();
+      // A refused gift reply on every later ingest pass sends this same patch again.
+      await store.updateZapReceiptGift(receiptId, { payerAccountId: null, comment: 'hi' });
+      await store.updateZapReceiptGift(receiptId, { payerAccountId: null, comment: 'hi' });
+      expect(await version()).toBe(cleared);
+      expect(await updates()).toBe(2);
+    } finally {
+      await client.execute('DELETE FROM nostr_zap_receipt WHERE event_id = $1', [receiptId]);
+      await client.execute('DELETE FROM message WHERE id = $1', [messageId]);
+      await client.execute('DELETE FROM account WHERE id = ANY($1::uuid[])', [
+        postgresTextArrayLiteral([authorId, payerId]),
+      ]);
       await closeIfPossible(sql);
     }
   });

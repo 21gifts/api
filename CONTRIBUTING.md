@@ -140,7 +140,7 @@ the default boot surface (today: `PostgresAuthStore`, `isUniqueViolation`, `sqlS
 `PostgresNotificationStore`, `migrateNotificationSchema`, `PostgresApiLogStore`,
 `PostgresDiagnosticStore`, `migrateDiagnosticSchema`,
 `PostgresDebugDbStore`, `DebugDbCursorError`,
-`migrateApiLogSchema`, `migrateDbChangeSchema`,
+`migrateApiLogSchema`, `migrateDbChangeSchema`, `compactDbChangeHistory`, `holdDbChangeBootLock`,
 `listDbChanges`, `DB_CHANGE_SCHEMA_SQL`,
 `parseKekHex`, `sealAesGcmEnvelope`, `parseRecoveryShareKek`, `encryptRecoveryShare`,
 `fillRatesForGiftRange`, `fillFiatRatesForGiftRange`, `fetchDailyCloses`, `parseCoinbaseCandles`,
