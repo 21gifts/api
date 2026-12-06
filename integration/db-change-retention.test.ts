@@ -12,8 +12,8 @@ import {
   compactDbChangeHistory,
   DB_CHANGE_COMPACTED_MARKER,
   DB_CHANGE_COMPACTION_ATTEMPT_MARKER,
+  holdDbChangeBootLock,
   migrateDbChangeSchema,
-  waitForDbChangeCompaction,
 } from '@/lib/db-change';
 import { withScratchDatabase } from './db-schema-reference';
 
@@ -750,17 +750,37 @@ describe('C: one-time cleanup of the stored history', () => {
     });
   });
 
-  test('a second process finds the cleanup busy', async () => {
+  test('a cleanup that starts while another boot migrates waits for that boot, and writes never queue', async () => {
     await withLog(async (client) => {
-      await client.transaction!(async (tx) => {
-        await tx.query('SELECT pg_advisory_xact_lock($1)', [2_112_026_120_601]);
-        expect((await compactDbChangeHistory(client)).status).toBe('busy');
+      await seedHistory(client);
+      // Process B: past its lock, in the middle of its migrations.
+      const releaseBoot = await holdDbChangeBootLock(client);
+      let finished = false;
+      const cleanup = compactDbChangeHistory(client).then((result) => {
+        finished = true;
+        return result;
       });
-      expect((await compactDbChangeHistory(client)).status).toBe('compacted');
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(finished).toBe(false);
+      // The cleanup has not started the copy: no attempt marker, no lock on db_change.
+      const [comment] = await client.query<{ c: string | null }>(
+        `SELECT obj_description('public.db_change'::regclass, 'pg_class') AS c`,
+      );
+      expect(comment?.c).toBeNull();
+      // B's DDL on db_change and on a log table, and ordinary writes, all pass at once.
+      const started = Date.now();
+      await client.execute('ALTER TABLE api_log ADD COLUMN IF NOT EXISTS boot_probe text');
+      await migrateDbChangeSchema(client);
+      await client.execute(`INSERT INTO funding_grant VALUES ($1, 'during')`, [
+        crypto.randomUUID(),
+      ]);
+      expect(Date.now() - started).toBeLessThan(5_000);
+      await releaseBoot();
+      expect((await cleanup).status).toBe('compacted');
     });
   });
 
-  test('a boot waits for a running cleanup before its DDL, so no write queues behind it', async () => {
+  test('a boot that starts while a cleanup runs waits before its DDL, while writes go on', async () => {
     await withLog(async (client) => {
       let release: () => void = () => undefined;
       const released = new Promise<void>((resolve) => {
@@ -781,8 +801,9 @@ describe('C: one-time cleanup of the stored history', () => {
       const warn = spyOn(console, 'warn').mockImplementation(() => undefined);
       try {
         let passed = false;
-        const barrier = waitForDbChangeCompaction(client).then(() => {
+        const boot = holdDbChangeBootLock(client).then((releaseBoot) => {
           passed = true;
+          return releaseBoot;
         });
         await new Promise((resolve) => setTimeout(resolve, 300));
         expect(passed).toBe(false);
@@ -792,7 +813,9 @@ describe('C: one-time cleanup of the stored history', () => {
         ]);
         release();
         await cleanup;
-        await barrier;
+        await (
+          await boot
+        )();
         expect(passed).toBe(true);
         expect(warn.mock.calls.map((call) => String(call[0])).join('\n')).toContain(
           'db_change.compaction.boot_waits',
@@ -800,6 +823,17 @@ describe('C: one-time cleanup of the stored history', () => {
       } finally {
         warn.mockRestore();
       }
+    });
+  });
+
+  test('two cleanups at once: the second waits and then finds the work done', async () => {
+    await withLog(async (client) => {
+      await seedHistory(client);
+      const [first, second] = await Promise.all([
+        compactDbChangeHistory(client),
+        compactDbChangeHistory(client),
+      ]);
+      expect([first.status, second.status].sort()).toEqual(['already', 'compacted']);
     });
   });
 

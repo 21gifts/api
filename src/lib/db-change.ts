@@ -242,32 +242,53 @@ export async function migrateDbChangeSchema(
 }
 
 /**
- * Boot barrier of the history cleanup. While another process runs
- * {@link compactDbChangeHistory}, its transaction holds ACCESS SHARE locks
- * that writers pass but the boot DDL of this process (`ALTER TABLE`,
- * `DROP TRIGGER`) would wait for, and every write would then queue behind that DDL.
- * So a SQL boot waits on the cleanup's advisory lock before its first
- * migration and goes on once the cleanup has committed or rolled back. Without
- * a running cleanup it takes and releases the lock at once.
+ * Boot lock of the history cleanup. {@link compactDbChangeHistory} holds
+ * ACCESS SHARE locks that writers pass, but the boot DDL of a process
+ * (`ALTER TABLE`, `DROP TRIGGER`) would wait for them, and every write would
+ * then queue behind that DDL. So a SQL boot holds the cleanup's advisory key
+ * in shared mode from before its first migration until its DDL is done, and
+ * the cleanup takes the same key exclusively for its whole transaction: the
+ * cleanup never runs while any boot migrates, and no boot migrates while it
+ * runs. The shared lock lives in a transaction of its own that stays open on
+ * one connection until the returned function is called.
  *
- * @param sql - Parameter-bound SQL client; without `transaction` it returns at once.
- * @returns Resolves when no cleanup runs.
+ * @param sql - Parameter-bound SQL client; without `transaction` nothing is locked.
+ * @returns A function that commits the lock transaction (releasing the key).
+ * @throws Propagates a failure of the lock transaction before the key is held.
  */
-export async function waitForDbChangeCompaction(sql: SqlClient): Promise<void> {
+export async function holdDbChangeBootLock(sql: SqlClient): Promise<() => Promise<void>> {
   if (sql.transaction === undefined) {
-    return;
+    return async () => undefined;
   }
-  await sql.transaction(async (tx) => {
+  let acquired!: () => void;
+  let failed!: (error: unknown) => void;
+  const ready = new Promise<void>((resolve, reject) => {
+    acquired = resolve;
+    failed = reject;
+  });
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const done = sql.transaction(async (tx) => {
     const free = single(
-      await tx.query<{ ok: boolean }>('SELECT pg_try_advisory_xact_lock($1) AS ok', [
+      await tx.query<{ ok: boolean }>('SELECT pg_try_advisory_xact_lock_shared($1) AS ok', [
         COMPACTION_LOCK_KEY,
       ]),
     );
     if (!free.ok) {
       logEvent('db_change.compaction.boot_waits');
-      await tx.query('SELECT pg_advisory_xact_lock($1)', [COMPACTION_LOCK_KEY]);
+      await tx.query('SELECT pg_advisory_xact_lock_shared($1)', [COMPACTION_LOCK_KEY]);
     }
+    acquired();
+    await released;
   });
+  done.catch(failed);
+  await ready;
+  return async () => {
+    release();
+    await done;
+  };
 }
 
 /** Table comment that marks a `db_change` whose history was cleaned once. */
@@ -315,13 +336,12 @@ export interface DbChangeCompactionResult {
    * `compacted`: the table was swapped. `already`: the done marker is set,
    * nothing read. `attempted`: an earlier run started the copy and did not
    * finish; nothing is done until an operator clears the attempt marker.
-   * `busy`: another process runs the cleanup. `unavailable`: the client has no
-   * transactions. `waiting`: older writers did not end in time (before any
+   * `unavailable`: the client has no transactions. `waiting`: older writers did not end in time (before any
    * copy; the next boot tries again), or the exclusive lock was not granted
    * after the copy (the attempt marker stays). Nothing changed in every case
    * but `compacted`.
    */
-  status: 'compacted' | 'already' | 'attempted' | 'busy' | 'unavailable' | 'waiting';
+  status: 'compacted' | 'already' | 'attempted' | 'unavailable' | 'waiting';
   classes: DbChangeCompactionClass[];
   /** Milliseconds the exclusive lock on `db_change` was held (0 when not taken). */
   lockMs: number;
@@ -352,7 +372,7 @@ interface BatchRow extends ClassRow {
 
 /** Internal signal that rolls the cleanup back without an error log. */
 class CompactionDeferred extends Error {
-  constructor(readonly status: 'busy' | 'waiting' | 'already' | 'attempted') {
+  constructor(readonly status: 'waiting' | 'already' | 'attempted') {
     super(status);
     this.name = 'CompactionDeferred';
   }
@@ -435,8 +455,10 @@ function single<T>(rows: readonly T[]): T {
  *
  * It copies the kept rows into a new table in id batches inside one
  * transaction that holds only ACCESS SHARE locks (which writers pass), so the
- * application's triggers keep writing; {@link waitForDbChangeCompaction} keeps
- * the DDL of another boot from queueing behind those locks. Right before the
+ * application's triggers keep writing. It first takes the advisory key that
+ * every boot holds in shared mode during its DDL ({@link holdDbChangeBootLock})
+ * exclusively, waiting for running boots, so no boot DDL ever queues behind
+ * the copy's locks. Right before the
  * copy it commits {@link DB_CHANGE_COMPACTION_ATTEMPT_MARKER} on a separate
  * connection, so a run that does not finish is never repeated by a boot alone.
  * Then it takes the exclusive lock, copies the rows written meanwhile, checks
@@ -485,14 +507,13 @@ export async function compactDbChangeHistory(
   }
   try {
     return await sql.transaction(async (tx) => {
-      const lock = single(
-        await tx.query<{ ok: boolean }>('SELECT pg_try_advisory_xact_lock($1) AS ok', [
-          COMPACTION_LOCK_KEY,
-        ]),
-      );
-      if (!lock.ok) {
-        throw new CompactionDeferred('busy');
-      }
+      // Exclusive for the whole transaction: waits until no boot holds the key
+      // in shared mode (its DDL is done) and no other cleanup runs, and keeps
+      // every later boot from starting its DDL until this transaction ends.
+      await tx.query('SELECT pg_advisory_xact_lock($1)', [COMPACTION_LOCK_KEY]);
+      // Locking by name resolves db_change afresh: a cleanup that ran while this
+      // one waited has swapped the table, and the marker is on the new one.
+      await tx.execute('LOCK TABLE db_change IN ACCESS SHARE MODE');
       const inside = await markedAs(tx);
       if (inside !== null) {
         throw new CompactionDeferred(inside);

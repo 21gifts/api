@@ -140,7 +140,7 @@ the default boot surface (today: `PostgresAuthStore`, `isUniqueViolation`, `sqlS
 `PostgresNotificationStore`, `migrateNotificationSchema`, `PostgresApiLogStore`,
 `PostgresDiagnosticStore`, `migrateDiagnosticSchema`,
 `PostgresDebugDbStore`, `DebugDbCursorError`,
-`migrateApiLogSchema`, `migrateDbChangeSchema`, `compactDbChangeHistory`, `waitForDbChangeCompaction`,
+`migrateApiLogSchema`, `migrateDbChangeSchema`, `compactDbChangeHistory`, `holdDbChangeBootLock`,
 `listDbChanges`, `DB_CHANGE_SCHEMA_SQL`,
 `parseKekHex`, `sealAesGcmEnvelope`, `parseRecoveryShareKek`, `encryptRecoveryShare`,
 `fillRatesForGiftRange`, `fillFiatRatesForGiftRange`, `fetchDailyCloses`, `parseCoinbaseCandles`,
@@ -320,8 +320,9 @@ with exactly two exceptions, both decided in `docs/schema/db_change.sql`:
   did not finish leaves the table comment `db_change history compaction
 attempted v1` and is not started again by a boot; an operator clears it
   (`COMMENT ON TABLE db_change IS NULL`) once the disk has room for the copy.
-  A SQL boot waits for a cleanup that another process runs
-  (`waitForDbChangeCompaction`) before its first migration.
+  A SQL boot holds the cleanup's advisory key in shared mode from before its
+  first migration until its DDL is done (`holdDbChangeBootLock`), and the
+  cleanup takes that key exclusively: neither runs while the other does.
 - In the stored JSON, secret columns `token`, `challenge`, `nostr_nsec_ciphertext`,
   `viewer_mnemonic_ciphertext`, `nonce`, `view_key`, `endpoint`, `p256dh`, `auth`, `delivered_endpoints`, `skip_endpoints`, `session_token`, `recovery_share_ciphertext`, and `ciphertext` (`held_share_box`) are SHA-256 hex of the column text. All other columns, including
   `name`, stay plaintext except unchanged bytea columns on UPDATE, see below. Do not omit those secret keys from the JSON (rotation

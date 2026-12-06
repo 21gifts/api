@@ -13,9 +13,12 @@
 --    time). An UPDATE that changes any other column is logged in full,
 --    operational columns included.
 -- migrateDbChangeSchema can start the one-time cleanup of the stored history
--- (compactDbChangeHistory in src/lib/db-change.ts): the same rules applied to
--- the rows already stored, by copying the kept rows into a new table and
--- swapping it in. It is the only code that removes rows. Secret
+-- (compactDbChangeHistory in src/lib/db-change.ts): the same two rules applied
+-- to the rows already stored (a log-table INSERT row only while its source row
+-- exists), plus the repeated sets and clears of nostr_zap_receipt.payer_account_id
+-- of 2026-09-14 to 2026-11-10 except the first and last per receipt, by copying
+-- the kept rows into a new table and swapping it in. It is the only code that
+-- removes rows. Secret
 -- columns token, challenge, nostr_nsec_ciphertext, viewer_mnemonic_ciphertext,
 -- nonce, view_key, endpoint,
 -- p256dh, auth, delivered_endpoints, skip_endpoints, session_token,

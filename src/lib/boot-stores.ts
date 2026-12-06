@@ -23,7 +23,7 @@ import {
   migrateFiatSchema,
   type FiatRateBook,
 } from '@/lib/usd-fiat-store';
-import { listDbChanges, migrateDbChangeSchema, waitForDbChangeCompaction } from '@/lib/db-change';
+import { holdDbChangeBootLock, listDbChanges, migrateDbChangeSchema } from '@/lib/db-change';
 import { migrateShopPaymentSchema } from '@/lib/shop-payment-store';
 import {
   InMemoryFxSpotStore,
@@ -514,9 +514,13 @@ export async function openBootStores(
   const nostrKek = parseNostrKek(process.env['NOSTR_NSEC_KEK']);
   const recoveryShareKek = parseRecoveryShareKek(process.env['RECOVERY_SHARE_KEK'], nostrKek);
 
-  // Another process may be running the db_change history cleanup: its locks
-  // would make the DDL below wait and every write queue behind that DDL.
-  await waitForDbChangeCompaction(sqlClient);
+  // The db_change history cleanup holds locks this DDL would wait for, and
+  // every write would queue behind the waiting DDL. Held in shared mode until
+  // the DDL below is done, the key keeps the cleanup (exclusive) out meanwhile
+  // and makes this boot wait while a cleanup of another process runs. A boot
+  // that throws before the release ends the process (or loses the connection),
+  // which ends the lock transaction.
+  const releaseBootLock = await holdDbChangeBootLock(sqlClient);
   await migrateBtcUsdSchema(sqlClient);
   await migrateFiatSchema(sqlClient);
   await migrateFxSpotSchema(sqlClient);
@@ -566,7 +570,9 @@ export async function openBootStores(
       });
   });
   // The one-time history cleanup runs in the background; the boot goes on.
+  // It starts once the boot lock below is released, after the last DDL.
   await migrateDbChangeSchema(sqlClient, { compactHistory: true });
+  await releaseBootLock();
   const sparkViewerKey = await ensureSparkViewer(sqlClient, nostrKek);
   await repairGiftKind(sqlClient);
   const rosterLnurlServer =

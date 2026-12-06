@@ -9,7 +9,7 @@ import {
   DB_CHANGE_SCHEMA_SQL,
   listDbChanges,
   migrateDbChangeSchema,
-  waitForDbChangeCompaction,
+  holdDbChangeBootLock,
 } from '@/lib/db-change';
 import { DEBUG_DB_SECRET_COLUMNS } from '@/lib/debug-db';
 
@@ -220,13 +220,13 @@ describe('migrateDbChangeSchema', () => {
   it('logs a skipped cleanup, nothing when it already ran, and a failure by name and SQLSTATE only', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
-      const busy = new ScriptSql();
-      busy.lockOk = false;
-      await migrateDbChangeSchema(busy, { compactHistory: true });
+      const attempted = new ScriptSql();
+      attempted.marker = DB_CHANGE_COMPACTION_ATTEMPT_MARKER;
+      await migrateDbChangeSchema(attempted, { compactHistory: true });
       await vi.waitFor(() => expect(events(warn)).toContain('db_change.compaction.skipped'));
       expect(
         logged(warn).find((line) => line['event'] === 'db_change.compaction.skipped'),
-      ).toMatchObject({ status: 'busy' });
+      ).toMatchObject({ status: 'attempted' });
 
       warn.mockClear();
       const done = new ScriptSql();
@@ -236,7 +236,7 @@ describe('migrateDbChangeSchema', () => {
       expect(events(warn)).toEqual([]);
 
       const failing = new ScriptSql();
-      failing.failOn = /LOCK TABLE/;
+      failing.failOn = /ACCESS EXCLUSIVE/;
       failing.failWith = Object.assign(new Error('value 42 in row'), { errno: '42P01' });
       await migrateDbChangeSchema(failing, { compactHistory: true });
       await vi.waitFor(() => expect(events(warn)).toContain('db_change.compaction.failed'));
@@ -246,7 +246,7 @@ describe('migrateDbChangeSchema', () => {
 
       warn.mockClear();
       const odd = new ScriptSql();
-      odd.failOn = /LOCK TABLE/;
+      odd.failOn = /ACCESS EXCLUSIVE/;
       odd.failWith = 'not an error';
       await migrateDbChangeSchema(odd, { compactHistory: true });
       await vi.waitFor(() => expect(events(warn)).toContain('db_change.compaction.failed'));
@@ -324,12 +324,12 @@ class ScriptSql implements SqlClient {
     this.statements.push(text);
     this.params.push([...params]);
     if (this.failOn?.test(text) === true) {
-      if (text.startsWith('LOCK TABLE') && this.lockTimeouts > 0) {
+      if (text.includes('ACCESS EXCLUSIVE') && this.lockTimeouts > 0) {
         this.lockTimeouts -= 1;
       }
       throw this.failWith;
     }
-    if (text.startsWith('LOCK TABLE') && this.lockTimeouts > 0) {
+    if (text.includes('ACCESS EXCLUSIVE') && this.lockTimeouts > 0) {
       this.lockTimeouts -= 1;
       throw Object.assign(new Error('lock timeout'), { errno: '55P03' });
     }
@@ -363,32 +363,50 @@ class ScriptSql implements SqlClient {
   }
 }
 
-describe('waitForDbChangeCompaction', () => {
-  it('passes at once without a running cleanup, and waits on its lock while one runs', async () => {
+describe('holdDbChangeBootLock', () => {
+  it('holds the key in shared mode until released, and waits while a cleanup holds it', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
       const free = new ScriptSql();
-      await waitForDbChangeCompaction(free);
-      expect(free.statements).toEqual(['SELECT pg_try_advisory_xact_lock($1) AS ok']);
-      expect(free.transactions).toBe(1);
+      let committed = false;
+      const run = free.transaction.bind(free);
+      free.transaction = async <T>(body: (tx: SqlClient) => Promise<T>): Promise<T> => {
+        const result = await run(body);
+        committed = true;
+        return result;
+      };
+      const release = await holdDbChangeBootLock(free);
+      expect(free.statements).toEqual(['SELECT pg_try_advisory_xact_lock_shared($1) AS ok']);
+      expect(committed).toBe(false);
+      await release();
+      expect(committed).toBe(true);
       expect(events(warn)).toEqual([]);
 
       const running = new ScriptSql();
       running.lockOk = false;
-      await waitForDbChangeCompaction(running);
+      await (
+        await holdDbChangeBootLock(running)
+      )();
       expect(running.statements).toEqual([
-        'SELECT pg_try_advisory_xact_lock($1) AS ok',
-        'SELECT pg_advisory_xact_lock($1)',
+        'SELECT pg_try_advisory_xact_lock_shared($1) AS ok',
+        'SELECT pg_advisory_xact_lock_shared($1)',
       ]);
       expect(running.params[1]).toEqual(running.params[0]);
       expect(events(warn)).toEqual(['db_change.compaction.boot_waits']);
 
       const script = new ScriptSql();
-      await waitForDbChangeCompaction({
-        query: (text, params) => script.query(text, params),
-        execute: (text, params) => script.execute(text, params),
-      });
+      await (
+        await holdDbChangeBootLock({
+          query: (text, params) => script.query(text, params),
+          execute: (text, params) => script.execute(text, params),
+        })
+      )();
       expect(script.statements).toEqual([]);
+
+      const broken = new ScriptSql();
+      broken.failOn = /advisory/;
+      broken.failWith = new Error('no lock');
+      await expect(holdDbChangeBootLock(broken)).rejects.toThrow('no lock');
     } finally {
       warn.mockRestore();
     }
@@ -429,8 +447,10 @@ describe('compactDbChangeHistory', () => {
     const at = (needle: string): number =>
       sql.statements.findIndex((text) => text.includes(needle));
     expect(at('AS done')).toBeLessThan(at('CREATE TABLE db_change_compact'));
-    expect(at('CREATE INDEX db_change_compact_at_idx')).toBeLessThan(at('LOCK TABLE'));
-    expect(at('LOCK TABLE')).toBeLessThan(at('DO $swap$'));
+    expect(at('CREATE INDEX db_change_compact_at_idx')).toBeLessThan(at('ACCESS EXCLUSIVE'));
+    expect(at('ACCESS EXCLUSIVE')).toBeLessThan(at('DO $swap$'));
+    // The table is locked by name in ACCESS SHARE mode right after the advisory key.
+    expect(sql.statements[2]).toBe('LOCK TABLE db_change IN ACCESS SHARE MODE');
     expect(at('DO $swap$')).toBeLessThan(at('DROP TABLE db_change_retired'));
     const swap = sql.statements[at('DO $swap$')] ?? '';
     expect(swap).toContain('RENAME CONSTRAINT db_change_compact_pkey TO db_change_pkey');
@@ -484,16 +504,17 @@ describe('compactDbChangeHistory', () => {
     );
   });
 
-  it('is unavailable without transactions, busy without the advisory lock, and already done inside', async () => {
+  it('is unavailable without transactions, takes the boot key exclusively first, and stops when done meanwhile', async () => {
     const script = new ScriptSql();
     const plain: SqlClient = {
       query: (text, params) => script.query(text, params),
       execute: (text, params) => script.execute(text, params),
     };
     expect((await compactDbChangeHistory(plain)).status).toBe('unavailable');
-    const busy = new ScriptSql();
-    busy.lockOk = false;
-    expect((await compactDbChangeHistory(busy)).status).toBe('busy');
+    const ordered = new ScriptSql();
+    await compactDbChangeHistory(ordered);
+    // The first statement of the transaction waits for the exclusive key.
+    expect(ordered.statements[1]).toBe('SELECT pg_advisory_xact_lock($1)');
     const raced = new ScriptSql();
     raced.insideMarker = DB_CHANGE_COMPACTED_MARKER;
     expect((await compactDbChangeHistory(raced)).status).toBe('already');
@@ -564,13 +585,13 @@ describe('compactDbChangeHistory', () => {
       classes: [],
       lockMs: 0,
     });
-    expect(never.statements.filter((text) => text.startsWith('LOCK TABLE'))).toHaveLength(30);
+    expect(never.statements.filter((text) => text.includes('ACCESS EXCLUSIVE'))).toHaveLength(30);
     expect(never.statements.some((text) => text.startsWith('DO $swap$'))).toBe(false);
   });
 
   it('rethrows any other error, and every count mismatch, before the swap', async () => {
     const other = new ScriptSql();
-    other.failOn = /LOCK TABLE/;
+    other.failOn = /ACCESS EXCLUSIVE/;
     other.failWith = new Error('boom');
     await expect(compactDbChangeHistory(other, { sleep: async () => undefined })).rejects.toThrow(
       'boom',
