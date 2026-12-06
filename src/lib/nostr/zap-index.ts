@@ -3225,17 +3225,13 @@ async function insertGiftReply(
     await args.store.updateZapReceiptGift(args.receiptEventId, { payerAccountId: null });
     return;
   }
-  const receipt = await args.store.getZapReceiptGift(args.receiptEventId);
-  if (receipt === undefined) {
-    return;
-  }
-  if (receipt.giftReplyId !== null) {
-    await args.store.updateZapReceiptGift(args.receiptEventId, {
+  // The payer with the comment: the state that keeps the receipt in the
+  // awaiting-gift-reply queue of `retryGiftReplies`.
+  const queue = (): Promise<void> =>
+    args.store.updateZapReceiptGift(args.receiptEventId, {
       payerAccountId: args.payer.id,
       comment: args.text,
     });
-    return;
-  }
   // A refused compose dequeues the receipt with the end state the earlier code
   // left (payer cleared, comment stored). The payer is written only when the
   // reply is created, so a refusal never sets it first and clears it again,
@@ -3245,45 +3241,76 @@ async function insertGiftReply(
       payerAccountId: null,
       comment: args.text,
     });
-  const pubkey = (await args.auth.getNostrPublicKey(args.payer.id)) ?? '';
-  const nameTrim = args.payer.name?.trim() ?? '';
-  const name = nameTrim !== '' ? nameTrim : truncatePubkeyDisplay(pubkey === '' ? 'npub' : pubkey);
-  const parentAuthor =
-    args.parent.accountId === null ? undefined : await args.auth.getAccount(args.parent.accountId);
-  const compose = parsePlatformCompose(args.text, parentAuthor, args.parent);
-  let parentId = compose.parentId;
-  const text = compose.body;
-  if (compose.isFeeNote && parentId !== null) {
-    const target = await args.store.getById(parentId);
-    if (target === undefined || target.parentId !== null || target.deletedAt !== null) {
-      parentId = null;
+  /** The reply to create, or `null` when the receipt is handled without one. */
+  const prepare = async (): Promise<{
+    pubkey: string;
+    name: string;
+    text: string;
+    parentId: string | null;
+    isFeeNote: boolean;
+  } | null> => {
+    const receipt = await args.store.getZapReceiptGift(args.receiptEventId);
+    if (receipt === undefined) {
+      return null;
     }
+    if (receipt.giftReplyId !== null) {
+      await queue();
+      return null;
+    }
+    const pubkey = (await args.auth.getNostrPublicKey(args.payer.id)) ?? '';
+    const nameTrim = args.payer.name?.trim() ?? '';
+    const name =
+      nameTrim !== '' ? nameTrim : truncatePubkeyDisplay(pubkey === '' ? 'npub' : pubkey);
+    const parentAuthor =
+      args.parent.accountId === null
+        ? undefined
+        : await args.auth.getAccount(args.parent.accountId);
+    const compose = parsePlatformCompose(args.text, parentAuthor, args.parent);
+    let parentId = compose.parentId;
+    const text = compose.body;
+    if (compose.isFeeNote && parentId !== null) {
+      const target = await args.store.getById(parentId);
+      if (target === undefined || target.parentId !== null || target.deletedAt !== null) {
+        parentId = null;
+      }
+    }
+    if (compose.isFeeNote && text.trim() === '') {
+      await dequeue();
+      return null;
+    }
+    if (compose.isFeeNote) {
+      const gate = requireAction(args.payer, 'forum.post');
+      if (!gate.ok) {
+        await dequeue();
+        return null;
+      }
+      const limiter = parentId === null ? args.postLimiter : args.replyLimiter;
+      if (
+        limiter !== undefined &&
+        !forumRateLimitExempt(args.payer) &&
+        !limiter.allow(args.payer.id, args.now())
+      ) {
+        logEvent('messages.rate_limited', { accountId: args.payer.id });
+        await dequeue();
+        return null;
+      }
+    }
+    return { pubkey, name, text, parentId, isFeeNote: compose.isFeeNote };
+  };
+  let prepared: Awaited<ReturnType<typeof prepare>>;
+  try {
+    prepared = await prepare();
+  } catch (error) {
+    // A failed read keeps the receipt queued for `retryGiftReplies`, as when
+    // the payer was written before these reads.
+    await queue();
+    throw error;
   }
-  if (compose.isFeeNote && text.trim() === '') {
-    await dequeue();
+  if (prepared === null) {
     return;
   }
-  if (compose.isFeeNote) {
-    const gate = requireAction(args.payer, 'forum.post');
-    if (!gate.ok) {
-      await dequeue();
-      return;
-    }
-    const limiter = parentId === null ? args.postLimiter : args.replyLimiter;
-    if (
-      limiter !== undefined &&
-      !forumRateLimitExempt(args.payer) &&
-      !limiter.allow(args.payer.id, args.now())
-    ) {
-      logEvent('messages.rate_limited', { accountId: args.payer.id });
-      await dequeue();
-      return;
-    }
-  }
-  await args.store.updateZapReceiptGift(args.receiptEventId, {
-    payerAccountId: args.payer.id,
-    comment: args.text,
-  });
+  const { pubkey, name, text, parentId, isFeeNote } = prepared;
+  await queue();
   const created = await args.store.create({
     id: giftReplyIdForReceipt(args.receiptEventId),
     accountId: args.payer.id,
@@ -3296,12 +3323,12 @@ async function insertGiftReply(
     ...unsignedNostrDefaults(),
     parentId,
     authorPubkey: pubkey === '' ? null : pubkey,
-    sats: compose.isFeeNote ? 0 : args.amountSats,
+    sats: isFeeNote ? 0 : args.amountSats,
     nostrPublishState: text === '' ? 'skipped' : 'pending',
     contentFp: null,
   });
   await args.store.updateZapReceiptGift(args.receiptEventId, { giftReplyId: created.id });
-  if (!compose.isFeeNote) {
+  if (!isFeeNote) {
     return;
   }
   try {

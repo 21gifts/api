@@ -12595,6 +12595,111 @@ describe('indexOpenZapReceipts', () => {
     expect(replies[0]?.text).toBe('later');
   });
 
+  it('keeps a receipt resolved from its invoice queued when a read before its gift reply fails', async () => {
+    // The first pass cannot read the invoice, so the receipt is stored without
+    // a payer; the next pass resolves the payer from the invoice
+    // (`ensureGiftReplyFromReceipt`), where the payer is not stored yet.
+    let blows = true;
+    class LookupBoomStore extends InMemoryMessageStore {
+      override findOkInvoiceByPaymentHash(
+        ...args: Parameters<InMemoryMessageStore['findOkInvoiceByPaymentHash']>
+      ): ReturnType<InMemoryMessageStore['findOkInvoiceByPaymentHash']> {
+        if (blows) {
+          return Promise.reject(new Error('lookup boom'));
+        }
+        return super.findOkInvoiceByPaymentHash(...args);
+      }
+    }
+    const store = new LookupBoomStore();
+    const auth = new InMemoryAuthStore();
+    const parentId = await seedStore({
+      store,
+      auth,
+      accountId: 'acc-queue-parent',
+      lightningAddress: 'zap-queue-parent@example.com',
+      messageId: 'm-queue-parent',
+    });
+    await auth.createAccount({
+      id: 'payer-queue',
+      linkingKey: null,
+      role: 'basis',
+      name: 'Quinn',
+      location: null,
+      forumLawsDismissed: false,
+      viewKey: viewKeyFor('payer-queue'),
+      createdAt: 2,
+      rulesAgreedAt: null,
+    });
+    await store.recordInvoiceAttempt({
+      id: 'inv-queue',
+      createdAt: new Date('2026-08-28T00:00:00.000Z'),
+      messageId: parentId,
+      payerAccountId: 'payer-queue',
+      authorAccountId: 'acc-queue-parent',
+      amountSats: 21,
+      lightningAddress: null,
+      zapRequest: { content: 'queued' },
+      result: 'ok',
+      httpStatus: 200,
+      pr: 'lnbc-queue',
+      paymentHash: 'e1'.repeat(32),
+      description: null,
+      descriptionHash: null,
+      isNip57Invoice: true,
+      lnurlResponse: null,
+    });
+    const querier = new RecordingQuerier();
+    querier.events = [
+      {
+        id: 'r-queue',
+        pubkey: PROVIDER_PUBKEY,
+        kind: 9735,
+        tags: [
+          ['e', NOTE_EVENT_ID],
+          ['bolt11', 'lnbc-queue'],
+        ],
+      },
+    ];
+    mockedDecode.mockReturnValue({ paymentHash: 'e1'.repeat(32), amountMsat: 21_000 });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const run = () =>
+      ingest({
+        store,
+        auth,
+        querier,
+        urls: URLS,
+        timeoutMs: 50,
+        now: () => 1,
+        fetchImpl: lnurlFetch(PROVIDER_PUBKEY),
+      });
+    await run();
+    expect(await store.getZapReceiptGift('r-queue')).toMatchObject({ payerAccountId: null });
+    expect(await store.listReplies(parentId)).toEqual([]);
+    // The payer's key read of the gift reply fails once on the next pass.
+    blows = false;
+    const readKey = auth.getNostrPublicKey.bind(auth);
+    let failed = false;
+    vi.spyOn(auth, 'getNostrPublicKey').mockImplementation(async (accountId) => {
+      if (accountId === 'payer-queue' && !failed) {
+        failed = true;
+        throw new Error('auth down');
+      }
+      return readKey(accountId);
+    });
+    await run();
+    warn.mockRestore();
+    expect(failed).toBe(true);
+    // The failed read left the payer and comment, so the retry of the same pass
+    // (`retryGiftReplies`) found the receipt in its queue and created the reply.
+    const replies = await store.listReplies(parentId);
+    expect(replies).toHaveLength(1);
+    expect(replies[0]?.text).toBe('queued');
+    expect(await store.getZapReceiptGift('r-queue')).toMatchObject({
+      payerAccountId: 'payer-queue',
+      giftReplyId: replies[0]?.id,
+    });
+  });
+
   it('keeps later-resolved pinned invoice amounts instead of current spot rates', async () => {
     class LaterPinnedInvoiceStore extends InMemoryMessageStore {
       lookups = 0;

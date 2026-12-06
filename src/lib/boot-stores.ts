@@ -570,7 +570,9 @@ export async function openBootStores(
       });
   });
   // The one-time history cleanup runs in the background; the boot goes on.
-  // It starts once the boot lock below is released, after the last DDL.
+  // It starts once the boot lock below is released, after the last DDL on
+  // db_change or a table the cleanup reads (repairGiftKind's DDL on gift
+  // follows and takes no lock the cleanup holds).
   await migrateDbChangeSchema(sqlClient, { compactHistory: true });
   await releaseBootLock();
   const sparkViewerKey = await ensureSparkViewer(sqlClient, nostrKek);

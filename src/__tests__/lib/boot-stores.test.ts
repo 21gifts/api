@@ -137,7 +137,7 @@ describe('openBootStores', () => {
     expect(barrierAt).toBeGreaterThan(-1);
     expect(barrierAt).toBeLessThan(order.findIndex((text) => text.includes('btc_usd_daily')));
     expect(barrierAt).toBeLessThan(order.findIndex((text) => text.includes('api_log')));
-    // Released only after the last DDL, the attach loop of db_change.
+    // Released only after the db_change DDL, its attach loop.
     const attachAt = order.findIndex((text) => text.includes('$attach$'));
     expect(attachAt).toBeGreaterThan(barrierAt);
     expect(releaseAt).toBeGreaterThan(attachAt);
