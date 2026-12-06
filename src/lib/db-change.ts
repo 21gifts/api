@@ -18,7 +18,6 @@
 
 import { sqlState, type SqlClient } from '@/lib/auth/sql';
 import { logEvent } from '@/lib/log';
-import { postgresTextArrayLiteral } from '@/lib/postgres-text-array';
 
 /** Idempotent SQL for the append-only change log (DDL, the stored-once and operational-column rules, the `log_db_change` trigger body that on UPDATE stores an unchanged and unredacted bytea column as a `{unchanged, sha256, bytes}` reference instead of the full value, and the one-time live `view_key` rewrite; matches `docs/schema/db_change.sql`). */
 export const DB_CHANGE_SCHEMA_SQL: readonly string[] = [
@@ -246,10 +245,11 @@ export async function migrateDbChangeSchema(
  * ACCESS SHARE locks that writers pass, but the boot DDL of a process
  * (`ALTER TABLE`, `DROP TRIGGER`) would wait for them, and every write would
  * then queue behind that DDL. So a SQL boot holds the cleanup's advisory key
- * in shared mode from before its first migration until its DDL is done, and
- * the cleanup takes the same key exclusively for its whole transaction: the
- * cleanup never runs while any boot migrates, and no boot migrates while it
- * runs. The shared lock lives in a transaction of its own that stays open on
+ * in shared mode from right after the auth store opens until
+ * `migrateDbChangeSchema` has run (later DDL such as `repairGiftKind` touches
+ * no table the cleanup reads), and the cleanup takes the same key exclusively
+ * for its whole transaction: the cleanup never runs while a boot runs these
+ * migrations, and no boot runs them while it runs. The shared lock lives in a transaction of its own that stays open on
  * one connection until the returned function is called.
  *
  * @param sql - Parameter-bound SQL client; without `transaction` nothing is locked.
@@ -334,16 +334,17 @@ export interface DbChangeCompactionClass {
 export interface DbChangeCompactionResult {
   /**
    * `compacted`: the table was swapped. `already`: the done marker is set
-   * (one catalog value read). `attempted`: an earlier run started the copy and
-   * did not finish; nothing is done until an operator clears the attempt
-   * marker. `unavailable`: the client has no transactions. `waiting`, before
-   * the copy and without a marker (a later boot runs the cleanup again):
-   * older writers did not end in time, a waiting ACCESS EXCLUSIVE request made
-   * it give way before the marker, or the marker hit its lock timeout.
-   * `waiting` after the copy started, leaving only the attempt marker: it gave
-   * way to such a request during the copy or before an exclusive-lock attempt,
-   * or the exclusive lock was not granted. Every status but `compacted`
-   * changes no row of `db_change`.
+   * (read first from one catalog value, or again inside the transaction after
+   * another cleanup finished). `attempted`: an earlier run started the copy
+   * and did not finish (read the same two ways); nothing is done until an
+   * operator clears the attempt marker. `unavailable`: the client has no
+   * transactions. `waiting` without a marker (a later boot runs the cleanup
+   * again): older writers did not end in time, a blocked lock request made it
+   * give way before the marker, or the marker hit its lock timeout. `waiting`
+   * that leaves only the attempt marker: it gave way after the zap keep set,
+   * before a batch, or before an exclusive-lock attempt, or the exclusive lock
+   * was not granted. Every status but `compacted` changes no row of
+   * `db_change`.
    */
   status: 'compacted' | 'already' | 'attempted' | 'unavailable' | 'waiting';
   classes: DbChangeCompactionClass[];
@@ -462,28 +463,31 @@ function single<T>(rows: readonly T[]): T {
  * transaction that holds only ACCESS SHARE locks (which writers pass), so the
  * application's triggers keep writing. It first takes the advisory key that
  * every boot holds in shared mode during its DDL ({@link holdDbChangeBootLock})
- * exclusively, waiting for running boots, so no boot DDL ever queues behind
- * the copy's locks. An ACCESS EXCLUSIVE request that waits on a table it reads
- * (DDL of a process that does not take that key, such as an older release)
- * makes it give way as `waiting`: it checks before the marker, after the zap
- * keep set, before every batch, and before every exclusive-lock attempt, and
- * every step between two checks is short (the indexes of the copy exist before
- * it, and each batch is counted right after its copy). Right before the copy it
- * commits {@link DB_CHANGE_COMPACTION_ATTEMPT_MARKER} on a separate connection
- * with a 2 s `lock_timeout` (`waiting` when it times out), so a run that does
- * not finish is never repeated by a boot alone.
+ * exclusively, waiting for running boots of this release, so their DDL never
+ * queues behind the copy's locks. A relation lock request that it blocks (DDL
+ * or REINDEX of a process that does not take that key, such as an older
+ * release, on `db_change`, a log table, or their indexes) makes it give way as
+ * `waiting`: it checks before the marker, after the zap keep set, before every
+ * batch, and before every exclusive-lock attempt. The steps between two checks
+ * are short (the indexes of the copy exist before it, and each batch is counted
+ * right after its copy), except the one statement that builds the zap keep set
+ * over the window's receipt rows. Right before the copy it commits
+ * {@link DB_CHANGE_COMPACTION_ATTEMPT_MARKER} with a 2 s `lock_timeout`
+ * (`waiting` when it times out) on a connection it reserved before any table
+ * lock, so a run that does not finish is never repeated by a boot alone.
  * Then it takes the exclusive lock, copies the rows written meanwhile, checks
  * per class that kept + removed = before, swaps the tables (primary key, both
  * indexes and the check under their names, owner first, sequence ownership
  * and default, both immutability triggers, privileges), marks the new table with
  * {@link DB_CHANGE_COMPACTED_MARKER}, and drops the old table. A failed check
- * or any error rolls everything else back. With either marker set, it reads
- * one catalog value and returns.
+ * or any error rolls back everything but a committed attempt marker. With
+ * either marker set, it reads one catalog value and returns.
  *
  * @param sql - SQL client with `transaction`.
  * @param options - Batch size, wait, clock, and sleep for tests.
  * @returns The outcome with the counts per class.
- * @throws Propagates SQL failures and a count mismatch (everything rolled back).
+ * @throws Propagates SQL failures and a count mismatch (everything but a
+ *   committed attempt marker rolled back).
  */
 export async function compactDbChangeHistory(
   sql: SqlClient,
@@ -517,110 +521,120 @@ export async function compactDbChangeHistory(
     return none('unavailable');
   }
   const transaction = sql.transaction.bind(sql);
-  try {
-    return await transaction(async (tx) => {
-      // Exclusive for the whole transaction: waits until no boot holds the key
-      // in shared mode (its DDL is done) and no other cleanup runs, and keeps
-      // every later boot from starting its DDL until this transaction ends.
-      await tx.query('SELECT pg_advisory_xact_lock($1)', [COMPACTION_LOCK_KEY]);
-      // Locking by name resolves db_change afresh: a cleanup that ran while this
-      // one waited has swapped the table, and the marker is on the new one.
-      await tx.execute('LOCK TABLE db_change IN ACCESS SHARE MODE');
-      const inside = await markedAs(tx);
-      if (inside !== null) {
-        throw new CompactionDeferred(inside);
-      }
-      // A writer takes its row-exclusive lock on db_change before nextval
-      // hands it an id. So every transaction that may still hold an id at or
-      // below the cut held that lock when the cut was read: once those
-      // transactions have ended, every row at or below the cut is committed
-      // or gone. The wait reads pg_locks only and blocks no writer.
-      const cut = Number(
-        single(
-          await tx.query<{ cut: string | number }>(
-            `SELECT COALESCE(pg_sequence_last_value(pg_get_serial_sequence('public.db_change', 'id')::regclass), 0) AS cut`,
-          ),
-        ).cut,
-      );
-      const { writers } = single(
-        await tx.query<{ writers: string }>(
-          `SELECT COALESCE(array_agg(virtualtransaction), ARRAY[]::text[])::text AS writers
+  // The attempt marker's own connection is taken before any table lock. Taken
+  // later, it could wait for a free pool connection behind writers that wait
+  // for a request this transaction blocks, a wait no lock timeout ends.
+  let decideMarker!: (write: boolean) => void;
+  const markerDecided = new Promise<boolean>((resolve) => {
+    decideMarker = resolve;
+  });
+  let markerReserved!: () => void;
+  const reserved = new Promise<void>((resolve) => {
+    markerReserved = resolve;
+  });
+  const marking = transaction(async (mark) => {
+    await mark.execute("SET LOCAL lock_timeout = '2s'");
+    markerReserved();
+    if (await markerDecided) {
+      await mark.execute(`COMMENT ON TABLE db_change IS '${DB_CHANGE_COMPACTION_ATTEMPT_MARKER}'`);
+    }
+  });
+  // Every rejection of `marking` is handled where it is awaited.
+  marking.catch(() => undefined);
+  await Promise.race([reserved, marking]);
+  return transaction(async (tx) => {
+    // Exclusive for the whole transaction: waits until no boot holds the key
+    // in shared mode (its DDL is done) and no other cleanup runs, and keeps
+    // every later boot from starting its DDL until this transaction ends.
+    await tx.query('SELECT pg_advisory_xact_lock($1)', [COMPACTION_LOCK_KEY]);
+    // Locking by name resolves db_change afresh: a cleanup that ran while this
+    // one waited has swapped the table, and the marker is on the new one.
+    await tx.execute('LOCK TABLE db_change IN ACCESS SHARE MODE');
+    const inside = await markedAs(tx);
+    if (inside !== null) {
+      throw new CompactionDeferred(inside);
+    }
+    // A writer takes its row-exclusive lock on db_change before nextval
+    // hands it an id. So every transaction that may still hold an id at or
+    // below the cut held that lock when the cut was read: once those
+    // transactions have ended, every row at or below the cut is committed
+    // or gone. The wait reads pg_locks only and blocks no writer.
+    const cut = Number(
+      single(
+        await tx.query<{ cut: string | number }>(
+          `SELECT COALESCE(pg_sequence_last_value(pg_get_serial_sequence('public.db_change', 'id')::regclass), 0) AS cut`,
+        ),
+      ).cut,
+    );
+    const { writers } = single(
+      await tx.query<{ writers: string }>(
+        `SELECT COALESCE(array_agg(virtualtransaction), ARRAY[]::text[])::text AS writers
            FROM pg_locks
            WHERE relation = 'public.db_change'::regclass AND mode = 'RowExclusiveLock' AND granted`,
-        ),
-      );
-      const waitUntil = now() + settleWaitMs;
-      for (;;) {
-        const settled = single(
-          await tx.query<{ done: boolean }>(
-            `SELECT NOT EXISTS (
+      ),
+    );
+    const waitUntil = now() + settleWaitMs;
+    for (;;) {
+      const settled = single(
+        await tx.query<{ done: boolean }>(
+          `SELECT NOT EXISTS (
                SELECT 1 FROM pg_locks
                WHERE relation = 'public.db_change'::regclass AND mode = 'RowExclusiveLock' AND granted
                  AND virtualtransaction = ANY ($1::text[])
              ) AS done`,
-            [writers],
-          ),
-        );
-        if (settled.done) break;
-        if (now() >= waitUntil) {
-          throw new CompactionDeferred('waiting');
-        }
-        await sleep(500);
-      }
-      const logTables: string[] = [];
-      for (const table of STORED_ONCE_TABLES) {
-        const found = single(
-          await tx.query<{ ok: boolean }>('SELECT to_regclass($1) IS NOT NULL AS ok', [
-            `public.${table}`,
-          ]),
-        );
-        if (found.ok) logTables.push(table);
-      }
-      // An ACCESS EXCLUSIVE request (the only mode the ACCESS SHARE locks of
-      // this transaction block) that waits on a table it reads, from DDL of a
-      // process that does not take the boot key (such as an older release) or
-      // an operator's statement, would hold every write behind it until this
-      // transaction ends. Every step after the writer wait is short, and the
-      // cleanup gives way between them: before the marker, after the zap keep
-      // set, before every batch, and before every exclusive-lock attempt.
-      const readTables = postgresTextArrayLiteral(
-        ['db_change', ...logTables].map((table) => `public.${table}`),
+          [writers],
+        ),
       );
-      const giveWayToWaiters = async (): Promise<void> => {
-        const { waiting } = single(
-          await tx.query<{ waiting: boolean }>(
-            `SELECT EXISTS (
-               SELECT 1 FROM pg_locks
-               WHERE locktype = 'relation' AND NOT granted AND mode = 'AccessExclusiveLock'
-                 AND relation = ANY ($1::text[]::regclass[])
+      if (settled.done) break;
+      if (now() >= waitUntil) {
+        throw new CompactionDeferred('waiting');
+      }
+      await sleep(500);
+    }
+    const logTables: string[] = [];
+    for (const table of STORED_ONCE_TABLES) {
+      const found = single(
+        await tx.query<{ ok: boolean }>('SELECT to_regclass($1) IS NOT NULL AS ok', [
+          `public.${table}`,
+        ]),
+      );
+      if (found.ok) logTables.push(table);
+    }
+    // A relation lock request that this transaction blocks (DDL or REINDEX
+    // of a process that does not take the boot key, such as an older
+    // release, or an operator's statement, on db_change, a log table, or one
+    // of their indexes) would hold every write behind it until this
+    // transaction ends. The cleanup gives way to it before the marker, after
+    // the zap keep set, before every batch, and before every exclusive-lock
+    // attempt.
+    const giveWayToWaiters = async (): Promise<void> => {
+      const { waiting } = single(
+        await tx.query<{ waiting: boolean }>(
+          `SELECT EXISTS (
+               SELECT 1 FROM pg_locks AS w
+               WHERE w.locktype = 'relation' AND NOT w.granted
+                 AND pg_backend_pid() = ANY (pg_blocking_pids(w.pid))
              ) AS waiting`,
-            [readTables],
-          ),
-        );
-        if (waiting) {
-          throw new CompactionDeferred('waiting');
-        }
-      };
-      await giveWayToWaiters();
-      // Committed on its own connection before the copy writes anything: a
-      // run that does not finish is never started again by a boot alone. The
-      // lock timeout keeps it from waiting behind a long lock holder (or a
-      // request queued behind this transaction) without limit.
-      await transaction(async (mark) => {
-        await mark.execute("SET LOCAL lock_timeout = '2s'");
-        await mark.execute(
-          `COMMENT ON TABLE db_change IS '${DB_CHANGE_COMPACTION_ATTEMPT_MARKER}'`,
-        );
-      }).catch((error: unknown) => {
-        throw sqlState(error) === '55P03' ? new CompactionDeferred('waiting') : error;
-      });
-      await tx.execute(
-        'CREATE TEMP TABLE db_change_zap_keep (id bigint PRIMARY KEY) ON COMMIT DROP',
+        ),
       );
-      // Per receipt: the first and the last set-or-clear row stay, and every
-      // such row stays when they involve more than one account.
-      await tx.execute(
-        `INSERT INTO db_change_zap_keep (id)
+      if (waiting) {
+        throw new CompactionDeferred('waiting');
+      }
+    };
+    await giveWayToWaiters();
+    // Committed on the connection reserved above, before the copy writes
+    // anything: a run that does not finish is never started again by a boot
+    // alone. The lock timeout keeps it from waiting behind a long lock
+    // holder (or a request queued behind this transaction) without limit.
+    decideMarker(true);
+    await marking.catch((error: unknown) => {
+      throw sqlState(error) === '55P03' ? new CompactionDeferred('waiting') : error;
+    });
+    await tx.execute('CREATE TEMP TABLE db_change_zap_keep (id bigint PRIMARY KEY) ON COMMIT DROP');
+    // Per receipt: the first and the last set-or-clear row stay, and every
+    // such row stays when they involve more than one account.
+    await tx.execute(
+      `INSERT INTO db_change_zap_keep (id)
          SELECT DISTINCT unnest(
            CASE
              WHEN count(DISTINCT COALESCE(d.after ->> 'payer_account_id', d.before ->> 'payer_account_id')) = 1
@@ -631,11 +645,11 @@ export async function compactDbChangeHistory(
          FROM db_change AS d
          WHERE ${ZAP_FLIP_SQL}
          GROUP BY d.after ->> 'event_id'`,
-      );
-      await giveWayToWaiters();
-      // The primary key and both indexes exist before the copy, so no long
-      // statement runs after the last batch.
-      await tx.execute(`CREATE TABLE db_change_compact (
+    );
+    await giveWayToWaiters();
+    // The primary key and both indexes exist before the copy, so no long
+    // statement runs after the last batch.
+    await tx.execute(`CREATE TABLE db_change_compact (
   id bigint NOT NULL,
   at timestamptz NOT NULL DEFAULT clock_timestamp(),
   txid xid8 NOT NULL DEFAULT pg_current_xact_id(),
@@ -645,14 +659,14 @@ export async function compactDbChangeHistory(
   after jsonb,
   CONSTRAINT db_change_compact_op_check CHECK (op IN ('INSERT', 'UPDATE', 'DELETE'))
 )`);
-      await tx.execute(
-        'ALTER TABLE db_change_compact ADD CONSTRAINT db_change_compact_pkey PRIMARY KEY (id)',
-      );
-      await tx.execute('CREATE INDEX db_change_compact_at_idx ON db_change_compact (at)');
-      await tx.execute(
-        'CREATE INDEX db_change_compact_table_at_idx ON db_change_compact (table_name, at)',
-      );
-      const copySql = `WITH src AS MATERIALIZED (
+    await tx.execute(
+      'ALTER TABLE db_change_compact ADD CONSTRAINT db_change_compact_pkey PRIMARY KEY (id)',
+    );
+    await tx.execute('CREATE INDEX db_change_compact_at_idx ON db_change_compact (at)');
+    await tx.execute(
+      'CREATE INDEX db_change_compact_table_at_idx ON db_change_compact (table_name, at)',
+    );
+    const copySql = `WITH src AS MATERIALIZED (
   SELECT d.id, d.at, d.txid, d.table_name, d.op, d.before, d.after,
     (${removableSql(logTables)}) AS removable
   FROM db_change AS d
@@ -665,101 +679,110 @@ export async function compactDbChangeHistory(
 SELECT table_name, op, count(*) AS n, count(*) FILTER (WHERE removable) AS removed,
   (SELECT count(*) FROM kept) AS inserted
 FROM src GROUP BY table_name, op`;
-      const scanned = new Map<string, number>();
-      const removed = new Map<string, number>();
-      const copy = async (from: number, to: string | number): Promise<void> => {
-        const rows = await tx.query<BatchRow>(copySql, [from, to]);
-        addCounts(scanned, rows);
-        addCounts(
-          removed,
-          rows.map((row) => ({ table_name: row.table_name, op: row.op, n: row.removed })),
-        );
-        const copied = rows.reduce((sum, row) => sum + Number(row.n) - Number(row.removed), 0);
-        if (rows.length > 0 && copied !== Number(single(rows).inserted)) {
-          throw new Error('db_change compaction copied a different number of rows');
-        }
-      };
-      // Independent counts of each id range in both tables, right after its
-      // copy: the old table is append-only and nothing else writes the copy.
-      const before = new Map<string, number>();
-      const kept = new Map<string, number>();
-      const countBoth = async (lo: number | string, hi: number | string): Promise<void> => {
-        addCounts(
-          before,
-          await tx.query<ClassRow>(
-            `SELECT table_name, op, count(*) AS n FROM db_change
-             WHERE id > $1 AND id <= $2 GROUP BY table_name, op`,
-            [lo, hi],
-          ),
-        );
-        addCounts(
-          kept,
-          await tx.query<ClassRow>(
-            `SELECT table_name, op, count(*) AS n FROM db_change_compact
-             WHERE id > $1 AND id <= $2 GROUP BY table_name, op`,
-            [lo, hi],
-          ),
-        );
-      };
-      const first = Number(
-        single(
-          await tx.query<{ lo: string | number }>(
-            'SELECT COALESCE(min(id), 1) - 1 AS lo FROM db_change',
-          ),
-        ).lo,
+    const scanned = new Map<string, number>();
+    const removed = new Map<string, number>();
+    const copy = async (from: number, to: string | number): Promise<void> => {
+      const rows = await tx.query<BatchRow>(copySql, [from, to]);
+      addCounts(scanned, rows);
+      addCounts(
+        removed,
+        rows.map((row) => ({ table_name: row.table_name, op: row.op, n: row.removed })),
       );
-      for (let lo = first; lo < cut; lo += batchIds) {
-        const hi = Math.min(lo + batchIds, cut);
-        await giveWayToWaiters();
-        await copy(lo, hi);
-        await countBoth(lo, hi);
+      const copied = rows.reduce((sum, row) => sum + Number(row.n) - Number(row.removed), 0);
+      if (rows.length > 0 && copied !== Number(single(rows).inserted)) {
+        throw new Error('db_change compaction copied a different number of rows');
       }
-      let lockedAt = 0;
-      for (let attempt = 1; ; attempt += 1) {
-        await giveWayToWaiters();
-        await tx.execute('SAVEPOINT db_change_lock');
-        try {
-          await tx.execute("SET LOCAL lock_timeout = '2s'");
-          await tx.execute('LOCK TABLE db_change IN ACCESS EXCLUSIVE MODE');
-          await tx.execute('RELEASE SAVEPOINT db_change_lock');
-          await tx.execute("SET LOCAL lock_timeout = '0'");
-          lockedAt = now();
-          break;
-        } catch (error) {
-          await tx.execute('ROLLBACK TO SAVEPOINT db_change_lock');
-          if (sqlState(error) !== '55P03' || attempt >= COMPACTION_LOCK_ATTEMPTS) {
-            throw sqlState(error) === '55P03' ? new CompactionDeferred('waiting') : error;
-          }
-          await sleep(1_000);
+    };
+    // Independent counts of each id range in both tables, right after its
+    // copy: the old table is append-only and nothing else writes the copy.
+    const before = new Map<string, number>();
+    const kept = new Map<string, number>();
+    const countBoth = async (lo: number | string, hi: number | string): Promise<void> => {
+      addCounts(
+        before,
+        await tx.query<ClassRow>(
+          `SELECT table_name, op, count(*) AS n FROM db_change
+             WHERE id > $1 AND id <= $2 GROUP BY table_name, op`,
+          [lo, hi],
+        ),
+      );
+      addCounts(
+        kept,
+        await tx.query<ClassRow>(
+          `SELECT table_name, op, count(*) AS n FROM db_change_compact
+             WHERE id > $1 AND id <= $2 GROUP BY table_name, op`,
+          [lo, hi],
+        ),
+      );
+    };
+    const first = Number(
+      single(
+        await tx.query<{ lo: string | number }>(
+          'SELECT COALESCE(min(id), 1) - 1 AS lo FROM db_change',
+        ),
+      ).lo,
+    );
+    for (let lo = first; lo < cut; lo += batchIds) {
+      const hi = Math.min(lo + batchIds, cut);
+      await giveWayToWaiters();
+      await copy(lo, hi);
+      await countBoth(lo, hi);
+    }
+    let lockedAt = 0;
+    for (let attempt = 1; ; attempt += 1) {
+      await giveWayToWaiters();
+      await tx.execute('SAVEPOINT db_change_lock');
+      try {
+        await tx.execute("SET LOCAL lock_timeout = '2s'");
+        await tx.execute('LOCK TABLE db_change IN ACCESS EXCLUSIVE MODE');
+        await tx.execute('RELEASE SAVEPOINT db_change_lock');
+        await tx.execute("SET LOCAL lock_timeout = '0'");
+        lockedAt = now();
+        break;
+      } catch (error) {
+        await tx.execute('ROLLBACK TO SAVEPOINT db_change_lock');
+        // A lock timeout, or a deadlock Postgres resolved against this
+        // attempt: try again, up to the limit.
+        const retry = ['55P03', '40P01'].includes(sqlState(error) ?? '');
+        if (!retry || attempt >= COMPACTION_LOCK_ATTEMPTS) {
+          throw retry ? new CompactionDeferred('waiting') : error;
         }
+        await sleep(1_000);
       }
-      // Rows written while the batches ran: every writer has ended under the lock.
-      await copy(cut, MAX_ID);
-      await countBoth(cut, MAX_ID);
-      const classes: DbChangeCompactionClass[] = [];
-      for (const key of [...before.keys()].sort()) {
-        const [tableName, op] = JSON.parse(key) as [string, string];
-        const total = countOf(before, key);
-        const keptN = countOf(kept, key);
-        const removedN = countOf(removed, key);
-        if (keptN + removedN !== total || countOf(scanned, key) !== total) {
-          throw new Error('db_change compaction counts do not add up');
-        }
-        classes.push({ tableName, op, before: total, kept: keptN, removed: removedN });
-      }
-      if ([...kept.keys()].some((key) => !before.has(key))) {
+    }
+    // Rows written while the batches ran: every writer has ended under the lock.
+    await copy(cut, MAX_ID);
+    await countBoth(cut, MAX_ID);
+    const classes: DbChangeCompactionClass[] = [];
+    for (const key of [...before.keys()].sort()) {
+      const [tableName, op] = JSON.parse(key) as [string, string];
+      const total = countOf(before, key);
+      const keptN = countOf(kept, key);
+      const removedN = countOf(removed, key);
+      if (keptN + removedN !== total || countOf(scanned, key) !== total) {
         throw new Error('db_change compaction counts do not add up');
       }
-      await tx.execute(SWAP_SQL);
-      await tx.execute('DROP TABLE db_change_retired');
-      return { status: 'compacted', classes, lockMs: now() - lockedAt } as const;
-    });
-  } catch (error) {
-    if (error instanceof CompactionDeferred) {
-      return none(error.status);
+      classes.push({ tableName, op, before: total, kept: keptN, removed: removedN });
     }
-    throw error;
-  }
+    if ([...kept.keys()].some((key) => !before.has(key))) {
+      throw new Error('db_change compaction counts do not add up');
+    }
+    await tx.execute(SWAP_SQL);
+    await tx.execute('DROP TABLE db_change_retired');
+    return { status: 'compacted', classes, lockMs: now() - lockedAt } as const;
+  })
+    .catch((error: unknown) => {
+      if (error instanceof CompactionDeferred) {
+        return none(error.status);
+      }
+      throw error;
+    })
+    .finally(async () => {
+      // Without a marker decision (an early return or a failure before the
+      // marker), the reserved transaction commits without writing anything.
+      decideMarker(false);
+      await marking.catch(() => undefined);
+    });
 }
 
 /**

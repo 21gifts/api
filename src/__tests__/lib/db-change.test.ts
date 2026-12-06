@@ -290,6 +290,8 @@ class ScriptSql implements SqlClient {
   settleAfter = 0;
   polls = 0;
   lockTimeouts = 0;
+  /** SQLSTATE of the refused exclusive-lock attempts: lock timeout or deadlock. */
+  lockErrno = '55P03';
   logTables = new Set(['api_log', 'diagnostic_event']);
   failOn: RegExp | null = null;
   failWith: unknown = null;
@@ -335,7 +337,7 @@ class ScriptSql implements SqlClient {
     }
     if (text.includes('ACCESS EXCLUSIVE') && this.lockTimeouts > 0) {
       this.lockTimeouts -= 1;
-      throw Object.assign(new Error('lock timeout'), { errno: '55P03' });
+      throw Object.assign(new Error('lock not granted'), { errno: this.lockErrno });
     }
     if (text.includes('obj_description')) {
       if (this.emptyMarker) return [];
@@ -486,10 +488,13 @@ describe('compactDbChangeHistory', () => {
       'copy',
       'kept',
     ]);
-    expect(sql.statements[at('AS waiting')]).toContain("mode = 'AccessExclusiveLock'");
+    // Any relation lock request this backend blocks: tables, indexes, sequence.
+    expect(sql.statements[at('AS waiting')]).toContain(
+      'pg_backend_pid() = ANY (pg_blocking_pids(w.pid))',
+    );
     expect(at('ACCESS EXCLUSIVE')).toBeLessThan(at('DO $swap$'));
     // The table is locked by name in ACCESS SHARE mode right after the advisory key.
-    expect(sql.statements[2]).toBe('LOCK TABLE db_change IN ACCESS SHARE MODE');
+    expect(sql.statements[3]).toBe('LOCK TABLE db_change IN ACCESS SHARE MODE');
     expect(at('DO $swap$')).toBeLessThan(at('DROP TABLE db_change_retired'));
     const swap = sql.statements[at('DO $swap$')] ?? '';
     expect(swap).toContain('RENAME CONSTRAINT db_change_compact_pkey TO db_change_pkey');
@@ -534,12 +539,11 @@ describe('compactDbChangeHistory', () => {
     );
     expect(at('AS done')).toBeLessThan(at('COMMENT ON TABLE'));
     expect(at('COMMENT ON TABLE')).toBeLessThan(at('CREATE TEMP TABLE'));
-    // Its own transaction, bounded by a lock timeout, after the waiter check.
-    expect(sql.statements[at('COMMENT ON TABLE') - 1]).toBe("SET LOCAL lock_timeout = '2s'");
+    // Its own transaction, bounded by a lock timeout, reserved before any
+    // table lock and written after the waiter check.
+    expect(sql.statements[1]).toBe("SET LOCAL lock_timeout = '2s'");
+    expect(at("SET LOCAL lock_timeout = '2s'")).toBeLessThan(at('pg_advisory_xact_lock'));
     expect(at('AS waiting')).toBeLessThan(at('COMMENT ON TABLE'));
-    expect(sql.params[at('AS waiting')]).toEqual([
-      '{"public.db_change","public.api_log","public.diagnostic_event"}',
-    ]);
     // The zap keep set and the removal rule share the set-or-clear test.
     const keep = sql.statements[at('INSERT INTO db_change_zap_keep')] ?? '';
     expect(keep).toContain("(jsonb_typeof(d.before -> 'payer_account_id') = 'null')");
@@ -590,6 +594,15 @@ describe('compactDbChangeHistory', () => {
     broken.failOn = /^COMMENT ON TABLE/;
     broken.failWith = new Error('no comment');
     await expect(compactDbChangeHistory(broken)).rejects.toThrow('no comment');
+
+    // The marker's connection cannot be reserved: nothing else runs.
+    const unreserved = new ScriptSql();
+    unreserved.failOn = /^SET LOCAL lock_timeout/;
+    unreserved.failWith = new Error('no connection');
+    await expect(compactDbChangeHistory(unreserved)).rejects.toThrow('no connection');
+    expect(unreserved.statements.some((text) => text.includes('pg_advisory_xact_lock'))).toBe(
+      false,
+    );
   });
 
   it('is unavailable without transactions, takes the boot key exclusively first, and stops when done meanwhile', async () => {
@@ -601,8 +614,9 @@ describe('compactDbChangeHistory', () => {
     expect((await compactDbChangeHistory(plain)).status).toBe('unavailable');
     const ordered = new ScriptSql();
     await compactDbChangeHistory(ordered);
-    // The first statement of the transaction waits for the exclusive key.
-    expect(ordered.statements[1]).toBe('SELECT pg_advisory_xact_lock($1)');
+    // The first statement of the transaction waits for the exclusive key
+    // (after the marker's reserved connection set its lock timeout).
+    expect(ordered.statements[2]).toBe('SELECT pg_advisory_xact_lock($1)');
     const raced = new ScriptSql();
     raced.insideMarker = DB_CHANGE_COMPACTED_MARKER;
     expect((await compactDbChangeHistory(raced)).status).toBe('already');
@@ -675,6 +689,20 @@ describe('compactDbChangeHistory', () => {
     });
     expect(never.statements.filter((text) => text.includes('ACCESS EXCLUSIVE'))).toHaveLength(30);
     expect(never.statements.some((text) => text.startsWith('DO $swap$'))).toBe(false);
+
+    // A deadlock Postgres resolved against an attempt is retried the same way.
+    const deadlocked = new ScriptSql();
+    deadlocked.lockTimeouts = 1;
+    deadlocked.lockErrno = '40P01';
+    expect(
+      (await compactDbChangeHistory(deadlocked, { sleep: async () => undefined })).status,
+    ).toBe('compacted');
+    const stuck = new ScriptSql();
+    stuck.lockTimeouts = 1_000;
+    stuck.lockErrno = '40P01';
+    expect((await compactDbChangeHistory(stuck, { sleep: async () => undefined })).status).toBe(
+      'waiting',
+    );
   });
 
   it('rethrows any other error, and every count mismatch, before the swap', async () => {

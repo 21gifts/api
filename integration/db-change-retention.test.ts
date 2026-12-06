@@ -950,6 +950,33 @@ describe('C: one-time cleanup of the stored history', () => {
     });
   });
 
+  test('gives way between batches to a REINDEX of an index it reads, leaving only the attempt marker', async () => {
+    await withLog(async (client) => {
+      await seedHistory(client);
+      await client.execute(
+        `INSERT INTO db_change (table_name, op, before, after)
+         SELECT 'funding_grant', 'UPDATE', jsonb_build_object('s', 'a'), jsonb_build_object('s', 'b')
+         FROM generate_series(1, 100000)`,
+      );
+      const before = await logRows(client);
+      const cleanup = compactDbChangeHistory(client, { batchIds: 10 });
+      for (;;) {
+        const [comment] = await client.query<{ c: string | null }>(
+          `SELECT obj_description('public.db_change'::regclass, 'pg_class') AS c`,
+        );
+        if (comment?.c === DB_CHANGE_COMPACTION_ATTEMPT_MARKER) break;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      // The batches read db_change through its primary key: an operator's
+      // REINDEX of that index waits for the cleanup, which gives way.
+      const reindex = client.execute('REINDEX INDEX db_change_pkey');
+      expect((await cleanup).status).toBe('waiting');
+      await reindex;
+      expect(await logRows(client)).toEqual(before);
+      expect((await compactDbChangeHistory(client)).status).toBe('attempted');
+    });
+  });
+
   test('gives way after the last batch, before the next exclusive-lock attempt, leaving only the attempt marker', async () => {
     await withLog(async (client) => {
       await seedHistory(client);
