@@ -1,5 +1,21 @@
--- Append-only row-change log. AFTER INSERT/UPDATE/DELETE triggers on every
--- public table (except db_change) write redacted before/after JSON. Secret
+-- Append-only row-change log of the real changes, each stored once (owner
+-- decision 2026-12-06, CONCEPT.md decision log). AFTER INSERT/UPDATE/DELETE
+-- triggers on every public table (except db_change) write redacted
+-- before/after JSON, with two named exceptions:
+-- 1. Log tables are stored once: an INSERT into api_log, diagnostic_event, or
+--    wallet_balance_snapshot is not copied, because the row persists unchanged
+--    in its own table (db_change_insert_stored_once). UPDATE and DELETE on them
+--    stay logged with full before/after.
+-- 2. Operational columns: an UPDATE whose changed columns (compared on the raw
+--    images before redaction, like the no-op check) are all operational columns
+--    of its table writes no row (db_change_operational_columns, one reviewed
+--    list: a worker lease, a poll schedule, or a "last seen by our poller"
+--    time). An UPDATE that changes any other column is logged in full,
+--    operational columns included.
+-- migrateDbChangeSchema can start the one-time cleanup of the stored history
+-- (compactDbChangeHistory in src/lib/db-change.ts): the same rules applied to
+-- the rows already stored, by copying the kept rows into a new table and
+-- swapping it in. It is the only code that removes rows. Secret
 -- columns token, challenge, nostr_nsec_ciphertext, viewer_mnemonic_ciphertext,
 -- nonce, view_key, endpoint,
 -- p256dh, auth, delivered_endpoints, skip_endpoints, session_token,
@@ -56,6 +72,51 @@ BEGIN
 END;
 $dbch$;
 
+CREATE OR REPLACE FUNCTION db_change_insert_stored_once(t text) RETURNS boolean
+LANGUAGE sql IMMUTABLE AS $dbch$
+  -- Log tables: each row already persists unchanged in its own table, so its
+  -- INSERT is not copied. UPDATE and DELETE on them stay logged in full.
+  SELECT t IN ('api_log', 'diagnostic_event', 'wallet_balance_snapshot')
+$dbch$;
+
+CREATE OR REPLACE FUNCTION db_change_operational_columns(t text) RETURNS text[]
+LANGUAGE sql IMMUTABLE AS $dbch$
+  -- The reviewed list of operational columns: a worker lease, a poll
+  -- schedule, or a "last seen by our poller" time that no route returns as
+  -- history and no code reads back from db_change. NULL: none.
+  SELECT CASE t
+    WHEN 'shop_payment' THEN ARRAY['next_settle_at', 'next_history_at']
+    WHEN 'wallet_transfer' THEN ARRAY['last_seen_at']
+    WHEN 'wallet_payment' THEN ARRAY['last_observed_at']
+    WHEN 'push_outbox' THEN ARRAY['claimed_until']
+    WHEN 'message' THEN ARRAY['claimed_until']
+    WHEN 'conversation_message' THEN ARRAY['claimed_until']
+    WHEN 'shop_identity' THEN ARRAY['ocp_place_claimed_until', 'ocp_place_claim', 'ocp_photos_claimed_until', 'ocp_photos_claim']
+  END
+$dbch$;
+
+CREATE OR REPLACE FUNCTION db_change_changed_columns(b jsonb, a jsonb) RETURNS text[]
+LANGUAGE sql IMMUTABLE AS $dbch$
+  SELECT COALESCE(array_agg(keys.k ORDER BY keys.k), ARRAY[]::text[])
+  FROM (SELECT jsonb_object_keys(b) AS k UNION SELECT jsonb_object_keys(a)) AS keys
+  WHERE b -> keys.k IS DISTINCT FROM a -> keys.k
+$dbch$;
+
+CREATE OR REPLACE FUNCTION db_change_operational_only(t text, b jsonb, a jsonb) RETURNS boolean
+LANGUAGE sql IMMUTABLE AS $dbch$
+  -- True when at least one column changed and every changed column is an
+  -- operational column of table t.
+  SELECT CASE
+    WHEN db_change_operational_columns(t) IS NULL
+      OR jsonb_typeof(b) IS DISTINCT FROM 'object'
+      OR jsonb_typeof(a) IS DISTINCT FROM 'object' THEN false
+    ELSE (
+      SELECT cardinality(c.changed) > 0 AND c.changed <@ db_change_operational_columns(t)
+      FROM (SELECT db_change_changed_columns(b, a) AS changed) AS c
+    )
+  END
+$dbch$;
+
 CREATE OR REPLACE FUNCTION log_db_change() RETURNS trigger
 LANGUAGE plpgsql AS $dbch$
 DECLARE
@@ -67,6 +128,9 @@ DECLARE
   ref jsonb;
 BEGIN
   IF TG_OP = 'INSERT' THEN
+    IF db_change_insert_stored_once(TG_TABLE_NAME) THEN
+      RETURN NEW;
+    END IF;
     INSERT INTO db_change (table_name, op, before, after)
       VALUES (TG_TABLE_NAME, 'INSERT', NULL, db_change_redact(to_jsonb(NEW)));
     RETURN NEW;
@@ -74,6 +138,10 @@ BEGIN
     rawold := to_jsonb(OLD);
     rawnew := to_jsonb(NEW);
     IF rawold IS NOT DISTINCT FROM rawnew THEN
+      RETURN NEW;
+    END IF;
+    -- Compared on the raw images, before redaction, like the no-op check.
+    IF db_change_operational_only(TG_TABLE_NAME, rawold, rawnew) THEN
       RETURN NEW;
     END IF;
     beforej := db_change_redact(rawold);

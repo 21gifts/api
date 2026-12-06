@@ -562,7 +562,8 @@ export async function openBootStores(
         );
       });
   });
-  await migrateDbChangeSchema(sqlClient);
+  // The one-time history cleanup runs in the background; the boot goes on.
+  await migrateDbChangeSchema(sqlClient, { compactHistory: true });
   const sparkViewerKey = await ensureSparkViewer(sqlClient, nostrKek);
   await repairGiftKind(sqlClient);
   const rosterLnurlServer =

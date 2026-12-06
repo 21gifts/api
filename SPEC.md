@@ -1440,7 +1440,11 @@ place (`orchestra_refunded`, `orchestra_failed`, `proof_refused`), or when
 the final settlement read finds the BOLT11 unpaid (`expired_unpaid`). The
 final settlement read, 10 minutes after the BOLT11 expiry, sets
 `closed_at` on a payment that is not paid; a paid or closed payment never
-changes again.
+changes again. A settlement read that finds the BOLT11 unpaid or fails
+writes nothing: the watcher keeps the time of the next read in process
+memory, and `next_settle_at` holds only the first read until the payment is
+paid or closed (a restart reads every open payment once, then follows the
+cadence again).
 
 **Error body.** Every error on the callback, the proof, and the wait route,
 and every error on the pay link, is:
@@ -5508,7 +5512,10 @@ per allowlisted name (cap 200): `account`, `passkey_credential`,
 `account` row is envelope hex. A `shop_identity` row has the key metadata
 and the outbox state but never its encrypted secret. `btc_usd_daily`,
 `usd_fiat_daily`, and `db_change` dump stored rows when those list ports are
-wired (in-memory boots dump `[]` for `db_change`). `api_log` dumps when an
+wired (in-memory boots dump `[]` for `db_change`). `db_change` holds every
+real change once: an INSERT into `api_log`, `diagnostic_event`, or
+`wallet_balance_snapshot` and an UPDATE of operational columns only are not
+copied (CONTRIBUTING.md, Durable writes). `api_log` dumps when an
 audit store is wired (the newest 200; the full history is `GET /debug/api-log`
 following `before` and `beforeId` while `hasMore` is true). Same operator
 gate as the other debug routes (a key token of level `read` or
@@ -6564,7 +6571,7 @@ two rows or by two rows of the same direction is not paired. A paired row moves
 `updated_at` (never backwards) but not `last_observed_at`. Like any resolved
 category, a later re-send without details keeps it.
 
-**Storage.** `wallet_balance_snapshot` and `wallet_payment` (`docs/schema/wallet.sql`), migrated at boot when `DATABASE_URL` is set and covered by `db_change`; in memory otherwise. Every SQL boot runs the pairing once over all stored rows (rows stored before pairing existed) and logs `wallet_payment.pairs_repaired` with `{ repaired }`, the number of changed rows; a second boot changes nothing. A merge deletes a source payment row whose id the surviving account already has and reconciles duplicate viewer rows to the earliest first observation and greatest last observation. Mutable transfer state comes from the newer operator update time when both rows have one (equal times keep the survivor), or from the only row with an operator update time. Only when both times are null, a completed outgoing `transfer` wins over a row without that shape; when both have that shape, the row counted as a shop payment wins if only one qualifies, based on a present creation time and a counterparty key resolving to another account with a live top-level `#21GiftsShop` note. If both or neither qualify, a final state wins over `pending`, then later `last_seen_at` wins, with a tie keeping the survivor. Thus a stored operator update time is never replaced with null. Token projection fields come from the better-resolved duplicate; the merge keeps the maximum duplicate full-sync time, clears a counterparty that is one of the two merged accounts, then moves the rest.
+**Storage.** `wallet_balance_snapshot` and `wallet_payment` (`docs/schema/wallet.sql`), migrated at boot when `DATABASE_URL` is set and covered by `db_change`; in memory otherwise. A balance snapshot is stored once, in its own table: its INSERT is not copied into `db_change` (an UPDATE or DELETE of a snapshot is). A re-send that changes no stored value and only advances `last_observed_at` writes no `db_change` row; every change of a stored value does. Every SQL boot runs the pairing once over all stored rows (rows stored before pairing existed) and logs `wallet_payment.pairs_repaired` with `{ repaired }`, the number of changed rows; a second boot changes nothing. A merge deletes a source payment row whose id the surviving account already has and reconciles duplicate viewer rows to the earliest first observation and greatest last observation. Mutable transfer state comes from the newer operator update time when both rows have one (equal times keep the survivor), or from the only row with an operator update time. Only when both times are null, a completed outgoing `transfer` wins over a row without that shape; when both have that shape, the row counted as a shop payment wins if only one qualifies, based on a present creation time and a counterparty key resolving to another account with a live top-level `#21GiftsShop` note. If both or neither qualify, a final state wins over `pending`, then later `last_seen_at` wins, with a tie keeping the survivor. Thus a stored operator update time is never replaced with null. Token projection fields come from the better-resolved duplicate; the merge keeps the maximum duplicate full-sync time, clears a counterparty that is one of the two merged accounts, then moves the rest.
 
 The app report is supplementary and is not the source of truth for complete
 wallet history. At boot the api loads one deployment viewer from

@@ -3,6 +3,8 @@
 -- string, request body, Authorization, Cookie, or tokens. Validated client
 -- fields are stored by the nullable columns added below. Covered by db_change
 -- attach-all-public-tables when migrateApiLogSchema runs before migrateDbChangeSchema.
+-- A log table, stored once: its INSERT is not copied into db_change; an
+-- UPDATE or DELETE of a row is logged in full.
 
 CREATE TABLE IF NOT EXISTS api_log (
   id uuid PRIMARY KEY,
