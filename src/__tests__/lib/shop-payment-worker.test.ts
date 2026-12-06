@@ -228,6 +228,78 @@ describe('duty 2: settlement', () => {
     expect(h.verifyReads.calls).toBe(9);
   });
 
+  it('reads every open payment within a bounded number of ticks however many are due', async () => {
+    const h = harness();
+    await seed(h, { status: 'ended', endReason: 'window', endedAt: new Date(T0 - 1) });
+    await h.store.transaction(async (tx) => {
+      for (let i = 0; i < 30; i += 1) {
+        await tx.insertPayment(
+          paymentRow({
+            id: uid(0x800 + i),
+            paymentHash: (i + 0x40).toString(16).repeat(32),
+            bolt11: `lnbc21u1many${i}`,
+            status: 'ended',
+            endReason: 'window',
+            endedAt: new Date(T0 - 1),
+            nextSettleAt: new Date(T0),
+            createdAt: new Date(T0 + i),
+          }),
+        );
+      }
+    });
+    const read = new Set<string>();
+    const apply = h.shop.applySettlement.bind(h.shop);
+    vi.spyOn(h.shop, 'applySettlement').mockImplementation(async (paymentId, settled, nowMs) => {
+      read.add(paymentId);
+      return apply(paymentId, settled, nowMs);
+    });
+    // 30 due payments at 8 per tick: four ticks, 2 s apart, read every one
+    // of them, although the first ones are due again from the fourth tick on.
+    for (let tick = 0; tick < 4; tick += 1) {
+      await runShopPaymentTick(h.shop, 2);
+      h.clock.now += 2_000;
+    }
+    expect(read.size).toBe(30);
+  });
+
+  it('forgets the schedule of a payment that is no longer due in the table', async () => {
+    const h = harness();
+    await seed(h, { nextSettleAt: new Date(T0) });
+    const scheduled: number[] = [];
+    const original = h.store.transaction.bind(h.store);
+    vi.spyOn(h.store, 'transaction').mockImplementation((async <T>(
+      run: (tx: ShopTx) => Promise<T>,
+    ): Promise<T> =>
+      original((tx) =>
+        run(
+          new Proxy(tx, {
+            get: (target, prop) => {
+              const value = (target as unknown as Record<string | symbol, unknown>)[prop];
+              if (typeof value !== 'function') {
+                return value;
+              }
+              return (...args: unknown[]) => {
+                if (prop === 'duePayments' && args[0] === 'settle') {
+                  scheduled.push((args[3] as ReadonlyMap<string, number>).size);
+                }
+                return (value as (...a: unknown[]) => unknown).apply(target, args);
+              };
+            },
+          }),
+        ),
+      )) as never);
+    await runShopPaymentTick(h.shop, 2);
+    // Closed by another path after its read: the due entry is not returned again.
+    await h.store.transaction((tx) =>
+      tx.updatePayment(PAYMENT_ID, {}, { closedAt: new Date(T0), nextSettleAt: null }),
+    );
+    h.clock.now += 60_000;
+    await runShopPaymentTick(h.shop, 2);
+    h.clock.now += 60_000;
+    await runShopPaymentTick(h.shop, 2);
+    expect(scheduled).toEqual([0, 1, 0]);
+  });
+
   it('logs shop.alert.accepted_long once per payment per process', async () => {
     const h = harness();
     await seed(h, {

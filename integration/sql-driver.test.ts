@@ -9533,8 +9533,7 @@ describe('PostgresShopPaymentStore', () => {
     const { client, sql, store, pos, newAccount } = await setup();
     const warn = spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
-      // The watcher's clock lies before every row other tests left behind,
-      // so the settlement duty selects only this payment.
+      // The watcher's clock lies before every row other tests left behind.
       const clockMs = Date.UTC(2001, 0, 1);
       let now = clockMs;
       const payment = shopPayment(await newAccount(), clockMs - 3_600_000, {
@@ -9556,9 +9555,12 @@ describe('PostgresShopPaymentStore', () => {
         config: null,
         orchestra: {} as unknown as OrchestraClient,
         fxSpot: new PostgresFxSpotStore(client),
-        // Every settlement read answers "not settled yet".
-        fetchImpl: async () => {
-          reads += 1;
+        // Every settlement read answers "not settled yet"; only reads of this
+        // payment count (an earlier run on the same database leaves its own).
+        fetchImpl: async (input) => {
+          if (String(input).endsWith(`/verify/${payment.paymentHash}`)) {
+            reads += 1;
+          }
           return new Response(JSON.stringify({ settled: false }), { status: 200 });
         },
         now: () => now,

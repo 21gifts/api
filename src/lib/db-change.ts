@@ -733,11 +733,13 @@ BEGIN
   ALTER TABLE db_change RENAME CONSTRAINT db_change_compact_op_check TO db_change_op_check;
   ALTER INDEX db_change_compact_at_idx RENAME TO db_change_at_idx;
   ALTER INDEX db_change_compact_table_at_idx RENAME TO db_change_table_at_idx;
-  EXECUTE format('ALTER SEQUENCE %s OWNED BY db_change.id', seq);
-  EXECUTE format('ALTER TABLE db_change ALTER COLUMN id SET DEFAULT nextval(%L::regclass)', seq::text);
+  -- The owner first: a sequence can only be owned by a column of a table
+  -- with the same owner, and the copy still belongs to current_user.
   IF old_owner IS DISTINCT FROM current_user THEN
     EXECUTE format('ALTER TABLE db_change OWNER TO %I', old_owner);
   END IF;
+  EXECUTE format('ALTER SEQUENCE %s OWNED BY db_change.id', seq);
+  EXECUTE format('ALTER TABLE db_change ALTER COLUMN id SET DEFAULT nextval(%L::regclass)', seq::text);
   FOR r IN
     SELECT acl.privilege_type, acl.grantee, acl.is_grantable
     FROM pg_class c, aclexplode(c.relacl) AS acl

@@ -1445,7 +1445,9 @@ The settlement duty is the exception: `next_settle_at` holds only the first
 read and is cleared when the payment is paid or closed, and the watcher keeps
 each later read time in process memory, so a read that finds nothing new
 writes no row (a restart reads every open payment once, then follows the
-cadence again).
+cadence again). The duty takes its rows in order of that memory time, or of
+`next_settle_at` for a payment not read yet, so every open payment gets its
+turn.
 A cadence below is the earliest next try, not a promise. Orchestra calls
 also count against the budget in [Calls](#calls).
 

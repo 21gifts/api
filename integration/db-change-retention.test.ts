@@ -659,6 +659,34 @@ describe('C: one-time cleanup of the stored history', () => {
     });
   });
 
+  test('keeps the owner of a db_change that another role owns, with its sequence', async () => {
+    await withLog(async (client) => {
+      await seedHistory(client);
+      const owner = `dbch_owner_${crypto.randomUUID().slice(0, 8)}`;
+      await client.execute(`CREATE ROLE ${owner}`);
+      try {
+        // Moves the owned sequence along with the table.
+        await client.execute(`ALTER TABLE db_change OWNER TO ${owner}`);
+        const result = await compactDbChangeHistory(client, { batchIds: 3 });
+        expect(result.status).toBe('compacted');
+        const [owned] = await client.query<{ table_owner: string; seq_owner: string; seq: string }>(
+          `SELECT pg_get_userbyid(t.relowner) AS table_owner, pg_get_userbyid(s.relowner) AS seq_owner,
+             pg_get_serial_sequence('public.db_change', 'id') AS seq
+           FROM pg_class t, pg_class s
+           WHERE t.oid = 'public.db_change'::regclass AND s.oid = 'public.db_change_id_seq'::regclass`,
+        );
+        expect(owned).toEqual({
+          table_owner: owner,
+          seq_owner: owner,
+          seq: 'public.db_change_id_seq',
+        });
+      } finally {
+        await client.execute(`DROP OWNED BY ${owner}`);
+        await client.execute(`DROP ROLE ${owner}`);
+      }
+    });
+  });
+
   test('keeps every row written while the copy runs', async () => {
     await withLog(async (client) => {
       await seedHistory(client);

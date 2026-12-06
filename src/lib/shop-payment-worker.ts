@@ -98,8 +98,10 @@ const acceptedLongSeen = new WeakMap<ShopPayments, Set<string>>();
  * Next settlement read per payment, per service, in process memory (Watcher,
  * duty 2). The durable `next_settle_at` holds only the first read and is
  * cleared when the payment is paid or closed, so a read that observes nothing
- * new writes no row. A restart reads every open payment once, then follows
- * this schedule again.
+ * new writes no row. The due query leaves out payments scheduled later and
+ * orders the due ones by this time, so payments not read yet come first and
+ * the others take turns. A restart reads every open payment once, then
+ * follows this schedule again.
  */
 const settleSchedule = new WeakMap<ShopPayments, Map<string, number>>();
 
@@ -251,22 +253,21 @@ function alertAcceptedLong(
  * @param nowMs - Clock.
  */
 async function settle(shop: ShopPayments, nowMs: number): Promise<void> {
-  let schedule = settleSchedule.get(shop);
-  if (schedule === undefined) {
-    schedule = new Map();
-    settleSchedule.set(shop, schedule);
-  }
-  const later: string[] = [];
-  for (const [paymentId, nextMs] of schedule) {
-    if (nextMs > nowMs) {
-      later.push(paymentId);
-    } else {
-      schedule.delete(paymentId);
+  const schedule = settleSchedule.get(shop) ?? new Map<string, number>();
+  settleSchedule.set(shop, schedule);
+  const due = await shop.store.transaction((tx) =>
+    tx.duePayments('settle', nowMs, SETTLE_PER_TICK, schedule),
+  );
+  if (due.length < SETTLE_PER_TICK) {
+    // Every due payment was returned, so a due entry that was not is paid,
+    // closed, or no longer due in the table: forget it.
+    const returned = new Set(due.map((payment) => payment.id));
+    for (const [paymentId, nextMs] of schedule) {
+      if (nextMs <= nowMs && !returned.has(paymentId)) {
+        schedule.delete(paymentId);
+      }
     }
   }
-  const due = await shop.store.transaction((tx) =>
-    tx.duePayments('settle', nowMs, SETTLE_PER_TICK, later),
-  );
   alertAcceptedLong(shop, due, nowMs);
   const { lnurlServer, fetchImpl } = shop.deps;
   // Every read ends before the tick goes on (and before a failing tick lets
@@ -281,7 +282,9 @@ async function settle(shop: ShopPayments, nowMs: number): Promise<void> {
       );
       const settled = outcome === 'settled' ? true : outcome === 'open' ? false : null;
       const nextMs = await shop.applySettlement(payment.id, settled, shop.deps.now());
-      if (nextMs !== null) {
+      if (nextMs === null) {
+        schedule.delete(payment.id);
+      } else {
         schedule.set(payment.id, nextMs);
       }
     }),
