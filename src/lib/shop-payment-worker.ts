@@ -94,6 +94,15 @@ const ACCEPTED_LONG_MS = 60 * 60_000;
 /** Payments already reported as `accepted` for long, per service (once per process). */
 const acceptedLongSeen = new WeakMap<ShopPayments, Set<string>>();
 
+/**
+ * Next settlement read per payment, per service, in process memory (Watcher,
+ * duty 2). The durable `next_settle_at` holds only the first read and is
+ * cleared when the payment is paid or closed, so a read that observes nothing
+ * new writes no row. A restart reads every open payment once, then follows
+ * this schedule again.
+ */
+const settleSchedule = new WeakMap<ShopPayments, Map<string, number>>();
+
 /** External calls a duty may still make this tick, and the fetch that counts them. */
 interface CallBudget {
   /** Calls left; every call through `fetchImpl` takes one. */
@@ -242,8 +251,21 @@ function alertAcceptedLong(
  * @param nowMs - Clock.
  */
 async function settle(shop: ShopPayments, nowMs: number): Promise<void> {
+  let schedule = settleSchedule.get(shop);
+  if (schedule === undefined) {
+    schedule = new Map();
+    settleSchedule.set(shop, schedule);
+  }
+  const later: string[] = [];
+  for (const [paymentId, nextMs] of schedule) {
+    if (nextMs > nowMs) {
+      later.push(paymentId);
+    } else {
+      schedule.delete(paymentId);
+    }
+  }
   const due = await shop.store.transaction((tx) =>
-    tx.duePayments('settle', nowMs, SETTLE_PER_TICK),
+    tx.duePayments('settle', nowMs, SETTLE_PER_TICK, later),
   );
   alertAcceptedLong(shop, due, nowMs);
   const { lnurlServer, fetchImpl } = shop.deps;
@@ -258,7 +280,10 @@ async function settle(shop: ShopPayments, nowMs: number): Promise<void> {
         SHOP_WORKER_CALL_TIMEOUT_MS,
       );
       const settled = outcome === 'settled' ? true : outcome === 'open' ? false : null;
-      await shop.applySettlement(payment.id, settled, shop.deps.now());
+      const nextMs = await shop.applySettlement(payment.id, settled, shop.deps.now());
+      if (nextMs !== null) {
+        schedule.set(payment.id, nextMs);
+      }
     }),
   );
   const failed = outcomes.find(

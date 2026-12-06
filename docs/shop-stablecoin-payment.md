@@ -269,7 +269,8 @@ The final settlement read sets `closed_at` on a payment that is not
 `paid`. `paid` is final, and a closed payment is final. Before that,
 `ended` can still move to `accepted` or `paid`, because a transfer made
 in time can be confirmed after the window. Nothing else changes a
-status. `db_change` keeps every earlier value.
+status. `db_change` keeps every earlier status (not the settlement and
+history schedules, which are operational columns).
 
 The step that moves a charge-backed payment to `paid` takes the account
 row lock first, then the `pos_charge` row, then the `shop_payment` row,
@@ -1440,6 +1441,11 @@ order. Each duty has its own budget of
 external calls per tick, separate from the charge watch, and each call
 times out after 5 s. Each duty takes its rows in order of its own
 next-try column, oldest first, and what is left waits for the next tick.
+The settlement duty is the exception: `next_settle_at` holds only the first
+read and is cleared when the payment is paid or closed, and the watcher keeps
+each later read time in process memory, so a read that finds nothing new
+writes no row (a restart reads every open payment once, then follows the
+cadence again).
 A cadence below is the earliest next try, not a promise. Orchestra calls
 also count against the budget in [Calls](#calls).
 
@@ -1513,8 +1519,9 @@ The implementing change adds these tables in
 `shop-payment-store.ts` (`InMemoryShopPaymentStore` and
 `PostgresShopPaymentStore`). `migrateShopPaymentSchema` runs in
 `boot-stores.ts` before `migrateDbChangeSchema`, so `db_change` records
-every write. No column holds a secret, so `db_change_redact` is
-unchanged.
+every write except an UPDATE that changes only `next_settle_at` or
+`next_history_at` (operational columns, CONTRIBUTING.md, Durable writes).
+No column holds a secret, so `db_change_redact` is unchanged.
 
 ```sql
 CREATE TABLE IF NOT EXISTS shop_payment (

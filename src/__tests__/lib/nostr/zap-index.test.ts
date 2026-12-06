@@ -2484,6 +2484,7 @@ describe('manual invoice settlement', () => {
     });
     const limiter = new PostRateLimiter();
     vi.spyOn(limiter, 'allow').mockReturnValue(false);
+    const patches = vi.spyOn(store, 'updateZapReceiptGift');
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const result = await settleInvoiceManually({
       store,
@@ -2499,6 +2500,14 @@ describe('manual invoice settlement', () => {
     expect((await store.listLatest(20)).filter((row) => row.accountId === 'manual-payer')).toEqual(
       [],
     );
+    // A refused reply never sets the payer first and clears it again: that pair
+    // of writes repeated on every later ingest pass.
+    expect(patches.mock.calls.map(([, patch]) => patch.payerAccountId)).toEqual([null]);
+    const receiptId = patches.mock.calls[0]?.[0] ?? '';
+    expect(await store.getZapReceiptGift(receiptId)).toMatchObject({
+      payerAccountId: null,
+      comment: 'Rate limited',
+    });
   });
 
   it('still creates a platform-note post when notify or spendPing throw', async () => {

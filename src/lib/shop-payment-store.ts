@@ -403,8 +403,17 @@ export interface ShopTx {
    * @returns The ended rows.
    */
   endLapsedWindows(nowMs: number): Promise<ShopPayment[]>;
-  /** Payments due for a watcher duty at `nowMs`, at most `limit`. */
-  duePayments(duty: ShopPaymentDuty, nowMs: number, limit: number): Promise<ShopPayment[]>;
+  /**
+   * Payments due for a watcher duty at `nowMs`, at most `limit`, leaving out
+   * the ids in `exclude` (the settlement reads the watcher scheduled later in
+   * memory).
+   */
+  duePayments(
+    duty: ShopPaymentDuty,
+    nowMs: number,
+    limit: number,
+    exclude?: readonly string[],
+  ): Promise<ShopPayment[]>;
   /** Payments of an account that are neither `paid` nor closed. */
   unsettledPayments(accountId: string): Promise<ShopPayment[]>;
 
@@ -1006,12 +1015,18 @@ class InMemoryShopTx implements ShopTx {
     return ended;
   }
 
-  /** Copies of the payments due for `duty`, in the duty's order. */
-  async duePayments(duty: ShopPaymentDuty, nowMs: number, limit: number): Promise<ShopPayment[]> {
+  /** Copies of the payments due for `duty`, in the duty's order, without `exclude`. */
+  async duePayments(
+    duty: ShopPaymentDuty,
+    nowMs: number,
+    limit: number,
+    exclude: readonly string[] = [],
+  ): Promise<ShopPayment[]> {
     const { due, order } = PAYMENT_DUTY[duty];
+    const skip = new Set(exclude);
     return structuredClone(
       this.#t.payments
-        .filter((row) => due(row, nowMs))
+        .filter((row) => due(row, nowMs) && !skip.has(row.id))
         .sort(order)
         .slice(0, limit),
     );
@@ -1491,11 +1506,13 @@ const LOOKUP_PATCH_COLUMNS: Readonly<Record<keyof ShopProofLookupPatch, string>>
   doneAt: 'done_at',
 };
 
-/** `WHERE` and `ORDER BY` of each payment duty; `$1` is now, `$2` the limit. */
+/** `WHERE` and `ORDER BY` of each payment duty; `$1` is now, `$2` the limit, `$3` the ids left out. */
 const PAYMENT_DUTY_SQL: Readonly<Record<ShopPaymentDuty, string>> = {
   settle: `status <> 'paid' AND closed_at IS NULL AND next_settle_at <= $1
+  AND id <> ALL($3::uuid[])
 ORDER BY (status = 'accepted') DESC, (pos_charge_id IS NOT NULL) DESC, next_settle_at, id`,
   history: `next_history_at <= $1
+  AND id <> ALL($3::uuid[])
 ORDER BY next_history_at, id`,
 };
 
@@ -1955,13 +1972,18 @@ RETURNING ${PAYMENT_COLUMNS}`,
     return rows.map(mapPayment);
   }
 
-  /** Payments due for `duty` (see {@link PAYMENT_DUTY_SQL}). */
-  async duePayments(duty: ShopPaymentDuty, nowMs: number, limit: number): Promise<ShopPayment[]> {
+  /** Payments due for `duty` (see {@link PAYMENT_DUTY_SQL}), without the ids in `exclude`. */
+  async duePayments(
+    duty: ShopPaymentDuty,
+    nowMs: number,
+    limit: number,
+    exclude: readonly string[] = [],
+  ): Promise<ShopPayment[]> {
     const rows = await this.#tx.query<PaymentSqlRow>(
       `SELECT ${PAYMENT_COLUMNS} FROM shop_payment
 WHERE ${PAYMENT_DUTY_SQL[duty]}
 LIMIT $2`,
-      [new Date(nowMs).toISOString(), limit],
+      [new Date(nowMs).toISOString(), limit, postgresTextArrayLiteral(exclude)],
     );
     return rows.map(mapPayment);
   }

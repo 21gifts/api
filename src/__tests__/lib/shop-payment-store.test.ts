@@ -1542,19 +1542,20 @@ describe('PostgresShopPaymentStore', () => {
     tx.respond = () => [paymentSqlRow()];
     await store.transaction(async (t) => {
       expect(await t.endLapsedWindows(T0)).toEqual([payment()]);
-      await t.duePayments('settle', T0, 8);
+      await t.duePayments('settle', T0, 8, [uid(1), uid(2)]);
       await t.duePayments('history', T0, 1);
     });
     expect(tx.calls[0]).toMatchObject({ params: [ISO(0)] });
     expect(tx.calls[0]?.text.replace(/\s+/g, ' ')).toMatch(
       /^WITH due AS MATERIALIZED \( SELECT id FROM shop_payment WHERE status = 'open' AND window_ends_at <= \$1 ORDER BY id FOR UPDATE \) UPDATE shop_payment SET status = 'ended', end_reason = 'window', ended_at = \$1 WHERE id IN \(SELECT id FROM due\) AND status = 'open' AND window_ends_at <= \$1 RETURNING /,
     );
-    expect(tx.calls[1]).toMatchObject({ params: [ISO(0), 8] });
+    expect(tx.calls[1]).toMatchObject({ params: [ISO(0), 8, `{"${uid(1)}","${uid(2)}"}`] });
     expect(tx.calls[1]?.text).toMatch(
-      /status <> 'paid' AND closed_at IS NULL AND next_settle_at <= \$1\nORDER BY \(status = 'accepted'\) DESC, \(pos_charge_id IS NOT NULL\) DESC, next_settle_at, id\nLIMIT \$2/,
+      /status <> 'paid' AND closed_at IS NULL AND next_settle_at <= \$1\n {2}AND id <> ALL\(\$3::uuid\[\]\)\nORDER BY \(status = 'accepted'\) DESC, \(pos_charge_id IS NOT NULL\) DESC, next_settle_at, id\nLIMIT \$2/,
     );
+    expect(tx.calls[2]).toMatchObject({ params: [ISO(0), 1, '{}'] });
     expect(tx.calls[2]?.text).toMatch(
-      /next_history_at <= \$1\nORDER BY next_history_at, id\nLIMIT \$2/,
+      /next_history_at <= \$1\n {2}AND id <> ALL\(\$3::uuid\[\]\)\nORDER BY next_history_at, id\nLIMIT \$2/,
     );
   });
 

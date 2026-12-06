@@ -3225,14 +3225,26 @@ async function insertGiftReply(
     await args.store.updateZapReceiptGift(args.receiptEventId, { payerAccountId: null });
     return;
   }
-  await args.store.updateZapReceiptGift(args.receiptEventId, {
-    payerAccountId: args.payer.id,
-    comment: args.text,
-  });
   const receipt = await args.store.getZapReceiptGift(args.receiptEventId);
-  if (receipt === undefined || receipt.giftReplyId !== null) {
+  if (receipt === undefined) {
     return;
   }
+  if (receipt.giftReplyId !== null) {
+    await args.store.updateZapReceiptGift(args.receiptEventId, {
+      payerAccountId: args.payer.id,
+      comment: args.text,
+    });
+    return;
+  }
+  // A refused compose dequeues the receipt with the end state the earlier code
+  // left (payer cleared, comment stored). The payer is written only when the
+  // reply is created, so a refusal never sets it first and clears it again,
+  // which every later ingest pass repeated; an unchanged receipt is not written.
+  const dequeue = (): Promise<void> =>
+    args.store.updateZapReceiptGift(args.receiptEventId, {
+      payerAccountId: null,
+      comment: args.text,
+    });
   const pubkey = (await args.auth.getNostrPublicKey(args.payer.id)) ?? '';
   const nameTrim = args.payer.name?.trim() ?? '';
   const name = nameTrim !== '' ? nameTrim : truncatePubkeyDisplay(pubkey === '' ? 'npub' : pubkey);
@@ -3248,13 +3260,13 @@ async function insertGiftReply(
     }
   }
   if (compose.isFeeNote && text.trim() === '') {
-    await args.store.updateZapReceiptGift(args.receiptEventId, { payerAccountId: null });
+    await dequeue();
     return;
   }
   if (compose.isFeeNote) {
     const gate = requireAction(args.payer, 'forum.post');
     if (!gate.ok) {
-      await args.store.updateZapReceiptGift(args.receiptEventId, { payerAccountId: null });
+      await dequeue();
       return;
     }
     const limiter = parentId === null ? args.postLimiter : args.replyLimiter;
@@ -3264,10 +3276,14 @@ async function insertGiftReply(
       !limiter.allow(args.payer.id, args.now())
     ) {
       logEvent('messages.rate_limited', { accountId: args.payer.id });
-      await args.store.updateZapReceiptGift(args.receiptEventId, { payerAccountId: null });
+      await dequeue();
       return;
     }
   }
+  await args.store.updateZapReceiptGift(args.receiptEventId, {
+    payerAccountId: args.payer.id,
+    comment: args.text,
+  });
   const created = await args.store.create({
     id: giftReplyIdForReceipt(args.receiptEventId),
     accountId: args.payer.id,

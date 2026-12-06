@@ -10433,28 +10433,31 @@ export class PostgresMessageStore implements MessageStore {
 
   async updateZapReceiptGift(receiptEventId: string, patch: ZapReceiptGiftPatch): Promise<void> {
     const assignments: string[] = [];
+    const changes: string[] = [];
     const params: unknown[] = [receiptEventId];
+    const assign = (column: string, value: unknown): void => {
+      params.push(value);
+      assignments.push(`${column} = $${params.length}`);
+      changes.push(`${column} IS DISTINCT FROM $${params.length}`);
+    };
     if (patch.payerAccountId !== undefined) {
-      params.push(patch.payerAccountId);
-      assignments.push(`payer_account_id = $${params.length}`);
+      assign('payer_account_id', patch.payerAccountId);
     }
     if (patch.payerPubkey !== undefined) {
-      params.push(patch.payerPubkey);
-      assignments.push(`payer_pubkey = $${params.length}`);
+      assign('payer_pubkey', patch.payerPubkey);
     }
     if (patch.giftReplyId !== undefined) {
-      params.push(patch.giftReplyId);
-      assignments.push(`gift_reply_id = $${params.length}`);
+      assign('gift_reply_id', patch.giftReplyId);
     }
     if (patch.comment !== undefined) {
-      params.push(patch.comment);
-      assignments.push(`comment = $${params.length}`);
+      assign('comment', patch.comment);
     }
     if (assignments.length === 0) {
       return;
     }
+    // A patch that changes nothing writes no row version (and no db_change row).
     await this.#sql.execute(
-      `UPDATE nostr_zap_receipt SET ${assignments.join(', ')} WHERE event_id = $1`,
+      `UPDATE nostr_zap_receipt SET ${assignments.join(', ')} WHERE event_id = $1 AND (${changes.join(' OR ')})`,
       params,
     );
   }

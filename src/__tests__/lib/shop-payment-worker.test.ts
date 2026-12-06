@@ -176,18 +176,56 @@ describe('duty 1: lapsed windows', () => {
 });
 
 describe('duty 2: settlement', () => {
-  it('marks a settled payment paid and schedules the next read of an open or failed one', async () => {
+  it('marks a settled payment paid and schedules the next read of an open or failed one in memory', async () => {
     const h = harness();
     await seed(h, { nextSettleAt: new Date(T0) });
     await h.store.transaction((tx) => tx.updatePayment(uid(2), {}, { nextSettleAt: new Date(T0) }));
     h.verify.set('cd'.repeat(32), 'failed');
     await runShopPaymentTick(h.shop, 2);
-    expect((await getPayment(h))?.nextSettleAt?.getTime()).toBe(T0 + 5_000);
-    expect((await getPayment(h, uid(2)))?.nextSettleAt?.getTime()).toBe(T0 + 5_000);
-    h.clock.now += 5_000;
+    expect(h.verifyReads.calls).toBe(2);
+    // An idle read writes nothing: the stored first read stays.
+    expect((await getPayment(h))?.nextSettleAt?.getTime()).toBe(T0);
+    expect((await getPayment(h, uid(2)))?.nextSettleAt?.getTime()).toBe(T0);
+    // Not due again before the 5 s cadence.
+    h.clock.now += 4_999;
+    await runShopPaymentTick(h.shop, 2);
+    expect(h.verifyReads.calls).toBe(2);
+    h.clock.now += 1;
     h.verify.set(PAYMENT_HASH, 'settled');
     await runShopPaymentTick(h.shop, 2);
+    expect(h.verifyReads.calls).toBe(4);
     expect(await getPayment(h)).toMatchObject({ status: 'paid', nextSettleAt: null });
+    // The paid payment is no longer due; the failed one keeps its 5 s cadence.
+    h.clock.now += 5_000;
+    await runShopPaymentTick(h.shop, 2);
+    expect(h.verifyReads.calls).toBe(5);
+  });
+
+  it('keeps an idle payment from starving the others beyond the per-tick limit', async () => {
+    const h = harness();
+    await seed(h, { status: 'ended', endReason: 'window', endedAt: new Date(T0 - 1) });
+    await h.store.transaction(async (tx) => {
+      for (let i = 0; i < 9; i += 1) {
+        await tx.insertPayment(
+          paymentRow({
+            id: uid(0x700 + i),
+            paymentHash: (i + 0x30).toString(16).repeat(32),
+            bolt11: `lnbc21u1idle${i}`,
+            status: 'ended',
+            endReason: 'window',
+            endedAt: new Date(T0 - 1),
+            nextSettleAt: new Date(T0),
+            createdAt: new Date(T0 + i),
+          }),
+        );
+      }
+    });
+    await runShopPaymentTick(h.shop, 2);
+    expect(h.verifyReads.calls).toBe(8);
+    // The 8 read ones wait for their cadence in memory, so the rest is read next.
+    h.clock.now += 1_000;
+    await runShopPaymentTick(h.shop, 2);
+    expect(h.verifyReads.calls).toBe(9);
   });
 
   it('logs shop.alert.accepted_long once per payment per process', async () => {
@@ -230,8 +268,9 @@ describe('duty 2: a failing settlement read', () => {
         throw new Error('first failed');
       }
       await slow;
-      await apply(paymentId, settled, nowMs);
+      const next = await apply(paymentId, settled, nowMs);
       finished.push(paymentId);
+      return next;
     });
     let settledTick = false;
     const tick = runShopPaymentTick(h.shop, 2).finally(() => {
@@ -244,7 +283,7 @@ describe('duty 2: a failing settlement read', () => {
     release();
     await expect(tick).rejects.toThrow('first failed');
     expect(finished).toEqual([uid(2)]);
-    expect((await getPayment(h, uid(2)))?.nextSettleAt?.getTime()).toBe(T0 + 5_000);
+    expect((await getPayment(h, uid(2)))?.nextSettleAt?.getTime()).toBe(T0);
   });
 });
 
