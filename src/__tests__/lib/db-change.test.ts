@@ -90,7 +90,8 @@ describe('DB_CHANGE_SCHEMA_SQL', () => {
       "WHEN 'shop_payment' THEN ARRAY['next_settle_at', 'next_history_at']",
     );
     expect(operational).toContain("WHEN 'wallet_transfer' THEN ARRAY['last_seen_at']");
-    expect(operational).toContain("WHEN 'wallet_payment' THEN ARRAY['last_observed_at']");
+    // App-report watermarks are not our poller: wallet_payment changes stay logged.
+    expect(operational).not.toContain('wallet_payment');
     expect(operational).toContain("WHEN 'push_outbox' THEN ARRAY['claimed_until']");
     expect(operational).toContain("WHEN 'message' THEN ARRAY['claimed_until']");
     expect(operational).toContain("WHEN 'conversation_message' THEN ARRAY['claimed_until']");

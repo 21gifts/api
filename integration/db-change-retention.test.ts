@@ -182,15 +182,6 @@ const OPERATIONAL_CASES: OperationalCase[] = [
     otherColumn: 'status',
   },
   {
-    table: 'wallet_payment',
-    key: 'id',
-    insert: `INSERT INTO wallet_payment VALUES ($1::text, 'pending', '${T}')`,
-    operational: `last_observed_at = '${LATER}'`,
-    operationalColumns: ['last_observed_at'],
-    other: `status = 'completed'`,
-    otherColumn: 'status',
-  },
-  {
     table: 'push_outbox',
     key: 'id',
     insert: `INSERT INTO push_outbox (id, status, endpoint) VALUES ($1, 'pending', 'https://push.test/x')`,
@@ -295,6 +286,16 @@ describe('A2: operational columns', () => {
         id,
       ]);
       expect((await logRows(client, 'funding_grant')).map((row) => row.op)).toEqual([
+        'INSERT',
+        'UPDATE',
+      ]);
+      // The app-report watermark is not our poller, so it is not operational.
+      await client.execute(`INSERT INTO wallet_payment VALUES ($1::text, 'pending', '${T}')`, [id]);
+      await client.execute(
+        `UPDATE wallet_payment SET last_observed_at = '${LATER}' WHERE id = $1::text`,
+        [id],
+      );
+      expect((await logRows(client, 'wallet_payment')).map((row) => row.op)).toEqual([
         'INSERT',
         'UPDATE',
       ]);
@@ -441,14 +442,13 @@ async function seedHistory(client: SqlClient): Promise<Seeded> {
       after: { id: 'w', status: 'pending', last_seen_at: LATER },
     }),
   );
-  removed.push(
-    await seed(client, {
-      table: 'wallet_payment',
-      op: 'UPDATE',
-      before: { id: 'p', status: 'pending', last_observed_at: T },
-      after: { id: 'p', status: 'pending', last_observed_at: LATER },
-    }),
-  );
+  // A wallet_payment last_observed_at change (app-report watermark) is not on the list: kept.
+  await seed(client, {
+    table: 'wallet_payment',
+    op: 'UPDATE',
+    before: { id: 'p', status: 'pending', last_observed_at: T },
+    after: { id: 'p', status: 'pending', last_observed_at: LATER },
+  });
   removed.push(
     await seed(client, {
       table: 'conversation_message',

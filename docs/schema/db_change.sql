@@ -91,7 +91,6 @@ LANGUAGE sql IMMUTABLE AS $dbch$
   SELECT CASE t
     WHEN 'shop_payment' THEN ARRAY['next_settle_at', 'next_history_at']
     WHEN 'wallet_transfer' THEN ARRAY['last_seen_at']
-    WHEN 'wallet_payment' THEN ARRAY['last_observed_at']
     WHEN 'push_outbox' THEN ARRAY['claimed_until']
     WHEN 'message' THEN ARRAY['claimed_until']
     WHEN 'conversation_message' THEN ARRAY['claimed_until']

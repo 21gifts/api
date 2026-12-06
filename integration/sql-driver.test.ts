@@ -5015,15 +5015,9 @@ describe('PostgresWalletStore', () => {
       const pendingFirstSeen = storedPending.firstSeenAt.getTime();
 
       await store.upsertPayments([{ ...pending, updatedAt: new Date(Date.now() + 5_000) }]);
-      // An identical re-send changes no value; it only advances the staleness watermark,
-      // an operational column, so db_change keeps no row for it.
+      // An identical re-send changes no value; it only advances the staleness watermark.
       const afterIdentical = await walletPaymentChanges('p-pending');
-      expect(afterIdentical.map((row) => row.op)).toEqual(['INSERT']);
-      const [observed] = await client.query<{ last_observed_at: Date }>(
-        `SELECT last_observed_at FROM wallet_payment WHERE account_id = $1 AND payment_id = 'p-pending'`,
-        [accountId],
-      );
-      expect(observed?.last_observed_at.getTime()).toBeGreaterThan(pendingUpdatedAt);
+      expect(afterIdentical.map((row) => row.op)).toEqual(['INSERT', 'UPDATE']);
       const stillPending = (await store.listPayments(accountId, 10)).find(
         (row) => row.paymentId === 'p-pending',
       );
@@ -5048,7 +5042,7 @@ describe('PostgresWalletStore', () => {
       expect(completed.description).toBe('coffee');
       expect(completed.firstSeenAt.getTime()).toBe(pendingFirstSeen);
       const afterCompleted = await walletPaymentChanges('p-pending');
-      expect(afterCompleted.map((row) => row.op)).toEqual(['INSERT', 'UPDATE']);
+      expect(afterCompleted.map((row) => row.op)).toEqual(['INSERT', 'UPDATE', 'UPDATE']);
 
       const ordered = await store.listPayments(accountId, 10);
       expect(ordered.map((row) => row.paymentId)).toEqual(['p-later', 'p-pending']);
@@ -5104,9 +5098,10 @@ describe('PostgresWalletStore', () => {
         (row) => row.paymentId === 'p-pending',
       );
       expect(kept?.category).toBe('gift');
-      // Re-sends that only advance last_observed_at leave no db_change row.
       expect((await walletPaymentChanges('p-pending')).map((row) => row.op)).toEqual([
         'INSERT',
+        'UPDATE',
+        'UPDATE',
         'UPDATE',
         'UPDATE',
       ]);

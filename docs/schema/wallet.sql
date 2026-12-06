@@ -3,7 +3,7 @@
 -- Boot migration precedes db_change attachment so every durable write is audited,
 -- with the two exceptions of docs/schema/db_change.sql: a wallet_balance_snapshot
 -- INSERT is stored once (in its own table), and an UPDATE that changes only
--- wallet_transfer.last_seen_at or wallet_payment.last_observed_at is not logged.
+-- wallet_transfer.last_seen_at is not logged.
 
 CREATE TABLE IF NOT EXISTS wallet_balance_snapshot (
   id uuid PRIMARY KEY,
