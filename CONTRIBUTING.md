@@ -140,7 +140,7 @@ the default boot surface (today: `PostgresAuthStore`, `isUniqueViolation`, `sqlS
 `PostgresNotificationStore`, `migrateNotificationSchema`, `PostgresApiLogStore`,
 `PostgresDiagnosticStore`, `migrateDiagnosticSchema`,
 `PostgresDebugDbStore`, `DebugDbCursorError`,
-`migrateApiLogSchema`, `migrateDbChangeSchema`, `compactDbChangeHistory`,
+`migrateApiLogSchema`, `migrateDbChangeSchema`, `compactDbChangeHistory`, `waitForDbChangeCompaction`,
 `listDbChanges`, `DB_CHANGE_SCHEMA_SQL`,
 `parseKekHex`, `sealAesGcmEnvelope`, `parseRecoveryShareKek`, `encryptRecoveryShare`,
 `fillRatesForGiftRange`, `fillFiatRatesForGiftRange`, `fetchDailyCloses`, `parseCoinbaseCandles`,
@@ -311,11 +311,17 @@ with exactly two exceptions, both decided in `docs/schema/db_change.sql`:
   then recreates it (rows whose key no longer matches a live account are left
   unchanged); and `compactDbChangeHistory`, which `migrateDbChangeSchema` starts
   once in the background, applies the two exceptions above (and drops the
-  repeated `nostr_zap_receipt.payer_account_id` flips of 2026-09-14 to
-  2026-11-10, keeping the first and last per receipt) to the rows stored before
-  them by copying the kept rows into a new table and swapping it in; a log-table
-  INSERT row stays when its source row is gone. Every other row keeps its bytes,
-  `id`, `at`, and `txid`. No other code removes or changes a `db_change` row.
+  repeated `nostr_zap_receipt.payer_account_id` sets and clears of 2026-09-14 to
+  2026-11-10, keeping the first and last per receipt and every move from one
+  account to another) to the rows stored before them by copying the kept rows
+  into a new table and swapping it in; a log-table INSERT row stays when its
+  source row is gone. Every other row keeps its bytes, `id`, `at`, and `txid`.
+  No other code removes or changes a `db_change` row. A copy that started and
+  did not finish leaves the table comment `db_change history compaction
+attempted v1` and is not started again by a boot; an operator clears it
+  (`COMMENT ON TABLE db_change IS NULL`) once the disk has room for the copy.
+  A SQL boot waits for a cleanup that another process runs
+  (`waitForDbChangeCompaction`) before its first migration.
 - In the stored JSON, secret columns `token`, `challenge`, `nostr_nsec_ciphertext`,
   `viewer_mnemonic_ciphertext`, `nonce`, `view_key`, `endpoint`, `p256dh`, `auth`, `delivered_endpoints`, `skip_endpoints`, `session_token`, `recovery_share_ciphertext`, and `ciphertext` (`held_share_box`) are SHA-256 hex of the column text. All other columns, including
   `name`, stay plaintext except unchanged bytea columns on UPDATE, see below. Do not omit those secret keys from the JSON (rotation

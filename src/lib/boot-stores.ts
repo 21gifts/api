@@ -23,7 +23,7 @@ import {
   migrateFiatSchema,
   type FiatRateBook,
 } from '@/lib/usd-fiat-store';
-import { listDbChanges, migrateDbChangeSchema } from '@/lib/db-change';
+import { listDbChanges, migrateDbChangeSchema, waitForDbChangeCompaction } from '@/lib/db-change';
 import { migrateShopPaymentSchema } from '@/lib/shop-payment-store';
 import {
   InMemoryFxSpotStore,
@@ -514,6 +514,9 @@ export async function openBootStores(
   const nostrKek = parseNostrKek(process.env['NOSTR_NSEC_KEK']);
   const recoveryShareKek = parseRecoveryShareKek(process.env['RECOVERY_SHARE_KEK'], nostrKek);
 
+  // Another process may be running the db_change history cleanup: its locks
+  // would make the DDL below wait and every write queue behind that DDL.
+  await waitForDbChangeCompaction(sqlClient);
   await migrateBtcUsdSchema(sqlClient);
   await migrateFiatSchema(sqlClient);
   await migrateFxSpotSchema(sqlClient);

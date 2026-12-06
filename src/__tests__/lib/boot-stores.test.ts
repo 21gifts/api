@@ -40,6 +40,15 @@ import { PostgresWalletTransferStore } from '@/lib/wallet-transfer-store';
 import { PostgresWelcomeInvoiceReservationStore } from '@/lib/welcome-reservation';
 import { PostgresMemberEventStore } from '@/lib/member-event-store';
 import { PostgresShopIdentityStore } from '@/lib/shop-identity';
+import { waitForDbChangeCompaction } from '@/lib/db-change';
+
+// The boot barrier and the background history cleanup talk to Postgres
+// locks and catalogs that these scripted clients do not answer; both are
+// covered in src/__tests__/lib/db-change.test.ts and the Postgres tests.
+vi.mock('@/lib/db-change', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/db-change')>()),
+  waitForDbChangeCompaction: vi.fn(async () => undefined),
+}));
 
 function unusedClient(): SqlClient {
   return {
@@ -94,6 +103,34 @@ describe('openBootStores', () => {
     await expect(openBootStores('postgres://gifts21@localhost/gifts21', () => client)).rejects.toBe(
       viewerFailure,
     );
+  });
+
+  it('waits for a running db_change history cleanup before the first migration', async () => {
+    const order: string[] = [];
+    vi.mocked(waitForDbChangeCompaction).mockImplementationOnce(async () => {
+      order.push('barrier');
+    });
+    const stop = new Error('stop after the migrations');
+    const client: SqlClient = {
+      query: async <T>(text: string): Promise<T[]> => {
+        order.push(text);
+        if (text.toLowerCase().includes('spark_viewer')) throw stop;
+        return [] as T[];
+      },
+      execute: async (text: string) => {
+        order.push(text);
+        if (text.toLowerCase().includes('spark_viewer')) throw stop;
+      },
+    };
+    client.transaction = (run) => run(client);
+    await expect(openBootStores('postgres://gifts21@localhost/gifts21', () => client)).rejects.toBe(
+      stop,
+    );
+    const barrierAt = order.indexOf('barrier');
+    expect(barrierAt).toBeGreaterThan(-1);
+    expect(barrierAt).toBeLessThan(order.findIndex((text) => text.includes('btc_usd_daily')));
+    expect(barrierAt).toBeLessThan(order.findIndex((text) => text.includes('api_log')));
+    expect(vi.mocked(waitForDbChangeCompaction)).toHaveBeenCalledWith(client);
   });
 
   let warn: ReturnType<typeof vi.spyOn>;

@@ -5,9 +5,11 @@ import type { SqlClient } from '@/lib/auth/sql';
 import {
   compactDbChangeHistory,
   DB_CHANGE_COMPACTED_MARKER,
+  DB_CHANGE_COMPACTION_ATTEMPT_MARKER,
   DB_CHANGE_SCHEMA_SQL,
   listDbChanges,
   migrateDbChangeSchema,
+  waitForDbChangeCompaction,
 } from '@/lib/db-change';
 import { DEBUG_DB_SECRET_COLUMNS } from '@/lib/debug-db';
 
@@ -361,6 +363,38 @@ class ScriptSql implements SqlClient {
   }
 }
 
+describe('waitForDbChangeCompaction', () => {
+  it('passes at once without a running cleanup, and waits on its lock while one runs', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const free = new ScriptSql();
+      await waitForDbChangeCompaction(free);
+      expect(free.statements).toEqual(['SELECT pg_try_advisory_xact_lock($1) AS ok']);
+      expect(free.transactions).toBe(1);
+      expect(events(warn)).toEqual([]);
+
+      const running = new ScriptSql();
+      running.lockOk = false;
+      await waitForDbChangeCompaction(running);
+      expect(running.statements).toEqual([
+        'SELECT pg_try_advisory_xact_lock($1) AS ok',
+        'SELECT pg_advisory_xact_lock($1)',
+      ]);
+      expect(running.params[1]).toEqual(running.params[0]);
+      expect(events(warn)).toEqual(['db_change.compaction.boot_waits']);
+
+      const script = new ScriptSql();
+      await waitForDbChangeCompaction({
+        query: (text, params) => script.query(text, params),
+        execute: (text, params) => script.execute(text, params),
+      });
+      expect(script.statements).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+
 describe('compactDbChangeHistory', () => {
   it('copies in id batches, swaps under the lock, and returns the counts per class', async () => {
     const sql = new ScriptSql();
@@ -422,6 +456,32 @@ describe('compactDbChangeHistory', () => {
     });
     expect(sql.statements).toHaveLength(1);
     expect(sql.transactions).toBe(0);
+    const attempted = new ScriptSql();
+    attempted.marker = DB_CHANGE_COMPACTION_ATTEMPT_MARKER;
+    expect((await compactDbChangeHistory(attempted)).status).toBe('attempted');
+    expect(attempted.statements).toHaveLength(1);
+    const racedAttempt = new ScriptSql();
+    racedAttempt.insideMarker = DB_CHANGE_COMPACTION_ATTEMPT_MARKER;
+    expect((await compactDbChangeHistory(racedAttempt)).status).toBe('attempted');
+  });
+
+  it('commits the attempt marker after the writer wait and before the copy', async () => {
+    const sql = new ScriptSql();
+    await compactDbChangeHistory(sql);
+    const at = (needle: string): number =>
+      sql.statements.findIndex((text) => text.includes(needle));
+    expect(sql.statements[at('COMMENT ON TABLE')]).toBe(
+      `COMMENT ON TABLE db_change IS '${DB_CHANGE_COMPACTION_ATTEMPT_MARKER}'`,
+    );
+    expect(at('AS done')).toBeLessThan(at('COMMENT ON TABLE'));
+    expect(at('COMMENT ON TABLE')).toBeLessThan(at('CREATE TEMP TABLE'));
+    // The zap keep set and the removal rule share the set-or-clear test.
+    const keep = sql.statements[at('INSERT INTO db_change_zap_keep')] ?? '';
+    expect(keep).toContain("(jsonb_typeof(d.before -> 'payer_account_id') = 'null')");
+    expect(keep).toContain("<> (jsonb_typeof(d.after -> 'payer_account_id') = 'null')");
+    expect(sql.statements[at('WITH src')]).toContain(
+      "<> (jsonb_typeof(d.after -> 'payer_account_id') = 'null')",
+    );
   });
 
   it('is unavailable without transactions, busy without the advisory lock, and already done inside', async () => {

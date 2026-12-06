@@ -241,8 +241,44 @@ export async function migrateDbChangeSchema(
   }
 }
 
+/**
+ * Boot barrier of the history cleanup. While another process runs
+ * {@link compactDbChangeHistory}, its transaction holds ACCESS SHARE locks
+ * that writers pass but the boot DDL of this process (`ALTER TABLE`,
+ * `DROP TRIGGER`) would wait for, and every write would then queue behind that DDL.
+ * So a SQL boot waits on the cleanup's advisory lock before its first
+ * migration and goes on once the cleanup has committed or rolled back. Without
+ * a running cleanup it takes and releases the lock at once.
+ *
+ * @param sql - Parameter-bound SQL client; without `transaction` it returns at once.
+ * @returns Resolves when no cleanup runs.
+ */
+export async function waitForDbChangeCompaction(sql: SqlClient): Promise<void> {
+  if (sql.transaction === undefined) {
+    return;
+  }
+  await sql.transaction(async (tx) => {
+    const free = single(
+      await tx.query<{ ok: boolean }>('SELECT pg_try_advisory_xact_lock($1) AS ok', [
+        COMPACTION_LOCK_KEY,
+      ]),
+    );
+    if (!free.ok) {
+      logEvent('db_change.compaction.boot_waits');
+      await tx.query('SELECT pg_advisory_xact_lock($1)', [COMPACTION_LOCK_KEY]);
+    }
+  });
+}
+
 /** Table comment that marks a `db_change` whose history was cleaned once. */
 export const DB_CHANGE_COMPACTED_MARKER = 'db_change history compacted v1';
+/**
+ * Table comment set, in its own committed statement, right before the copy
+ * starts. A run that does not finish (failure, restart) leaves it, and no boot
+ * starts the copy again on its own: an operator removes the comment
+ * (`COMMENT ON TABLE db_change IS NULL`) once there is free space again.
+ */
+export const DB_CHANGE_COMPACTION_ATTEMPT_MARKER = 'db_change history compaction attempted v1';
 
 /** Advisory lock key of the cleanup, so two processes never run it at once. */
 const COMPACTION_LOCK_KEY = 2_112_026_120_601;
@@ -276,12 +312,16 @@ export interface DbChangeCompactionClass {
 /** Outcome of {@link compactDbChangeHistory}. */
 export interface DbChangeCompactionResult {
   /**
-   * `compacted`: the table was swapped. `already`: the marker is set, nothing
-   * read. `busy`: another process runs the cleanup. `unavailable`: the client
-   * has no transactions. `waiting`: older transactions did not end in time, or
-   * the exclusive lock was not granted; nothing changed and the next boot tries again.
+   * `compacted`: the table was swapped. `already`: the done marker is set,
+   * nothing read. `attempted`: an earlier run started the copy and did not
+   * finish; nothing is done until an operator clears the attempt marker.
+   * `busy`: another process runs the cleanup. `unavailable`: the client has no
+   * transactions. `waiting`: older writers did not end in time (before any
+   * copy; the next boot tries again), or the exclusive lock was not granted
+   * after the copy (the attempt marker stays). Nothing changed in every case
+   * but `compacted`.
    */
-  status: 'compacted' | 'already' | 'busy' | 'unavailable' | 'waiting';
+  status: 'compacted' | 'already' | 'attempted' | 'busy' | 'unavailable' | 'waiting';
   classes: DbChangeCompactionClass[];
   /** Milliseconds the exclusive lock on `db_change` was held (0 when not taken). */
   lockMs: number;
@@ -312,11 +352,23 @@ interface BatchRow extends ClassRow {
 
 /** Internal signal that rolls the cleanup back without an error log. */
 class CompactionDeferred extends Error {
-  constructor(readonly status: 'busy' | 'waiting' | 'already') {
+  constructor(readonly status: 'busy' | 'waiting' | 'already' | 'attempted') {
     super(status);
     this.name = 'CompactionDeferred';
   }
 }
+
+/**
+ * A `nostr_zap_receipt` UPDATE row `d` of the flip loop: in the window, only
+ * `payer_account_id` changed, and it was set or cleared (exactly one side is
+ * null). A change from one account to another (the account merge) is not one.
+ */
+const ZAP_FLIP_SQL = `d.op = 'UPDATE' AND d.table_name = 'nostr_zap_receipt'
+        AND d.at >= '${ZAP_FLIP_FROM}'::timestamptz AND d.at < '${ZAP_FLIP_UNTIL}'::timestamptz
+        AND jsonb_typeof(d.before) = 'object' AND jsonb_typeof(d.after) = 'object'
+        AND db_change_changed_columns(d.before, d.after) = ARRAY['payer_account_id']::text[]
+        AND (jsonb_typeof(d.before -> 'payer_account_id') = 'null')
+          <> (jsonb_typeof(d.after -> 'payer_account_id') = 'null')`;
 
 /** The removal rules of the cleanup as one SQL expression over row `d`. */
 function removableSql(logTables: readonly string[]): string {
@@ -331,10 +383,7 @@ function removableSql(logTables: readonly string[]): string {
     .join('\n      ');
   return `CASE
       ${inserts}
-      WHEN d.op = 'UPDATE' AND d.table_name = 'nostr_zap_receipt'
-        AND d.at >= '${ZAP_FLIP_FROM}'::timestamptz AND d.at < '${ZAP_FLIP_UNTIL}'::timestamptz
-        AND jsonb_typeof(d.before) = 'object' AND jsonb_typeof(d.after) = 'object'
-        AND db_change_changed_columns(d.before, d.after) = ARRAY['payer_account_id']::text[]
+      WHEN ${ZAP_FLIP_SQL}
         THEN NOT EXISTS (SELECT 1 FROM db_change_zap_keep AS z WHERE z.id = d.id)
       WHEN d.op = 'UPDATE' THEN db_change_operational_only(d.table_name, d.before, d.after)
       ELSE false
@@ -379,20 +428,24 @@ function single<T>(rows: readonly T[]): T {
  * `wallet_balance_snapshot` whose source row still exists, UPDATE rows that
  * changed only operational columns ({@link DB_CHANGE_SCHEMA_SQL},
  * `db_change_operational_only`), and the `nostr_zap_receipt` UPDATE rows that
- * changed only `payer_account_id` from 2026-09-14 to 2026-11-10 except the
- * first and the last such row of each receipt. Every other row keeps its
- * bytes, `id`, `at`, and `txid`.
+ * changed only `payer_account_id` from 2026-09-14 to 2026-11-10 by setting or
+ * clearing it (not a move from one account to another), except the first and
+ * the last such row of each receipt. Every other row keeps its bytes, `id`,
+ * `at`, and `txid`.
  *
  * It copies the kept rows into a new table in id batches inside one
- * transaction that holds only a share lock on `db_change`, so the
- * application's triggers keep writing. Then it takes the exclusive lock,
- * copies the rows written meanwhile, checks per class that kept + removed =
- * before, swaps the tables (primary key, both indexes and the check under
- * their names, sequence ownership and default, both immutability triggers,
- * owner, privileges), marks the new table with
+ * transaction that holds only ACCESS SHARE locks (which writers pass), so the
+ * application's triggers keep writing; {@link waitForDbChangeCompaction} keeps
+ * the DDL of another boot from queueing behind those locks. Right before the
+ * copy it commits {@link DB_CHANGE_COMPACTION_ATTEMPT_MARKER} on a separate
+ * connection, so a run that does not finish is never repeated by a boot alone.
+ * Then it takes the exclusive lock, copies the rows written meanwhile, checks
+ * per class that kept + removed = before, swaps the tables (primary key, both
+ * indexes and the check under their names, sequence ownership and default,
+ * both immutability triggers, owner, privileges), marks the new table with
  * {@link DB_CHANGE_COMPACTED_MARKER}, and drops the old table. A failed check
- * or any error rolls everything back. With the marker set, it reads one
- * catalog row and returns.
+ * or any error rolls everything else back. With either marker set, it reads
+ * one catalog value and returns.
  *
  * @param sql - SQL client with `transaction`.
  * @param options - Batch size, wait, clock, and sleep for tests.
@@ -413,14 +466,19 @@ export async function compactDbChangeHistory(
     classes: [],
     lockMs: 0,
   });
-  const marked = async (client: SqlClient): Promise<boolean> =>
-    single(
+  /** `already` or `attempted` from the table comment, `null` when the cleanup may run. */
+  const markedAs = async (client: SqlClient): Promise<'already' | 'attempted' | null> => {
+    const { marker } = single(
       await client.query<{ marker: string | null }>(
         `SELECT obj_description('public.db_change'::regclass, 'pg_class') AS marker`,
       ),
-    ).marker === DB_CHANGE_COMPACTED_MARKER;
-  if (await marked(sql)) {
-    return none('already');
+    );
+    if (marker === DB_CHANGE_COMPACTED_MARKER) return 'already';
+    return marker === DB_CHANGE_COMPACTION_ATTEMPT_MARKER ? 'attempted' : null;
+  };
+  const marker = await markedAs(sql);
+  if (marker !== null) {
+    return none(marker);
   }
   if (sql.transaction === undefined) {
     return none('unavailable');
@@ -435,8 +493,9 @@ export async function compactDbChangeHistory(
       if (!lock.ok) {
         throw new CompactionDeferred('busy');
       }
-      if (await marked(tx)) {
-        throw new CompactionDeferred('already');
+      const inside = await markedAs(tx);
+      if (inside !== null) {
+        throw new CompactionDeferred(inside);
       }
       // A writer takes its row-exclusive lock on db_change before nextval
       // hands it an id. So every transaction that may still hold an id at or
@@ -484,6 +543,9 @@ export async function compactDbChangeHistory(
         );
         if (found.ok) logTables.push(table);
       }
+      // Committed on its own connection before the copy writes anything: a
+      // run that does not finish is never started again by a boot alone.
+      await sql.execute(`COMMENT ON TABLE db_change IS '${DB_CHANGE_COMPACTION_ATTEMPT_MARKER}'`);
       await tx.execute(
         'CREATE TEMP TABLE db_change_zap_keep (id bigint PRIMARY KEY) ON COMMIT DROP',
       );
@@ -491,10 +553,7 @@ export async function compactDbChangeHistory(
         `INSERT INTO db_change_zap_keep (id)
          SELECT DISTINCT unnest(ARRAY[min(d.id), max(d.id)])
          FROM db_change AS d
-         WHERE d.table_name = 'nostr_zap_receipt' AND d.op = 'UPDATE'
-           AND d.at >= '${ZAP_FLIP_FROM}'::timestamptz AND d.at < '${ZAP_FLIP_UNTIL}'::timestamptz
-           AND jsonb_typeof(d.before) = 'object' AND jsonb_typeof(d.after) = 'object'
-           AND db_change_changed_columns(d.before, d.after) = ARRAY['payer_account_id']::text[]
+         WHERE ${ZAP_FLIP_SQL}
          GROUP BY d.after ->> 'event_id'`,
       );
       await tx.execute(`CREATE TABLE db_change_compact (

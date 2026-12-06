@@ -6,12 +6,14 @@
  * own scratch database, because the cleanup swaps the `db_change` table.
  */
 import { SQL } from 'bun';
-import { describe, expect, setDefaultTimeout, test } from 'bun:test';
+import { describe, expect, setDefaultTimeout, spyOn, test } from 'bun:test';
 import type { SqlClient } from '@/lib/auth/sql';
 import {
   compactDbChangeHistory,
   DB_CHANGE_COMPACTED_MARKER,
+  DB_CHANGE_COMPACTION_ATTEMPT_MARKER,
   migrateDbChangeSchema,
+  waitForDbChangeCompaction,
 } from '@/lib/db-change';
 import { withScratchDatabase } from './db-schema-reference';
 
@@ -502,6 +504,8 @@ async function seedHistory(client: SqlClient): Promise<Seeded> {
   removed.push(await flip('ev-a', null, payer, '2026-10-01T00:00:00Z'));
   await flip('ev-a', payer, null, '2026-11-10T23:59:59Z');
   await flip('ev-b', null, payer, '2026-10-02T00:00:00Z');
+  // An account merge moves the payer from one account to another: kept.
+  await flip('ev-a', payer, crypto.randomUUID(), '2026-10-03T00:00:00Z');
   // Outside the window: kept.
   await flip('ev-a', null, payer, '2026-11-11T00:00:00Z');
   await flip('ev-a', payer, null, '2026-09-13T23:59:59Z');
@@ -555,8 +559,8 @@ describe('C: one-time cleanup of the stored history', () => {
         expect(result.classes).toContainEqual({
           tableName: 'nostr_zap_receipt',
           op: 'UPDATE',
-          before: 8,
-          kept: 6,
+          before: 9,
+          kept: 7,
           removed: 2,
         });
 
@@ -753,6 +757,84 @@ describe('C: one-time cleanup of the stored history', () => {
         expect((await compactDbChangeHistory(client)).status).toBe('busy');
       });
       expect((await compactDbChangeHistory(client)).status).toBe('compacted');
+    });
+  });
+
+  test('a boot waits for a running cleanup before its DDL, so no write queues behind it', async () => {
+    await withLog(async (client) => {
+      let release: () => void = () => undefined;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let holding: () => void = () => undefined;
+      const held = new Promise<void>((resolve) => {
+        holding = resolve;
+      });
+      // Stands in for the cleanup of another process: its lock and its ACCESS SHARE on db_change.
+      const cleanup = client.transaction!(async (tx) => {
+        await tx.query('SELECT pg_advisory_xact_lock($1)', [2_112_026_120_601]);
+        await tx.query('SELECT count(*) FROM db_change');
+        holding();
+        await released;
+      });
+      await held;
+      const warn = spyOn(console, 'warn').mockImplementation(() => undefined);
+      try {
+        let passed = false;
+        const barrier = waitForDbChangeCompaction(client).then(() => {
+          passed = true;
+        });
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        expect(passed).toBe(false);
+        // Writers are not blocked meanwhile.
+        await client.execute(`INSERT INTO funding_grant VALUES ($1, 'during')`, [
+          crypto.randomUUID(),
+        ]);
+        release();
+        await cleanup;
+        await barrier;
+        expect(passed).toBe(true);
+        expect(warn.mock.calls.map((call) => String(call[0])).join('\n')).toContain(
+          'db_change.compaction.boot_waits',
+        );
+      } finally {
+        warn.mockRestore();
+      }
+    });
+  });
+
+  test('a run that started the copy and did not finish is not repeated until an operator clears the attempt marker', async () => {
+    await withLog(async (client) => {
+      await seedHistory(client);
+      await client.execute(
+        `COMMENT ON TABLE db_change IS '${DB_CHANGE_COMPACTION_ATTEMPT_MARKER}'`,
+      );
+      const before = await logRows(client);
+      expect(await compactDbChangeHistory(client)).toEqual({
+        status: 'attempted',
+        classes: [],
+        lockMs: 0,
+      });
+      expect(await logRows(client)).toEqual(before);
+      await client.execute('COMMENT ON TABLE db_change IS NULL');
+      expect((await compactDbChangeHistory(client)).status).toBe('compacted');
+    });
+  });
+
+  test('the attempt marker is committed before the copy, and a failed run leaves it and nothing else', async () => {
+    await withLog(async (client) => {
+      await seedHistory(client);
+      const before = await logRows(client);
+      // The copy fails: its new table already exists.
+      await client.execute('CREATE TABLE db_change_compact (id bigint)');
+      await expect(compactDbChangeHistory(client)).rejects.toThrow();
+      await client.execute('DROP TABLE db_change_compact');
+      expect(await logRows(client)).toEqual(before);
+      const [comment] = await client.query<{ c: string }>(
+        `SELECT obj_description('public.db_change'::regclass, 'pg_class') AS c`,
+      );
+      expect(comment?.c).toBe(DB_CHANGE_COMPACTION_ATTEMPT_MARKER);
+      expect((await compactDbChangeHistory(client)).status).toBe('attempted');
     });
   });
 });
