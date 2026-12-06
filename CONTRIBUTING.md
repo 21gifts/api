@@ -301,10 +301,6 @@ decided in `docs/schema/db_change.sql`:
   by application store methods. New public tables are covered on the next SQL boot
   (`migrateDbChangeSchema` after `migrateBannerSchema` / `migrateApiLogSchema` / `migrateFundingSchema` / `migrateTrustSchema` / `migrateNotificationSchema` / `migratePushSchema`) once the table exists. A
   missing table **fails** the write; it does not skip the log.
-- A writer that only moves its own schedule, lease, or poll time should not
-  write the row at all: a poll that observes nothing new writes nothing (the
-  operational-column exception keeps such writes out of the log, not out of
-  the write-ahead log). This is guidance for writers, not a further exception.
 - `db_change` is append-only at runtime. UPDATE, DELETE, and TRUNCATE on it
   **must** fail (exception `db_change is append-only`). Only migrations started
   by `migrateDbChangeSchema` may change stored rows: the once-per-boot hash of
@@ -314,12 +310,15 @@ decided in `docs/schema/db_change.sql`:
   history that applies the two exceptions above to the rows stored before them
   (a log-table INSERT row stays while it is the only copy, that is when its
   source row is gone) and removes the repeated sets and clears of
-  `nostr_zap_receipt.payer_account_id`: an UPDATE row of that table stored from
-  2026-09-14 to 2026-11-10 (UTC) may be removed only if its only changed column
-  (compared on the stored images) is `payer_account_id` and that change sets it
-  from null or clears it to null; of these rows, per receipt (`event_id`), the
-  first and the last (lowest and highest `id`) stay. A move from one account to
-  another and every row that changed any other column stay.
+  `nostr_zap_receipt.payer_account_id`. A candidate is an UPDATE row of that
+  table with `at >= 2026-09-14T00:00:00Z` and `at < 2026-11-11T00:00:00Z` whose
+  only changed column (compared on the stored images) is `payer_account_id` and
+  whose change sets it from null or clears it to null. Candidates of a receipt
+  (`event_id`) may be removed only when all of them set or clear one and the
+  same account; then the first and the last of them (lowest and highest `id`)
+  stay. A receipt whose candidates involve more than one account keeps all its
+  rows, and a move from one account to another and every row that changed any
+  other column stay.
   Every other stored row keeps its bytes, `id`, `at`, and `txid`. After that
   cleanup, `db_change` is append-only again exactly as before. No other code
   removes or changes a `db_change` row.
