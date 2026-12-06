@@ -16,7 +16,8 @@
 -- (compactDbChangeHistory in src/lib/db-change.ts): the same two rules applied
 -- to the rows already stored (a log-table INSERT row only while its source row
 -- exists), plus the repeated sets and clears of nostr_zap_receipt.payer_account_id
--- of 2026-09-14 to 2026-11-10 except the first and last per receipt, by copying
+-- of 2026-09-14 to 2026-11-10 (only for a receipt whose sets and clears all
+-- involve one account) except the first and last per receipt, by copying
 -- the kept rows into a new table and swapping it in. It is the only code that
 -- removes rows. Secret
 -- columns token, challenge, nostr_nsec_ciphertext, viewer_mnemonic_ciphertext,

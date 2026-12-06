@@ -504,6 +504,13 @@ async function seedHistory(client: SqlClient): Promise<Seeded> {
   removed.push(await flip('ev-a', null, payer, '2026-10-01T00:00:00Z'));
   await flip('ev-a', payer, null, '2026-11-10T23:59:59Z');
   await flip('ev-b', null, payer, '2026-10-02T00:00:00Z');
+  // A receipt whose sets and clears involve two accounts keeps every row.
+  const other = crypto.randomUUID();
+  await flip('ev-c', null, payer, '2026-09-15T00:00:00Z');
+  await flip('ev-c', payer, null, '2026-09-16T00:00:00Z');
+  await flip('ev-c', null, other, '2026-09-17T00:00:00Z');
+  await flip('ev-c', other, null, '2026-09-18T00:00:00Z');
+  await flip('ev-c', null, payer, '2026-09-19T00:00:00Z');
   // An account merge moves the payer from one account to another: kept.
   await flip('ev-a', payer, crypto.randomUUID(), '2026-10-03T00:00:00Z');
   // Outside the window: kept.
@@ -559,8 +566,8 @@ describe('C: one-time cleanup of the stored history', () => {
         expect(result.classes).toContainEqual({
           tableName: 'nostr_zap_receipt',
           op: 'UPDATE',
-          before: 9,
-          kept: 7,
+          before: 14,
+          kept: 12,
           removed: 2,
         });
 

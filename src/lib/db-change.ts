@@ -449,8 +449,9 @@ function single<T>(rows: readonly T[]): T {
  * changed only operational columns ({@link DB_CHANGE_SCHEMA_SQL},
  * `db_change_operational_only`), and the `nostr_zap_receipt` UPDATE rows that
  * changed only `payer_account_id` from 2026-09-14 to 2026-11-10 by setting or
- * clearing it (not a move from one account to another), except the first and
- * the last such row of each receipt. Every other row keeps its bytes, `id`,
+ * clearing it (not a move from one account to another), for a receipt whose
+ * such rows all involve one and the same account, except the first and the
+ * last such row of that receipt. Every other row keeps its bytes, `id`,
  * `at`, and `txid`.
  *
  * It copies the kept rows into a new table in id batches inside one
@@ -570,9 +571,17 @@ export async function compactDbChangeHistory(
       await tx.execute(
         'CREATE TEMP TABLE db_change_zap_keep (id bigint PRIMARY KEY) ON COMMIT DROP',
       );
+      // Per receipt: the first and the last set-or-clear row stay, and every
+      // such row stays when they involve more than one account.
       await tx.execute(
         `INSERT INTO db_change_zap_keep (id)
-         SELECT DISTINCT unnest(ARRAY[min(d.id), max(d.id)])
+         SELECT DISTINCT unnest(
+           CASE
+             WHEN count(DISTINCT COALESCE(d.after ->> 'payer_account_id', d.before ->> 'payer_account_id')) = 1
+               THEN ARRAY[min(d.id), max(d.id)]
+             ELSE array_agg(d.id)
+           END
+         )
          FROM db_change AS d
          WHERE ${ZAP_FLIP_SQL}
          GROUP BY d.after ->> 'event_id'`,
