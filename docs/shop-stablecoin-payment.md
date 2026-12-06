@@ -1470,7 +1470,11 @@ a row can be read by both; their budgets together stay below
 Orchestra's limit, as [Calls](#calls) states. One order can then be read
 by both containers less than 3 s apart, against Orchestra's guidance that
 one order should be polled no faster than every 3 s; the api accepts
-that for the overlap of a deploy, because the per-IP limit still holds. A
+that for the overlap of a deploy, because the per-IP limit still holds.
+Duty 2 keeps its schedule in each container's memory, so during the
+overlap both containers read each open payment at the full cadence; these
+reads go to the api's own LNURL server, not to Orchestra, and each read
+is applied under the payment's row locks, as before. A
 stop of duty 8 that costs no call (a stored final status, or 24 h after
 the order was found), like every `patchProof` schedule write of duties 5
 and 6 (not the first send of a `hex` proof, which writes `sent_at` and

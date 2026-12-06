@@ -1440,8 +1440,9 @@ place (`orchestra_refunded`, `orchestra_failed`, `proof_refused`), or when
 the final settlement read finds the BOLT11 unpaid (`expired_unpaid`). The
 final settlement read, 10 minutes after the BOLT11 expiry, sets
 `closed_at` on a payment that is not paid; a paid or closed payment never
-changes again. A settlement read that finds the BOLT11 unpaid or fails
-writes nothing: the watcher keeps the time of the next read in process
+changes again. A settlement read before the final one that finds the
+BOLT11 unpaid, and any failed read, writes nothing: the watcher keeps the
+time of the next read in process
 memory, and `next_settle_at` holds only the first read until the payment is
 paid or closed (a restart reads every open payment once, then follows the
 cadence again).
