@@ -495,7 +495,7 @@ The wallet rule in detail:
   its mnemonic is stored only as an
   AES-GCM envelope in `spark_viewer_key.viewer_mnemonic_ciphertext` under
   `NOSTR_NSEC_KEK`, with the KEK id in `viewer_kek_id`, and is never stored in
-  plaintext. By product-owner decision of 2026-11-27, a KEK rotation keeps the
+  plaintext. By product-owner decision of 2026-12-07, a KEK rotation keeps the
   replaced deployment viewer as a retired viewer: its mnemonic is stored only
   as an AES-GCM envelope in `spark_viewer_retired_key.mnemonic_ciphertext`
   under `NOSTR_NSEC_KEK` (never in plaintext) and is used only to read wallets
