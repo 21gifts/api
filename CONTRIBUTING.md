@@ -140,7 +140,7 @@ the default boot surface (today: `PostgresAuthStore`, `isUniqueViolation`, `sqlS
 `PostgresNotificationStore`, `migrateNotificationSchema`, `PostgresApiLogStore`,
 `PostgresDiagnosticStore`, `migrateDiagnosticSchema`,
 `PostgresDebugDbStore`, `DebugDbCursorError`,
-`migrateApiLogSchema`, `migrateDbChangeSchema`,
+`migrateApiLogSchema`, `migrateDbChangeSchema`, `compactDbChangeHistory`, `holdDbChangeBootLock`,
 `listDbChanges`, `DB_CHANGE_SCHEMA_SQL`,
 `parseKekHex`, `sealAesGcmEnvelope`, `parseRecoveryShareKek`, `encryptRecoveryShare`,
 `fillRatesForGiftRange`, `fillFiatRatesForGiftRange`, `fetchDailyCloses`, `parseCoinbaseCandles`,
@@ -267,14 +267,38 @@ undeclared deviation and is rejected. CI runs `e2e:check` then `e2e`.
 
 ### Durable writes (hard requirement)
 
-When `DATABASE_URL` is set, every INSERT, UPDATE, and DELETE on a public Postgres
-table **must** be reconstructable from append-only `db_change` with timestamp
-(`at`), operation (`op`: INSERT/UPDATE/DELETE), previous row (`before`; null on
-INSERT), and new row (`after`; null on DELETE). Example: a display-name change
-(`POST /me/name`) **must** produce an UPDATE row with the old and new `name` in
-plaintext. A durable write without that trail is forbidden — there **must** be no
-gap. Reviewers enforce this; `migrateDbChangeSchema` in `src/lib/db-change.ts` /
-`docs/schema/db_change.sql` is the attach path.
+When `DATABASE_URL` is set, every change a user or the business makes on a
+public Postgres table **must** be reconstructable, once: from append-only
+`db_change` with timestamp (`at`), operation (`op`: INSERT/UPDATE/DELETE),
+previous row (`before`; null on INSERT), and new row (`after`; null on DELETE),
+or, only for the INSERT of exception 1 below, from the row in its own table.
+Example: a display-name change (`POST /me/name`) **must** produce an UPDATE row
+with the old and new `name` in plaintext. Nothing a user did may be lost: a
+change that carries information about a user, a payment, a gift, a message, a
+status, a call, or a setting **must** be kept in this way, in `db_change`
+unless one of the two exceptions below applies; when in doubt, a change is
+logged in `db_change`. Data is stored once, and only what carries information
+(owner decision 2026-12-06, [CONCEPT.md](CONCEPT.md) decision log). Reviewers
+enforce this; `migrateDbChangeSchema` in `src/lib/db-change.ts` /
+`docs/schema/db_change.sql` is the attach path. Every INSERT, UPDATE, and
+DELETE writes a `db_change` row, apart from the no-op UPDATE (below), with at
+most these two exceptions, each decided in `docs/schema/db_change.sql`:
+
+1. **Log tables are stored once.** An INSERT into `api_log`, `diagnostic_event`,
+   or `wallet_balance_snapshot` need not be copied, because the row persists
+   unchanged in its own table. UPDATE and DELETE on these tables stay logged
+   with full `before` / `after`, so a later change or removal is never silent.
+   These three tables are the complete list; adding a table is a change of
+   this rule, not of the schema file.
+2. **Operational columns.** An UPDATE whose changed columns (compared on the
+   raw row images before redaction, like the no-op check) are all operational
+   columns of its table need not write a row. An UPDATE that changes any other
+   column is logged in full, operational columns included. The operational
+   columns are one explicit, reviewed list per table and column, never a name
+   pattern. A column is on it only if it is a worker lease, a poll schedule, or
+   a "last seen by our poller" time, and in each of these cases no route
+   returns it as user-facing history and no code reads it back from
+   `db_change`; adding a column needs that proof in the PR.
 
 - Logging is done by Postgres AFTER INSERT OR UPDATE OR DELETE **row** triggers
   named `trg_db_change` on every `public` table except `db_change` itself — **not**
@@ -282,10 +306,26 @@ gap. Reviewers enforce this; `migrateDbChangeSchema` in `src/lib/db-change.ts` /
   (`migrateDbChangeSchema` after `migrateBannerSchema` / `migrateApiLogSchema` / `migrateFundingSchema` / `migrateTrustSchema` / `migrateNotificationSchema` / `migratePushSchema`) once the table exists. A
   missing table **fails** the write; it does not skip the log.
 - `db_change` is append-only at runtime. UPDATE, DELETE, and TRUNCATE on it
-  **must** fail (exception `db_change is append-only`). `migrateDbChangeSchema`
-  may drop that trigger once per boot to hash plaintext `view_key` values that
-  still match a live `account.view_key`, then recreates it. Rows whose key no
-  longer matches a live account are left unchanged.
+  **must** fail (exception `db_change is append-only`). Only migrations started
+  by `migrateDbChangeSchema` may change stored rows: the once-per-boot hash of
+  plaintext `view_key` values that still match a live `account.view_key` (it
+  drops that trigger, rewrites, and recreates it; rows whose key no longer
+  matches a live account are left unchanged), and one cleanup of the stored
+  history that applies the two exceptions above to the rows stored before them
+  (a log-table INSERT row stays while it is the only copy, that is when its
+  source row is gone) and removes the repeated sets and clears of
+  `nostr_zap_receipt.payer_account_id`. A candidate is an UPDATE row of that
+  table with `at >= 2026-09-14T00:00:00Z` and `at < 2026-11-11T00:00:00Z` whose
+  only changed column (compared on the stored images) is `payer_account_id` and
+  whose change sets it from null or clears it to null. Candidates of a receipt
+  (`event_id`) may be removed only when all of them set or clear one and the
+  same account; then the first and the last of them (lowest and highest `id`)
+  stay. A receipt whose candidates involve more than one account keeps all its
+  rows, and a move from one account to another and every row that changed any
+  other column stay.
+  Every other stored row keeps its bytes, `id`, `at`, and `txid`. After that
+  cleanup, `db_change` is append-only again exactly as before. No other code
+  removes or changes a `db_change` row.
 - In the stored JSON, secret columns `token`, `challenge`, `nostr_nsec_ciphertext`,
   `viewer_mnemonic_ciphertext`, `nonce`, `view_key`, `endpoint`, `p256dh`, `auth`, `delivered_endpoints`, `skip_endpoints`, `session_token`, `recovery_share_ciphertext`, and `ciphertext` (`held_share_box`) are SHA-256 hex of the column text. All other columns, including
   `name`, stay plaintext except unchanged bytea columns on UPDATE, see below. Do not omit those secret keys from the JSON (rotation
@@ -303,9 +343,11 @@ gap. Reviewers enforce this; `migrateDbChangeSchema` in `src/lib/db-change.ts` /
   log.
 
 Weakening attach, logging from app code instead of triggers, omitting
-`before`/`after`, hashing `name`, dropping a public table from coverage, or
-landing a durable write without a `db_change` row in the **same PR** is an
-undeclared deviation and is rejected.
+`before`/`after`, hashing `name`, dropping a public table from coverage, adding
+a column to exception 2 without the proof above, adding a table to exception 1
+outside a change of this rule, or landing a
+durable write without a `db_change` row in the **same PR** (other than a no-op
+UPDATE and the two exceptions) is an undeclared deviation and is rejected.
 
 ### Database schema reference (hard requirement)
 

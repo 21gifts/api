@@ -40,6 +40,15 @@ import { PostgresWalletTransferStore } from '@/lib/wallet-transfer-store';
 import { PostgresWelcomeInvoiceReservationStore } from '@/lib/welcome-reservation';
 import { PostgresMemberEventStore } from '@/lib/member-event-store';
 import { PostgresShopIdentityStore } from '@/lib/shop-identity';
+import { holdDbChangeBootLock } from '@/lib/db-change';
+
+// The boot lock and the background history cleanup talk to Postgres locks
+// and catalogs that these scripted clients do not answer; both are covered in
+// src/__tests__/lib/db-change.test.ts and the Postgres tests.
+vi.mock('@/lib/db-change', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/db-change')>()),
+  holdDbChangeBootLock: vi.fn(async () => async () => undefined),
+}));
 
 function unusedClient(): SqlClient {
   return {
@@ -94,6 +103,45 @@ describe('openBootStores', () => {
     await expect(openBootStores('postgres://gifts21@localhost/gifts21', () => client)).rejects.toBe(
       viewerFailure,
     );
+  });
+
+  it('holds the db_change boot lock from before the first migration until the db_change DDL is done', async () => {
+    const order: string[] = [];
+    vi.mocked(holdDbChangeBootLock).mockImplementationOnce(async () => {
+      order.push('barrier');
+      return async () => {
+        order.push('release');
+      };
+    });
+    const stop = new Error('stop after the migrations');
+    // The Spark viewer key read after the migrations ends the boot.
+    const stopsHere = (text: string): boolean =>
+      order.includes('release') && text.toLowerCase().includes('spark_viewer');
+    const client: SqlClient = {
+      query: async <T>(text: string): Promise<T[]> => {
+        order.push(text);
+        if (stopsHere(text)) throw stop;
+        return [] as T[];
+      },
+      execute: async (text: string) => {
+        order.push(text);
+        if (stopsHere(text)) throw stop;
+      },
+    };
+    client.transaction = (run) => run(client);
+    await expect(openBootStores('postgres://gifts21@localhost/gifts21', () => client)).rejects.toBe(
+      stop,
+    );
+    const barrierAt = order.indexOf('barrier');
+    const releaseAt = order.indexOf('release');
+    expect(barrierAt).toBeGreaterThan(-1);
+    expect(barrierAt).toBeLessThan(order.findIndex((text) => text.includes('btc_usd_daily')));
+    expect(barrierAt).toBeLessThan(order.findIndex((text) => text.includes('api_log')));
+    // Released only after the db_change DDL, its attach loop.
+    const attachAt = order.findIndex((text) => text.includes('$attach$'));
+    expect(attachAt).toBeGreaterThan(barrierAt);
+    expect(releaseAt).toBeGreaterThan(attachAt);
+    expect(vi.mocked(holdDbChangeBootLock)).toHaveBeenCalledWith(client);
   });
 
   let warn: ReturnType<typeof vi.spyOn>;

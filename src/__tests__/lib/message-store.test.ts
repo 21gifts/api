@@ -13023,19 +13023,19 @@ describe('PostgresMessageStore', () => {
     await store.updateZapReceiptGift('r1', { payerAccountId: 'payer', giftReplyId: 'g1' });
     expect(sql.executes).toHaveLength(1);
     expect(sql.executes[0]?.text).toBe(
-      'UPDATE nostr_zap_receipt SET payer_account_id = $2, gift_reply_id = $3 WHERE event_id = $1',
+      'UPDATE nostr_zap_receipt SET payer_account_id = $2, gift_reply_id = $3 WHERE event_id = $1 AND (payer_account_id IS DISTINCT FROM $2 OR gift_reply_id IS DISTINCT FROM $3)',
     );
     expect(sql.executes[0]?.params).toEqual(['r1', 'payer', 'g1']);
     await store.updateZapReceiptGift('r1', { payerAccountId: null, comment: 'thanks' });
     expect(sql.executes).toHaveLength(2);
     expect(sql.executes[1]?.text).toBe(
-      'UPDATE nostr_zap_receipt SET payer_account_id = $2, comment = $3 WHERE event_id = $1',
+      'UPDATE nostr_zap_receipt SET payer_account_id = $2, comment = $3 WHERE event_id = $1 AND (payer_account_id IS DISTINCT FROM $2 OR comment IS DISTINCT FROM $3)',
     );
     expect(sql.executes[1]?.params).toEqual(['r1', null, 'thanks']);
     await store.updateZapReceiptGift('r1', { payerPubkey: '85'.repeat(32) });
     expect(sql.executes).toHaveLength(3);
     expect(sql.executes[2]?.text).toBe(
-      'UPDATE nostr_zap_receipt SET payer_pubkey = $2 WHERE event_id = $1',
+      'UPDATE nostr_zap_receipt SET payer_pubkey = $2 WHERE event_id = $1 AND (payer_pubkey IS DISTINCT FROM $2)',
     );
     expect(sql.executes[2]?.params).toEqual(['r1', '85'.repeat(32)]);
     const listed = await store.listZapReceiptsAwaitingGiftReply(10);

@@ -94,6 +94,17 @@ const ACCEPTED_LONG_MS = 60 * 60_000;
 /** Payments already reported as `accepted` for long, per service (once per process). */
 const acceptedLongSeen = new WeakMap<ShopPayments, Set<string>>();
 
+/**
+ * Next settlement read per payment, per service, in process memory (Watcher,
+ * duty 2). The durable `next_settle_at` holds only the first read and is
+ * cleared when the payment is paid or closed, so a read that observes nothing
+ * new writes no row. The due query leaves out payments scheduled later and
+ * orders the due ones by this time (a payment not read yet by its
+ * `next_settle_at`), so the payments take turns. A restart reads every open
+ * payment once, then follows this schedule again.
+ */
+const settleSchedule = new WeakMap<ShopPayments, Map<string, number>>();
+
 /** External calls a duty may still make this tick, and the fetch that counts them. */
 interface CallBudget {
   /** Calls left; every call through `fetchImpl` takes one. */
@@ -242,9 +253,21 @@ function alertAcceptedLong(
  * @param nowMs - Clock.
  */
 async function settle(shop: ShopPayments, nowMs: number): Promise<void> {
+  const schedule = settleSchedule.get(shop) ?? new Map<string, number>();
+  settleSchedule.set(shop, schedule);
   const due = await shop.store.transaction((tx) =>
-    tx.duePayments('settle', nowMs, SETTLE_PER_TICK),
+    tx.duePayments('settle', nowMs, SETTLE_PER_TICK, schedule),
   );
+  if (due.length < SETTLE_PER_TICK) {
+    // Every due payment was returned, so a due entry that was not is paid,
+    // closed, or no longer due in the table: forget it.
+    const returned = new Set(due.map((payment) => payment.id));
+    for (const [paymentId, nextMs] of schedule) {
+      if (nextMs <= nowMs && !returned.has(paymentId)) {
+        schedule.delete(paymentId);
+      }
+    }
+  }
   alertAcceptedLong(shop, due, nowMs);
   const { lnurlServer, fetchImpl } = shop.deps;
   // Every read ends before the tick goes on (and before a failing tick lets
@@ -258,7 +281,12 @@ async function settle(shop: ShopPayments, nowMs: number): Promise<void> {
         SHOP_WORKER_CALL_TIMEOUT_MS,
       );
       const settled = outcome === 'settled' ? true : outcome === 'open' ? false : null;
-      await shop.applySettlement(payment.id, settled, shop.deps.now());
+      const nextMs = await shop.applySettlement(payment.id, settled, shop.deps.now());
+      if (nextMs === null) {
+        schedule.delete(payment.id);
+      } else {
+        schedule.set(payment.id, nextMs);
+      }
     }),
   );
   const failed = outcomes.find(
