@@ -1253,7 +1253,11 @@ describe('backfillExternalZappers', () => {
       }
     }
     const auth = new RetiredSignerAuthStore();
-    const row = backfillRow(fixture.receipt.id, { ...fixture.receipt }, 'retired-key-backfill-parent');
+    const row = backfillRow(
+      fixture.receipt.id,
+      { ...fixture.receipt },
+      'retired-key-backfill-parent',
+    );
     const store = new BackfillRowsStore([row]);
     const parentId = await seedStore({
       store,

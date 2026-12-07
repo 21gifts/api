@@ -242,8 +242,7 @@ through the reader on every pass, and its 0 is stored.
   published; it is not signed again.
 - **Old npubs.** The old Nostr public keys are no longer used; an old shop
   npub resolves to no shop.
-- **Direct messages to an old npub.** Inbound direct messages (kind 4 and
-  1059) are fetched only for the current keys, and a retired key never opens
+- **Direct messages to an old npub.** Inbound direct messages (kind 4 and 1059) are fetched only for the current keys, and a retired key never opens
   one. A message an outside Nostr contact sends to a member's old npub, also
   one sent shortly before the restart and not yet fetched, is never received;
   the contact sees the member's replies come from the new npub.
