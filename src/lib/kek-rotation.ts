@@ -460,9 +460,8 @@ function nostrKeysDidNotOpen(failed: number): Error {
  * @param kekId - Current `NOSTR_NSEC_KEK_ID`.
  * @param previous - `NOSTR_NSEC_KEK_PREVIOUS`, or `undefined`.
  * @param batch - Page size.
- * @throws `KEK rotation stopped: <n> Nostr key(s) are stored under another
- *   NOSTR_NSEC_KEK_ID; set NOSTR_NSEC_KEK_PREVIOUS to the previous
- *   NOSTR_NSEC_KEK` when there are such rows and `previous` is unset;
+ * @throws `KEK rotation stopped: <n> Nostr key(s) are stored under another NOSTR_NSEC_KEK_ID; set NOSTR_NSEC_KEK_PREVIOUS to the previous NOSTR_NSEC_KEK`
+ *   when there are such rows and `previous` is unset;
  *   {@link nostrKeysDidNotOpen} with the total count when one does not open.
  */
 async function assertStaleNostrEnvelopesOpen(
@@ -900,18 +899,15 @@ async function rotateRecoveryShares(
  *   recovery keys, and optional keygen and batch size.
  * @returns Counts per category, and the rotated account and shop ids for the
  *   republish of their announcements.
- * @throws `NOSTR_NSEC_KEK does not open the keys stored under
- *   NOSTR_NSEC_KEK_ID <id>; a new key value needs a new id` or
- *   `RECOVERY_SHARE_KEK does not open the recovery shares stored under
- *   RECOVERY_SHARE_KEK_ID <id>; a new key value needs a new id` (nothing
- *   written); `KEK rotation stopped: <n> Nostr key(s) are stored under
- *   another NOSTR_NSEC_KEK_ID; set NOSTR_NSEC_KEK_PREVIOUS to the previous
- *   NOSTR_NSEC_KEK` or `KEK rotation stopped: <n> Nostr key(s) did not open
- *   with NOSTR_NSEC_KEK_PREVIOUS` (nothing written);
- *   Error('KEK rotation needs SQL transactions') without a transaction port;
- *   `KEK rotation stopped: <n> recovery share(s) did not open with
- *   RECOVERY_SHARE_KEK_PREVIOUS` when the previous key does not open every
- *   share (no share is deleted or overwritten); SQL and key generation errors.
+ * @throws Nothing written:
+ *   `NOSTR_NSEC_KEK does not open the keys stored under NOSTR_NSEC_KEK_ID <id>; a new key value needs a new id`,
+ *   `RECOVERY_SHARE_KEK does not open the recovery shares stored under RECOVERY_SHARE_KEK_ID <id>; a new key value needs a new id`,
+ *   `KEK rotation stopped: <n> Nostr key(s) are stored under another NOSTR_NSEC_KEK_ID; set NOSTR_NSEC_KEK_PREVIOUS to the previous NOSTR_NSEC_KEK`,
+ *   or `KEK rotation stopped: <n> Nostr key(s) did not open with NOSTR_NSEC_KEK_PREVIOUS`.
+ *   Error('KEK rotation needs SQL transactions') without a transaction port.
+ *   `KEK rotation stopped: <n> recovery share(s) did not open with RECOVERY_SHARE_KEK_PREVIOUS`
+ *   when the previous key does not open every share (no share is deleted or
+ *   overwritten). SQL and key generation errors.
  */
 export async function rotateKeks(
   sql: SqlClient,

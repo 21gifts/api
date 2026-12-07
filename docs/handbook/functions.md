@@ -3263,10 +3263,10 @@ Reads the country of a map pin from its coordinates with the offline boundary da
 
 ## Function: parseKekHex
 
-- **Purpose:** Parse a 32-byte AES key given as 64 lowercase hex characters (surrounding whitespace is trimmed). It is the shared body of the two boot keys, `NOSTR_NSEC_KEK` and `RECOVERY_SHARE_KEK`.
+- **Purpose:** Parse a 32-byte AES key given as 64 lowercase hex characters (surrounding whitespace is trimmed). It is the shared body of the two boot keys, `NOSTR_NSEC_KEK` and `RECOVERY_SHARE_KEK`, and of the two previous keys of a KEK rotation, `RECOVERY_SHARE_KEK_PREVIOUS` and `NOSTR_NSEC_KEK_PREVIOUS`.
 - **Inputs:** `name`, the environment variable name used in the messages, and the env string or `undefined`.
-- **Returns / side effects:** 32-byte `Uint8Array`. Throws `<name> is required when DATABASE_URL is set` for a missing or blank value and `<name> must be 64 lowercase hex characters` for anything else that is not 64 lowercase hex. No I/O; never logs the value.
-- **Used by:** `parseNostrKek`, `parseRecoveryShareKek`, and `parsePreviousRecoveryShareKek`, all on the SQL path of `openBootStores`.
+- **Returns / side effects:** 32-byte `Uint8Array`. Throws `<name> is required when DATABASE_URL is set` for a missing or blank value and `<name> must be 64 lowercase hex characters` for anything else that is not 64 lowercase hex. No I/O; never logs the value. The two previous-key parsers call it only for a set, non-blank value, so an unset previous key never reaches the "required" message.
+- **Used by:** `parseNostrKek`, `parseRecoveryShareKek`, `parsePreviousRecoveryShareKek`, and `parsePreviousNostrKek`, all on the SQL path of `openBootStores`.
 
 ## Function: parseKekId
 

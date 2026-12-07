@@ -62,9 +62,9 @@ export function parseRecoveryShareKek(raw: string | undefined, nostrKek: Uint8Ar
  * @param keys - The parsed current `RECOVERY_SHARE_KEK` and `NOSTR_NSEC_KEK`.
  * @returns 32-byte key material, or `undefined` when unset or blank.
  * @throws `RECOVERY_SHARE_KEK_PREVIOUS must be 64 lowercase hex characters`
- *   for a malformed value; `RECOVERY_SHARE_KEK_PREVIOUS must differ from
- *   RECOVERY_SHARE_KEK` or `… must differ from NOSTR_NSEC_KEK` when it equals
- *   one of them.
+ *   for a malformed value; `RECOVERY_SHARE_KEK_PREVIOUS must differ from RECOVERY_SHARE_KEK`
+ *   or `RECOVERY_SHARE_KEK_PREVIOUS must differ from NOSTR_NSEC_KEK` when it
+ *   equals one of them.
  */
 export function parsePreviousRecoveryShareKek(
   raw: string | undefined,
