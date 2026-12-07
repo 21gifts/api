@@ -431,6 +431,100 @@ export function shownFiatFromBody(
 }
 
 /**
+ * How far a shown amount may sit above the server's spot value of the same
+ * sats. It absorbs spot movement between the payer's price and the server's
+ * stored quote (the same 10 % as the welcome exception in `routes/invoices.ts`).
+ */
+export const SHOWN_FIAT_SPOT_TOLERANCE_PERCENT = 10;
+
+/** Result of {@link checkShownFiatAgainstSpot}. */
+export type ShownFiatSpotCheck = 'within' | 'above' | 'unchecked';
+
+/**
+ * Check the amounts a payer was shown against the server's spot value of the
+ * invoice sats.
+ *
+ * A shown amount of 0 or null claims nothing and needs no rate. Any other
+ * amount, in cents, may be at most the exact spot value of `sats` in that
+ * currency plus {@link SHOWN_FIAT_SPOT_TOLERANCE_PERCENT}. The limit is not
+ * rounded to a cent in the payer's favour, so a gift worth less than a cent
+ * may only show 0.00, and many tiny gifts cannot add up to more than their
+ * sats are worth plus the tolerance. Integer math only.
+ *
+ * @param fiat - Normalized shown amounts ({@link shownFiatFromBody}).
+ * @param sats - Invoice sats.
+ * @param rates - Fiat per 1 BTC from the stored spot quote, or null without a
+ *   usable quote.
+ * @returns `above` when any amount is over that limit; otherwise `unchecked`
+ *   when any amount that claims something has no usable rate (or no quote);
+ *   otherwise `within`.
+ */
+export function checkShownFiatAgainstSpot(
+  fiat: FiatAmounts,
+  sats: number,
+  rates: Partial<Record<'USD' | 'CHF' | 'EUR' | 'PHP', string>> | null,
+): ShownFiatSpotCheck {
+  const shown = [
+    [fiat.usd, 'USD'],
+    [fiat.chf, 'CHF'],
+    [fiat.eur, 'EUR'],
+    [fiat.php, 'PHP'],
+  ] as const;
+  let unchecked = false;
+  for (const [amount, code] of shown) {
+    const cents = amount === null ? null : centsFromAmount(amount);
+    if (cents === null || cents <= 0) {
+      continue;
+    }
+    const rate = rates?.[code];
+    const parts = rate === undefined ? null : decimalParts(rate);
+    if (parts === null || parts.numerator <= 0n) {
+      unchecked = true;
+      continue;
+    }
+    // Exact limit in cents: sats * rate * (100 + tolerance) / 10^8, rate = numerator / 10^scale.
+    // Over it exactly when cents * 10^8 * 10^scale > sats * numerator * (100 + tolerance).
+    if (
+      BigInt(cents) * BigInt(SATS_PER_BTC) * 10n ** BigInt(parts.scale) >
+      BigInt(sats) * parts.numerator * BigInt(100 + SHOWN_FIAT_SPOT_TOLERANCE_PERCENT)
+    ) {
+      return 'above';
+    }
+  }
+  return unchecked ? 'unchecked' : 'within';
+}
+
+/**
+ * Price invoice sats at the stored spot quote, for a gift whose amounts the
+ * server pins itself because the payer sent none.
+ *
+ * Each currency is the exact spot value of `sats` in cents, rounded down
+ * (`floor(sats × fiatPerBtc × 100 / 10^8)`), so it never favours the payer
+ * and always passes {@link checkShownFiatAgainstSpot} at the same rates. A
+ * currency without a usable rate is null. Integer math only.
+ *
+ * @param sats - Invoice sats (non-negative whole number).
+ * @param rates - Fiat per 1 BTC from a fresh stored spot quote.
+ * @returns The four amounts as two-decimal strings, or null per currency.
+ */
+export function spotFiatFromSats(
+  sats: number,
+  rates: Partial<Record<'USD' | 'CHF' | 'EUR' | 'PHP', string>>,
+): FiatAmounts {
+  const price = (code: 'USD' | 'CHF' | 'EUR' | 'PHP'): string | null => {
+    const rate = rates[code];
+    const parts = rate === undefined ? null : decimalParts(rate);
+    if (parts === null || parts.numerator <= 0n) {
+      return null;
+    }
+    const value = BigInt(sats) * parts.numerator * 100n;
+    const cents = value / (BigInt(SATS_PER_BTC) * 10n ** BigInt(parts.scale));
+    return `${String(cents / 100n)}.${String(cents % 100n).padStart(2, '0')}`;
+  };
+  return { usd: price('USD'), chf: price('CHF'), eur: price('EUR'), php: price('PHP') };
+}
+
+/**
  * Convert one quote, or `null` when that cross is missing.
  *
  * @param usdCents - Integer USD cents.

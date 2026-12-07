@@ -6,13 +6,14 @@ Source: [src/lib/auth/schema.ts](../../../src/lib/auth/schema.ts)
 
 ## Columns
 
-| Column       | Kind                    | Database type              | Nullable | Default | References                   |
-| ------------ | ----------------------- | -------------------------- | -------- | ------- | ---------------------------- |
-| `id`         | Free text (primary key) | `text`                     | No       | –       | –                            |
-| `account_id` | UUID (foreign key)      | `uuid`                     | No       | –       | [`account`.`id`](account.md) |
-| `ciphertext` | Binary                  | `bytea`                    | No       | –       | –                            |
-| `created_at` | Date/time               | `timestamp with time zone` | No       | –       | –                            |
-| `updated_at` | Date/time               | `timestamp with time zone` | No       | –       | –                            |
+| Column             | Kind                    | Database type              | Nullable | Default | References                   |
+| ------------------ | ----------------------- | -------------------------- | -------- | ------- | ---------------------------- |
+| `id`               | Free text (primary key) | `text`                     | No       | –       | –                            |
+| `account_id`       | UUID (foreign key)      | `uuid`                     | No       | –       | [`account`.`id`](account.md) |
+| `ciphertext`       | Binary                  | `bytea`                    | No       | –       | –                            |
+| `created_at`       | Date/time               | `timestamp with time zone` | No       | –       | –                            |
+| `updated_at`       | Date/time               | `timestamp with time zone` | No       | –       | –                            |
+| `owner_account_id` | UUID (foreign key)      | `uuid`                     | Yes      | –       | [`account`.`id`](account.md) |
 
 ## Indexes
 
@@ -29,5 +30,6 @@ None.
 
 ```mermaid
 erDiagram
+    "held_share_box" }o..o| "account" : "owner_account_id"
     "held_share_box" }o..|| "account" : "account_id"
 ```

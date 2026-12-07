@@ -9,6 +9,7 @@ import {
   type MessageRow,
 } from '@/lib/message';
 import {
+  collectingFiatCreditCurrency,
   InMemoryMessageStore,
   MESSAGE_SCHEMA_SQL,
   migrateMessageSchema,
@@ -17,8 +18,31 @@ import {
   type MessageInvoiceAttempt,
   type ZapIngestRow,
 } from '@/lib/message-store';
+import type { FiatAmounts } from '@/lib/money';
 import { shopTextProblem } from '@/lib/shop-place';
 import { resolveMediaDir, videoFilePath } from '@/lib/video';
+
+describe('collectingFiatCreditCurrency', () => {
+  it('names the currency of a repayable typed fiat ask that is not funded, and nothing else', () => {
+    const credit = {
+      goalRepayable: true as const,
+      goalFundedAt: null,
+      goalCurrency: 'CHF' as const,
+      goalAmount: '100.00',
+    };
+    expect(collectingFiatCreditCurrency(credit)).toBe('CHF');
+    expect(collectingFiatCreditCurrency({ ...credit, goalCurrency: 'PHP' })).toBe('PHP');
+    // Funded (or closed, which stamps it too), not repayable, a bitcoin ask,
+    // or no typed amount: no credit currency.
+    expect(
+      collectingFiatCreditCurrency({ ...credit, goalFundedAt: new Date('2026-11-01T00:00:00Z') }),
+    ).toBeNull();
+    expect(collectingFiatCreditCurrency({ ...credit, goalRepayable: null })).toBeNull();
+    expect(collectingFiatCreditCurrency({ ...credit, goalCurrency: 'BTC' })).toBeNull();
+    expect(collectingFiatCreditCurrency({ ...credit, goalAmount: null })).toBeNull();
+    expect(collectingFiatCreditCurrency({})).toBeNull();
+  });
+});
 
 class MockSql implements SqlClient {
   executes: { text: string; params: readonly unknown[] }[] = [];
@@ -208,6 +232,10 @@ describe('MESSAGE_SCHEMA_SQL', () => {
     expect(MESSAGE_SCHEMA_SQL.join('\n')).toMatch(
       /ALTER TABLE message_invoice ADD COLUMN IF NOT EXISTS heart boolean NOT NULL DEFAULT false/,
     );
+    // Nullable without default: rows before the column stay NULL, i.e. unchecked.
+    expect(MESSAGE_SCHEMA_SQL).toContain(
+      'ALTER TABLE message_invoice ADD COLUMN IF NOT EXISTS fiat_spot_checked boolean',
+    );
     expect(MESSAGE_SCHEMA_SQL.join('\n')).toMatch(
       /CREATE TABLE IF NOT EXISTS message_translation/i,
     );
@@ -333,6 +361,16 @@ describe('MESSAGE_SCHEMA_SQL', () => {
     expect(frozenColumn).toBeGreaterThan(closedColumn);
     expect(fundedBackfill).toBeGreaterThan(frozenColumn);
     expect(recordedBackfill).toBeGreaterThan(fundedBackfill);
+    // The boot backfill only stamps a null goal_funded_at, with the shared
+    // funded rule on stored totals, so a running plan never moves.
+    const fundedBackfillSql = MESSAGE_SCHEMA_SQL[fundedBackfill] ?? '';
+    expect(fundedBackfillSql).toMatch(/WHERE goal_repayable IS TRUE\s+AND goal_funded_at IS NULL/);
+    expect(fundedBackfillSql).toContain("WHEN 'EUR' THEN COALESCE(message.fiat_eur, 0)\n");
+    expect(fundedBackfillSql).toMatch(/>= ROUND\(message\.goal_amount, 2\)/);
+    expect(fundedBackfillSql).toContain(
+      'ELSE message.goal_sats IS NOT NULL AND message.goal_sats > 0 AND message.sats >= message.goal_sats',
+    );
+    expect(fundedBackfillSql).not.toMatch(/\$\d/);
     const repairSql = MESSAGE_SCHEMA_SQL.find((statement) => statement.includes('FROM pg_trigger'));
     expect(repairSql).toContain("tgname = 'trg_db_change'");
     expect(repairSql).toContain("jsonb_typeof(nostr_event) = 'string'");
@@ -3574,6 +3612,131 @@ describe('InMemoryMessageStore', () => {
     expect((await store.getById('nogoal'))?.goalTermDays).toBeNull();
   });
 
+  it('funds a fiat ask when its collected ask currency reaches the typed amount', async () => {
+    const store = new InMemoryMessageStore();
+    const usd = (amount: string | null): FiatAmounts => ({
+      usd: amount,
+      chf: null,
+      eur: null,
+      php: null,
+    });
+    // Far below goalSats, but the USD total reaches the typed 1.005 (1.01 in cents).
+    await store.create({
+      ...EARLY,
+      id: 'fiat-funded',
+      goalSats: 1_000_000,
+      goalCurrency: 'USD',
+      goalAmount: '1.005',
+      goalRepayable: true,
+      goalTermDays: 1,
+    });
+    await store.addSats('fiat-funded', 10, usd('1.00'));
+    expect((await store.getById('fiat-funded'))?.goalFundedAt).toBeNull();
+    await store.recordZapReceipt('fiat-funded-gift', 'fiat-funded', 1, usd('0.01'));
+    const fundedAt = (await store.getById('fiat-funded'))?.goalFundedAt;
+    expect(fundedAt).toBeInstanceOf(Date);
+    await store.addSats('fiat-funded', 5, usd('9.00'));
+    expect((await store.getById('fiat-funded'))?.goalFundedAt?.getTime()).toBe(fundedAt?.getTime());
+
+    // Past goalSats, but no USD snapshot and only 0.50 USD: still collecting.
+    await store.create({
+      ...LATE,
+      id: 'fiat-sats-only',
+      goalSats: 100,
+      goalCurrency: 'USD',
+      goalAmount: '1.00',
+      goalRepayable: true,
+      goalTermDays: 1,
+    });
+    await store.addSats('fiat-sats-only', 500, null);
+    await store.addSats('fiat-sats-only', 500, usd('0.50'));
+    expect((await store.getById('fiat-sats-only'))?.goalFundedAt).toBeNull();
+    // A delta on a zero-sat credit adds nothing.
+    await store.addSats('fiat-sats-only', 0, usd('0.50'));
+    expect((await store.getById('fiat-sats-only'))?.goalFundedAt).toBeNull();
+
+    // A typed amount that rounds to 0 cents is never reached. POST /messages
+    // refuses such a repayable fiat ask, so only a row written directly can
+    // hold one; the store still must not treat it as funded.
+    await store.create({
+      ...LATE,
+      id: 'fiat-dust',
+      goalSats: 1,
+      goalCurrency: 'USD',
+      goalAmount: '0.001',
+      goalRepayable: true,
+      goalTermDays: 1,
+    });
+    await store.addSats('fiat-dust', 5, usd('0.01'));
+    expect((await store.getById('fiat-dust'))?.goalFundedAt).toBeNull();
+
+    // A fiat ask without a typed amount keeps the sat rule.
+    await store.create({
+      ...LATE,
+      id: 'fiat-untyped',
+      goalSats: 100,
+      goalCurrency: 'CHF',
+      goalAmount: null,
+      goalRepayable: true,
+      goalTermDays: 1,
+    });
+    await store.addSats('fiat-untyped', 100, null);
+    expect((await store.getById('fiat-untyped'))?.goalFundedAt).toBeInstanceOf(Date);
+
+    // An empty or unparsable typed amount is no typed amount (SQL can only
+    // hold NULL there): the sat rule decides, and a fiat snapshot alone does not.
+    for (const goalAmount of ['', 'abc']) {
+      const id = `fiat-unparsable-${goalAmount === '' ? 'empty' : goalAmount}`;
+      await store.create({
+        ...LATE,
+        id,
+        goalSats: 100,
+        goalCurrency: 'EUR',
+        goalAmount,
+        goalRepayable: true,
+        goalTermDays: 1,
+      });
+      await store.addSats(id, 99, { usd: null, chf: null, eur: '999.00', php: null });
+      expect((await store.getById(id))?.goalFundedAt).toBeNull();
+      await store.addSats(id, 1, null);
+      expect((await store.getById(id))?.goalFundedAt).toBeInstanceOf(Date);
+    }
+
+    // A collected total that does not parse reaches nothing.
+    await store.create(
+      {
+        ...LATE,
+        id: 'fiat-bad-total',
+        goalSats: 1,
+        goalCurrency: 'USD',
+        goalAmount: '1.00',
+        goalRepayable: true,
+        goalTermDays: 1,
+      },
+      undefined,
+      undefined,
+      undefined,
+      usd('n/a'),
+    );
+    await store.addSats('fiat-bad-total', 5, null);
+    expect((await store.getById('fiat-bad-total'))?.goalFundedAt).toBeNull();
+
+    // A BTC ask keeps the sat rule.
+    await store.create({
+      ...LATE,
+      id: 'btc-ask',
+      goalSats: 100,
+      goalCurrency: 'BTC',
+      goalAmount: '100',
+      goalRepayable: true,
+      goalTermDays: 1,
+    });
+    await store.addSats('btc-ask', 99, null);
+    expect((await store.getById('btc-ask'))?.goalFundedAt).toBeNull();
+    await store.addSats('btc-ask', 1, null);
+    expect((await store.getById('btc-ask'))?.goalFundedAt).toBeInstanceOf(Date);
+  });
+
   it('create stores null goalSats on a reply even when the row asked for one', async () => {
     const store = new InMemoryMessageStore();
     await store.create(EARLY);
@@ -5926,7 +6089,13 @@ describe('InMemoryMessageStore', () => {
         21,
         'aa'.repeat(32),
         new Date('2026-08-28T12:00:00.000Z'),
-        { amountUsd: '0.02', amountChf: '0.02', amountEur: '0.02', amountPhp: '1.25' },
+        {
+          fiatPinned: true,
+          amountUsd: '0.02',
+          amountChf: '0.02',
+          amountEur: '0.02',
+          amountPhp: '1.25',
+        },
       ],
       [
         'new',
@@ -5934,7 +6103,7 @@ describe('InMemoryMessageStore', () => {
         1,
         'bb'.repeat(32),
         new Date('2026-08-28T12:00:01.000Z'),
-        { amountUsd: null, amountChf: null, amountEur: null, amountPhp: null },
+        { fiatPinned: true, amountUsd: null, amountChf: null, amountEur: null, amountPhp: null },
       ],
       ['other-note', 'note-b', 2, 'cc'.repeat(32), new Date('2026-08-28T12:00:02.000Z'), {}],
     ] as const) {
@@ -5983,6 +6152,49 @@ describe('InMemoryMessageStore', () => {
       },
     ]);
     expect(await store.heartSenders('note-empty')).toEqual([]);
+  });
+
+  it('heartSenders returns no fiat for a heart whose amounts were never pinned', async () => {
+    const store = new InMemoryMessageStore();
+    const paymentHash = 'dd'.repeat(32);
+    const at = new Date('2026-08-28T12:00:00.000Z');
+    await store.recordInvoiceAttempt({
+      id: 'inv-unpinned',
+      createdAt: at,
+      messageId: 'note-a',
+      payerAccountId: 'payer',
+      authorAccountId: 'a',
+      amountSats: 1,
+      lightningAddress: null,
+      zapRequest: null,
+      result: 'ok',
+      httpStatus: 200,
+      pr: null,
+      paymentHash,
+      description: null,
+      descriptionHash: null,
+      isNip57Invoice: false,
+      lnurlResponse: null,
+      fiatPinned: false,
+      amountUsd: '5.00',
+      amountChf: '4.00',
+      amountEur: '4.50',
+      amountPhp: '999999.00',
+      heart: true,
+    });
+    await store.claimZapPayment(paymentHash, 'receipt-unpinned', at);
+    expect(await store.heartSenders('note-a')).toEqual([
+      {
+        accountId: 'payer',
+        name: null,
+        sats: 1,
+        amountUsd: null,
+        amountChf: null,
+        amountEur: null,
+        amountPhp: null,
+        createdAt: at,
+      },
+    ]);
   });
 
   it('heartSenders filters unpaid, non-heart, and foreign rows and breaks ties by id desc', async () => {
@@ -9715,6 +9927,41 @@ describe('PostgresMessageStore', () => {
     expect(sql.executes).toEqual([]);
   });
 
+  it('funds a fiat ask in SQL from its collected currency, not from sats', async () => {
+    const sql = new MockSql();
+    const store = new PostgresMessageStore(sql);
+    await store.addSats('m1', 7, { usd: '1.00', chf: null, eur: null, php: null });
+    const added = sql.executes[0]?.text ?? '';
+    expect(added).toMatch(
+      /WHEN message\.goal_currency IN \('USD','CHF','EUR','PHP'\) AND message\.goal_amount IS NOT NULL/,
+    );
+    expect(added).toContain(
+      "WHEN 'USD' THEN COALESCE(message.fiat_usd, 0) + CASE WHEN $2::bigint = 0 THEN 0 ELSE COALESCE($3::numeric, 0) END",
+    );
+    expect(added).toContain(
+      'ELSE COALESCE(message.fiat_php, 0) + CASE WHEN $2::bigint = 0 THEN 0 ELSE COALESCE($6::numeric, 0) END',
+    );
+    expect(added).toMatch(/>= ROUND\(message\.goal_amount, 2\)/);
+    expect(added).toMatch(/ROUND\(message\.goal_amount, 2\) > 0/);
+    expect(added).toContain(
+      'ELSE message.goal_sats IS NOT NULL AND message.goal_sats > 0 AND message.sats + $2::bigint >= message.goal_sats',
+    );
+    expect(added).toMatch(/goal_funded_at IS NULL/);
+
+    sql.nextRows = [{ event_id: 'r1' }];
+    await store.recordZapReceipt('r1', 'm1', 7, {
+      usd: null,
+      chf: '0.90',
+      eur: null,
+      php: null,
+    });
+    const zap = sql.queries[0]?.text ?? '';
+    expect(zap).toContain(
+      "WHEN 'CHF' THEN COALESCE(message.fiat_chf, 0) + CASE WHEN inserted.sats = 0 THEN 0 ELSE COALESCE($5::numeric, 0) END",
+    );
+    expect(zap).toContain('AND message.sats + inserted.sats >= message.goal_sats');
+  });
+
   it('addReceivedSats updates received columns and leaves sats', async () => {
     const sql = new MockSql();
     const store = new PostgresMessageStore(sql);
@@ -10368,6 +10615,37 @@ describe('PostgresMessageStore', () => {
     expect(sql.executes[0]?.params[15]).toStrictEqual(row.lnurlResponse);
     expect(sql.executes[0]?.text).toMatch(/heart/);
     expect(sql.executes[0]?.params[23]).toBe(false);
+    // A new row always writes the check mark; only rows before the column are NULL.
+    expect(sql.executes[0]?.text).toMatch(/fiat_spot_checked/);
+    expect(sql.executes[0]?.params[24]).toBe(false);
+  });
+
+  it('recordInvoiceAttempt binds fiat_spot_checked true for a spot-checked pin', async () => {
+    const sql = new MockSql();
+    const store = new PostgresMessageStore(sql);
+    await store.recordInvoiceAttempt({
+      id: 'inv-checked',
+      createdAt: new Date('2026-08-28T00:00:00.000Z'),
+      messageId: 'm1',
+      payerAccountId: 'payer',
+      authorAccountId: 'author',
+      amountSats: 1,
+      lightningAddress: null,
+      zapRequest: null,
+      result: 'ok',
+      httpStatus: 200,
+      pr: 'lnbc1',
+      paymentHash: 'aa'.repeat(32),
+      description: null,
+      descriptionHash: null,
+      isNip57Invoice: true,
+      lnurlResponse: null,
+      fiatPinned: true,
+      fiatSpotChecked: true,
+      amountChf: '0.01',
+    });
+    expect(sql.executes[0]?.params[18]).toBe(true);
+    expect(sql.executes[0]?.params[24]).toBe(true);
   });
 
   it('recordInvoiceAttempt binds heart true', async () => {
@@ -10448,6 +10726,7 @@ describe('PostgresMessageStore', () => {
       amountChf: '4.00',
       amountEur: '4.50',
       amountPhp: '280.00',
+      fiatSpotChecked: true,
     };
     await store.recordInvoiceAttempt(row);
     expect(sql.executes[0]?.params.slice(18)).toEqual([
@@ -10457,6 +10736,7 @@ describe('PostgresMessageStore', () => {
       '4.50',
       '280.00',
       false,
+      true,
     ]);
   });
 
@@ -10575,6 +10855,7 @@ describe('PostgresMessageStore', () => {
         fiat_chf: '4.00',
         fiat_eur: '4.50',
         fiat_php: '280.00',
+        fiat_spot_checked: true,
       },
       {
         id: 'inv-pin-null',
@@ -10628,6 +10909,10 @@ describe('PostgresMessageStore', () => {
     expect(listed[5]?.amountChf).toBe('4.00');
     expect(listed[5]?.amountEur).toBe('4.50');
     expect(listed[5]?.amountPhp).toBe('280.00');
+    expect(listed[5]?.fiatSpotChecked).toBe(true);
+    // A row without the column (NULL, before it existed) reads as unchecked.
+    expect(listed[0]?.fiatSpotChecked).toBeUndefined();
+    expect(sql.queries[0]?.text).toMatch(/fiat_spot_checked/);
     expect(listed[6]?.fiatPinned).toBe(false);
     expect(listed[6]?.amountUsd).toBeNull();
     expect(listed[6]?.amountPhp).toBeNull();
@@ -12738,19 +13023,19 @@ describe('PostgresMessageStore', () => {
     await store.updateZapReceiptGift('r1', { payerAccountId: 'payer', giftReplyId: 'g1' });
     expect(sql.executes).toHaveLength(1);
     expect(sql.executes[0]?.text).toBe(
-      'UPDATE nostr_zap_receipt SET payer_account_id = $2, gift_reply_id = $3 WHERE event_id = $1',
+      'UPDATE nostr_zap_receipt SET payer_account_id = $2, gift_reply_id = $3 WHERE event_id = $1 AND (payer_account_id IS DISTINCT FROM $2 OR gift_reply_id IS DISTINCT FROM $3)',
     );
     expect(sql.executes[0]?.params).toEqual(['r1', 'payer', 'g1']);
     await store.updateZapReceiptGift('r1', { payerAccountId: null, comment: 'thanks' });
     expect(sql.executes).toHaveLength(2);
     expect(sql.executes[1]?.text).toBe(
-      'UPDATE nostr_zap_receipt SET payer_account_id = $2, comment = $3 WHERE event_id = $1',
+      'UPDATE nostr_zap_receipt SET payer_account_id = $2, comment = $3 WHERE event_id = $1 AND (payer_account_id IS DISTINCT FROM $2 OR comment IS DISTINCT FROM $3)',
     );
     expect(sql.executes[1]?.params).toEqual(['r1', null, 'thanks']);
     await store.updateZapReceiptGift('r1', { payerPubkey: '85'.repeat(32) });
     expect(sql.executes).toHaveLength(3);
     expect(sql.executes[2]?.text).toBe(
-      'UPDATE nostr_zap_receipt SET payer_pubkey = $2 WHERE event_id = $1',
+      'UPDATE nostr_zap_receipt SET payer_pubkey = $2 WHERE event_id = $1 AND (payer_pubkey IS DISTINCT FROM $2)',
     );
     expect(sql.executes[2]?.params).toEqual(['r1', '85'.repeat(32)]);
     const listed = await store.listZapReceiptsAwaitingGiftReply(10);
@@ -13396,8 +13681,19 @@ describe('PostgresMessageStore', () => {
       },
     ]);
     expect(sql.queries[0]?.text).toContain('LEFT JOIN account a');
-    expect(sql.queries[0]?.text).toContain('i.fiat_usd::text AS fiat_usd');
-    expect(sql.queries[0]?.text).toContain('i.fiat_php::text AS fiat_php');
+    // Only a pinned amount is public; an unpinned (refused) row reads null.
+    expect(sql.queries[0]?.text).toContain(
+      'CASE WHEN i.fiat_pinned THEN i.fiat_usd::text END AS fiat_usd',
+    );
+    expect(sql.queries[0]?.text).toContain(
+      'CASE WHEN i.fiat_pinned THEN i.fiat_chf::text END AS fiat_chf',
+    );
+    expect(sql.queries[0]?.text).toContain(
+      'CASE WHEN i.fiat_pinned THEN i.fiat_eur::text END AS fiat_eur',
+    );
+    expect(sql.queries[0]?.text).toContain(
+      'CASE WHEN i.fiat_pinned THEN i.fiat_php::text END AS fiat_php',
+    );
     expect(sql.queries[0]?.text).toContain('ORDER BY i.created_at DESC, i.id DESC');
     expect(sql.queries[0]?.params).toEqual([messageId]);
   });
@@ -14095,7 +14391,9 @@ describe('shop identity on message rows', () => {
         id,
         goalSats: 100,
         goalCurrency: currency,
-        goalAmount: '1.00',
+        // Above every gift-time amount below (at most 4.00), so the fiat credit is
+        // still collecting when it closes and the close freezes the payer cents.
+        goalAmount: '5.00',
         goalRepayable: true,
         goalTermDays: 1,
       });
@@ -14107,6 +14405,7 @@ describe('shop identity on message rows', () => {
       });
       await store.updateZapReceiptGift('receipt', { payerAccountId: 'giver' });
       await store.closeCredit(id, new Date('2099-11-11T12:00:00.000Z'));
+      expect((await store.getById(id))?.goalDebtFrozen).toBe(true);
       const [payer] = await store.listCreditPayers(id);
       expect(payer?.[currency.toLowerCase() as 'usd' | 'chf' | 'eur' | 'php']).toBe(
         currency === 'USD'

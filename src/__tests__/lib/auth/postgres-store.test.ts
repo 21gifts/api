@@ -3144,9 +3144,10 @@ describe('PostgresAuthStore social recovery', () => {
         params: ['acc'],
       });
       expect(texts[3]).toBe(
-        'INSERT INTO held_share_box (id, account_id, ciphertext, created_at, updated_at) VALUES ($1, $2, $3, to_timestamp($4::double precision / 1000.0), to_timestamp($4::double precision / 1000.0)) ON CONFLICT (id) DO UPDATE SET ciphertext = EXCLUDED.ciphertext, updated_at = EXCLUDED.updated_at WHERE held_share_box.account_id = EXCLUDED.account_id RETURNING id',
+        'INSERT INTO held_share_box (id, account_id, ciphertext, created_at, updated_at, owner_account_id) VALUES ($1, $2, $3, to_timestamp($4::double precision / 1000.0), to_timestamp($4::double precision / 1000.0), $5::uuid) ON CONFLICT (id) DO UPDATE SET ciphertext = EXCLUDED.ciphertext, updated_at = EXCLUDED.updated_at, owner_account_id = COALESCE(EXCLUDED.owner_account_id, held_share_box.owner_account_id) WHERE held_share_box.account_id = EXCLUDED.account_id RETURNING id',
       );
-      expect(created.tx.queries[3]?.params).toEqual([BOX, 'acc', created.ciphertext, NOW]);
+      // Without an owner the label parameter is NULL, so a replace keeps the stored label.
+      expect(created.tx.queries[3]?.params).toEqual([BOX, 'acc', created.ciphertext, NOW, null]);
       expect(await put([[holder()], [], [], [{ id: BOX }]]).result).toBe('created');
     });
 
@@ -3156,7 +3157,7 @@ describe('PostgresAuthStore social recovery', () => {
       expect(replaced.tx.queries).toHaveLength(3);
       // The third query is the upsert itself, not a count.
       expect(replaced.tx.queries[2]?.text).toContain('INSERT INTO held_share_box');
-      expect(replaced.tx.queries[2]?.params).toEqual([BOX, 'acc', replaced.ciphertext, NOW]);
+      expect(replaced.tx.queries[2]?.params).toEqual([BOX, 'acc', replaced.ciphertext, NOW, null]);
     });
 
     it('answers taken for another account’s id, also when one appears before the write', async () => {
@@ -3173,6 +3174,194 @@ describe('PostgresAuthStore social recovery', () => {
       expect(full.tx.queries).toHaveLength(3);
     });
 
+    const OWNER_AFTER = 'ffffffff-0000-4000-8000-000000000000';
+    const OWNER_BEFORE = '00000000-0000-4000-8000-000000000000';
+    const OWNER_LOCK = 'SELECT id FROM account WHERE id = $1 FOR KEY SHARE';
+    const putOwned = (script: unknown[][], ownerAccountId: string) => {
+      const tx = transactions(script);
+      const store = new PostgresAuthStore(new MockSql(), tx.db);
+      const ciphertext = Uint8Array.of(1, 2, 3);
+      return {
+        tx,
+        ciphertext,
+        result: store.putHeldShareBox({
+          accountId: 'acc',
+          id: BOX,
+          ciphertext,
+          now: NOW,
+          limit: 50,
+          ownerAccountId,
+        }),
+      };
+    };
+
+    it('locks holder and owner in id order and stores the owner label', async () => {
+      // Owner id after the holder id: holder first.
+      const after = putOwned(
+        [[holder()], [{ id: OWNER_AFTER }], [], [{ boxes: 0 }], [{ id: BOX }]],
+        OWNER_AFTER,
+      );
+      expect(await after.result).toBe('created');
+      expect(after.tx.queries[0]?.text).toContain('FOR UPDATE');
+      expect(after.tx.queries[1]).toEqual({ text: OWNER_LOCK, params: [OWNER_AFTER] });
+      expect(after.tx.queries[4]?.params).toEqual([BOX, 'acc', after.ciphertext, NOW, OWNER_AFTER]);
+
+      // Owner id before the holder id: owner first.
+      const before = putOwned(
+        [[{ id: OWNER_BEFORE }], [holder()], [{ account_id: 'acc' }], [{ id: BOX }]],
+        OWNER_BEFORE,
+      );
+      expect(await before.result).toBe('replaced');
+      expect(before.tx.queries[0]).toEqual({ text: OWNER_LOCK, params: [OWNER_BEFORE] });
+      expect(before.tx.queries[1]?.text).toContain('FOR UPDATE');
+      expect(before.tx.queries[3]?.params).toEqual([
+        BOX,
+        'acc',
+        before.ciphertext,
+        NOW,
+        OWNER_BEFORE,
+      ]);
+    });
+
+    it('answers unknown_owner without a write, and taken first for another account’s id', async () => {
+      const unknown = putOwned([[holder()], [], []], OWNER_AFTER);
+      expect(await unknown.result).toBe('unknown_owner');
+      expect(unknown.tx.queries).toHaveLength(3);
+      const unknownBefore = putOwned([[], [holder()], [{ account_id: 'acc' }]], OWNER_BEFORE);
+      expect(await unknownBefore.result).toBe('unknown_owner');
+      expect(unknownBefore.tx.queries).toHaveLength(3);
+      const taken = putOwned([[holder()], [], [{ account_id: 'other' }]], OWNER_AFTER);
+      expect(await taken.result).toBe('taken');
+    });
+
+    describe('owner label', () => {
+      const SELECT_BOX =
+        'SELECT owner_account_id::text AS owner_account_id FROM held_share_box WHERE id = $1 AND account_id = $2 FOR UPDATE';
+      const UPDATE_LABEL =
+        'UPDATE held_share_box SET owner_account_id = $3::uuid WHERE id = $1 AND account_id = $2 AND owner_account_id IS NULL RETURNING id';
+      const label = (script: unknown[][], ownerAccountId = OWNER_AFTER) => {
+        const tx = transactions(script);
+        const store = new PostgresAuthStore(new MockSql(), tx.db);
+        return {
+          tx,
+          result: store.labelHeldShareBox({ accountId: 'acc', id: BOX, ownerAccountId }),
+          texts: () => tx.queries.map((query) => query.text.replace(/\s+/g, ' ')),
+        };
+      };
+
+      it('throws without a transaction port', async () => {
+        const sql = new MockSql();
+        await expect(
+          new PostgresAuthStore(sql).labelHeldShareBox({
+            accountId: 'acc',
+            id: BOX,
+            ownerAccountId: OWNER_AFTER,
+          }),
+        ).rejects.toThrow('auth transactions are not configured');
+        expect(sql.queries).toEqual([]);
+      });
+
+      it('writes only the label of an unlabeled own box', async () => {
+        const labeled = label([
+          [holder()],
+          [{ id: OWNER_AFTER }],
+          [{ owner_account_id: null }],
+          [{ id: BOX }],
+        ]);
+        expect(await labeled.result).toBe('labeled');
+        const texts = labeled.texts();
+        expect(texts[0]).toContain('FOR UPDATE');
+        expect(texts[1]).toBe(OWNER_LOCK);
+        expect(texts[2]).toBe(SELECT_BOX);
+        expect(labeled.tx.queries[2]?.params).toEqual([BOX, 'acc']);
+        expect(texts[3]).toBe(UPDATE_LABEL);
+        expect(labeled.tx.queries[3]?.params).toEqual([BOX, 'acc', OWNER_AFTER]);
+        // Neither the ciphertext nor either time is written.
+        expect(texts[3]).not.toMatch(/ciphertext|updated_at|created_at/);
+      });
+
+      it('answers missing when the update writes no row (the box went away after the read)', async () => {
+        const gone = label([[holder()], [{ id: OWNER_AFTER }], [{ owner_account_id: null }], []]);
+        expect(await gone.result).toBe('missing');
+        expect(gone.texts()[3]).toBe(UPDATE_LABEL);
+      });
+
+      it('answers missing, unknown_owner, same, and labeled_other without a write', async () => {
+        const missing = label([[holder()], [{ id: OWNER_AFTER }], []]);
+        expect(await missing.result).toBe('missing');
+        expect(missing.tx.queries).toHaveLength(3);
+        const unknown = label([[], [holder()], [{ owner_account_id: null }]], OWNER_BEFORE);
+        expect(await unknown.result).toBe('unknown_owner');
+        expect(unknown.tx.queries[0]).toEqual({ text: OWNER_LOCK, params: [OWNER_BEFORE] });
+        expect(unknown.tx.queries).toHaveLength(3);
+        const same = label([
+          [holder()],
+          [{ id: OWNER_AFTER }],
+          [{ owner_account_id: OWNER_AFTER }],
+        ]);
+        expect(await same.result).toBe('same');
+        expect(same.tx.queries).toHaveLength(3);
+        const other = label([
+          [holder()],
+          [{ id: OWNER_AFTER }],
+          [{ owner_account_id: OWNER_BEFORE }],
+        ]);
+        expect(await other.result).toBe('labeled_other');
+        expect(other.tx.queries).toHaveLength(3);
+      });
+    });
+
+    it('lists the operator links without the ciphertext', async () => {
+      const sql = new MockSql();
+      const store = new PostgresAuthStore(sql);
+      sql.nextQueryRows = [
+        [
+          {
+            id: BOX,
+            account_id: 'acc',
+            owner_account_id: null,
+            created_at: new Date(NOW),
+            boxes: '3',
+          },
+          {
+            id: 'b'.repeat(32),
+            account_id: 'other',
+            owner_account_id: 'acc',
+            created_at: '1970-01-01T00:00:01.000Z',
+            boxes: '3',
+          },
+        ],
+      ];
+      expect(await store.listHeldShareBoxLinks('acc')).toEqual({
+        holds: [{ id: BOX, holderAccountId: 'acc', ownerAccountId: null, createdAt: NOW }],
+        heldBy: [
+          { id: 'b'.repeat(32), holderAccountId: 'other', ownerAccountId: 'acc', createdAt: 1000 },
+        ],
+        unlabeledElsewhere: 3,
+      });
+      // Exactly one statement: the lists and the count share one snapshot, so a
+      // label committed between two reads cannot drop a box from both.
+      const texts = sql.queries.map((query) => query.text.replace(/\s+/g, ' '));
+      expect(texts).toEqual([
+        'SELECT b.id, b.account_id::text AS account_id, b.owner_account_id::text AS owner_account_id, b.created_at, counted.boxes FROM (SELECT count(*)::int AS boxes FROM held_share_box WHERE owner_account_id IS NULL AND account_id <> $1) AS counted LEFT JOIN held_share_box AS b ON b.account_id = $1 OR b.owner_account_id = $1 ORDER BY b.created_at ASC, b.id COLLATE "C" ASC',
+      ]);
+      expect(texts.join(' ')).not.toContain('ciphertext');
+      expect(sql.queries.map((query) => query.params)).toEqual([['acc']]);
+
+      // An account without boxes gets the one count row with NULL box columns.
+      sql.nextQueryRows = [
+        [{ id: null, account_id: null, owner_account_id: null, created_at: null, boxes: 2 }],
+      ];
+      expect(await store.listHeldShareBoxLinks('none')).toEqual({
+        holds: [],
+        heldBy: [],
+        unlabeledElsewhere: 2,
+      });
+      // No row at all reads as zero.
+      sql.nextQueryRows = [[]];
+      expect((await store.listHeldShareBoxLinks('acc')).unlabeledElsewhere).toBe(0);
+    });
+
     it('lists oldest first and deletes only by id and account', async () => {
       const sql = new MockSql();
       const store = new PostgresAuthStore(sql);
@@ -3181,16 +3370,37 @@ describe('PostgresAuthStore social recovery', () => {
           {
             id: BOX,
             ciphertext: Uint8Array.of(1, 7),
+            owner_account_id: null,
             created_at: new Date(NOW),
             updated_at: '1970-01-01T00:00:01.000Z',
+          },
+          {
+            id: 'b'.repeat(32),
+            ciphertext: Uint8Array.of(1, 8),
+            owner_account_id: 'owner',
+            created_at: new Date(NOW),
+            updated_at: new Date(NOW),
           },
         ],
       ];
       expect(await store.listHeldShareBoxes('acc')).toEqual([
-        { id: BOX, ciphertext: Uint8Array.of(1, 7), createdAt: NOW, updatedAt: 1000 },
+        {
+          id: BOX,
+          ciphertext: Uint8Array.of(1, 7),
+          ownerAccountId: null,
+          createdAt: NOW,
+          updatedAt: 1000,
+        },
+        {
+          id: 'b'.repeat(32),
+          ciphertext: Uint8Array.of(1, 8),
+          ownerAccountId: 'owner',
+          createdAt: NOW,
+          updatedAt: NOW,
+        },
       ]);
       expect(sql.queries[0]?.text.replace(/\s+/g, ' ')).toBe(
-        'SELECT id, ciphertext, created_at, updated_at FROM held_share_box WHERE account_id = $1 ORDER BY created_at ASC, id COLLATE "C" ASC',
+        'SELECT id, ciphertext, owner_account_id::text AS owner_account_id, created_at, updated_at FROM held_share_box WHERE account_id = $1 ORDER BY created_at ASC, id COLLATE "C" ASC',
       );
       expect(sql.queries[0]?.params).toEqual(['acc']);
       await store.deleteHeldShareBox('acc', BOX);

@@ -16,7 +16,7 @@ daily-rate proportions are not a repayment pricing source. An open invoice and
 a settled part keep their stored sats. An unavailable spot leaves read-path sat
 fields null; an invoice path that needs those units answers 503.
 
-**Status**: living document. Last revised 2026-11-16 (a daily grant is paid only when the member's qualifying server-verified shop payments on the payout UTC day and the day before sum to at least 50 % of that grant, rounded up in whole sats from the stored BTC-USD spot; moderator stipends keep the 1-sat minimum, the welcome gift keeps its exception, and a missing or unusable stored spot or a roster skip fails closed). Before that, 2026-11-14 (the external spend worker path is removed: `PAYOUT_SIGNER=fond` queues payouts in `fond_payout` as before, unset or blank means no payout sink, and `spend` is rejected at boot; `GET /invoices/passkey`, `GET /invoices/eligible`, `GET /invoices/posted`, `POST /invoices`, `POST /invoices/proof`, `POST /spend/daily-instruction`, `GET` and `POST /funding/daily-roster/document`, and `POST /funding/daily-roster/worker/*` are removed; `SPEND_URL` is no longer read and `SPEND_API_TOKEN` is only the log reference key).
+**Status**: living document. Last revised 2026-11-27 (21.gifts was unreachable from 2026-11-18 through 2026-11-27, so by owner decision every credit repayment plan starts on 2026-11-28 UTC at the earliest: a plan that would start on the day after its credit filled before 2026-11-28 starts on 2026-11-28 instead (day 0 is 2026-11-28); all of its due days, `startsOn`, `dueOn`, `daysDue`, and the `overdue` flag of `GET /loans/open` move with it, paid day numbers stay paid, and a credit filled on 2026-11-28 or later starts the day after it filled. This one limit replaces the 2026-11-16 minimum and its exception for three credits). Before that, 2026-11-16 (a daily grant is paid only when the member's qualifying server-verified shop payments on the payout UTC day and the day before sum to at least 50 % of that grant, rounded up in whole sats from the stored BTC-USD spot; moderator stipends keep the 1-sat minimum, the welcome gift keeps its exception, and a missing or unusable stored spot or a roster skip fails closed). Before that, 2026-11-14 (the external spend worker path is removed: `PAYOUT_SIGNER=fond` queues payouts in `fond_payout` as before, unset or blank means no payout sink, and `spend` is rejected at boot; `GET /invoices/passkey`, `GET /invoices/eligible`, `GET /invoices/posted`, `POST /invoices`, `POST /invoices/proof`, `POST /spend/daily-instruction`, `GET` and `POST /funding/daily-roster/document`, and `POST /funding/daily-roster/worker/*` are removed; `SPEND_URL` is no longer read and `SPEND_API_TOKEN` is only the log reference key).
 
 ---
 
@@ -184,8 +184,9 @@ Public base URLs used in examples:
 | GET    | `/me/previous-wallets`                               | Bearer                                                            | Wallets the account had before a social recovery commit, each with its explorer soft balance or `null` (information only) (mounted only when `LNURL_SERVER_URL` and `PUBLIC_BASE_URL` resolve)                                                                                                                                                                                                                                                                                                                                                            |
 | DELETE | `/me/previous-wallets/:sparkPubkey`                  | Bearer                                                            | Drop one previous wallet together with its 21.gifts share; 204 (mounted only when `LNURL_SERVER_URL` and `PUBLIC_BASE_URL` resolve)                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | PUT    | `/fond/deposit-address`                              | Bearer (Fond account)                                             | Register the on-chain deposit address of the Fond wallet that `GET /fond/summary` publishes as `onchainAddress`; Bitcoin mainnet only (checksum verified), 400 otherwise; when `PAYOUT_SIGNER=fond`, otherwise 404                                                                                                                                                                                                                                                                                                                                        |
-| GET    | `/me/held-shares`                                    | Bearer                                                            | The caller's own held-share boxes (opaque ciphertext encrypted in the holder's browser), oldest first; always mounted                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| PUT    | `/me/held-shares/:id`                                | Bearer                                                            | Create (201) or replace (200) one of the caller's held-share boxes; 400 bad id or ciphertext; 409 `Box id in use` or `Too many held shares`; always mounted                                                                                                                                                                                                                                                                                                                                                                                               |
+| GET    | `/me/held-shares`                                    | Bearer                                                            | The caller's own held-share boxes (opaque ciphertext encrypted in the holder's browser, and the owner account id or null), oldest first; always mounted                                                                                                                                                                                                                                                                                                                                                                                                   |
+| PUT    | `/me/held-shares/:id`                                | Bearer                                                            | Create (201) or replace (200) one of the caller's held-share boxes, with an optional owner account id; 400 bad id, ciphertext, or owner; 404 unknown owner; 409 `Box id in use` or `Too many held shares`; always mounted                                                                                                                                                                                                                                                                                                                                 |
+| PUT    | `/me/held-shares/:id/owner`                          | Bearer                                                            | Label one of the caller's stored boxes with its owner account id; writes only the label; 200 also for the same owner again; 404 unknown box or owner; 409 another owner already set; always mounted                                                                                                                                                                                                                                                                                                                                                       |
 | DELETE | `/me/held-shares/:id`                                | Bearer                                                            | Delete one of the caller's held-share boxes; 204, idempotent; always mounted                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | POST   | `/lnurlpay/:pubkey`                                  | none                                                              | Forward wallet name registration (mounted only when `LNURL_SERVER_URL` and `PUBLIC_BASE_URL` resolve)                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | POST   | `/lnurlpay/:pubkey/transfer`                         | none                                                              | Forward the Lightning address transfer of a social recovery and commit the recovery on upstream 2xx (mounted only when `LNURL_SERVER_URL` and `PUBLIC_BASE_URL` resolve)                                                                                                                                                                                                                                                                                                                                                                                  |
@@ -281,7 +282,7 @@ Public base URLs used in examples:
 | POST   | `/funding/daily-roster/recipients`                   | Bearer, at least initiator (moderator and software developer 403) | 401 no session, then 403, then `{ accountId, amountUsd }` or `{ username, amountUsd }`. Route loads the account; the wallet does not matter. Unknown account → 400 Unknown person. Store load failure → 502 Daily roster is unavailable. The API store lists the account id. Success 200 is only `{ comment, paymentsEnabled, defaultAmountUsd, recipients: [{ address, amountUsd, accountId, username, name }], moderatorPaymentsEnabled, moderators: [{ address, amountUsd, accountId, username, name }] }`. Local bad body → Invalid person or amount. |
 | POST   | `/funding/daily-roster/recipients/update`            | Bearer, at least initiator (moderator and software developer 403) | 401 no session, then 403, then `{ username, amountUsd }` (or `{ address, amountUsd }` with the row's edit key). Success 200 is only `{ comment, paymentsEnabled, defaultAmountUsd, recipients: [{ address, amountUsd, accountId, username, name }], moderatorPaymentsEnabled, moderators: [{ address, amountUsd, accountId, username, name }] }`. `defaultAmountUsd` is always 1. 502 Daily roster is unavailable. String key + bad amount → Invalid address or amount; otherwise, or no such account, Unknown address.                                   |
 | POST   | `/funding/daily-roster/recipients/delete`            | Bearer, at least initiator (moderator and software developer 403) | 401 no session, then 403, then `{ username }` (or `{ address }` with the row's edit key). Success 200 is only `{ comment, paymentsEnabled, defaultAmountUsd, recipients: [{ address, amountUsd, accountId, username, name }], moderatorPaymentsEnabled, moderators: [{ address, amountUsd, accountId, username, name }] }`. `defaultAmountUsd` is always 1. 502 Daily roster is unavailable. Local bad body or no such account → Unknown address.                                                                                                         |
-| POST   | `/funding/daily-roster/moderators`                   | Bearer, at least initiator (moderator and software developer 403) | 401 no session, then 403, then `{ accountId, amountUsd }` or `{ username, amountUsd }`. Route loads the account; the wallet does not matter. Unknown account → 400 Unknown person. Store load failure → 502 Daily roster is unavailable. The API store lists the account id. Success 200 includes `moderatorPaymentsEnabled` and `moderators`. Moderator rows stay out of `recipients`. Local bad body → Invalid person or amount.                                                                                                                        |
+| POST   | `/funding/daily-roster/moderators`                   | Bearer, at least initiator (moderator and software developer 403) | 401 no session, then 403, then `{ accountId, amountUsd }` or `{ username, amountUsd }`. Route loads the account; the wallet does not matter. Unknown account → 400 Unknown person. A group member who earns no moderator-group pay (`software_developer`, `director`) → 400 Invalid person or amount. Store load failure → 502 Daily roster is unavailable. The API store lists the account id. Success 200 includes `moderatorPaymentsEnabled` and `moderators`. Moderator rows stay out of `recipients`. Local bad body → Invalid person or amount.     |
 | POST   | `/funding/daily-roster/moderators/update`            | Bearer, at least initiator (moderator and software developer 403) | 401 no session, then 403, then `{ username, amountUsd }` (or `{ address, amountUsd }` with the row's edit key) updates a stipend. Success 200 includes `moderatorPaymentsEnabled` and `moderators`. String key + bad amount → Invalid address or amount; otherwise, or no such account, Unknown address.                                                                                                                                                                                                                                                  |
 | POST   | `/funding/daily-roster/moderators/delete`            | Bearer, at least initiator (moderator and software developer 403) | 401 no session, then 403, then `{ username }` (or `{ address }` with the row's edit key) deletes a stipend. Success 200 includes `moderatorPaymentsEnabled` and `moderators`. Local bad body or no such account → Unknown address.                                                                                                                                                                                                                                                                                                                        |
 | POST   | `/funding/daily-roster/moderators/payments`          | Bearer, at least initiator (moderator and software developer 403) | 401 no session, then 403, then `{ enabled: boolean }` sets `moderatorPaymentsEnabled` only. Success 200 includes `moderatorPaymentsEnabled` and `moderators`. Non-boolean enabled → Invalid payments switch.                                                                                                                                                                                                                                                                                                                                              |
@@ -320,7 +321,7 @@ Public base URLs used in examples:
 | POST   | `/pos`                                               | Bearer                                                            | Pin one whole-sat amount for five minutes; ends the account's open shop payment                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | DELETE | `/pos`                                               | Bearer                                                            | Cancel every unexpired pending till charge and its open shop payment                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | GET    | `/conversations`                                     | Bearer                                                            | List visible private threads (per-row `unreadMessageCount`; envelope `unreadCount` is thread count)                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| GET    | `/conversations/moderator-group`                     | Bearer (moderator+)                                               | Open/ensure closed moderator-group tool                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| GET    | `/conversations/moderator-group`                     | Bearer (director+)                                                | Open/ensure closed moderator-group tool (group members: at least director, not the platform account)                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | POST   | `/conversations`                                     | Bearer                                                            | Open thread from a forum note (`forumMessageId`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | GET    | `/conversations/:id`                                 | Bearer                                                            | Oldest-first messages (`?sinceMessageId=` long-polls until that id exists)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | GET    | `/conversations/:id/messages/:messageId/photo`       | Bearer                                                            | Private photo 0 bytes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -340,6 +341,7 @@ Public base URLs used in examples:
 | POST   | `/debug/auth`                                        | none (signed challenge)                                           | Operator login with SSH keys: `{ challenge, signature }` → 15-minute key token of level `read`, `write`, or `admin`                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | GET    | `/debug/accounts`                                    | `Authorization: Bearer`                                           | Operator account listing (operator key token)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | GET    | `/debug/accounts/:id`                                | `Authorization: Bearer`                                           | Operator one-account detail (operator key token)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| GET    | `/debug/accounts/:id/held-shares`                    | `Authorization: Bearer`                                           | Operator read of the held-share boxes an account keeps and the boxes labelled with it, never a ciphertext (operator key token)                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | POST   | `/debug/accounts`                                    | `Authorization: Bearer`                                           | Operator provision name + optional username (operator key token)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | PATCH  | `/debug/accounts/:id`                                | `Authorization: Bearer`                                           | Operator set `role` / `username` / `platform` / `sessionRefused`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | POST   | `/debug/accounts/:id/session`                        | `Authorization: Bearer`                                           | Operator mint of a member bearer (operator key token)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -434,8 +436,9 @@ memory otherwise (a memory boot always starts from `LOGINS_OPEN_DEFAULT`).
 
 ## Role hierarchy
 
-Roles have explicit ranks: `basis` 0, `verified` 1, `moderator` 2,
-`fond` 3, `software_developer` 4, `initiator` 5, `founder` 6. A higher rank
+Roles have explicit ranks: `basis` 0, `verified` 1, `director` 2,
+`moderator` 3, `fond` 4, `software_developer` 5, `initiator` 6, `founder` 7.
+A higher rank
 can always do and see everything a lower rank can; equal ranks can do the
 same things. Every route that names a role names the **minimum** role:
 "Bearer (moderator+)" means that rank or higher, "Bearer (verified+)" means
@@ -445,19 +448,42 @@ that rank or higher. Permission text names the minimum rank only. Do not write
 is a defect. The one named exception is `earnsModeratorGroupPay` (no
 moderator-group payout for `software_developer`); `forumRateLimitExempt` is a
 normal minimum (`roleAtLeast(role, 'software_developer')`). The daily payout roster is `roleAtLeast(role, 'initiator')`, so the
-software developer, fond, and moderator are excluded. A state check on the
+software developer, fond, moderator, and director are excluded.
+
+The `director` (film director, user decision 2026-12-01) is a member of the
+closed Moderators group (`isModeratorGroupMember` is
+`roleAtLeast(role, 'director')`, platform account excluded) but not a
+moderator: every "Bearer (moderator+)" route and every staff tool stays
+`roleAtLeast(role, 'moderator')`, so a director has exactly the rights of
+`verified` plus the group (reading and writing `moderator_group`, its unread
+badge pin, and its Web Push). A director earns no moderator-group payout
+(`earnsModeratorGroupPay` also requires `roleAtLeast(role, 'moderator')`, a
+normal minimum, so the director needs no second named exception): no
+spend ping for a group message, no stipend invoice for a `groupMessageId`, no
+stipend in the `/debug/spend-ping` window replay, and
+`POST /funding/daily-roster/moderators` refuses a director (400 Invalid person
+or amount).
+
+A state check on the
 _subject_ of an action
 names its minimum too when the rule is cumulative: a
 subject already at or above moderator standing is
 `roleAtLeast(subject.role, 'moderator')`, so confirm, appoint, and the public
 propose edge never demote or hide an initiator, software developer, fond, or
-founder. The exact "subject is still `verified`" pending-proposal rule stays
-exact. Initiator and software developer are not created by propose, confirm,
+founder. A director is not at moderator standing: the public propose edge of
+a director stays private, and a confirm replay on a director answers 409
+instead of the already-moderator 200. Appoint refuses a subject at or above
+director standing that is not yet a moderator (`roleAtLeast(subject.role,
+'director')` → 409), so appoint never overwrites a director. The exact
+"subject is still `verified`" pending-proposal rule stays
+exact, so propose, confirm, and reject answer 409 for a director. Initiator,
+software developer, and director are not created by propose, confirm,
 or appoint. Only the boot UPDATE and operator `PATCH /debug/accounts/:id` set
-them. The boot migration runs under a fixed advisory lock. When the old
+them (the director only `PATCH /debug/accounts/:id`). The boot migration runs under a fixed advisory lock. When the old
 `account.staff_tag` column exists, it sets `role = 'software_developer'` for
 rows labelled `software_developer` whose role is `basis`, `verified`,
-`moderator`, or `fond` (every rank below software developer), then drops the
+`moderator`, or `fond` (every rank below software developer that existed
+then), then drops the
 column. An `initiator` or `founder` with that label keeps its role.
 
 ### `GET /healthz`
@@ -962,8 +988,9 @@ that account's wallet, which the survivor does not take over.
 Bearer session. The caller's own held-share boxes: social recovery shares
 this member keeps for other members, each encrypted in the holder's browser
 under a key from the holder's own 12 words (docs/social-recovery.md,
-Held-share boxes). The api never opens a box and does not know whose share it
-holds. Always mounted, also without the LNURL server.
+Held-share boxes). The api never opens a box. It returns the owner account id
+the holder's app reported for each box, which it cannot check against the
+ciphertext. Always mounted, also without the LNURL server.
 
 Missing/invalid bearer, or a `session_refused` account → **Response** `401`
 `{ "error": "Unauthorized" }`.
@@ -972,17 +999,22 @@ Store throw → **Response** `503` `{ "error": "Held shares are unavailable" }`
 and `account.held_shares.failed` `{ accountId }` with the error name and code.
 
 Success → **Response** `200`
-`{ "boxes": [ { "id", "ciphertext", "updatedAt" } ] }`, oldest first
-(creation time, then id). `id` is 32 lowercase hex, `ciphertext` the stored
-bytes as base64url without padding, `updatedAt` ISO 8601. No boxes →
+`{ "boxes": [ { "id", "ciphertext", "ownerAccountId", "updatedAt" } ] }`,
+oldest first (creation time, then id). `id` is 32 lowercase hex, `ciphertext`
+the stored bytes as base64url without padding, `ownerAccountId` the owner
+label (lowercase UUID) or `null` when the box has none, `updatedAt` ISO 8601
+(the last write of the ciphertext; labelling does not change it). No boxes →
 `{ "boxes": [] }`.
 
 ### `PUT /me/held-shares/:id`
 
 Bearer session. Creates or replaces one of the caller's boxes. `:id` is the
 box id the app chose (16 random bytes as 32 lowercase hex). Body
-`{ "ciphertext": "<base64url without padding>" }`; unknown keys are refused.
-Always mounted.
+`{ "ciphertext": "<base64url without padding>", "ownerAccountId"?: "<account id>" }`;
+unknown keys are refused. `ownerAccountId` is optional: without it the request
+works as before (a new box has no label, a replace keeps the stored label);
+with it the box's owner label is set to that account, also over a different
+stored label. Always mounted.
 
 Missing/invalid bearer → **Response** `401` `{ "error": "Unauthorized" }`.
 
@@ -993,8 +1025,16 @@ Bad JSON, another shape, text that is not canonical base64url without
 padding, decoded bytes outside 29–1024, or a first byte other than `0x01` →
 **Response** `400` `{ "error": "Expected a JSON body with a held share ciphertext" }`.
 
+`ownerAccountId` is present but not a UUID string (also `null`, a number, or
+an array) → **Response** `400`
+`{ "error": "Expected an owner account id" }`; it is the caller's own id →
+**Response** `400` `{ "error": "The owner must be another account" }`.
+
 The id belongs to another account → **Response** `409`
 `{ "error": "Box id in use" }`; nothing changes.
+
+`ownerAccountId` names no existing account → **Response** `404`
+`{ "error": "No account with that id" }`; nothing changes.
 
 A new id while the account already has 50 boxes → **Response** `409`
 `{ "error": "Too many held shares" }`. Replacing one of the 50 is allowed.
@@ -1009,12 +1049,55 @@ box id or the ciphertext.
 
 **Storage.** `held_share_box` (`docs/schema/held_share_box.sql`): primary key
 `id`, `account_id` (foreign key to `account` with `ON DELETE CASCADE`,
-indexed), `ciphertext`, `created_at`, `updated_at`. `ciphertext` is a secret
-column: `db_change` keeps only its SHA-256 and `GET /debug/db` only its
-length. Written in one locked step per account. A recovery commit keeps the
-account id and so the boxes; an account merge deletes the merged-away
-account's boxes. Migrated with the auth schema when `DATABASE_URL` is set and covered
-by `db_change`; in memory otherwise.
+indexed), `ciphertext`, `created_at`, `updated_at`, and nullable
+`owner_account_id` (foreign key to `account` with `ON DELETE SET NULL`).
+`ciphertext` is a secret column: `db_change` keeps only its SHA-256 and
+`GET /debug/db` only its length; `owner_account_id` stays plaintext there
+like any other column. Written in one locked step per account, which also
+locks the owner's account row so it cannot be deleted before the write
+commits. A recovery commit keeps the account id and so the boxes; an account
+merge deletes the merged-away account's boxes and sets the owner label to
+NULL on every box labelled with the merged-away account; deleting the owner
+account keeps the box and sets its label to NULL. Migrated with the auth
+schema when `DATABASE_URL` is set and covered by `db_change`; in memory
+otherwise.
+
+### `PUT /me/held-shares/:id/owner`
+
+Bearer session. Labels one of the caller's stored boxes with the owner account
+id the holder's app read from inside it, so an app can label its existing
+boxes in the background, one request per box. Body
+`{ "ownerAccountId": "<account id>" }`; unknown keys are refused. It writes
+only the label: never the ciphertext, the creation time or `updatedAt`.
+Always mounted.
+
+Missing/invalid bearer → **Response** `401` `{ "error": "Unauthorized" }`.
+
+`:id` does not match `^[0-9a-f]{32}$` → **Response** `400`
+`{ "error": "Expected a box id of 32 lowercase hex characters" }`.
+
+Bad JSON, another shape, or an `ownerAccountId` that is not a UUID →
+**Response** `400` `{ "error": "Expected an owner account id" }`. The caller's
+own id → **Response** `400` `{ "error": "The owner must be another account" }`.
+
+No box with that id under the caller's account (also another account's box,
+which stays unchanged, and a box a concurrent `DELETE` removed before the label
+was written) → **Response** `404` `{ "error": "Not found" }`.
+
+`ownerAccountId` names no existing account → **Response** `404`
+`{ "error": "No account with that id" }`.
+
+The box already names a different owner → **Response** `409`
+`{ "error": "Box has another owner" }`; nothing changes. Storing the box
+again with `PUT /me/held-shares/:id` and an `ownerAccountId` sets it anew.
+
+Store throw → **Response** `503` `{ "error": "Held shares are unavailable" }`
+and `account.held_shares.failed` `{ accountId }`.
+
+Success (label stored, or the same owner already stored) → **Response** `200`
+`{ "id", "ownerAccountId" }` (lowercase UUID). Logs
+`account.held_share.labeled` `{ accountId, changed }`; never the box id or the
+owner account id.
 
 ### `DELETE /me/held-shares/:id`
 
@@ -1454,7 +1537,12 @@ place (`orchestra_refunded`, `orchestra_failed`, `proof_refused`), or when
 the final settlement read finds the BOLT11 unpaid (`expired_unpaid`). The
 final settlement read, 10 minutes after the BOLT11 expiry, sets
 `closed_at` on a payment that is not paid; a paid or closed payment never
-changes again.
+changes again. A settlement read before the final one that finds the
+BOLT11 unpaid, and any failed read, writes nothing: the watcher keeps the
+time of the next read in process
+memory, and `next_settle_at` holds only the first read until the payment is
+paid or closed (a restart reads every open payment once, then follows the
+cadence again).
 
 **Error body.** Every error on the callback, the proof, and the wait route,
 and every error on the pay link, is:
@@ -1867,7 +1955,9 @@ one of the BOLT11s above.
 overlap, separate from the charge watch's tick so that a slow Orchestra or
 RPC call never delays a till confirmation. Its duties run in this order,
 each with its own call budget per tick and a 5 s timeout per call, taking
-rows by their own next-try column, oldest first:
+rows by their own next-try column, oldest first (the settlement duty takes
+the next read the watcher keeps in memory instead, and `next_settle_at` for a
+payment not read yet):
 
 1. **End lapsed windows:** `open` payments whose `window_ends_at` passed
    end with `window`.
@@ -3010,7 +3100,7 @@ stays `null`)).
 | --------------------------------- | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `id`                              | string          | Opaque account id                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `linkingKey`                      | string \| null  | Historical LNURL-auth linking key (hex), or `null` for passkey accounts                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `role`                            | string          | `basis`, `verified`, `moderator`, `fond`, `software_developer`, `initiator`, or `founder`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `role`                            | string          | `basis`, `verified`, `director`, `moderator`, `fond`, `software_developer`, `initiator`, or `founder`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `name`                            | string \| null  | Display name, or `null` until set                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `username`                        | string \| null  | Unique LUD-16 / NIP-05 local-part (`a-z0-9-_.`, no trailing `.`, no `..`), or `null` until set. Cannot skip. Fixed once the wallet is verified.                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `location`                        | string \| null  | Free-text location set by the owner, or `null` when unset. Not unique. Not a setup step.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
@@ -3211,7 +3301,7 @@ Success → **Response** `200`:
 ]
 ```
 
-`name` is the borrower's current public display name. `currency` is the fiat goal currency, or `BTC` for a bitcoin loan. `outstanding` is the plan total minus what is paid, in that currency: a two-decimal string for fiat and a number of sats for bitcoin, the same units as `GET /messages/:id/repayment`. `overdue` is true when an unpaid share is due before the current UTC day. A share due today is not overdue. Due days follow `repaymentDueDate`, including the 2026-11-16 floor. Rows are ordered with overdue loans first, then by currency code, then by outstanding amount descending, then by `messageId`. The array has no giver list, note text, or sat breakdown.
+`name` is the borrower's current public display name. `currency` is the fiat goal currency, or `BTC` for a bitcoin loan. `outstanding` is the plan total minus what is paid, in that currency: a two-decimal string for fiat and a number of sats for bitcoin, the same units as `GET /messages/:id/repayment`. `overdue` is true when an unpaid share is due before the current UTC day. A share due today is not overdue. Due days follow `repaymentDueDate`, including the earliest start of 2026-11-28 that applies to every plan. Rows are ordered with overdue loans first, then by currency code, then by outstanding amount descending, then by `messageId`. The array has no giver list, note text, or sat breakdown.
 
 An empty list is **200** `[]`. A loan whose debt cannot be computed is **503** `{ "error": "Ask amount is unavailable" }` for the whole list. Store failure is **503** `{ "error": "Messages are unavailable" }` (logs `loans.open.failed`). Sunday does not refuse this read.
 
@@ -3335,6 +3425,8 @@ newest-first, capped at 200. Body `{ "messages": [...] }` via
 `authorCanReceive` (true when the author has a receiving address, signed or not);
 optional `goalSats` omitted when unset, optional `goalRepayable: true` when
 the stored column is true (omitted when null; never false), optional
+`goalFundedAt` as an ISO-8601 string when `goal_funded_at` is set (omitted
+otherwise), optional
 `goalClosedAt` as an ISO-8601 string when `goal_closed_at` is set (omitted
 otherwise), optional `goalTermDays` when the stored column is not null
 (omitted when null), and when
@@ -3636,7 +3728,9 @@ completes the role write and returns **200**. If the caller already stored
 that edge and the subject is at least a moderator (`roleAtLeast(subject.role,
 'moderator')`, including `software_developer`, `fond`, `initiator`, and
 `founder`), returns **200** with the stored role unchanged; a founder subject
-with the caller-owned confirm edge therefore stays `founder`. Without that
+with the caller-owned confirm edge therefore stays `founder`. A `director` is
+not at that rank and not `verified`, so a confirm on a director is **409** with
+or without that edge and the role stays `director`. Without that
 edge, a new grant still requires a `verified` subject. Same
 401/403/404/409/503 JSON shapes (409 when a confirm
 edge belongs to someone else). **400**
@@ -3677,14 +3771,17 @@ for the reject itself. Same 401/403/404/409/503 JSON shapes as
 
 Bearer session. Body `{ "accountId": "<uuid>" }`. Caller must be `founder`
 (moderators → **403**). Subject must not be self, not `founder`, and not
-already at least a moderator; subject may be `basis` or `verified`. Inserts
+already at least a director (`roleAtLeast(subject.role, 'director')`);
+subject may be `basis` or `verified`. Inserts
 `moderator_appoint` then sets role to `moderator`, logs
 `trust.moderator_appointed`. If the caller already stored `moderator_appoint`
 and the subject is at least a moderator (`roleAtLeast(subject.role,
 'moderator')`, including `software_developer`, `fond`, and `initiator`),
 returns **200** with the stored role unchanged. If that edge exists and the
-subject is below that rank, completes the role write and returns **200**. A
-subject already at least a moderator with no caller-owned appoint edge is
+subject is a `director`, returns **409** and the role stays `director` (only
+the operator sets or clears it). If that edge exists and the
+subject is below director, completes the role write and returns **200**. A
+subject already at least a director with no caller-owned appoint edge is
 **409** (a founder subject is always **409** and stays `founder`).
 Same 401/403/404/409/503 shapes as `POST /trust/verify` (403
 when the caller is not a founder). **400**
@@ -4940,8 +5037,13 @@ record of the value-movement facts those two sources observe or report.
   in ordinary observation upserts, `last_seen_at` is never an ordering substitute.
   An incoming operator time is
   accepted over a row without one. An observation without an operator time
-  advances `last_seen_at` but neither clears a stored operator time nor changes
-  a final status back to `pending`.
+  neither clears a stored operator time nor changes a final status back to
+  `pending`. An observation writes the row only when a stored fact changes
+  (every column except `last_seen_at`, compared with `IS DISTINCT FROM` after
+  those two rules); a re-read of an unchanged transfer writes nothing and
+  leaves no `db_change` row. `last_seen_at` is therefore the seen time of the
+  last observation that changed the row (never moved backwards), not of the
+  last re-read.
   Rows are retained; account merge moves them to the survivor like
   `wallet_payment`. If both accounts have this composite key, the survivor row
   keeps the earliest `first_seen_at` and greatest `last_seen_at`; mutable state
@@ -4964,19 +5066,28 @@ record of the value-movement facts those two sources observe or report.
   normalized type and status, client creation/expiry times, and first/last
   observation times. Raw SDK rows, signatures, secret keys, commitments,
   and revocation secrets are never stored in this table or `db_change`.
-  Its current row changes only when the incoming server observation is not older.
-  A later observation with fewer resolved inputs may update its other facts and
-  `last_seen_at`, but cannot replace direction, amount, counterparties, or the
-  better resolution counts. Pre-migration rows have null counts; an incomplete
+  Its current row changes only when the incoming server observation is not older
+  than `last_seen_at` and changes a stored fact (every column except
+  `last_seen_at`, compared with `IS DISTINCT FROM` after the resolution rule
+  below); otherwise the observation is ignored. A re-read of an unchanged token
+  transaction writes nothing and leaves no `db_change` row, so `last_seen_at`,
+  the seen-time watermark, is the seen time of the last change, not of the last
+  re-read. Known, accepted limit: a late-written observation whose seen time
+  lies between the last change and a later unchanged re-read is not older than
+  the watermark, so it can be written; it appears in `db_change`, and the next
+  poll corrects it. A later observation with fewer resolved inputs may update
+  its other facts and `last_seen_at`, but cannot replace direction, amount,
+  counterparties, or the better resolution counts. Pre-migration rows have null counts; an incomplete
   observation cannot replace their projection, while a fully resolved one can.
   A transfer is outgoing only when an input's previous output belongs to this
   wallet; its amount and counterparties are the outputs to other owners.
   Otherwise it is incoming, its amount is the sum of this wallet's outputs,
   and its counterparties are the previous-output owners. Mint and create rows
   use the public issuer key as counterparty. Account-merge duplicates keep the
-  earliest first observation and latest non-projection facts, but choose
-  direction, amount, counterparties, and resolution counts from the
-  better-resolved row (latest observation breaks an equal-quality tie).
+  earliest first observation and the non-projection facts of the later-changed
+  row (greater `last_seen_at`), but choose direction, amount, counterparties,
+  and resolution counts from the better-resolved row (latest change
+  (`last_seen_at`) breaks an equal-quality tie).
 - `wallet_transfer_sync`: the durable per-account/per-wallet time of the last
   complete history pass. An account-merge duplicate keeps the maximum time.
   It drives the daily full reread and is operational
@@ -5117,6 +5228,23 @@ wallet) when the LNURL server is configured. Session tokens are plaintext. nsec 
 envelope hex, never decrypted. Unknown or non-UUID id → **Response** `404`.
 Same operator gate as `GET /debug/accounts` (a key token of level `read` or higher).
 
+### `GET /debug/accounts/:id/held-shares`
+
+Operator read of who holds social recovery shares for whom
+(docs/social-recovery.md, The owner label). Same operator gate as
+`GET /debug/accounts/:id` (a key token of level `read` or higher). Unknown or
+non-UUID id → **Response** `404` `{ "error": "Not found" }`.
+
+Success → **Response** `200`
+`{ "accountId", "holds": [ … ], "heldBy": [ … ], "unlabeledElsewhere" }`.
+`holds` are the boxes this account keeps for others, labelled or not;
+`heldBy` the boxes other accounts keep labelled with this account. Each entry
+is `{ "boxId", "holderAccountId", "ownerAccountId", "createdAt" }`, oldest
+first; `ownerAccountId` is `null` for a box without a label, `createdAt` ISO 8601. Never a ciphertext. `unlabeledElsewhere` counts other holders' boxes
+without a label, any of which may hold a share of this account. Logs
+`debug.accounts.held_shares.shown` `{ accountId, holds, heldBy }` (counts,
+never a box id).
+
 ### `GET /debug/accounts/:id/wallet`
 
 Operator read of one account's wallet, read-only: the newest snapshot for its
@@ -5186,7 +5314,7 @@ second call:
 { "username": "tondo-fond-lost" }
 ```
 
-`role` must be one of `basis`, `verified`, `moderator`, `fond`, `software_developer`, `initiator`, or `founder`.
+`role` must be one of `basis`, `verified`, `director`, `moderator`, `fond`, `software_developer`, `initiator`, or `founder`. This route is the only writer of `director`.
 `platform` is a
 boolean; `true` clears any other platform flag (at most one `isPlatform`
 account) and, when a conversation store is wired, points every
@@ -5331,7 +5459,10 @@ its `previous_wallet` rows, and its `recovery` passkey challenges. They
 belong to the source's wallets, which go with the source row, and a share's
 additional data is the source id. The source's `held_share_box` rows are
 deleted too: each is sealed to the source id and the source's words, so the
-survivor could never open them. Messages, invoice rows, edit
+survivor could never open them. Every box labelled with the source as its
+owner keeps its holder and bytes, and its `owner_account_id` is set to NULL
+instead of moved: it holds a share of the source's words, and the survivor
+keeps its own wallet. Messages, invoice rows, edit
 history, contacts, push subscriptions, and the other foreign keys to
 `account(id)` are moved. Those foreign keys are read from the catalog
 inside the transaction, so a later table is moved too. A conversation
@@ -5481,7 +5612,10 @@ per allowlisted name (cap 200): `account`, `passkey_credential`,
 `account` row is envelope hex. A `shop_identity` row has the key metadata
 and the outbox state but never its encrypted secret. `btc_usd_daily`,
 `usd_fiat_daily`, and `db_change` dump stored rows when those list ports are
-wired (in-memory boots dump `[]` for `db_change`). `api_log` dumps when an
+wired (in-memory boots dump `[]` for `db_change`). `db_change` holds every
+real change once: an INSERT into `api_log`, `diagnostic_event`, or
+`wallet_balance_snapshot` and an UPDATE of operational columns only are not
+copied (CONTRIBUTING.md, Durable writes). `api_log` dumps when an
 audit store is wired (the newest 200; the full history is `GET /debug/api-log`
 following `before` and `beforeId` while `hasMore` is true). Same operator
 gate as the other debug routes (a key token of level `read` or
@@ -5901,6 +6035,7 @@ Success → **Response** `200`:
       "conversationId": null,
       "conversationMessageId": null,
       "fiatPinned": false,
+      "fiatSpotChecked": false,
       "amountUsd": null,
       "amountChf": null,
       "amountEur": null,
@@ -5913,12 +6048,24 @@ Success → **Response** `200`:
 `lnurlResponse` is the raw LNURL callback JSON object, or `null` when none
 was stored. Rows are newest-first, capped at **200**. Never includes nsec.
 `serializeInvoice` includes `conversationId` and `conversationMessageId`
-(`null` on forum invoices), plus `fiatPinned` and `amountUsd`, `amountChf`,
-`amountEur`, and `amountPhp` (`null` when unset).
+(`null` on forum invoices), plus `fiatPinned`, `fiatSpotChecked`, and
+`amountUsd`, `amountChf`, `amountEur`, and `amountPhp` (`null` when unset).
+`fiatSpotChecked` is `true` only when `message_invoice.fiat_spot_checked` is
+true (the server checked or priced the pinned amounts at mint) and `false`
+for NULL and false, so an operator sees why `POST /debug/invoices/settle`
+answers `A gift to this credit needs a checked amount`. A forum attempt can carry
+shown amounts with `fiatPinned: false` only when `POST /messages/:id/invoice`
+refused it before or by the spot check, with 400 or 503 (`bad_body` for
+invalid text, above the spot, or without the currency of a collecting fiat
+credit, or `spot_unavailable`); such a row has `pr` null and never settles. A
+row refused later keeps the checked amounts with `fiatPinned: true` and also
+never settles: only `ok` rows do. On a gift sent without amounts to
+a fiat credit that is still collecting, `fiatPinned: true` amounts are the
+server's spot value of the sats, not amounts the payer was shown.
 `result` is one of `ok`, `noZap`, `not_zap`, `unreachable`, `no_event`,
 `no_author`, `no_key`,
 `sign_failed`, `rate_limited`, `bad_body`, `not_found`, `self_heart`,
-`self_reply`, `heart_unavailable`. `isNip57Invoice` is
+`self_reply`, `heart_unavailable`, `spot_unavailable`. `isNip57Invoice` is
 true only when `descriptionHash` equals SHA-256 of the zap-request JSON string
 (serialised with NIP-01 field order `id, pubkey, created_at, kind, tags,
 content, sig`) sent as LNURL `nostr=`. Failure rows have `pr` null and
@@ -5973,7 +6120,13 @@ ingest atomically. Its ingest contains `manual=debug-settle` and the note (plus
 write leaves none of those rows visible, so a retry is fresh and returns
 `resumed: false`. Only a pre-existing legacy partial state in which the
 synthetic receipt was already credited but its ingest is absent is resumed;
-that repair does not credit again and returns `resumed: true`.
+that repair does not credit again and returns `resumed: true`. On a fiat
+credit that is still collecting, the resumed ingest row is the giver's amount,
+so the resume is held to the same rule as a fresh settle: it writes the row
+only with an invoice pinned with amounts the server checked at mint
+(`fiat_spot_checked` true) in the credit currency, never with an unchecked pin
+or the settle-time spot, and otherwise answers the same 409 and writes no
+claim, payer, or ingest row.
 
 For a `repay:<day>:<accountId>` invoice, the locked transaction stores the
 claim with a legacy full-share `message_repayment`; for a
@@ -6017,6 +6170,22 @@ Failures:
 - conversation invoice → `409 { "error": "Conversation invoices cannot be settled" }`
 - missing/hidden target message → `404 { "error": "Message not found" }`
 - already indexed/settled payment → `409 { "error": "Already settled" }`
+- a normal credit to a fiat credit that is still collecting, fresh or resumed,
+  held to the receipt rule of that credit. The operator settles after the receipt window,
+  so the payment was made some time before the settle and its time is not
+  known; no stored spot, however fresh, prices it. An unpinned invoice
+  (`fiatPinned: false`, e.g. minted before the mint rule) →
+  `409 { "error": "A gift to this credit needs a checked amount" }`; a pinned
+  invoice without the credit currency →
+  `409 { "error": "A gift to this credit needs an amount in its currency" }`
+  (the same text as the 400 of `POST /messages/:id/invoice`);
+  a pinned invoice whose amounts the server never checked
+  (`fiat_spot_checked` not `true`, e.g. minted before the release that added
+  the column; `GET /debug/invoices` shows `fiatPinned` and `fiatSpotChecked`) →
+  `409 { "error": "A gift to this credit needs a checked amount" }`.
+  None of them stores, credits, or claims anything, so the settle can be repeated
+  once the credit stopped collecting. A refused resume keeps its already
+  credited receipt without payer or ingest row.
 - store failure, including the direct ingest write, or a thrown note-author lookup → `503 { "error": "Messages are unavailable" }`
 
 SSH key login not loaded returns 503; a missing or bad Bearer returns 401.
@@ -6088,7 +6257,9 @@ with an operator key token of level `read` or higher (a lower key token → `403
 JSON `{ "messages": [ … ] }` via `serializeDebugMessage`, including
 `nostrEvent`, `claimedUntil`, `contentFp`, photo MIME/byte lengths,
 stored `goalSats` (JSON `null` when unset), `goalRepayable: true` only when
-the stored column is true (omitted when null; never false), `goalClosedAt` as
+the stored column is true (omitted when null; never false), `goalFundedAt` as
+an ISO-8601 string only when `goal_funded_at` is set (omitted otherwise),
+`goalClosedAt` as
 an ISO-8601 string only when `goal_closed_at` is set (omitted otherwise),
 `goalTermDays` only when the stored column is not null (omitted when null),
 `goalCurrency`,
@@ -6130,7 +6301,8 @@ Same operator gate as `GET /debug/messages`. Body is the debug object
 (not wrapped), including `nostrEvent`, `claimedUntil`, `contentFp`, photo
 MIME/byte lengths, stored `goalSats` (JSON `null` when unset),
 `goalRepayable: true` only when the stored column is true (omitted when null;
-never false), `goalClosedAt` as an ISO-8601 string only when `goal_closed_at`
+never false), `goalFundedAt` as an ISO-8601 string only when `goal_funded_at`
+is set (omitted otherwise), `goalClosedAt` as an ISO-8601 string only when `goal_closed_at`
 is set (omitted otherwise), `goalTermDays` only when the stored column is not
 null (omitted when null), `goalCurrency`, `goalAmount`, and the four `goalAmount*`
 snapshots when `goalCurrency` is stored (omitted on a legacy row; a snapshot
@@ -6499,7 +6671,7 @@ two rows or by two rows of the same direction is not paired. A paired row moves
 `updated_at` (never backwards) but not `last_observed_at`. Like any resolved
 category, a later re-send without details keeps it.
 
-**Storage.** `wallet_balance_snapshot` and `wallet_payment` (`docs/schema/wallet.sql`), migrated at boot when `DATABASE_URL` is set and covered by `db_change`; in memory otherwise. Every SQL boot runs the pairing once over all stored rows (rows stored before pairing existed) and logs `wallet_payment.pairs_repaired` with `{ repaired }`, the number of changed rows; a second boot changes nothing. A merge deletes a source payment row whose id the surviving account already has and reconciles duplicate viewer rows to the earliest first observation and greatest last observation. Mutable transfer state comes from the newer operator update time when both rows have one (equal times keep the survivor), or from the only row with an operator update time. Only when both times are null, a completed outgoing `transfer` wins over a row without that shape; when both have that shape, the row counted as a shop payment wins if only one qualifies, based on a present creation time and a counterparty key resolving to another account with a live top-level `#21GiftsShop` note. If both or neither qualify, a final state wins over `pending`, then later `last_seen_at` wins, with a tie keeping the survivor. Thus a stored operator update time is never replaced with null. Token projection fields come from the better-resolved duplicate; the merge keeps the maximum duplicate full-sync time, clears a counterparty that is one of the two merged accounts, then moves the rest.
+**Storage.** `wallet_balance_snapshot` and `wallet_payment` (`docs/schema/wallet.sql`), migrated at boot when `DATABASE_URL` is set and covered by `db_change`; in memory otherwise. A balance snapshot is stored once, in its own table: its INSERT is not copied into `db_change` (an UPDATE or DELETE of a snapshot is). A re-send that only advances `last_observed_at` is logged like every other change of a `wallet_payment` row. Every SQL boot runs the pairing once over all stored rows (rows stored before pairing existed) and logs `wallet_payment.pairs_repaired` with `{ repaired }`, the number of changed rows; a second boot changes nothing. A merge deletes a source payment row whose id the surviving account already has and reconciles duplicate viewer rows to the earliest first observation and greatest last observation. Mutable transfer state comes from the newer operator update time when both rows have one (equal times keep the survivor), or from the only row with an operator update time. Only when both times are null, a completed outgoing `transfer` wins over a row without that shape; when both have that shape, the row counted as a shop payment wins if only one qualifies, based on a present creation time and a counterparty key resolving to another account with a live top-level `#21GiftsShop` note. If both or neither qualify, a final state wins over `pending`, then later `last_seen_at` wins, with a tie keeping the survivor. Thus a stored operator update time is never replaced with null. Token projection fields come from the better-resolved duplicate; the merge keeps the maximum duplicate full-sync time, clears a counterparty that is one of the two merged accounts, then moves the rest.
 
 The app report is supplementary and is not the source of truth for complete
 wallet history. At boot the api loads one deployment viewer from
@@ -7271,7 +7443,15 @@ most two decimals, at most 100000), an invalid UUID, or both `messageId` and
 an address that is not `local@domain.tld` → **400**
 `Not a valid Lightning Address (expected name@domain)`; `amountMsat` outside
 `1000..10000000000` → **400**. A `messageId` whose live top-level note has
-`goalClosedAt` set → **409** `credit_closed` before every later gate. The
+`goalClosedAt` set → **409** `credit_closed` before every later gate. A
+`messageId` on a fiat credit that is still collecting (`goalRepayable`, a
+typed amount in USD, CHF, EUR, or PHP, no `goal_funded_at`) is issued, but
+when the payout settles the note gets its sats and no amount in any currency,
+so it does not count toward the typed goal, the same in USD as in CHF, EUR,
+and PHP. The payout's only amount is the decided `amountUsd`, not an amount in
+the credit currency pinned at a fresh spot, and `fond_payout` stores no other
+currency; a payout is no zap receipt, so it is no giver of the repayment plan.
+The gift row and the gift reply keep the payout's amounts. The
 address is matched only as a member's wallet-backed receiving address (see
 [Receiving address](#receiving-address)): a member with a passkey but no
 verified wallet → **403** `Wallet required`; no such member or no passkey →
@@ -7366,7 +7546,9 @@ display. Each message exposes the author **name snapshotted at post time**,
 `createdAt`, `sats` (validated Lightning receipts on that note, default 0),
 optional `goalSats` (positive integer on a top-level note; omitted when
 unset/null/0), optional `goalRepayable: true` when the stored column is true
-(omitted when null; never false), optional `goalClosedAt` as an ISO-8601
+(omitted when null; never false), optional `goalFundedAt` as an ISO-8601
+string when `goal_funded_at` is set (omitted otherwise), optional
+`goalClosedAt` as an ISO-8601
 string when `goal_closed_at` is set (omitted otherwise), optional
 `goalTermDays` when the stored column is not null (omitted when null), and when
 `goalCurrency` is stored also
@@ -7512,6 +7694,59 @@ indexed when the signer pubkey matches the author's LNURL-pay
 new, and the bolt11 payment hash is not already claimed by another
 receipt id in `nostr_zap_payment` (a second receipt event for the same
 payment, or an operator settle, is recorded as `rejected` / `settled`).
+On a fiat credit that is still collecting (`goalRepayable`, a typed amount in
+USD, CHF, EUR, or PHP, no `goal_funded_at`), the receipt is indexed only with
+an amount in the credit currency that the server pinned, decided under the
+note's message lock right before it is stored. A pinned invoice keeps its
+amounts; without the credit currency (only an invoice pinned before
+`POST /messages/:id/invoice` checked it) the receipt is `rejected` /
+`credit_currency`. A pinned invoice whose amounts the server never checked
+(`message_invoice.fiat_spot_checked` not `true`: a forum invoice minted before
+the release that added the column, whose column is NULL, or a conversation
+invoice) is `rejected` / `fiat_unchecked`: the payer chose that amount, so it
+does not count toward the goal, and it is not priced again either. A receipt
+without committed amounts (a zap without a 21.gifts invoice, or an `ok`
+invoice minted unpinned before the mint rule) is priced like a gift that
+route pins itself: its sats at the stored `FxSpotQuote`, rounded down to a
+cent, all four currencies from that quote, replacing the Coinbase snapshot of
+the settlement. The quote must lie near the payment, not near the pass that
+stores it: its `asOf` must be less than 10 minutes (`FX_SPOT_MAX_AGE_MS`)
+before or after the receipt's `created_at`, taken as the payment time and
+capped at the ingest clock (the ingest clock when the frame has no numeric
+`created_at`). A relay receipt carries the time its provider signed it; a
+Spark receipt carries the `created_at` of its zap request, so a Spark payment
+made 10 minutes or more after its zap request is not priced. A receipt stored
+hours after it was paid is therefore never priced at the spot of that later
+pass. Without such a quote, or without a rate for the credit currency in it,
+it is `rejected` / `spot_unavailable`. A later pass reads the newest quote,
+which only moves away from the payment, so once no quote within that window
+was stored this refusal holds until the credit is funded or closed. A rejected
+receipt stores nothing, adds no sats, and does not claim its payment hash;
+like every rejection but `duplicate` it is checked again on each later ingest
+of the receipt. Once a quote near its payment prices it, it is stored as a
+gift of the credit. Once the credit is funded or closed, it is stored like a
+gift to any other note: its sats and amounts count on the note, but it is
+after `goal_funded_at`, so it is no giver of the repayment plan. That later
+ingest is not guaranteed:
+
+- A Lightning receipt the provider published is read again by each full pass
+  while its note is still among the queried notes, and by a hot pass for its
+  note. Once its note leaves those, no pass reads it and it is never stored.
+- A Spark receipt is built and ingested only by the Spark invoice worker. The
+  worker ingests it again on each tick while its invoice is within
+  `SPARK_INVOICE_WINDOW_MS` (1 hour) of issue, and publishes it to relays only
+  after it was credited. A Spark receipt still rejected when that hour ends is
+  never ingested again on any path: its sats reached the author, but the note
+  gets no receipt and no sats, and the payer no repayment claim. The worker
+  does not publish a rejected receipt, because a published 9735 would show a
+  gift on Nostr that 21.gifts did not count, and whether a relay pass would
+  ever read it depends on the zap request's relays and on its note still being
+  queried.
+
+So a gift without an amount in the credit currency can neither count toward
+the goal nor make the plan split the typed amount by sat weight over every
+giver. A receipt already stored, or a payment hash another receipt claimed,
+keeps its `duplicate` / `settled` outcome.
 The claim has no foreign key to `message` and survives `deleteById`.
 At Postgres boot, receipts credited before the claim table existed are
 backfilled so a second real receipt for the same payment cannot double-credit.
@@ -7812,7 +8047,7 @@ A pin on that note must pass `shopPlaceProblem` then `shopTextProblem`;
 otherwise **400** with that shop error and nothing is stored. A reply, and
 a note that is not a shop, may still omit the pin.
 An invalid multipart `goalSats` → **400** `{ "error": "Goal must be a positive whole-sat amount" }`.
-A post sends either legacy `goalSats` alone, or both `goalCurrency` (`BTC`, `USD`, `CHF`, `EUR`, or `PHP`) and `goalAmount` (trimmed decimal string, comma or dot, at most eight fractional digits). Both styles together, only one of the new pair, a non-string `goalAmount`, or a string that fails that grammar → **400** `{ "error": "Send either goalSats or both goalCurrency and goalAmount" }`. A reply that sends `goalSats`, `goalCurrency`, `goalAmount`, `goalRepayable`, or `goalTermDays` → **400** `{ "error": "A reply cannot ask for a goal" }`. Optional `goalRepayable` (JSON boolean or multipart string) marks a top-level ask as repayable. Absent, JSON `null`, or a missing/empty multipart field stores SQL NULL and the 200 JSON omits the key. JSON `true` or multipart `"true"` stores `true` only when this create also stores an ask (`goalSats`, or both `goalCurrency` and `goalAmount`) and a term; the 200 JSON then includes `goalRepayable: true`. JSON `false`, any other type, or any other string → **400** `{ "error": "Ask obligation must be true" }`. `true` without an ask → **400** `{ "error": "A repayment obligation needs an ask" }`. Stored values are SQL NULL or TRUE, never `false`. Optional `goalTermDays` (JSON number or multipart digits) is the agreed repayment term in whole days. Absent, JSON `null`, or a missing/empty multipart field stores SQL NULL and the 200 JSON omits the key. A whole number from 1 to 3650 stores that integer only when this create also stores `goalRepayable: true` and an ask; the 200 JSON then includes `goalTermDays` as that integer. Anything else, including 0, 3651, a fraction, or a string that is not an integer → **400** `{ "error": "Ask term must be a whole number of days from 1 to 3650" }`. A term without `goalRepayable: true` → **400** `{ "error": "A repayment term needs a repayable ask" }`. `goalRepayable: true` without a term → **400** `{ "error": "A repayable ask needs a term in days" }`. Interest is not stored. When collected sats first reach `goal_sats`, `goal_funded_at` is set. Repayment is due each UTC day starting the day after that for `goal_term_days` days, but for a credit outside the operator-approved exception never before 2026-11-16. A non-exempt credit that filled on or before 2026-11-15 starts on 2026-11-16. The three operator-approved credit ids `bcc5b230-f446-4724-8e50-df0339657bf9`, `11e05676-aa85-4b27-8a0b-855239328c9b`, and `399feee2-e84a-4f2f-94e2-21c04928298c` are exempt from that minimum and start the day after they filled. `GET /messages/:id/repayment` returns that first day as `startsOn`. Each giver is repaid exactly what they paid: their sats on a bitcoin ask, or the cents of the goal currency recorded on their payments on a fiat ask. A fraction below one sat or one cent carries to a later day until it is one whole unit, so a gift of 1 sat or 1 cent comes back in full. The shares of one day add up to that day's split of the total, with the remainder on the last day. The author pays the next unpaid share at that giver's Lightning address. A fiat share is priced in bitcoin at the rate of the day it is paid. A paid zap whose invoice description is `repay:<day>:<accountId>` is stored in `message_repayment` and does not increase the ask. `GET /messages/:id/repayment` is public on a live repayable ask and lists every giver and every Lightning repayment (who, how much, which UTC day, and whether it is paid, due, or still scheduled). Dates are omitted until the credit is fully given. Sats with no 21.gifts payer are reported separately and are not repaid. The flag and term are not written into Nostr event content or the note text. A BTC `goalAmount` is the whole-sat canonical string: a dot, no exponent, no leading zeros, and no trailing fractional zeros (`10.` and `10.0` are `10`). A fiat `goalAmount` keeps the typed decimal after trim and a comma turned into a dot (`5.00` stays `5.00`, `1.0` stays `1.0`), and that string is also stored in `goal_amount_text`. A read uses `goal_amount_text` when it is a non-empty string, otherwise the numeric column. `goal_sats` is that integer for `BTC` (1..10_000_000; a missing spot quote does not reject it). For fiat, sats are half-up from the current spot rate of the typed currency (`round(typed * 1e8 / fiatPerBtc)`), and a positive amount that rounds to 0 becomes 1. Fiat needs a spot quote that prices the typed currency and a result in 1..10_000_000; otherwise **400** `{ "error": "Ask amount is unavailable" }`. If the spot read throws for a fiat ask → **503** `{ "error": "Messages are unavailable" }`. A BTC ask still stores the typed sats when the spot read throws or returns no quote. The typed currency's snapshot is the typed amount at two decimals, not a satoshi round trip. The other three currencies are frozen from that same spot quote and are null when their rate is missing. A BTC ask freezes each fiat snapshot from the spot, or leaves it null. Frozen columns `goal_currency`, `goal_amount`, and `goal_fiat_usd` / `goal_fiat_chf` / `goal_fiat_eur` / `goal_fiat_php` are null when there is no currency ask. Legacy rows keep `goal_sats` and leave the new columns null (no backfill). Public, debug, and hidden JSON include `goalRepayable: true` only when the column is true and omit the key when null (never emit `false`). Public and debug JSON omit the currency-ask keys when `goal_currency` is null. When it is set they include `goalCurrency`, `goalAmount` (the stored typed string, not the two-decimal snapshot), `goalSats`, and `goalAmountUsd` / `goalAmountChf` / `goalAmountEur` / `goalAmountPhp` (two-decimal string or null). Payment progress fiat stays the sum of per-payment gift-day snapshots. A null component on a later payment does not wipe a stored total; a null stored column is assigned the next non-null snapshot and is not rebuilt. One-time and Daily are still not stored. Settlement is not moved onto Coinbase spot.
+A post sends either legacy `goalSats` alone, or both `goalCurrency` (`BTC`, `USD`, `CHF`, `EUR`, or `PHP`) and `goalAmount` (trimmed decimal string, comma or dot, at most eight fractional digits). Both styles together, only one of the new pair, a non-string `goalAmount`, or a string that fails that grammar → **400** `{ "error": "Send either goalSats or both goalCurrency and goalAmount" }`. A reply that sends `goalSats`, `goalCurrency`, `goalAmount`, `goalRepayable`, or `goalTermDays` → **400** `{ "error": "A reply cannot ask for a goal" }`. Optional `goalRepayable` (JSON boolean or multipart string) marks a top-level ask as repayable. Absent, JSON `null`, or a missing/empty multipart field stores SQL NULL and the 200 JSON omits the key. JSON `true` or multipart `"true"` stores `true` only when this create also stores an ask (`goalSats`, or both `goalCurrency` and `goalAmount`) and a term; the 200 JSON then includes `goalRepayable: true`. JSON `false`, any other type, or any other string → **400** `{ "error": "Ask obligation must be true" }`. `true` without an ask → **400** `{ "error": "A repayment obligation needs an ask" }`. `true` on a fiat ask (`USD`, `CHF`, `EUR`, or `PHP`) whose typed amount rounds half-up to 0 cents (below 0.005, for example `0.004`) → **400** `{ "error": "Ask amount is unavailable" }`: a fiat credit is funded only when its collected cents reach the typed cents, and a 0-cent goal is never reached, so the credit would collect forever and its repayment plan would never get a date. `0.005` rounds to `0.01` and is stored. A fiat ask that small without `goalRepayable` is still stored. Stored values are SQL NULL or TRUE, never `false`. Optional `goalTermDays` (JSON number or multipart digits) is the agreed repayment term in whole days. Absent, JSON `null`, or a missing/empty multipart field stores SQL NULL and the 200 JSON omits the key. A whole number from 1 to 3650 stores that integer only when this create also stores `goalRepayable: true` and an ask; the 200 JSON then includes `goalTermDays` as that integer. Anything else, including 0, 3651, a fraction, or a string that is not an integer → **400** `{ "error": "Ask term must be a whole number of days from 1 to 3650" }`. A term without `goalRepayable: true` → **400** `{ "error": "A repayment term needs a repayable ask" }`. `goalRepayable: true` without a term → **400** `{ "error": "A repayable ask needs a term in days" }`. Interest is not stored. `goal_funded_at` is set when the ask is first reached: for a fiat ask (`goal_currency` `USD`, `CHF`, `EUR`, or `PHP` with a `goal_amount`) when the collected amount in the ask currency (the gift-time snapshots on the note; a gift without one adds nothing, sats do not count) reaches the typed amount rounded to cents (`ROUND(goal_amount, 2)`, above 0); for a bitcoin ask, a legacy `goalSats` ask, or a fiat ask without a typed amount when collected sats reach a positive `goal_sats`. A gift's snapshot is priced by the server, or is the payer's shown amount only after `POST /messages/:id/invoice` bounded it by a fresh stored spot; a shown amount that cannot be checked mints no invoice, so it never counts. The spot check and its mark reach production in the same release: every invoice that route pins from that release on is marked `message_invoice.fiat_spot_checked = true`. The column has no backfill, so every invoice minted before that release has `fiat_spot_checked` NULL and counts as unchecked. In production none of those was checked against a spot. A non-production environment that already ran the spot check from `develop` before the column existed holds invoices that were checked but count as unchecked as well; that is accepted, because no cut-off time is right for every environment and a wrong one would mark unchecked production rows as checked. A forum invoice minted before that release may hold the payer's shown amount without a spot check, and settlement has no age limit on the invoice, so such an invoice can be paid or indexed long after the release; totals collected before the release may already contain such amounts. Committed amounts are not priced again (`docs/fiat-amounts.md`). On any ask but a repayable fiat ask that is still collecting, such an invoice that settles later still counts its shown amount. On a repayable fiat ask that is still collecting, settlement holds every gift to that rule once more, whatever path it came by: a zap without a 21.gifts invoice and an invoice minted unpinned are priced, when they settle, at a stored spot quote whose `asOf` lies less than 10 minutes before or after their payment time (the receipt's `created_at`), never at a later spot, and never by `POST /debug/invoices/settle`, which does not know the payment time; a gift that gets no amount in the ask currency (no quote near its payment, or an invoice pinned without that currency) and an invoice pinned with amounts the server never checked (`fiat_spot_checked` not `true`, which includes every invoice pinned before the release above) are not stored while the ask collects (see the zap ingest below and `POST /debug/invoices/settle`). Once the ask is funded or closed, such a gift is stored like a gift to any other note when a later ingest still reads its receipt, after `goal_funded_at`, so it is no giver. A gift paid in the app over Spark that is still refused an hour after its invoice was issued is never ingested again, so it is never stored, not even after the ask is funded or closed (see the zap ingest below). A Fond or platform payout to such an ask (`settleProvenGift`) adds its sats but no amount in any currency, so it does not count toward the typed amount. A fiat ask has no typed amount when `goal_amount` is NULL; in the in-memory store an empty or unparsable `goalAmount` is the same case. A stored `goal_funded_at` never changes. Repayment is due each UTC day starting the day after that for `goal_term_days` days, but for every credit never before 2026-11-28 UTC. 21.gifts was unreachable from 2026-11-18 through 2026-11-27, so a credit that filled on or before 2026-11-27 starts on 2026-11-28 (day 0 is 2026-11-28); every day of that plan moves by the same number of days and keeps its day number. A credit that filled on 2026-11-28 or later starts the day after it filled. `GET /messages/:id/repayment` returns that first day as `startsOn`. Each giver is repaid exactly what they paid: their sats on a bitcoin ask, or the cents of the goal currency recorded on their payments on a fiat ask. A fraction below one sat or one cent carries to a later day until it is one whole unit, so a gift of 1 sat or 1 cent comes back in full. The shares of one day add up to that day's split of the total, with the remainder on the last day. The author pays the next unpaid share at that giver's Lightning address. A fiat share is priced in bitcoin at the rate of the day it is paid. A paid zap whose invoice description is `repay:<day>:<accountId>` is stored in `message_repayment` and does not increase the ask. `GET /messages/:id/repayment` is public on a live repayable ask and lists every giver and every Lightning repayment (who, how much, which UTC day, and whether it is paid, due, or still scheduled). Dates are omitted until the credit is fully given. Sats with no 21.gifts payer are reported separately and are not repaid. The flag and term are not written into Nostr event content or the note text. A BTC `goalAmount` is the whole-sat canonical string: a dot, no exponent, no leading zeros, and no trailing fractional zeros (`10.` and `10.0` are `10`). A fiat `goalAmount` keeps the typed decimal after trim and a comma turned into a dot (`5.00` stays `5.00`, `1.0` stays `1.0`), and that string is also stored in `goal_amount_text`. A read uses `goal_amount_text` when it is a non-empty string, otherwise the numeric column. `goal_sats` is that integer for `BTC` (1..10_000_000; a missing spot quote does not reject it). For fiat, sats are half-up from the current spot rate of the typed currency (`round(typed * 1e8 / fiatPerBtc)`), and a positive amount that rounds to 0 becomes 1. Fiat needs a spot quote that prices the typed currency and a result in 1..10_000_000; otherwise **400** `{ "error": "Ask amount is unavailable" }`. If the spot read throws for a fiat ask → **503** `{ "error": "Messages are unavailable" }`. A BTC ask still stores the typed sats when the spot read throws or returns no quote. The typed currency's snapshot is the typed amount at two decimals, not a satoshi round trip. The other three currencies are frozen from that same spot quote and are null when their rate is missing. A BTC ask freezes each fiat snapshot from the spot, or leaves it null. Frozen columns `goal_currency`, `goal_amount`, and `goal_fiat_usd` / `goal_fiat_chf` / `goal_fiat_eur` / `goal_fiat_php` are null when there is no currency ask. Legacy rows keep `goal_sats` and leave the new columns null (no backfill). Public, debug, and hidden JSON include `goalRepayable: true` only when the column is true and omit the key when null (never emit `false`). Public and debug JSON omit the currency-ask keys when `goal_currency` is null. When it is set they include `goalCurrency`, `goalAmount` (the stored typed string, not the two-decimal snapshot), `goalSats`, and `goalAmountUsd` / `goalAmountChf` / `goalAmountEur` / `goalAmountPhp` (two-decimal string or null). Payment progress fiat stays the sum of the per-payment gift-day snapshots of the gifts counted on the note; a Fond or platform payout to a fiat credit that is still collecting adds none, although its gift row and gift reply keep the payout's amount (see above). A null component on a later payment does not wipe a stored total; a null stored column is assigned the next non-null snapshot and is not rebuilt. One-time and Daily are still not stored. Settlement is not moved onto Coinbase spot.
 For repayment pricing, “the rate of the day it is paid” means the current
 stored `FxSpotQuote` at invoice creation. The quote is read once per request.
 Gift rows and their daily proportions are not read. Not-yet-invoiced units move
@@ -7823,6 +8058,17 @@ Every public, debug, and hidden forum message JSON that can carry
 `goal_closed_at` is set and omits `goalClosedAt` otherwise. This applies to
 lists, single messages, member feeds and profile messages, external-author
 feeds, funding surfaces, and the corresponding `GET /view/:viewKey` surfaces.
+
+The same public, debug, and hidden forum message JSON carries `goalFundedAt`
+as an ISO-8601 string exactly when `message.goal_funded_at` is set on a
+top-level note and omits the key otherwise; a reply never carries it (even
+with a stray stamp), and a note without an ask has no stamp. The value
+is the stored stamp, not a recount of the collected totals. A stored
+`goal_funded_at` never moves, so a fiat credit that reached its goal under the
+earlier sats rule stays funded even when its collected fiat is below the typed
+amount. Clients take "funded" from this key and do not compute it. The api
+only reads the existing `message.goal_funded_at` column for it (no schema
+change); both stores return it on every row.
 
 JSON type/range errors keep **400** `{ "error": "Expected a JSON body with text and/or photo" }`.
 Above 10_000_000 is rejected, not clamped. Multipart video posts do not
@@ -7845,7 +8091,8 @@ stills) and `photoTakenAt` only when `photoCount` is 1, `hasVideo`,
 `videoContentType`, and always `shopNpub` (the npub of a currently listed
 shop with a key, otherwise JSON `null`). May include `goalSats` (positive integer on a top-level
 note; omitted when unset). May include `goalRepayable: true` when the stored
-column is true (omitted when null; never false). May include `goalClosedAt` as
+column is true (omitted when null; never false). May include `goalFundedAt` as
+an ISO-8601 string when `goal_funded_at` is set (omitted otherwise). May include `goalClosedAt` as
 an ISO-8601 string when `goal_closed_at` is set (omitted otherwise). May include
 `goalTermDays` when the stored column is not null (omitted when null). May include
 `accountId` (21gifts author id) and `mentions`
@@ -8058,8 +8305,77 @@ Optional `heart: true` asks for a heart whose amount is the request's `sats`
 instead of a gift; the server does not read the sender's stored `heartSats`
 (the app normally sends that value) and does not require the two to match (see
 [Hearts](#hearts) below); omitted or `false` is a gift.
-Omitting every amount key leaves the invoice unpinned. Any present amount key pins all four; a missing sibling is null. `"0"`, `"0.0"`, and `"0.00"` are stored as `"0.00"`. An unusable amount string is **400** `{ "error": "Expected a JSON body with a positive \"sats\" integer" }`.
+Omitting every amount key leaves the invoice unpinned, except on a fiat credit that is still collecting, where the server pins the spot value of the sats (below). Any present amount key records all four as the shown amounts (a missing sibling is null); they pin the invoice only once the spot check below passes, and otherwise no invoice is minted. `"0"`, `"0.0"`, and `"0.00"` are stored as `"0.00"`. An unusable amount string is **400** `{ "error": "Expected a JSON body with a positive \"sats\" integer" }`.
 Invalid `text` → **400** `{ "error": "Text must be 1–8000 characters" }`.
+A pinned amount becomes the gift's settlement snapshot: it is added to the
+note's collected totals (which decide when a fiat credit is funded) and is the
+giver's recorded amount in a repayment plan. So the server bounds it by the
+current stored `FxSpotQuote` (read once, after the body, text, and sats
+checks). A quote whose `asOf` is 10 minutes old or older, or unreadable, counts
+as no quote (`FX_SPOT_MAX_AGE_MS`, the one window the shop price check also
+uses). Each shown amount
+above 0, in cents, may be at most the exact spot value of `sats` in that
+currency plus 10 % (`sats × fiatPerBtc × 1.10 / 10^8`), not rounded up to a
+cent: at 50 000 USD per BTC, 1 sat may only show `0.00`, and 19 sats is the
+least that may show `0.01`. So many small gifts together never claim more than
+their sats' spot value plus 10 %. One amount above that → **400**
+`{ "error": "Shown amount is above the current price" }`, result `bad_body`,
+and no invoice is minted. Without a usable quote, when the spot read throws,
+or when the quote has no rate for a shown currency above 0, the request fails
+closed → **503** `{ "error": "Messages are unavailable" }`, result
+`spot_unavailable`, and no invoice is minted, so no `ok` row exists; a shown
+amount is never stored unchecked and later replaced by the sats priced at
+another spot (`docs/fiat-amounts.md`). Every pinned row this route writes is
+marked `fiat_spot_checked = true`. This check and that mark reach production
+in the same release, and the column has no backfill: every row minted before
+that release has `fiat_spot_checked` NULL and counts as unchecked, including
+rows a non-production environment already checked while it ran this check
+from `develop` without the column (accepted: no cut-off time is right for
+every environment, and in production no earlier row was checked). Such an
+`ok` row may be pinned with an unchecked shown amount; it is kept as it was
+committed and never priced again. It counts when it settles, except on a fiat
+credit that is still collecting, where it is not stored (`fiat_unchecked`,
+see below). Shown amounts that are all `0.00` or
+null claim nothing and need no quote. On a fiat credit that is still
+collecting (`goalRepayable`, a typed amount in USD, CHF, EUR, or PHP, no
+`goal_funded_at`), every gift or heart is minted with an amount in the credit
+currency, checked after the note is read under its lock and found open. A gift
+without one would add sats but nothing toward the goal, and its sats would be
+priced only at settlement, at a later spot or not at all. So:
+
+- Pinned amounts whose amount in the credit currency is null → **400**
+  `{ "error": "A gift to this credit needs an amount in its currency" }`,
+  result `bad_body`, and no invoice is minted (`"0.00"` is an amount).
+- With no amount key at all, the server pins the gift itself: it prices
+  `sats` at the same stored `FxSpotQuote` under the same 10-minute window, in
+  each currency the quote has a positive rate for, rounded down to a cent
+  (`floor(sats × fiatPerBtc × 100 / 10^8)` cents, so the amount never favours
+  the payer and is always within the check above), and stores those four as
+  the invoice's pinned amounts (`fiatPinned: true`; a currency without a rate
+  is null). Settlement adds exactly those amounts. Without a usable quote, when
+  the spot read throws, or when the quote has no rate for the credit currency,
+  the request fails closed → **503** `{ "error": "Messages are unavailable" }`,
+  result `spot_unavailable`, and no invoice is minted.
+
+Settlement applies the same rule to gifts that did not pass this check: a zap
+without a 21.gifts invoice and an `ok` row minted unpinned before it are priced
+at the same stored quote when they settle, with the same 10-minute window
+measured from their payment time (the receipt's `created_at`) instead of from
+the settlement, or are not stored while the credit collects (zap ingest reason
+`spot_unavailable` or `credit_currency`). An `ok` row pinned with amounts the server never checked
+(`fiat_spot_checked` not `true`) is not stored while the credit collects
+(`fiat_unchecked`); its amounts are not replaced by a spot price.
+
+On any other note (a bitcoin or legacy ask, a funded credit, a plain note, a
+reply) a gift without amount keys stays unpinned and reads no
+spot here. An attempt refused before or by these checks (400 invalid `text`,
+400 `bad_body` above the spot or without the credit currency, 503
+`spot_unavailable`) records the sent amounts, if any, with
+`fiatPinned: false`. An attempt refused after them (for example `not_found`,
+`credit_closed`, `no_author`, `no_event`, `self_heart`, `self_reply`, `no_key`,
+`heart_unavailable`, `rate_limited`) records the checked amounts as they would
+have been pinned (`fiatPinned: true`); like every row but `ok`, it hands out
+no invoice and never settles.
 The api signs a NIP-57 zap request with the
 **payer** key and returns a BOLT11 invoice for the **author's** receiving address
 (see [Receiving address](#receiving-address))
@@ -8245,7 +8561,7 @@ Success → **Response** `200`:
 }
 ```
 
-`currency` is `BTC`, `USD`, `CHF`, `EUR`, or `PHP`. `fundedAt` is ISO-8601 or null until collected sats first reach the ask. `closedAt` is ISO-8601 when the author ended collecting, else null. `paidSats` is the sats actually settled for that share so far (0 when none); `paidAmount` is the two-decimal settled amount for a fiat share, else null. A share is `paid` only when its remainder is zero; a partially paid share keeps `due` or `scheduled`, and `dueSats` is its remainder priced in sats. `startsOn` is the first repayment day as `YYYY-MM-DD` UTC (the `dueOn` of `dayIndex` 0), or null until then; it is the day after `fundedAt`, and for a credit outside the operator-approved exception never before 2026-11-16. The exception is the three operator-approved credit ids `bcc5b230-f446-4724-8e50-df0339657bf9`, `11e05676-aa85-4b27-8a0b-855239328c9b`, and `399feee2-e84a-4f2f-94e2-21c04928298c`: they start the day after they filled with no minimum, so one filled on 2026-11-09 starts on 2026-11-10. `dueOn` is `YYYY-MM-DD` UTC, or null until then. `givenAmount` is null for bitcoin. On a fiat ask it is a two-decimal string in the ask currency: the sum, per giver, of the oldest indexed ingest line of each of that giver's receipts on this note, the amount fixed when it was paid, when every named giver has a parseable stored amount in that currency; otherwise the typed ask amount is split by sat weight. `amount` is a two-decimal string in the ask currency, or null for bitcoin. For a fiat ask, `sats` on a repayment is the paid share or null until it is paid. `status` is `paid`, `due`, or `scheduled`. `unassignedSats` is bitcoin with no 21.gifts payer and is not in the plan. `canReceive` is true when the giver has a receiving address (`receivingAddress(account, lnurlServer) !== null`: the LNURL server is configured and the giver has a verified wallet with a username); a giver without an account is false. `dueSats` is set on a line with `status: "due"`: for bitcoin it is the remaining units; for fiat it is the sum of the stored sats of open invoices and the current `FxSpotQuote` price of only the units no open invoice covers. `next.sats` is that same complete sum for the oldest unpaid due share whose giver can receive, not merely the amount of its next invoice. The spot is read at most once per request, shared by `dueSats` and `next.sats`, and only when at least one such uncovered fiat unit exists. `dueSats` is `null` on every other line. `next` is null when there is no payable due share or the credit has not filled. `waiting` is true on a `due` line whose giver cannot receive, and `waitingShares` counts those lines. A due, unpaid share whose giver cannot receive is waiting: it does not hold back `daysPaid` and is not behind. When the giver's wallet is verified, the share can be paid from that day. A share whose day is before the UTC repayment day of the giver's `sparkPubkeyVerifiedAt` is still owed and payable, but never counts against `daysPaid` or as behind, so the waiting days do not become days behind later. `daysDue` counts the term days that have begun, today included; `daysPaid` counts the leading due days that have no other unpaid share. A 1-sat or 1-cent gift is its own row.
+`currency` is `BTC`, `USD`, `CHF`, `EUR`, or `PHP`. `fundedAt` is ISO-8601 or null until the ask is first reached, by the same rule as `goal_funded_at` under `POST /messages`: for a fiat ask (`USD`, `CHF`, `EUR`, or `PHP` with a typed amount) when the collected amount in the ask currency (the gift-time snapshots on the note; a gift without one adds nothing, sats do not count) reaches the typed amount rounded to cents (`ROUND(goal_amount, 2)`, above 0); for a bitcoin ask, a legacy `goalSats` ask, or a fiat ask without a typed amount when collected sats reach a positive `goal_sats`. A stored `fundedAt` never changes. `closedAt` is ISO-8601 when the author ended collecting, else null. `paidSats` is the sats actually settled for that share so far (0 when none); `paidAmount` is the two-decimal settled amount for a fiat share, else null. A share is `paid` only when its remainder is zero; a partially paid share keeps `due` or `scheduled`, and `dueSats` is its remainder priced in sats. `startsOn` is the first repayment day as `YYYY-MM-DD` UTC (the `dueOn` of `dayIndex` 0), or null until then; it is the day after `fundedAt`, and for every credit never before 2026-11-28 (21.gifts was unreachable from 2026-11-18 through 2026-11-27). A credit filled on or before 2026-11-27 starts on 2026-11-28; one filled on 2026-11-28 starts on 2026-11-29. `dueOn` is `YYYY-MM-DD` UTC, or null until then. `givenAmount` is null for bitcoin. On a fiat ask it is a two-decimal string in the ask currency: the sum, per giver, of the oldest indexed ingest line of each of that giver's receipts on this note, the amount fixed when it was paid. When every named giver has a parseable stored amount in that currency, those amounts are used; when any named giver has none, the typed ask amount is split by sat weight across all givers instead (no missing amount is filled in). `amount` is a two-decimal string in the ask currency, or null for bitcoin. For a fiat ask, `sats` on a repayment is the paid share or null until it is paid. `status` is `paid`, `due`, or `scheduled`. `unassignedSats` is bitcoin with no 21.gifts payer and is not in the plan. `canReceive` is true when the giver has a receiving address (`receivingAddress(account, lnurlServer) !== null`: the LNURL server is configured and the giver has a verified wallet with a username); a giver without an account is false. `dueSats` is set on a line with `status: "due"`: for bitcoin it is the remaining units; for fiat it is the sum of the stored sats of open invoices and the current `FxSpotQuote` price of only the units no open invoice covers. `next.sats` is that same complete sum for the oldest unpaid due share whose giver can receive, not merely the amount of its next invoice. The spot is read at most once per request, shared by `dueSats` and `next.sats`, and only when at least one such uncovered fiat unit exists. `dueSats` is `null` on every other line. `next` is null when there is no payable due share or the credit has not filled. `waiting` is true on a `due` line whose giver cannot receive, and `waitingShares` counts those lines. A due, unpaid share whose giver cannot receive is waiting: it does not hold back `daysPaid` and is not behind. When the giver's wallet is verified, the share can be paid from that day. A share whose day is before the UTC repayment day of the giver's `sparkPubkeyVerifiedAt` is still owed and payable, but never counts against `daysPaid` or as behind, so the waiting days do not become days behind later. `daysDue` counts the term days that have begun, today included; `daysPaid` counts the leading due days that have no other unpaid share. A 1-sat or 1-cent gift is its own row.
 
 A missing fiat amount, or a missing rate or failed spot read while any due fiat units are not covered by an open invoice → **503** `{ "error": "Ask amount is unavailable" }`. A due share fully covered by open invoices returns its stored sats without reading the spot. Settled parts also keep their stored sats.
 
@@ -8522,7 +8838,7 @@ receiving address (see [Receiving address](#receiving-address)),
 the stored author id is non-null, with or without a session. External replies
 set `via: "nostr"`, keep `payable: false` and `authorCanReceive: false`, and omit `accountId`, `role`, and the
 pubkey. Replies never include `goalSats`, `goalRepayable`, or `goalTermDays`.
-They also never include `goalClosedAt`.
+They also never include `goalClosedAt` or `goalFundedAt`.
 Photo and video bytes are never included. `:id` is a UUID
 (`MESSAGE_ID_RE`). The response also carries `hearts`: one entry per claimed
 paid heart on the parent, ordered newest first (`createdAt` desc, then invoice
@@ -8530,7 +8846,11 @@ id desc), capped at 200. Each entry is
 `{ accountId, name, username?, role?, sats, amountUsd, amountChf, amountEur, amountPhp, createdAt }`,
 where `sats` is the exact `amount_sats` of that heart invoice and the four
 `amount*` fields are its frozen `fiat_usd` / `fiat_chf` / `fiat_eur` / `fiat_php`
-strings, never recalculated; each is JSON `null` when its column is null.
+strings, never recalculated; each is JSON `null` when its column is null or
+the invoice is not `fiat_pinned` (since the spot check, a heart is pinned only
+with amounts the server checked, or priced itself on a collecting fiat credit,
+so a refused amount is never public; a heart
+minted before that check keeps the shown amount it was pinned with then).
 `createdAt` is its ISO creation time. `name` is the current display name;
 `username` is present only when set;
 `role` is present only while the account exists. A deleted account keeps the
@@ -8890,6 +9210,8 @@ those paths are not captured as `:id`. A live GET returns
 the public message JSON (`sats`, optional `goalSats` on a top-level note
 when the stored ask is a positive integer, optional `goalRepayable: true`
 when the stored column is true (omitted when null; never false), optional
+`goalFundedAt` as an ISO-8601 string when `goal_funded_at` is set (omitted
+otherwise), optional
 `goalClosedAt` as an ISO-8601 string when `goal_closed_at` is set (omitted
 otherwise), optional `goalTermDays` when the stored column is not null
 (omitted when null), and when
@@ -9174,7 +9496,8 @@ when there are no stills) and `photoTakenAt` only when `photoCount` is 1 /
 `hasVideo` / `videoContentType`, optional `goalSats` (positive integer on a
 top-level note; omitted when unset/null/0 or on a reply), optional
 `goalRepayable: true` when the stored column is true (omitted when null;
-never false), optional `goalClosedAt` as an ISO-8601 string when
+never false), optional `goalFundedAt` as an ISO-8601 string when
+`goal_funded_at` is set (omitted otherwise), optional `goalClosedAt` as an ISO-8601 string when
 `goal_closed_at` is set (omitted otherwise), optional `goalTermDays` when the
 stored column is not null (omitted when null), and when `goalCurrency` is
 stored also `goalCurrency`,
@@ -9396,9 +9719,10 @@ The same row shape is returned by `POST /conversations` and
 
 ### `GET /conversations/moderator-group`
 
-Bearer session required. A session that is at least moderator (`roleAtLeast`
-`moderator`; the platform account is never a member of the group, whatever
-role it carries) opens or inserts the closed singleton and receives it as
+Bearer session required. A group member (`isModeratorGroupMember`: at least
+director, `roleAtLeast` `director`; the platform account is never a member of
+the group, whatever role it carries) opens or inserts the closed singleton and
+receives it as
 `{ "conversation": { ... } }` (same public row as a list item, `kind`
 `moderator_group`, `name` `Moderators`, `unread` / `unreadMessageCount` from
 `countUnread`). Verified, basis
@@ -9435,8 +9759,8 @@ optional `giftFor`: the id of the group message that triggered it
 **404** `{ "error": "Not found" }` when the id is not a UUID, the thread is
 missing, or the session may not see it. Kind includes `moderator_group`;
 verified, basis and the platform account get **404**
-`{ "error": "Not found" }` on that id (no existence leak). A moderator
-(`isModeratorGroupMember`) gets **200**.
+`{ "error": "Not found" }` on that id (no existence leak). A group member
+(`isModeratorGroupMember`, at least director) gets **200**.
 
 A stipend row in `moderator_group` (a settled Fond moderator payout with
 `groupMessageId`) has no actor and the Fond account as sender, so it is
@@ -9637,7 +9961,7 @@ Bearer session required. `:id` and `:messageId` are UUIDs. Body is only
 hit on `conversation_message_translation` for that text returns
 `{ "translatedText", "cached": true }` with no upstream call. Access matches
 `GET /conversations/:id` (`moderator_group` only for a moderator-group
-member; every account at least moderator can read it).
+member; every account at least director can read it).
 
 Missing or invalid bearer → **401** `{ "error": "Unauthorized" }`.
 Non-uuid `:id` or `:messageId`, missing thread, no access, missing message,

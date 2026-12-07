@@ -285,6 +285,79 @@ describe('InMemoryWalletTransferStore', () => {
     });
   });
 
+  it('keeps an unchanged re-read out of the store, like the SQL change guard', async () => {
+    const store = new InMemoryWalletTransferStore();
+    await store.upsertTransfer(
+      row({
+        transferUpdatedAt: new Date('2026-11-12T08:00:30.000Z'),
+        seenAt: new Date('2026-11-12T10:00:00.000Z'),
+      }),
+    );
+    await expect(
+      store.upsertTransfer(
+        row({
+          transferUpdatedAt: new Date('2026-11-12T08:00:30.000Z'),
+          seenAt: new Date('2026-11-12T11:00:00.000Z'),
+        }),
+      ),
+    ).resolves.toEqual({ inserted: false, updated: false, shopPaymentBecameCompleted: false });
+
+    // Token rows: the unchanged 11:00 re-read keeps the 10:00 seen time, so the
+    // seen-time watermark is the time of the last change.
+    await store.upsertTokenTransaction(
+      tokenRow({ status: 'finalized', seenAt: new Date('2026-11-12T10:00:00.000Z') }),
+    );
+    await store.upsertTokenTransaction(
+      tokenRow({ status: 'finalized', seenAt: new Date('2026-11-12T11:00:00.000Z') }),
+    );
+    await expect(store.syncState('account', OWNER)).resolves.toMatchObject({
+      oldestPendingTokenCreatedAt: null,
+    });
+    // Known, accepted limit: a late-written observation seen at 10:30, between the
+    // last change (10:00) and the unchanged re-read (11:00), is not older than the
+    // watermark, so it is written (and shows in db_change).
+    await store.upsertTokenTransaction(
+      tokenRow({ status: 'started', seenAt: new Date('2026-11-12T10:30:00.000Z') }),
+    );
+    await expect(store.syncState('account', OWNER)).resolves.toMatchObject({
+      oldestPendingTokenCreatedAt: new Date('2026-11-12T07:00:00.000Z'),
+    });
+    // The next poll corrects it.
+    await store.upsertTokenTransaction(
+      tokenRow({ status: 'finalized', seenAt: new Date('2026-11-12T12:00:00.000Z') }),
+    );
+    await expect(store.syncState('account', OWNER)).resolves.toMatchObject({
+      oldestPendingTokenCreatedAt: null,
+    });
+
+    // Every stored token fact counts as a change; dates compare by value, also when null.
+    const dated = tokenRow({
+      transactionHash: '66'.repeat(32),
+      tokenIdentifier: '77'.repeat(32),
+      status: 'signed',
+      transactionCreatedAt: null,
+      transactionExpiryAt: new Date('2026-11-12T08:05:00.000Z'),
+      sparkInvoices: ['spark1one'],
+      counterpartyPubkeys: [SHOP],
+      seenAt: new Date('2026-11-12T10:00:00.000Z'),
+    });
+    await store.upsertTokenTransaction(dated);
+    await store.upsertTokenTransaction({
+      ...dated,
+      transactionExpiryAt: new Date('2026-11-12T08:05:00.000Z'),
+      seenAt: new Date('2026-11-12T11:00:00.000Z'),
+    });
+    // Unchanged: the 11:00 re-read did not move the watermark, so 10:30 is not older.
+    await store.upsertTokenTransaction({
+      ...dated,
+      status: 'finalized',
+      seenAt: new Date('2026-11-12T10:30:00.000Z'),
+    });
+    await expect(store.syncState('account', OWNER)).resolves.toMatchObject({
+      pendingTokenWithoutCreatedAt: false,
+    });
+  });
+
   it('accepts an equal-age substantive transfer change', async () => {
     const store = new InMemoryWalletTransferStore();
     await store.upsertTransfer(
@@ -726,6 +799,14 @@ describe('PostgresWalletTransferStore', () => {
     expect(execute.mock.calls[0]?.[0]).toContain(
       'EXCLUDED.last_seen_at >= wallet_token_transaction.last_seen_at',
     );
+    // Only a changed stored fact writes; last_seen_at alone is never a reason to write.
+    const tokenSql = String(execute.mock.calls[0]?.[0]);
+    const tokenGuard = tokenSql.slice(tokenSql.lastIndexOf('WHERE'));
+    expect(tokenGuard).toContain('AND (wallet_token_transaction.token_identifier,');
+    expect(tokenGuard).toContain('IS DISTINCT FROM');
+    expect(tokenGuard).toContain('wallet_token_transaction.transaction_expiry_at)');
+    expect(tokenGuard).toContain('EXCLUDED.transaction_expiry_at)');
+    expect(tokenGuard).not.toContain('last_seen_at)');
     expect(execute.mock.calls[0]?.[0]).not.toContain('payload');
     expect(execute.mock.calls[0]?.[1]).toContain('256');
     expect(execute.mock.calls[0]?.[1]?.[9]).toBe(
@@ -796,6 +877,18 @@ describe('PostgresWalletTransferStore', () => {
     expect(vi.mocked(tx.execute).mock.calls[0]?.[0]).not.toContain(
       'COALESCE(EXCLUDED.transfer_updated_at, EXCLUDED.last_seen_at)',
     );
+    // Only a changed stored fact writes; last_seen_at alone is never a reason to write.
+    const transferSql = String(vi.mocked(tx.execute).mock.calls[0]?.[0]);
+    const transferGuard = transferSql.slice(transferSql.lastIndexOf('WHERE (EXCLUDED'));
+    expect(transferGuard).toContain(
+      'OR EXCLUDED.transfer_updated_at >= wallet_transfer.transfer_updated_at)',
+    );
+    expect(transferGuard).toContain('AND (wallet_transfer.direction,');
+    expect(transferGuard).toContain('IS DISTINCT FROM');
+    expect(transferGuard).toContain(
+      'COALESCE(EXCLUDED.transfer_updated_at, wallet_transfer.transfer_updated_at)',
+    );
+    expect(transferGuard).not.toContain('last_seen_at');
   });
 
   it('reports inserts, other-wallet fields, and counterparty-only updates from snapshots', async () => {

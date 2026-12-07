@@ -30,7 +30,12 @@ import { migrateDbChangeSchema } from '@/lib/db-change';
 import { DEBUG_DB_PAGE_SIZE, PostgresDebugDbStore } from '@/lib/debug-db';
 import { migrateFxSpotSchema, PostgresFxSpotStore } from '@/lib/fx-spot-store';
 import { NOT_PAYABLE, serializeMessage, unsignedNostrDefaults } from '@/lib/message';
-import { migrateMessageSchema, PostgresMessageStore, type MessageStore } from '@/lib/message-store';
+import {
+  MESSAGE_SCHEMA_SQL,
+  migrateMessageSchema,
+  PostgresMessageStore,
+  type MessageStore,
+} from '@/lib/message-store';
 import { migrateBannerSchema } from '@/lib/banner-store';
 import {
   DAMUS_THREAD_CLEANUP_KEY,
@@ -78,6 +83,7 @@ import {
   PostgresWalletTransferStore,
   type WalletTransferRecord,
 } from '@/lib/wallet-transfer-store';
+import { runWalletTransferTick } from '@/lib/wallet-transfer-worker';
 import {
   migrateWelcomeInvoiceReservationSchema,
   PostgresWelcomeInvoiceReservationStore,
@@ -1854,8 +1860,20 @@ describe('PostgresAuthStore social recovery', () => {
       expect(await put(other.id, first, bytes(5), now)).toBe('taken');
       expect(await put(holder.id, box(), bytes(6), now, 2)).toBe('full');
       expect(await store.listHeldShareBoxes(holder.id)).toEqual([
-        { id: second, ciphertext: bytes(4), createdAt: now, updatedAt: now + 2 },
-        { id: first, ciphertext: bytes(3), createdAt: now + 1, updatedAt: now + 1 },
+        {
+          id: second,
+          ciphertext: bytes(4),
+          ownerAccountId: null,
+          createdAt: now,
+          updatedAt: now + 2,
+        },
+        {
+          id: first,
+          ciphertext: bytes(3),
+          ownerAccountId: null,
+          createdAt: now + 1,
+          updatedAt: now + 1,
+        },
       ]);
       expect(await store.listHeldShareBoxes(other.id)).toEqual([]);
       await store.deleteHeldShareBox(other.id, first);
@@ -1919,6 +1937,201 @@ describe('PostgresAuthStore social recovery', () => {
     }
   });
 
+  test('held-share owner labels: put, label, refusals, operator read, db_change, and owner delete', async () => {
+    const { client, sql, store } = await setup();
+    try {
+      const holder = await recoverable(store, walletKey());
+      const owner = await recoverable(store, walletKey());
+      const owner2 = await recoverable(store, walletKey());
+      const box = (): string => hex64().slice(0, 32);
+      const bytes = (fill: number): Uint8Array => {
+        const out = new Uint8Array(40).fill(fill);
+        out[0] = 1;
+        return out;
+      };
+      const raw = async (id: string) =>
+        (
+          await client.query<{
+            ciphertext: Uint8Array;
+            owner_account_id: string | null;
+            created_at: Date;
+            updated_at: Date;
+          }>(
+            'SELECT ciphertext, owner_account_id::text AS owner_account_id, created_at, updated_at FROM held_share_box WHERE id = $1',
+            [id],
+          )
+        )[0];
+      const now = Date.now();
+      const labeled = box();
+      const unlabeled = box();
+      const unknownOwner = '00000000-0000-4000-8000-000000000000';
+
+      // PUT without an owner works as before; with one it stores the label.
+      expect(
+        await store.putHeldShareBox({
+          accountId: holder.id,
+          id: unlabeled,
+          ciphertext: bytes(2),
+          now,
+          limit: 50,
+        }),
+      ).toBe('created');
+      expect((await raw(unlabeled))?.owner_account_id).toBeNull();
+      expect(
+        await store.putHeldShareBox({
+          accountId: holder.id,
+          id: labeled,
+          ciphertext: bytes(3),
+          now: now + 1,
+          limit: 50,
+          ownerAccountId: owner.id,
+        }),
+      ).toBe('created');
+      expect((await raw(labeled))?.owner_account_id).toBe(owner.id);
+      // A replace without an owner keeps the label.
+      expect(
+        await store.putHeldShareBox({
+          accountId: holder.id,
+          id: labeled,
+          ciphertext: bytes(4),
+          now: now + 2,
+          limit: 50,
+        }),
+      ).toBe('replaced');
+      expect((await raw(labeled))?.owner_account_id).toBe(owner.id);
+      expect(
+        await store.putHeldShareBox({
+          accountId: holder.id,
+          id: box(),
+          ciphertext: bytes(5),
+          now,
+          limit: 50,
+          ownerAccountId: unknownOwner,
+        }),
+      ).toBe('unknown_owner');
+      expect(await countRows(client, 'held_share_box', holder.id)).toBe(2);
+
+      // Labelling writes only the label: same bytes, same times.
+      const before = await raw(unlabeled);
+      const label = (accountId: string, id: string, ownerAccountId: string) =>
+        store.labelHeldShareBox({ accountId, id, ownerAccountId });
+      expect(await label(owner.id, unlabeled, owner2.id)).toBe('missing');
+      expect(await label(holder.id, box(), owner.id)).toBe('missing');
+      expect(await label(holder.id, unlabeled, unknownOwner)).toBe('unknown_owner');
+      expect((await raw(unlabeled))?.owner_account_id).toBeNull();
+      expect(await label(holder.id, unlabeled, owner2.id)).toBe('labeled');
+      expect(await label(holder.id, unlabeled, owner2.id)).toBe('same');
+      expect(await label(holder.id, unlabeled, owner.id)).toBe('labeled_other');
+      const after = await raw(unlabeled);
+      expect(after?.owner_account_id).toBe(owner2.id);
+      expect(Buffer.from(after!.ciphertext).equals(Buffer.from(before!.ciphertext))).toBe(true);
+      expect(after?.created_at.getTime()).toBe(before?.created_at.getTime());
+      expect(after?.updated_at.getTime()).toBe(before?.updated_at.getTime());
+
+      // The label change is in db_change in plaintext; the ciphertext only as its hash.
+      const changes = await client.query<{
+        before: Record<string, unknown> | null;
+        after: Record<string, unknown> | null;
+      }>(
+        `SELECT before, after FROM db_change
+         WHERE table_name = 'held_share_box' AND op = 'UPDATE' AND after ->> 'id' = $1
+         ORDER BY id DESC LIMIT 1`,
+        [unlabeled],
+      );
+      expect(changes[0]?.before?.['owner_account_id']).toBeNull();
+      expect(changes[0]?.after?.['owner_account_id']).toBe(owner2.id);
+      expect(changes[0]?.after?.['ciphertext']).toBe(changes[0]?.before?.['ciphertext']);
+      expect(JSON.stringify(changes)).not.toContain(Buffer.from(bytes(2)).toString('hex'));
+
+      // Operator read in both directions, without ciphertexts.
+      const links = await store.listHeldShareBoxLinks(owner.id);
+      expect(links.holds).toEqual([]);
+      expect(links.heldBy).toEqual([
+        { id: labeled, holderAccountId: holder.id, ownerAccountId: owner.id, createdAt: now + 1 },
+      ]);
+      expect(links.unlabeledElsewhere).toBeGreaterThanOrEqual(0);
+      // One statement: an account without boxes still gets the count, and it
+      // matches a separate count of other holders' unlabeled boxes.
+      const empty = await recoverable(store, walletKey());
+      const emptyLinks = await store.listHeldShareBoxLinks(empty.id);
+      const unlabeledCount = await client.query<{ n: number }>(
+        'SELECT count(*)::int AS n FROM held_share_box WHERE owner_account_id IS NULL AND account_id <> $1',
+        [empty.id],
+      );
+      expect(emptyLinks).toEqual({
+        holds: [],
+        heldBy: [],
+        unlabeledElsewhere: unlabeledCount[0]?.n ?? -1,
+      });
+      const holding = await store.listHeldShareBoxLinks(holder.id);
+      expect(holding.holds.map((link) => [link.id, link.ownerAccountId])).toEqual([
+        [unlabeled, owner2.id],
+        [labeled, owner.id],
+      ]);
+
+      // Deleting the owner account keeps the box and clears its label.
+      const ciphertextBefore = (await raw(labeled))?.ciphertext;
+      await store.deleteAccount(owner.id);
+      const kept = await raw(labeled);
+      expect(kept?.owner_account_id).toBeNull();
+      expect(Buffer.from(kept!.ciphertext).equals(Buffer.from(ciphertextBefore!))).toBe(true);
+      expect(await countRows(client, 'held_share_box', holder.id)).toBe(2);
+    } finally {
+      await closeIfPossible(sql);
+    }
+  });
+
+  test('held-share label: a delete that commits while the label waits answers missing, not a label without a write', async () => {
+    const { client, mergeDb, sql, store } = await setup();
+    try {
+      const holder = await recoverable(store, walletKey());
+      const owner = await recoverable(store, walletKey());
+      const box = hex64().slice(0, 32);
+      const bytes = new Uint8Array(40).fill(4);
+      bytes[0] = 1;
+      expect(
+        await store.putHeldShareBox({
+          accountId: holder.id,
+          id: box,
+          ciphertext: bytes,
+          now: Date.now(),
+          limit: 50,
+        }),
+      ).toBe('created');
+      const waitingOnLocks = async (): Promise<number> =>
+        (
+          await client.query<{ n: number }>(
+            `SELECT count(*)::int AS n FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'`,
+          )
+        )[0]?.n ?? 0;
+      let labeled: Promise<string> | undefined;
+      // A second connection deletes the box and keeps the row lock until commit.
+      await mergeDb.begin(async (tx) => {
+        await tx.query('DELETE FROM held_share_box WHERE id = $1', [box]);
+        labeled = store.labelHeldShareBox({
+          accountId: holder.id,
+          id: box,
+          ownerAccountId: owner.id,
+        });
+        // The label must be blocked on that row before the delete commits.
+        const deadline = Date.now() + 5_000;
+        while ((await waitingOnLocks()) === 0 && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        expect(await waitingOnLocks()).toBeGreaterThan(0);
+      });
+      expect(await labeled).toBe('missing');
+      const left = await client.query<{ n: number }>(
+        'SELECT count(*)::int AS n FROM held_share_box WHERE id = $1',
+        [box],
+      );
+      expect(left[0]?.n).toBe(0);
+    } finally {
+      await closeIfPossible(sql);
+    }
+  });
+
   test('mergeAccounts deletes the merged account social recovery rows', async () => {
     const { client, mergeDb, sql } = createBunSqlClient(databaseUrl);
     try {
@@ -1973,6 +2186,20 @@ describe('PostgresAuthStore social recovery', () => {
           ciphertext: boxBytes,
           now: now + 1,
           limit: 50,
+          ownerAccountId: from.id,
+        }),
+      ).toBe('created');
+      // A third holder keeps a share labeled with the merged account.
+      const third = await recoverable(store, walletKey());
+      const thirdBox = hex64().slice(0, 32);
+      expect(
+        await store.putHeldShareBox({
+          accountId: third.id,
+          id: thirdBox,
+          ciphertext: boxBytes,
+          now,
+          limit: 50,
+          ownerAccountId: from.id,
         }),
       ).toBe('created');
       for (const table of ['recovery_share', 'pending_recovery', 'previous_wallet']) {
@@ -2001,6 +2228,18 @@ describe('PostgresAuthStore social recovery', () => {
         [droppedBox],
       );
       expect(dropped[0]?.n).toBe(0);
+      // Labels naming the merged account are cleared, not moved to the
+      // survivor, which keeps its own wallet; the boxes and bytes stay.
+      expect((await store.listHeldShareBoxes(into.id))[0]?.ownerAccountId).toBeNull();
+      expect(await store.listHeldShareBoxes(third.id)).toEqual([
+        {
+          id: thirdBox,
+          ciphertext: boxBytes,
+          ownerAccountId: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ]);
       expect(await store.getAccount(from.id)).toBeUndefined();
     } finally {
       await closeIfPossible(sql);
@@ -3400,6 +3639,354 @@ describe('PostgresFxSpotStore', () => {
   });
 });
 
+describe('wallet transfer sync: a repeated full scan of the same day', () => {
+  // The loop of 2026-11-30: a wallet whose token inputs stay unresolved never
+  // records its full sync, so every tick of the day scans every transfer again.
+  test('re-reads every transfer each tick and writes no wallet_transfer row version', async () => {
+    const { client, sql } = createBunSqlClient(databaseUrl, { max: 2 });
+    const hex64 = (): string =>
+      `${crypto.randomUUID().replaceAll('-', '')}${crypto.randomUUID().replaceAll('-', '')}`;
+    const accountId = crypto.randomUUID();
+    const walletKey = `02${hex64()}`;
+    const counterpartyKey = `03${hex64()}`;
+    const transferIds = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()];
+    const warn = spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      await migrateAuthSchema(client);
+      await migrateMessageSchema(client);
+      await migrateWalletSchema(client);
+      await migrateDbChangeSchema(client);
+      await new PostgresAuthStore(client).createAccount({
+        id: accountId,
+        linkingKey: null,
+        role: 'verified',
+        name: null,
+        username: `scan_${accountId.slice(0, 8)}`,
+        location: null,
+        forumLawsDismissed: false,
+        viewKey: hex64(),
+        createdAt: Date.now(),
+        rulesAgreedAt: null,
+        walletRequired: true,
+      });
+      const store = new PostgresWalletTransferStore(client);
+      const wallet = { accountId, sparkPubkey: walletKey, sparkAddress: `spark1${hex64()}` };
+      // Only this wallet is synced; every other call goes to the real store.
+      const transfers = new Proxy(store, {
+        get(target, property) {
+          if (property === 'listWallets') return async () => [wallet];
+          const value: unknown = Reflect.get(target, property);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+      let nowMs = Date.UTC(2026, 10, 30, 0, 5);
+      let transferReads = 0;
+      const viewer = {
+        transfers: async () => {
+          transferReads += 1;
+          return {
+            transfers: transferIds.map((id, index) => ({
+              id,
+              senderIdentityPublicKey: Buffer.from(counterpartyKey, 'hex'),
+              receiverIdentityPublicKey: Buffer.from(walletKey, 'hex'),
+              status: 5,
+              totalValue: 21 + index,
+              createdTime: new Date(Date.UTC(2026, 10, 29, 12, index)),
+              updatedTime: new Date(Date.UTC(2026, 10, 29, 12, index, 30)),
+              type: 2,
+              sparkInvoice: '',
+              senders: [
+                { id: `s${index}`, identityPublicKey: Buffer.from(counterpartyKey, 'hex') },
+              ],
+              receivers: [
+                {
+                  id: `r${index}`,
+                  identityPublicKey: Buffer.from(walletKey, 'hex'),
+                  amountSats: 21 + index,
+                  status: 5,
+                },
+              ],
+              leaves: [{ value: 21 + index, senderId: `s${index}`, receiverId: `r${index}` }],
+            })),
+            offset: -1,
+            rawCount: transferIds.length,
+          };
+        },
+        // An input whose owner never resolves keeps the full sync unrecorded.
+        tokenTransactions: async () => ({
+          transactions: [
+            {
+              hash: hex64(),
+              tokenIdentifier: null,
+              direction: 'in' as const,
+              amount: '1',
+              counterpartyPubkeys: [],
+              inputCount: 1,
+              resolvedInputCount: 0,
+              sparkInvoices: [],
+              type: 'transfer' as const,
+              status: 2,
+              createdTime: new Date(Date.UTC(2026, 10, 29, 12)),
+              expiryTime: undefined,
+            },
+          ],
+          hasNextPage: false,
+          nextCursor: null,
+          rawCount: 1,
+        }),
+        balance: async () => 66,
+      };
+      const deps = {
+        viewer,
+        transfers,
+        balances: { recordBalance: async () => undefined },
+        auth: {
+          getAccount: async () => undefined,
+          hasRecoveryShareForVerifiedWallet: async () => false,
+        },
+        funding: { getByAccountId: async () => undefined },
+        ping: {} as unknown as Parameters<typeof runWalletTransferTick>[0]['ping'],
+        now: () => nowMs,
+      };
+      const versions = async (): Promise<string[]> =>
+        (
+          await client.query<{ v: string }>(
+            `SELECT transfer_id || ':' || xmin::text AS v FROM wallet_transfer
+             WHERE account_id = $1 ORDER BY transfer_id`,
+            [accountId],
+          )
+        ).map((row) => row.v);
+      await runWalletTransferTick(deps);
+      const stored = await versions();
+      expect(stored).toHaveLength(3);
+      expect((await store.syncState(accountId, walletKey)).lastFullSyncAt).toBeNull();
+      for (let tick = 0; tick < 3; tick += 1) {
+        nowMs += 60_000;
+        await runWalletTransferTick(deps);
+      }
+      // Every tick scanned all transfers again (the full scan was never recorded) ...
+      expect(transferReads).toBe(4);
+      // ... and none of those re-reads wrote a row.
+      expect(await versions()).toEqual(stored);
+      const updates = await client.query<{ n: string }>(
+        `SELECT count(*)::text AS n FROM db_change
+         WHERE table_name = 'wallet_transfer' AND op = 'UPDATE' AND after ->> 'account_id' = $1`,
+        [accountId],
+      );
+      expect(updates[0]?.n).toBe('0');
+    } finally {
+      warn.mockRestore();
+      await closeIfPossible(sql);
+    }
+  });
+});
+
+describe('PostgresWalletTransferStore re-read of an unchanged observation', () => {
+  test('writes no row and no db_change row; a status change writes exactly one UPDATE', async () => {
+    const { client, sql } = createBunSqlClient(databaseUrl, { max: 1 });
+    const accountId = crypto.randomUUID();
+    const hex64 = (): string =>
+      `${crypto.randomUUID().replaceAll('-', '')}${crypto.randomUUID().replaceAll('-', '')}`;
+    const walletKey = `02${hex64()}`;
+    const counterpartyKey = `03${hex64()}`;
+    const transferId = crypto.randomUUID();
+    const tokenHash = hex64();
+    type ChangeRow = {
+      op: string;
+      before: Record<string, unknown> | null;
+      after: Record<string, unknown> | null;
+    };
+    const changes = (table: string, keyColumn: string, key: string): Promise<ChangeRow[]> =>
+      client.query(
+        `SELECT op, before, after FROM db_change
+         WHERE table_name = $1 AND COALESCE(after, before) ->> $2 = $3
+         ORDER BY id`,
+        [table, keyColumn, key],
+      );
+    try {
+      await migrateAuthSchema(client);
+      await migrateMessageSchema(client);
+      await migrateWalletSchema(client);
+      await migrateDbChangeSchema(client);
+      await new PostgresAuthStore(client).createAccount({
+        id: accountId,
+        linkingKey: null,
+        role: 'verified',
+        name: null,
+        username: `seen_${accountId.slice(0, 8)}`,
+        location: null,
+        forumLawsDismissed: false,
+        viewKey: hex64(),
+        createdAt: Date.now(),
+        rulesAgreedAt: null,
+        walletRequired: true,
+      });
+      const store = new PostgresWalletTransferStore(client);
+      const transfer = {
+        accountId,
+        walletPubkey: walletKey,
+        transferId,
+        direction: 'in' as const,
+        type: 'transfer' as const,
+        status: 'pending' as const,
+        amountSats: 21,
+        counterpartyPubkey: counterpartyKey,
+        counterpartyPubkeys: [counterpartyKey],
+        sparkInvoice: null,
+        transferCreatedAt: new Date('2026-11-28T12:00:00.000Z'),
+        transferUpdatedAt: new Date('2026-11-28T12:00:01.000Z'),
+        seenAt: new Date('2026-11-28T12:01:00.000Z'),
+      };
+      const transferState = (): Promise<{ status: string; last_seen_at: Date }[]> =>
+        client.query(
+          `SELECT status, last_seen_at FROM wallet_transfer
+           WHERE account_id = $1 AND wallet_pubkey = $2 AND transfer_id = $3`,
+          [accountId, walletKey, transferId],
+        );
+
+      await expect(store.upsertTransfer(transfer)).resolves.toEqual({
+        inserted: true,
+        updated: false,
+        shopPaymentBecameCompleted: false,
+      });
+      // Re-read by later passes: the same facts, then the same facts without an operator time.
+      await expect(
+        store.upsertTransfer({ ...transfer, seenAt: new Date('2026-11-28T12:02:00.000Z') }),
+      ).resolves.toEqual({ inserted: false, updated: false, shopPaymentBecameCompleted: false });
+      await expect(
+        store.upsertTransfer({
+          ...transfer,
+          transferUpdatedAt: null,
+          seenAt: new Date('2026-11-28T12:03:00.000Z'),
+        }),
+      ).resolves.toEqual({ inserted: false, updated: false, shopPaymentBecameCompleted: false });
+      const transferInsert = await changes('wallet_transfer', 'transfer_id', transferId);
+      expect(transferInsert.map((r) => r.op)).toEqual(['INSERT']);
+      await expect(transferState()).resolves.toEqual([
+        { status: 'pending', last_seen_at: new Date('2026-11-28T12:01:00.000Z') },
+      ]);
+
+      // A status change writes the row once, with the seen time of that observation.
+      await expect(
+        store.upsertTransfer({
+          ...transfer,
+          status: 'completed',
+          transferUpdatedAt: new Date('2026-11-28T12:05:00.000Z'),
+          seenAt: new Date('2026-11-28T12:06:00.000Z'),
+        }),
+      ).resolves.toEqual({ inserted: false, updated: true, shopPaymentBecameCompleted: false });
+      const transferChanges = await changes('wallet_transfer', 'transfer_id', transferId);
+      expect(transferChanges.map((r) => r.op)).toEqual(['INSERT', 'UPDATE']);
+      expect(transferChanges[1]?.before?.['status']).toBe('pending');
+      expect(transferChanges[1]?.after?.['status']).toBe('completed');
+      await expect(transferState()).resolves.toEqual([
+        { status: 'completed', last_seen_at: new Date('2026-11-28T12:06:00.000Z') },
+      ]);
+
+      // The trigger itself skips an UPDATE whose old and new row are identical.
+      await client.execute(
+        `UPDATE wallet_transfer SET status = status
+         WHERE account_id = $1 AND wallet_pubkey = $2 AND transfer_id = $3`,
+        [accountId, walletKey, transferId],
+      );
+      expect(await changes('wallet_transfer', 'transfer_id', transferId)).toHaveLength(2);
+
+      const token = {
+        accountId,
+        walletPubkey: walletKey,
+        transactionHash: tokenHash,
+        tokenIdentifier: 'cd'.repeat(32),
+        direction: 'in' as const,
+        amount: '21',
+        counterpartyPubkeys: [counterpartyKey],
+        inputCount: 1,
+        resolvedInputCount: 1,
+        sparkInvoices: [],
+        type: 'transfer' as const,
+        status: 'started' as const,
+        transactionCreatedAt: new Date('2026-11-28T12:00:00.000Z'),
+        transactionExpiryAt: null,
+        seenAt: new Date('2026-11-28T12:01:00.000Z'),
+      };
+      const tokenState = (): Promise<{ status: string; last_seen_at: Date }[]> =>
+        client.query(
+          `SELECT status, last_seen_at FROM wallet_token_transaction
+           WHERE account_id = $1 AND wallet_pubkey = $2 AND transaction_hash = $3`,
+          [accountId, walletKey, tokenHash],
+        );
+      await store.upsertTokenTransaction(token);
+      await store.upsertTokenTransaction({
+        ...token,
+        seenAt: new Date('2026-11-28T12:02:00.000Z'),
+      });
+      const tokenChanges = (): Promise<ChangeRow[]> =>
+        changes('wallet_token_transaction', 'transaction_hash', tokenHash);
+      expect((await tokenChanges()).map((r) => r.op)).toEqual(['INSERT']);
+      await expect(tokenState()).resolves.toEqual([
+        { status: 'started', last_seen_at: new Date('2026-11-28T12:01:00.000Z') },
+      ]);
+      await store.upsertTokenTransaction({
+        ...token,
+        status: 'finalized',
+        seenAt: new Date('2026-11-28T12:06:00.000Z'),
+      });
+      const tokenUpdate = await tokenChanges();
+      expect(tokenUpdate.map((r) => r.op)).toEqual(['INSERT', 'UPDATE']);
+      expect(tokenUpdate[1]?.before?.['status']).toBe('started');
+      expect(tokenUpdate[1]?.after?.['status']).toBe('finalized');
+      await expect(tokenState()).resolves.toEqual([
+        { status: 'finalized', last_seen_at: new Date('2026-11-28T12:06:00.000Z') },
+      ]);
+
+      // An unchanged 12:10 re-read keeps the 12:06 watermark.
+      await store.upsertTokenTransaction({
+        ...token,
+        status: 'finalized',
+        seenAt: new Date('2026-11-28T12:10:00.000Z'),
+      });
+      expect((await tokenChanges()).map((r) => r.op)).toEqual(['INSERT', 'UPDATE']);
+      await expect(tokenState()).resolves.toEqual([
+        { status: 'finalized', last_seen_at: new Date('2026-11-28T12:06:00.000Z') },
+      ]);
+      // Known, accepted limit: a late-written observation seen at 12:08, between the
+      // last change (12:06) and the unchanged re-read (12:10), is not older than the
+      // watermark, so it is written and shows in db_change.
+      await store.upsertTokenTransaction({
+        ...token,
+        status: 'started',
+        seenAt: new Date('2026-11-28T12:08:00.000Z'),
+      });
+      const lateChange = await tokenChanges();
+      expect(lateChange.map((r) => r.op)).toEqual(['INSERT', 'UPDATE', 'UPDATE']);
+      expect(lateChange[2]?.before?.['status']).toBe('finalized');
+      expect(lateChange[2]?.after?.['status']).toBe('started');
+      await expect(tokenState()).resolves.toEqual([
+        { status: 'started', last_seen_at: new Date('2026-11-28T12:08:00.000Z') },
+      ]);
+      // The next poll corrects it.
+      await store.upsertTokenTransaction({
+        ...token,
+        status: 'finalized',
+        seenAt: new Date('2026-11-28T12:12:00.000Z'),
+      });
+      const corrected = await tokenChanges();
+      expect(corrected.map((r) => r.op)).toEqual(['INSERT', 'UPDATE', 'UPDATE', 'UPDATE']);
+      expect(corrected[3]?.before?.['status']).toBe('started');
+      expect(corrected[3]?.after?.['status']).toBe('finalized');
+      await expect(tokenState()).resolves.toEqual([
+        { status: 'finalized', last_seen_at: new Date('2026-11-28T12:12:00.000Z') },
+      ]);
+    } finally {
+      await client.execute('DELETE FROM wallet_token_transaction WHERE account_id = $1', [
+        accountId,
+      ]);
+      await client.execute('DELETE FROM wallet_transfer WHERE account_id = $1', [accountId]);
+      await client.execute('DELETE FROM account WHERE id = $1', [accountId]);
+      await closeIfPossible(sql);
+    }
+  });
+});
+
 describe('PostgresWalletTransferStore UTC shop window', () => {
   test('is independent of the session TimeZone at the last UTC hour of D and D-2', async () => {
     const { client, sql } = createBunSqlClient(databaseUrl, { max: 1 });
@@ -3567,7 +4154,9 @@ describe('PostgresWalletTransferStore UTC shop window', () => {
         seenAt: new Date('2026-11-12T22:00:00.000Z'),
       });
       // A transfer time is compared only with another transfer time, never
-      // with the later poll clock stored in last_seen_at.
+      // with the later poll clock stored in last_seen_at. The last observation
+      // changes no stored fact (it keeps the operator time and the final status),
+      // so it writes nothing and last_seen_at stays at the 22:01 change.
       await store.upsertTransfer({
         ...transfer(missingTimeTransferId, '2026-11-12T20:00:00.000Z'),
         status: 'completed',
@@ -3590,7 +4179,7 @@ describe('PostgresWalletTransferStore UTC shop window', () => {
         {
           status: 'completed',
           transfer_updated_at: new Date('2026-11-12T21:00:00.000Z'),
-          last_seen_at: new Date('2026-11-12T23:00:00.000Z'),
+          last_seen_at: new Date('2026-11-12T22:01:00.000Z'),
         },
       ]);
 
@@ -3688,7 +4277,8 @@ describe('PostgresWalletTransferStore UTC shop window', () => {
           counterparty_pubkeys: [shopKey],
           input_count: 1,
           resolved_input_count: 1,
-          last_seen_at: new Date('2026-11-12T23:00:00.000Z'),
+          // The worse-resolved 23:00 observation changed no stored fact, so it wrote nothing.
+          last_seen_at: new Date('2026-11-12T22:00:00.000Z'),
         },
       ]);
       const unresolvedTokenHash = hex64();
@@ -4703,11 +5293,14 @@ describe('PostgresWalletStore', () => {
          ORDER BY id ASC`,
         [snapshotId],
       );
-      expect(snapshotChanges).toHaveLength(1);
-      expect(snapshotChanges[0]?.op).toBe('INSERT');
-      expect(snapshotChanges[0]?.before).toBeNull();
-      expect(snapshotChanges[0]?.after?.['account_id']).toBe(accountId);
-      expect(Number(snapshotChanges[0]?.after?.['balance_sats'])).toBe(1000);
+      // A balance snapshot is stored once, in its own table: its INSERT is not copied.
+      expect(snapshotChanges).toHaveLength(0);
+      const [snapshotRow] = await client.query<{ account_id: string; balance_sats: string }>(
+        `SELECT account_id, balance_sats::text FROM wallet_balance_snapshot WHERE id = $1`,
+        [snapshotId],
+      );
+      expect(snapshotRow?.account_id).toBe(accountId);
+      expect(Number(snapshotRow?.balance_sats)).toBe(1000);
     } finally {
       await closeIfPossible(sql);
     }
@@ -6097,6 +6690,131 @@ describe('PostgresMessageStore loan ledger fiat', () => {
         await client.execute('DELETE FROM nostr_zap_receipt WHERE message_id = $1', [loanId]);
         await client.execute('DELETE FROM message WHERE id = $1', [loanId]);
         await client.execute('DELETE FROM account WHERE id = $1 OR id = $2', [authorId, payerId]);
+      }
+      await closeIfPossible(sql);
+    }
+  });
+
+  test('funds a fiat loan from its collected ask currency and backfills only null goal_funded_at', async () => {
+    const { client, sql } = createBunSqlClient(databaseUrl);
+    const byFiat = crypto.randomUUID();
+    const bySatsOnly = crypto.randomUUID();
+    const byAddSats = crypto.randomUUID();
+    const untyped = crypto.randomUUID();
+    const unstamped = crypto.randomUUID();
+    const stamped = crypto.randomUUID();
+    const ids = [byFiat, bySatsOnly, byAddSats, untyped, unstamped, stamped];
+    let ready = false;
+    const fundedAt = async (id: string): Promise<string | null> => {
+      const rows = await client.query<{ funded_at: string | null }>(
+        `SELECT goal_funded_at::text AS funded_at FROM message WHERE id = $1::uuid`,
+        [id],
+      );
+      return rows[0]?.funded_at ?? null;
+    };
+    const loan = (
+      id: string,
+      currency: 'USD' | 'CHF' | 'EUR',
+      amount: string | null,
+      goalSats: number,
+    ): Parameters<MessageStore['create']>[0] => ({
+      id,
+      accountId: null,
+      name: 'Ada',
+      text: 'fiat funding',
+      createdAt: new Date(),
+      hasPhoto: false,
+      ...unsignedNostrDefaults(),
+      goalSats,
+      goalCurrency: currency,
+      goalAmount: amount,
+      goalRepayable: true,
+      goalTermDays: 1,
+    });
+    try {
+      await migrateAuthSchema(client);
+      await migrateBtcUsdSchema(client);
+      await migrateFiatSchema(client);
+      await migrateMessageSchema(client);
+      await migrateShopIdentitySchema(client);
+      ready = true;
+      const store = new PostgresMessageStore(client);
+
+      // recordZapReceipt: the USD total decides, not the far larger goalSats.
+      await store.create(loan(byFiat, 'USD', '1.00', 1_000_000));
+      await store.recordZapReceipt(`${byFiat}-1`, byFiat, 100, {
+        usd: '0.60',
+        chf: null,
+        eur: null,
+        php: null,
+      });
+      expect(await fundedAt(byFiat)).toBeNull();
+      await store.recordZapReceipt(`${byFiat}-2`, byFiat, 100, {
+        usd: '0.40',
+        chf: null,
+        eur: null,
+        php: null,
+      });
+      const fiatFunded = await fundedAt(byFiat);
+      expect(fiatFunded).not.toBeNull();
+
+      // Sats past goalSats without a USD snapshot do not fund a USD ask.
+      await store.create(loan(bySatsOnly, 'USD', '1.00', 100));
+      await store.recordZapReceipt(`${bySatsOnly}-1`, bySatsOnly, 200, null);
+      expect(await fundedAt(bySatsOnly)).toBeNull();
+
+      // addSats uses the same rule.
+      await store.create(loan(byAddSats, 'CHF', '2.00', 1_000_000));
+      await store.addSats(byAddSats, 50, { usd: null, chf: '2.00', eur: null, php: null });
+      expect(await fundedAt(byAddSats)).not.toBeNull();
+
+      // A fiat ask with no typed amount (NULL goal_amount, the in-memory
+      // null, empty, or unparsable goalAmount) keeps the sat rule.
+      await store.create(loan(untyped, 'EUR', null, 100));
+      await store.recordZapReceipt(`${untyped}-1`, untyped, 99, {
+        usd: null,
+        chf: null,
+        eur: '999.00',
+        php: null,
+      });
+      expect(await fundedAt(untyped)).toBeNull();
+      await store.recordZapReceipt(`${untyped}-2`, untyped, 1, null);
+      expect(await fundedAt(untyped)).not.toBeNull();
+
+      // Boot backfill: stamps a reached ask with a null goal_funded_at and
+      // leaves a stored goal_funded_at unchanged.
+      await store.create(loan(unstamped, 'EUR', '5.00', 1_000_000));
+      await client.execute(`UPDATE message SET sats = 10, fiat_eur = 5.00 WHERE id = $1::uuid`, [
+        unstamped,
+      ]);
+      await store.create(loan(stamped, 'USD', '1.00', 1_000_000));
+      await client.execute(
+        `UPDATE message
+         SET sats = 10, fiat_usd = 1.00,
+             goal_funded_at = '2026-11-10T12:00:00Z'::timestamptz
+         WHERE id = $1::uuid`,
+        [stamped],
+      );
+      const stampedBefore = await fundedAt(stamped);
+      expect(await fundedAt(unstamped)).toBeNull();
+      // Run only the boot backfill statement, limited to this test's rows, so
+      // it neither stamps other tests' rows nor runs the recorded_at backfill.
+      const backfill = MESSAGE_SCHEMA_SQL.find((statement) =>
+        statement.includes('SET goal_funded_at = now()'),
+      );
+      expect(backfill).toBeDefined();
+      const own = ids.map((_, index) => `$${index + 1}::uuid`).join(', ');
+      await client.execute(`${backfill ?? ''}\n     AND message.id IN (${own})`, ids);
+      expect(await fundedAt(unstamped)).not.toBeNull();
+      expect(await fundedAt(stamped)).toBe(stampedBefore);
+      expect(await fundedAt(byFiat)).toBe(fiatFunded);
+      expect(await fundedAt(bySatsOnly)).toBeNull();
+    } finally {
+      if (ready) {
+        for (const id of ids) {
+          await client.execute('DELETE FROM nostr_zap_receipt WHERE message_id = $1', [id]);
+          await client.execute('DELETE FROM message WHERE id = $1', [id]);
+        }
       }
       await closeIfPossible(sql);
     }
@@ -8921,6 +9639,75 @@ describe('PostgresShopPaymentStore', () => {
       await closeIfPossible(sql);
     }
   });
+
+  test('an idle settlement poll writes no shop_payment row version and no db_change row', async () => {
+    const { client, sql, store, pos, newAccount } = await setup();
+    const warn = spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      // The watcher's clock lies before every row other tests left behind.
+      const clockMs = Date.UTC(2001, 0, 1);
+      let now = clockMs;
+      const payment = shopPayment(await newAccount(), clockMs - 3_600_000, {
+        nextSettleAt: new Date(clockMs - 1_000),
+        bolt11ExpiresAt: new Date(clockMs + 86_400_000),
+        windowEndsAt: new Date(clockMs + 86_400_000),
+      });
+      expect(await store.transaction((tx) => tx.insertPayment(payment))).toBe(true);
+      let reads = 0;
+      const shop = new ShopPayments({
+        store,
+        posStore: pos,
+        auth: new PostgresAuthStore(client),
+        lnurlServer: {
+          baseUrl: 'http://lnurl.test',
+          publicBaseUrl: 'https://example.test',
+          host: 'example.test',
+        },
+        config: null,
+        orchestra: {} as unknown as OrchestraClient,
+        fxSpot: new PostgresFxSpotStore(client),
+        // Every settlement read answers "not settled yet"; only reads of this
+        // payment count (an earlier run on the same database leaves its own).
+        fetchImpl: async (input) => {
+          if (String(input).endsWith(`/verify/${payment.paymentHash}`)) {
+            reads += 1;
+          }
+          return new Response(JSON.stringify({ settled: false }), { status: 200 });
+        },
+        now: () => now,
+      });
+      const version = async (): Promise<string | undefined> =>
+        (
+          await client.query<{ v: string }>(
+            'SELECT xmin::text AS v FROM shop_payment WHERE id = $1',
+            [payment.id],
+          )
+        )[0]?.v;
+      const logged = async (): Promise<string[]> =>
+        (
+          await client.query<{ op: string }>(
+            `SELECT op FROM db_change WHERE table_name = 'shop_payment' AND after ->> 'id' = $1 ORDER BY id`,
+            [payment.id],
+          )
+        ).map((row) => row.op);
+      const stored = await version();
+      expect(await logged()).toEqual(['INSERT']);
+      // Two reads 30 s apart (slow cadence: the payment is older than 15 min).
+      await runShopPaymentTick(shop, 2);
+      now += 30_000;
+      await runShopPaymentTick(shop, 2);
+      expect(reads).toBe(2);
+      expect(await version()).toBe(stored);
+      expect(await logged()).toEqual(['INSERT']);
+      // Not due again before the cadence: no read.
+      now += 10_000;
+      await runShopPaymentTick(shop, 2);
+      expect(reads).toBe(2);
+    } finally {
+      warn.mockRestore();
+      await closeIfPossible(sql);
+    }
+  });
 });
 
 describe('mergeAccounts and the shop payment rows', () => {
@@ -8943,6 +9730,25 @@ describe('mergeAccounts and the shop payment rows', () => {
       walletRequired: true,
     });
     return id;
+  }
+
+  /**
+   * The database clock in epoch milliseconds.
+   *
+   * `mergeAccounts` judges a charge's expiry with Postgres `now()`
+   * (`src/lib/account-merge.ts`), so the timestamps of these tests are taken
+   * from the same clock. A test clock (`Date.now()`) that runs ahead of the
+   * database clock would otherwise leave `now - 1` in the database's future.
+   */
+  async function databaseNow(client: SqlClient): Promise<number> {
+    const rows = await client.query<{ ms: string | number }>(
+      `SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint::text AS ms`,
+    );
+    const ms = Number(rows[0]?.ms);
+    if (!Number.isSafeInteger(ms)) {
+      throw new Error('database clock unavailable');
+    }
+    return ms;
   }
 
   function pendingCharge(
@@ -8976,7 +9782,7 @@ describe('mergeAccounts and the shop payment rows', () => {
       const pos = new PostgresPosStore(client, mergeDb);
       const from = await newAccount(auth);
       const into = await newAccount(auth);
-      const now = Date.now();
+      const now = await databaseNow(client);
       const fromCharge = pendingCharge(from, now);
       await pos.create(fromCharge);
       await pos.create(pendingCharge(into, now));
@@ -9036,7 +9842,7 @@ describe('mergeAccounts and the shop payment rows', () => {
       const shop = new PostgresShopPaymentStore(client, mergeDb);
       const from = await newAccount(auth);
       const into = await newAccount(auth);
-      const now = Date.now();
+      const now = await databaseNow(client);
       const charge = pendingCharge(from, now);
       await pos.create(charge);
       const open = {
@@ -9090,7 +9896,7 @@ describe('mergeAccounts and the shop payment rows', () => {
       const shop = new PostgresShopPaymentStore(client, mergeDb);
       const from = await newAccount(auth);
       const into = await newAccount(auth);
-      const now = Date.now();
+      const now = await databaseNow(client);
       const fromCharge = pendingCharge(from, now);
       await pos.create(fromCharge);
       const intoCharge = pendingCharge(into, now);
@@ -9140,7 +9946,7 @@ describe('mergeAccounts and the shop payment rows', () => {
       const shop = new PostgresShopPaymentStore(client, mergeDb);
       const from = await newAccount(auth);
       const into = await newAccount(auth);
-      const now = Date.now();
+      const now = await databaseNow(client);
       // The survivor has no pending charge, so the merged account's pending
       // charge is not deleted but moved by the catalog update.
       const fromCharge = pendingCharge(from, now);
@@ -9235,7 +10041,7 @@ describe('mergeAccounts and the shop payment rows', () => {
       const shop = new PostgresShopPaymentStore(client, mergeDb);
       const from = await newAccount(auth);
       const into = await newAccount(auth);
-      const now = Date.now();
+      const now = await databaseNow(client);
       const fromCharge = pendingCharge(from, now);
       await pos.create(fromCharge);
       const intoCharge = pendingCharge(into, now);
@@ -12555,6 +13361,88 @@ describe('KEK rotation on Postgres', () => {
     } catch (error) {
       if (error !== rollback) throw error;
     } finally {
+      await closeIfPossible(sql);
+    }
+  });
+});
+
+describe('PostgresMessageStore.updateZapReceiptGift on an unchanged receipt', () => {
+  // The receipts that flipped payer_account_id: a patch that changes nothing
+  // must write neither a row version nor a db_change row.
+  test('writes only a patch that changes a column', async () => {
+    const { client, sql } = createBunSqlClient(databaseUrl, { max: 1 });
+    const authorId = crypto.randomUUID();
+    const payerId = crypto.randomUUID();
+    const messageId = crypto.randomUUID();
+    const receiptId = `receipt-${crypto.randomUUID()}`;
+    try {
+      await migrateAuthSchema(client);
+      await migrateBtcUsdSchema(client);
+      await migrateFiatSchema(client);
+      await migrateMessageSchema(client);
+      await migrateDbChangeSchema(client);
+      const auth = new PostgresAuthStore(client);
+      for (const [id, name, fill] of [
+        [authorId, 'Ada', 'a'],
+        [payerId, 'Bea', 'b'],
+      ] as const) {
+        await auth.createAccount({
+          id,
+          linkingKey: null,
+          role: 'verified',
+          name,
+          forumLawsDismissed: false,
+          location: null,
+          viewKey: id.replaceAll('-', '').padEnd(64, fill),
+          createdAt: 1,
+          rulesAgreedAt: null,
+        });
+      }
+      const store = new PostgresMessageStore(client);
+      await store.create({
+        accountId: authorId,
+        name: 'Ada',
+        createdAt: new Date(),
+        hasPhoto: false,
+        ...unsignedNostrDefaults(),
+        id: messageId,
+        text: 'note',
+      });
+      expect(await store.recordZapReceipt(receiptId, messageId, 21, null)).toBe(true);
+      const version = async (): Promise<string | undefined> =>
+        (
+          await client.query<{ v: string }>(
+            'SELECT xmin::text AS v FROM nostr_zap_receipt WHERE event_id = $1',
+            [receiptId],
+          )
+        )[0]?.v;
+      const updates = async (): Promise<number> =>
+        (
+          await client.query<{ id: string }>(
+            `SELECT id::text FROM db_change
+             WHERE table_name = 'nostr_zap_receipt' AND op = 'UPDATE' AND after ->> 'event_id' = $1`,
+            [receiptId],
+          )
+        ).length;
+      await store.updateZapReceiptGift(receiptId, { payerAccountId: payerId, comment: 'hi' });
+      expect(await updates()).toBe(1);
+      const set = await version();
+      await store.updateZapReceiptGift(receiptId, { payerAccountId: payerId, comment: 'hi' });
+      expect(await version()).toBe(set);
+      await store.updateZapReceiptGift(receiptId, { payerAccountId: null, comment: 'hi' });
+      expect(await updates()).toBe(2);
+      const cleared = await version();
+      // A refused gift reply on every later ingest pass sends this same patch again.
+      await store.updateZapReceiptGift(receiptId, { payerAccountId: null, comment: 'hi' });
+      await store.updateZapReceiptGift(receiptId, { payerAccountId: null, comment: 'hi' });
+      expect(await version()).toBe(cleared);
+      expect(await updates()).toBe(2);
+    } finally {
+      await client.execute('DELETE FROM nostr_zap_receipt WHERE event_id = $1', [receiptId]);
+      await client.execute('DELETE FROM message WHERE id = $1', [messageId]);
+      await client.execute('DELETE FROM account WHERE id = ANY($1::uuid[])', [
+        postgresTextArrayLiteral([authorId, payerId]),
+      ]);
       await closeIfPossible(sql);
     }
   });

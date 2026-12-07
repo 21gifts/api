@@ -26,7 +26,7 @@ import {
   receivingAddress,
 } from '@/lib/receiving-address';
 import { unsignedNostrDefaults } from '@/lib/message';
-import type { MessageStore } from '@/lib/message-store';
+import { collectingFiatCreditCurrency, type MessageStore } from '@/lib/message-store';
 import { normalizeAmountUsd, usdToMsat, type FiatAmounts } from '@/lib/money';
 import type { FundingStore } from '@/lib/funding-store';
 import { InMemoryDailyRosterStore, type DailyRosterStore } from '@/lib/daily-roster-store';
@@ -436,10 +436,21 @@ async function resolveSpendReplyAuthor(
  * Attach the spend gift reply under the triggering post, authored by the
  * platform account unless a Fond username is supplied.
  *
+ * On a fiat credit that is still collecting
+ * ({@link collectingFiatCreditCurrency}), the post's totals get the payout's
+ * sats but no amount, so the payout counts toward the typed goal in no
+ * currency, USD included. Its only amount is the payout's decided USD
+ * (`amountUsd`), not an amount in the credit currency that the server pinned
+ * at a fresh spot, and `fond_payout` keeps no other currency, so counting it
+ * would fund a USD credit and not a CHF, EUR, or PHP one. A payout has no
+ * 21.gifts giver in the repayment plan (it is no zap receipt), so it is never
+ * repaid and does not split the plan. The gift row and the reply keep `fiat`.
+ *
  * @param deps - Action collaborators.
  * @param invoice - Proven invoice.
  * @param paidAtMs - Settlement clock.
- * @param fiat - Same snapshot as the gift row and forum credit.
+ * @param fiat - Same snapshot as the gift row and, except on a collecting fiat
+ *   credit, the forum credit.
  * @param replyAuthorUsername - Fond author username, or `undefined` for the platform.
  */
 async function attachSpendGiftReply(
@@ -525,7 +536,13 @@ async function attachSpendGiftReply(
       undefined,
       fiat,
     );
-    await deps.messageStore.addSats(invoice.messageId, sats, fiat);
+    // A payout to a fiat credit that is still collecting adds its sats but no
+    // amount, so it counts toward the goal in no currency (see the function doc).
+    await deps.messageStore.addSats(
+      invoice.messageId,
+      sats,
+      collectingFiatCreditCurrency(parent) === null ? fiat : null,
+    );
   } catch {
     logEvent('invoice.gift_reply.failed');
   }
@@ -641,7 +658,10 @@ export async function settleProvenGift(
  * Issue one gift invoice for a decided payout (`POST /fond/payouts/:id/invoice`).
  * Unpaid invoices past their sweep window are dropped from the store first.
  * After validation, a locked live top-level closed
- * credit is refused before passkey/funding/welcome/post/platform gates.
+ * credit is refused before passkey/funding/welcome/post/platform gates. A
+ * payout to a fiat credit that is still collecting is issued, but once paid it
+ * adds only its sats to the credit, no amount in any currency
+ * (`attachSpendGiftReply`).
  * LNURL-pay fetch, BOLT11 check, and invoice persistence follow those gates.
  *
  * @param deps - Action collaborators.

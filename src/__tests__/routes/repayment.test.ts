@@ -31,7 +31,11 @@ import {
   type SeenRequest,
 } from '@/__tests__/helpers/wallet-lnurl';
 
-const now = (): number => Date.UTC(2026, 10, 19, 12);
+/**
+ * Day 1 of the default credit below: it fills 2026-11-17, so its plan would
+ * start 2026-11-18; that is before the earliest start, so day 0 is 2026-11-28.
+ */
+const now = (): number => Date.UTC(2026, 10, 29, 12);
 const CREDIT = '55555555-5555-4555-8555-555555555555';
 const GIVER = '11111111-1111-4111-8111-111111111111';
 
@@ -203,7 +207,7 @@ describe('credit repayment', () => {
       repayments: { dueOn: string; sats: number; status: string; via: string }[];
     };
     expect(body.currency).toBe('BTC');
-    expect(body.startsOn).toBe('2026-11-18');
+    expect(body.startsOn).toBe('2026-11-28');
     expect(body.unassignedSats).toBe(5);
     expect(body.givers).toEqual([
       {
@@ -216,7 +220,7 @@ describe('credit repayment', () => {
       },
     ]);
     expect(body.repayments[0]).toMatchObject({
-      dueOn: '2026-11-18',
+      dueOn: '2026-11-28',
       sats: 21,
       status: 'due',
       via: 'lightning',
@@ -238,7 +242,7 @@ describe('credit repayment', () => {
     expect(badId.status).toBe(404);
   });
 
-  it('starts a non-exempt credit filled before November 16, 2026 on 2026-11-16', async () => {
+  it('starts a credit filled 2026-10-09 on 2026-11-28, the earliest start', async () => {
     const { app } = await readyCredit({ fundedAt: new Date(Date.UTC(2026, 9, 9, 6)) });
     const res = await app.request(`/messages/${CREDIT}/repayment`);
     expect(res.status).toBe(200);
@@ -246,24 +250,22 @@ describe('credit repayment', () => {
       startsOn: string | null;
       repayments: { dueOn: string | null }[];
     };
-    expect(body.startsOn).toBe('2026-11-16');
-    expect(body.repayments[0]?.dueOn).toBe('2026-11-16');
+    expect(body.startsOn).toBe('2026-11-28');
+    expect(body.repayments[0]?.dueOn).toBe('2026-11-28');
   });
 
-  it('starts an operator-approved credit the day after it filled', async () => {
-    const id = '399feee2-e84a-4f2f-94e2-21c04928298c';
+  it('starts a credit filled 2026-11-09 on 2026-11-28, the earliest start', async () => {
     const { app } = await readyCredit({
-      messageId: id,
       fundedAt: new Date(Date.UTC(2026, 10, 9, 14, 12, 13, 130)),
     });
-    const res = await app.request(`/messages/${id}/repayment`);
+    const res = await app.request(`/messages/${CREDIT}/repayment`);
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
       startsOn: string | null;
       repayments: { dueOn: string | null }[];
     };
-    expect(body.startsOn).toBe('2026-11-10');
-    expect(body.repayments[0]?.dueOn).toBe('2026-11-10');
+    expect(body.startsOn).toBe('2026-11-28');
+    expect(body.repayments[0]?.dueOn).toBe('2026-11-28');
   });
 
   it('shows the due share and invoices the giver wallet address', async () => {
@@ -1031,9 +1033,15 @@ describe('repayment from the in-app wallet', () => {
   const WALLET_GIVER = '22222222-2222-4222-8222-222222222222';
   const NO_WALLET = '33333333-3333-4333-8333-333333333333';
   const SECOND_CREDIT = '66666666-6666-4666-8666-666666666666';
-  const EXEMPT_CREDIT = 'bcc5b230-f446-4724-8e50-df0339657bf9';
+  const EARLY_CREDIT = '17171717-1717-4171-8171-171717171717';
   const FILLED_EARLY = new Date('2026-11-09T14:12:13.130Z');
-  const DAY_ZERO = Date.UTC(2026, 10, 10, 12);
+  /**
+   * Day 0 of a credit filled `FILLED_EARLY`: the day after it filled,
+   * 2026-11-10, is before the earliest start, so 2026-11-28.
+   */
+  const DAY_ZERO = Date.UTC(2026, 10, 28, 12);
+  /** The day before {@link DAY_ZERO}: 2026-11-27 12:00 UTC. */
+  const BEFORE_DAY_ZERO = Date.UTC(2026, 10, 27, 12);
   /** Monday 2027-03-01 12:00 UTC: a credit funded 2027-02-27 has days 0 and 1 due. */
   const MONDAY = Date.UTC(2027, 2, 1, 12);
   const SUNDAY = Date.UTC(2027, 1, 28, 12);
@@ -1202,7 +1210,13 @@ describe('repayment from the in-app wallet', () => {
         ? {}
         : {
             goalCurrency: options.goalCurrency,
-            goalAmount: options.goalAmount === undefined ? '8.00' : options.goalAmount,
+            // A collecting fiat loan asks twice the collected cents, like goalSats above.
+            goalAmount:
+              options.goalAmount === undefined
+                ? options.fundedAt === null
+                  ? '16.00'
+                  : '8.00'
+                : options.goalAmount,
           }),
     });
     for (const giver of givers) {
@@ -1679,16 +1693,16 @@ describe('repayment from the in-app wallet', () => {
     expect(((await bills.json()) as { bills: unknown[] }).bills).toEqual([]);
   });
 
-  it('bills day 0 for an exempt credit before 2026-11-16', async () => {
+  it('bills day 0 for an early credit on 2026-11-28, the earliest start', async () => {
     await withNip57(async () => {
       const { app } = await loanSetup({
-        messageId: EXEMPT_CREDIT,
+        messageId: EARLY_CREDIT,
         now: DAY_ZERO,
         fundedAt: FILLED_EARLY,
         termDays: 1,
         givers: [{ id: WALLET_GIVER, sats: 300, wallet: true }],
       });
-      const res = await post(app, `/messages/${EXEMPT_CREDIT}/repayment/due`);
+      const res = await post(app, `/messages/${EARLY_CREDIT}/repayment/due`);
       expect(res.status).toBe(200);
       const body = (await res.json()) as {
         bills: { dayIndex: number; amountSats: number }[];
@@ -1700,16 +1714,16 @@ describe('repayment from the in-app wallet', () => {
     });
   });
 
-  it('returns day 0 as the next due share for an exempt credit before 2026-11-16', async () => {
+  it('returns day 0 as the next due share for an early credit on 2026-11-28', async () => {
     await withNip57(async () => {
       const { app, messages } = await loanSetup({
-        messageId: EXEMPT_CREDIT,
+        messageId: EARLY_CREDIT,
         now: DAY_ZERO,
         fundedAt: FILLED_EARLY,
         termDays: 1,
         givers: [{ id: WALLET_GIVER, sats: 300, wallet: true }],
       });
-      const res = await post(app, `/messages/${EXEMPT_CREDIT}/repayment`);
+      const res = await post(app, `/messages/${EARLY_CREDIT}/repayment`);
       expect(res.status).toBe(200);
       expect(await res.json()).toEqual({ pr: BOLT11, amountSats: 300, sparkInvoice: null });
       const [attempt] = await messages.listInvoiceAttempts(5);
@@ -1717,43 +1731,52 @@ describe('repayment from the in-app wallet', () => {
     });
   });
 
-  it('shows an exempt credit due and behind from 2026-11-10', async () => {
+  it('has nothing due for an early credit on 2026-11-27, then due and behind from 2026-11-28', async () => {
     const { app, clock } = await loanSetup({
-      messageId: EXEMPT_CREDIT,
-      now: DAY_ZERO,
+      messageId: EARLY_CREDIT,
+      now: BEFORE_DAY_ZERO,
       fundedAt: FILLED_EARLY,
       termDays: 3,
       givers: [{ id: WALLET_GIVER, sats: 300, wallet: true }],
     });
+    const before = ((await (await loans(app)).json()) as { loans: Record<string, unknown>[] })
+      .loans[0];
+    expect(before).toMatchObject({
+      messageId: EARLY_CREDIT,
+      daysDue: 0,
+      due: { behindDays: 0 },
+      next: { dueOn: '2026-11-28' },
+    });
+    clock.now = DAY_ZERO;
     const first = ((await (await loans(app)).json()) as { loans: Record<string, unknown>[] })
       .loans[0];
     expect(first).toMatchObject({
-      messageId: EXEMPT_CREDIT,
+      messageId: EARLY_CREDIT,
       daysDue: 1,
       due: { behindDays: 0 },
-      next: { dueOn: '2026-11-11', sats: 100, amount: null },
+      next: { dueOn: '2026-11-29', sats: 100, amount: null },
     });
-    clock.now = Date.UTC(2026, 10, 11, 12);
+    clock.now = Date.UTC(2026, 10, 29, 12);
     const behind = ((await (await loans(app)).json()) as { loans: Record<string, unknown>[] })
       .loans[0];
     expect(behind).toMatchObject({
       daysDue: 2,
       due: { behindDays: 1 },
-      next: { dueOn: '2026-11-12', sats: 100, amount: null },
+      next: { dueOn: '2026-11-30', sats: 100, amount: null },
     });
-    const ledger = (await (await app.request(`/messages/${EXEMPT_CREDIT}/repayment`)).json()) as {
+    const ledger = (await (await app.request(`/messages/${EARLY_CREDIT}/repayment`)).json()) as {
       startsOn: string | null;
       repayments: { dayIndex: number; dueOn: string | null }[];
       next: { dayIndex: number } | null;
     };
-    expect(ledger.startsOn).toBe('2026-11-10');
-    expect(ledger.repayments.find((line) => line.dayIndex === 0)?.dueOn).toBe('2026-11-10');
+    expect(ledger.startsOn).toBe('2026-11-28');
+    expect(ledger.repayments.find((line) => line.dayIndex === 0)?.dueOn).toBe('2026-11-28');
     expect(ledger.next?.dayIndex).toBe(0);
   });
 
-  it('has nothing due for a non-exempt credit before 2026-11-16', async () => {
+  it('has nothing due for the default early credit before its start on 2026-11-28', async () => {
     const { app } = await loanSetup({
-      now: DAY_ZERO,
+      now: BEFORE_DAY_ZERO,
       fundedAt: FILLED_EARLY,
       termDays: 1,
       givers: [{ id: WALLET_GIVER, sats: 300, wallet: true }],
@@ -1770,7 +1793,7 @@ describe('repayment from the in-app wallet', () => {
       messageId: CREDIT,
       daysDue: 0,
       due: { behindDays: 0 },
-      next: { dueOn: '2026-11-16' },
+      next: { dueOn: '2026-11-28' },
     });
   });
 
@@ -2056,38 +2079,46 @@ describe('repayment from the in-app wallet', () => {
   });
 
   it('closes a collecting loan idempotently and reports the collected amount', async () => {
-    const { app, messages } = await readyCredit({
-      fundedAt: null,
-      goalCurrency: 'USD',
-      goalAmount: '2.10',
-      rate: true,
-    });
-    const first = await app.request(`/messages/${CREDIT}/repayment/close`, {
-      method: 'POST',
-      headers: { authorization: 'Bearer acc' },
-    });
-    expect(first.status).toBe(200);
-    const body = (await first.json()) as {
-      fundedAt: string;
-      closedAt: string;
-      collectedSats: number;
-      collectedAmount: string | null;
-    };
-    expect(body.collectedSats).toBe(21);
-    expect(body.collectedAmount).toBe('0.21');
-    expect(body.fundedAt).toBe(body.closedAt);
-    expect(await (await app.request(`/messages/${CREDIT}/repayment`)).json()).toMatchObject({
-      closedAt: body.closedAt,
-    });
-    const again = await app.request(`/messages/${CREDIT}/repayment/close`, {
-      method: 'POST',
-      headers: { authorization: 'Bearer acc' },
-    });
-    expect(again.status).toBe(200);
-    expect(await again.json()).toEqual(body);
-    expect((await messages.getById(CREDIT))?.goalClosedAt).toBeInstanceOf(Date);
-    const noAuth = await app.request(`/messages/${CREDIT}/repayment/close`, { method: 'POST' });
-    expect(noAuth.status).toBe(401);
+    // The store stamps receipts with the system clock and the close counts only
+    // receipts recorded through the route clock `now()`; both read one clock.
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(now()));
+    try {
+      const { app, messages } = await readyCredit({
+        fundedAt: null,
+        goalCurrency: 'USD',
+        goalAmount: '2.10',
+        rate: true,
+      });
+      const first = await app.request(`/messages/${CREDIT}/repayment/close`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer acc' },
+      });
+      expect(first.status).toBe(200);
+      const body = (await first.json()) as {
+        fundedAt: string;
+        closedAt: string;
+        collectedSats: number;
+        collectedAmount: string | null;
+      };
+      expect(body.collectedSats).toBe(21);
+      expect(body.collectedAmount).toBe('0.21');
+      expect(body.fundedAt).toBe(body.closedAt);
+      expect(await (await app.request(`/messages/${CREDIT}/repayment`)).json()).toMatchObject({
+        closedAt: body.closedAt,
+      });
+      const again = await app.request(`/messages/${CREDIT}/repayment/close`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer acc' },
+      });
+      expect(again.status).toBe(200);
+      expect(await again.json()).toEqual(body);
+      expect((await messages.getById(CREDIT))?.goalClosedAt).toBeInstanceOf(Date);
+      const noAuth = await app.request(`/messages/${CREDIT}/repayment/close`, { method: 'POST' });
+      expect(noAuth.status).toBe(401);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('keeps the close receipt fixed when an existing gift invoice settles later', async () => {
@@ -2135,71 +2166,83 @@ describe('repayment from the in-app wallet', () => {
   });
 
   it('takes the message lock before collecting the close response snapshot', async () => {
-    const { app, messages } = await readyCredit({ fundedAt: null });
-    const preview = vi.spyOn(messages, 'previewCreditPayerSnapshot');
-    const unassigned = vi.spyOn(messages, 'sumUnassignedCreditSats');
-    const withMessageLock = messages.withMessageLock.bind(messages);
-    let injected = false;
-    vi.spyOn(messages, 'withMessageLock').mockImplementation(async (messageId, run) => {
-      if (!injected) {
-        injected = true;
-        await messages.recordZapReceipt('r-between-snapshot-and-close', CREDIT, 5, null);
-      }
-      return withMessageLock(messageId, run);
-    });
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(now()));
+    try {
+      const { app, messages } = await readyCredit({ fundedAt: null });
+      const preview = vi.spyOn(messages, 'previewCreditPayerSnapshot');
+      const unassigned = vi.spyOn(messages, 'sumUnassignedCreditSats');
+      const withMessageLock = messages.withMessageLock.bind(messages);
+      let injected = false;
+      vi.spyOn(messages, 'withMessageLock').mockImplementation(async (messageId, run) => {
+        if (!injected) {
+          injected = true;
+          await messages.recordZapReceipt('r-between-snapshot-and-close', CREDIT, 5, null);
+        }
+        return withMessageLock(messageId, run);
+      });
 
-    const response = await app.request(`/messages/${CREDIT}/repayment/close`, {
-      method: 'POST',
-      headers: { authorization: 'Bearer acc' },
-    });
+      const response = await app.request(`/messages/${CREDIT}/repayment/close`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer acc' },
+      });
 
-    expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({ collectedSats: 26 });
-    expect(preview).toHaveBeenCalledWith(CREDIT, 'USD', 'closed', false);
-    expect(unassigned).toHaveBeenCalledWith(CREDIT, true, 'closed');
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ collectedSats: 26 });
+      expect(preview).toHaveBeenCalledWith(CREDIT, 'USD', 'closed', false);
+      expect(unassigned).toHaveBeenCalledWith(CREDIT, true, 'closed');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('reports named and anonymous fiat received through close after natural funding', async () => {
-    const { app, messages } = await readyCredit({ goalCurrency: 'USD', rate: true });
-    await messages.recordZapReceipt('r-after-funding', CREDIT, 5, {
-      usd: '0.05',
-      chf: null,
-      eur: null,
-      php: null,
-    });
-    await messages.updateZapReceiptGift('r-after-funding', { payerAccountId: GIVER });
-    await messages.recordZapReceipt('r-anonymous-after-funding', CREDIT, 4, {
-      usd: '0.04',
-      chf: null,
-      eur: null,
-      php: null,
-    });
-    vi.spyOn(messages, 'listCreditPayers').mockResolvedValue([
-      {
-        accountId: GIVER,
-        sats: 21,
-        usd: '0.21',
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(now()));
+    try {
+      const { app, messages } = await readyCredit({ goalCurrency: 'USD', rate: true });
+      await messages.recordZapReceipt('r-after-funding', CREDIT, 5, {
+        usd: '0.05',
         chf: null,
         eur: null,
         php: null,
-      },
-    ]);
+      });
+      await messages.updateZapReceiptGift('r-after-funding', { payerAccountId: GIVER });
+      await messages.recordZapReceipt('r-anonymous-after-funding', CREDIT, 4, {
+        usd: '0.04',
+        chf: null,
+        eur: null,
+        php: null,
+      });
+      vi.spyOn(messages, 'listCreditPayers').mockResolvedValue([
+        {
+          accountId: GIVER,
+          sats: 21,
+          usd: '0.21',
+          chf: null,
+          eur: null,
+          php: null,
+        },
+      ]);
 
-    const response = await app.request(`/messages/${CREDIT}/repayment/close`, {
-      method: 'POST',
-      headers: { authorization: 'Bearer acc' },
-    });
+      const response = await app.request(`/messages/${CREDIT}/repayment/close`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer acc' },
+      });
 
-    expect(response.status).toBe(200);
-    const body = await response.json();
-    expect(body).toMatchObject({ collectedSats: 30, collectedAmount: '0.30' });
+      expect(response.status).toBe(200);
+      const body = await response.json();
+      expect(body).toMatchObject({ collectedSats: 30, collectedAmount: '0.30' });
 
-    const repeated = await app.request(`/messages/${CREDIT}/repayment/close`, {
-      method: 'POST',
-      headers: { authorization: 'Bearer acc' },
-    });
-    expect(repeated.status).toBe(200);
-    expect(await repeated.json()).toEqual(body);
+      const repeated = await app.request(`/messages/${CREDIT}/repayment/close`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer acc' },
+      });
+      expect(repeated.status).toBe(200);
+      expect(await repeated.json()).toEqual(body);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('treats an empty frozen fiat snapshot as zero debt on every loan route', async () => {
@@ -3324,7 +3367,7 @@ describe('repayment from the in-app wallet', () => {
     const { app, messages } = await readyCredit({
       fundedAt: null,
       goalCurrency: 'USD',
-      goalAmount: '0.21',
+      goalAmount: '0.42',
       rate: true,
     });
     const availablePayers = await messages.listCreditPayers(CREDIT);
@@ -3504,7 +3547,7 @@ describe('repayment from the in-app wallet', () => {
 
     const fiat = await loanSetup({
       goalCurrency: 'USD',
-      goalAmount: '0.61',
+      goalAmount: '1.22',
       fundedAt: null,
       rates: async () => spot({ USD: '300000.00' }),
       termDays: REPAYMENT_BILLS_MAX + 1,
@@ -3538,7 +3581,7 @@ describe('repayment from the in-app wallet', () => {
   it('answers 503 when a capped fiat prepayment has no spot price', async () => {
     const { app, messages } = await loanSetup({
       goalCurrency: 'USD',
-      goalAmount: '0.61',
+      goalAmount: '1.22',
       fundedAt: null,
       termDays: REPAYMENT_BILLS_MAX + 1,
       givers: [
@@ -4766,19 +4809,20 @@ describe('repayment from the in-app wallet', () => {
     ]);
   });
 
-  it('keeps a loan funded before the repayment floor off the overdue list until the next day', async () => {
-    const floorId = '12121212-1212-4121-8121-121212121212';
+  // The day after the fill, 2026-11-10, is before the earliest start: day 0 is 2026-11-28.
+  it('keeps a loan funded 2026-11-09 off the overdue list until 2026-11-29', async () => {
+    const earlyId = '12121212-1212-4121-8121-121212121212';
     const { app, clock } = await loanSetup({
-      messageId: floorId,
+      messageId: earlyId,
       givers: [{ id: WALLET_GIVER, sats: 80, wallet: true }],
       termDays: 1,
       fundedAt: new Date('2026-11-09T14:12:13.130Z'),
-      now: Date.UTC(2026, 10, 16, 12),
+      now: Date.UTC(2026, 10, 28, 12),
     });
-    const onFloor = (await (await openLoans(app)).json()) as OpenLoan[];
-    expect(onFloor).toEqual([
+    const onStart = (await (await openLoans(app)).json()) as OpenLoan[];
+    expect(onStart).toEqual([
       {
-        messageId: floorId,
+        messageId: earlyId,
         accountId: AUTHOR,
         name: 'Ada',
         currency: 'BTC',
@@ -4786,10 +4830,80 @@ describe('repayment from the in-app wallet', () => {
         overdue: false,
       },
     ]);
-    clock.now = Date.UTC(2026, 10, 17, 12);
+    clock.now = Date.UTC(2026, 10, 29, 12);
     const nextDay = (await (await openLoans(app)).json()) as OpenLoan[];
     expect(nextDay[0]?.overdue).toBe(true);
     expect(nextDay[0]?.outstanding).toBe(80);
+  });
+
+  it('does not list a loan as overdue on 2026-11-27 or 2026-11-28 for days the outage blocked', async () => {
+    // Filled 2026-11-15: day 0 is 2026-11-28, the earliest start, and day 1 is
+    // 2026-11-29; it is overdue only from 2026-11-29.
+    const restartId = '13131313-1313-4131-8131-131313131313';
+    const { app, clock } = await loanSetup({
+      messageId: restartId,
+      givers: [{ id: WALLET_GIVER, sats: 80, wallet: true }],
+      termDays: 2,
+      fundedAt: new Date(Date.UTC(2026, 10, 15, 12)),
+      now: Date.UTC(2026, 10, 27, 12),
+    });
+    const today = (await (await openLoans(app)).json()) as OpenLoan[];
+    expect(today).toEqual([
+      {
+        messageId: restartId,
+        accountId: AUTHOR,
+        name: 'Ada',
+        currency: 'BTC',
+        outstanding: 80,
+        overdue: false,
+      },
+    ]);
+    const ledger = (await (await app.request(`/messages/${restartId}/repayment`)).json()) as {
+      startsOn: string | null;
+      repayments: { dayIndex: number; dueOn: string | null }[];
+    };
+    expect(ledger.startsOn).toBe('2026-11-28');
+    expect(ledger.repayments.map((line) => [line.dayIndex, line.dueOn])).toEqual([
+      [0, '2026-11-28'],
+      [1, '2026-11-29'],
+    ]);
+    clock.now = Date.UTC(2026, 10, 28, 12);
+    const restartDay = (await (await openLoans(app)).json()) as OpenLoan[];
+    expect(restartDay[0]?.overdue).toBe(false);
+    clock.now = Date.UTC(2026, 10, 29, 12);
+    const dayAfter = (await (await openLoans(app)).json()) as OpenLoan[];
+    expect(dayAfter[0]?.overdue).toBe(true);
+  });
+
+  it('keeps every start of the open loans on 2026-11-28 and none overdue on 2026-11-27', async () => {
+    // Fills on 2026-11-09, 2026-11-16 and 2026-11-17: every one starts on
+    // 2026-11-28, the earliest start.
+    const cases = [
+      { id: EARLY_CREDIT, fundedAt: FILLED_EARLY },
+      {
+        id: '15151515-1515-4151-8151-151515151515',
+        fundedAt: new Date(Date.UTC(2026, 10, 16, 12)),
+      },
+      {
+        id: '16161616-1616-4161-8161-161616161616',
+        fundedAt: new Date(Date.UTC(2026, 10, 17, 12)),
+      },
+    ];
+    for (const entry of cases) {
+      const { app } = await loanSetup({
+        messageId: entry.id,
+        givers: [{ id: WALLET_GIVER, sats: 80, wallet: true }],
+        termDays: 30,
+        fundedAt: entry.fundedAt,
+        now: Date.UTC(2026, 10, 27, 12),
+      });
+      const listed = (await (await openLoans(app)).json()) as OpenLoan[];
+      expect(listed[0]).toMatchObject({ messageId: entry.id, overdue: false });
+      const ledger = (await (await app.request(`/messages/${entry.id}/repayment`)).json()) as {
+        startsOn: string | null;
+      };
+      expect(ledger.startsOn).toBe('2026-11-28');
+    }
   });
 
   it('reports a fiat remainder in loan cents and matches the public ledger', async () => {

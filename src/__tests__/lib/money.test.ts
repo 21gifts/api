@@ -1,13 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import {
   SATS_PER_BTC,
+  SHOWN_FIAT_SPOT_TOLERANCE_PERCENT,
+  checkShownFiatAgainstSpot,
   crossForPaymentDay,
+  type FiatAmounts,
   fiatFromSats,
   fiatFromUsd,
   normalizeAmountUsd,
   paymentRateDays,
   quoteFromLargestSibling,
   shownFiatFromBody,
+  spotFiatFromSats,
   parseUsdPerBtc,
   satsToBtcString,
   satsToUsdCents,
@@ -70,6 +74,123 @@ describe('shownFiatFromBody', () => {
     expect(shownFiatFromBody({ amountUsd: '100000.01' })).toBeNull();
     expect(shownFiatFromBody({ amountChf: '1.001' })).toBeNull();
     expect(shownFiatFromBody({ amountEur: '9007199254740993' })).toBeNull();
+  });
+});
+
+describe('checkShownFiatAgainstSpot', () => {
+  const rates = { USD: '50000.00', CHF: '45000', EUR: '46000.0', PHP: '2800000.00' };
+  const fiat = (over: Partial<FiatAmounts>): FiatAmounts => ({
+    usd: null,
+    chf: null,
+    eur: null,
+    php: null,
+    ...over,
+  });
+
+  it('uses a 10 percent tolerance', () => {
+    expect(SHOWN_FIAT_SPOT_TOLERANCE_PERCENT).toBe(10);
+  });
+
+  it('allows each currency up to the exact spot value plus the tolerance, never rounded up', () => {
+    // 1000 sats: 0.50 USD, 0.45 CHF, 0.46 EUR, 28.00 PHP; plus 10 %:
+    // 55 cents, 49.5 cents, 50.6 cents, 3080 centavos.
+    expect(
+      checkShownFiatAgainstSpot(
+        fiat({ usd: '0.55', chf: '0.49', eur: '0.50', php: '30.80' }),
+        1000,
+        rates,
+      ),
+    ).toBe('within');
+    expect(checkShownFiatAgainstSpot(fiat({ usd: '0.56' }), 1000, rates)).toBe('above');
+    // 49.5 cents is not rounded up to 50.
+    expect(checkShownFiatAgainstSpot(fiat({ chf: '0.50' }), 1000, rates)).toBe('above');
+    expect(checkShownFiatAgainstSpot(fiat({ eur: '0.51' }), 1000, rates)).toBe('above');
+    expect(checkShownFiatAgainstSpot(fiat({ php: '30.81' }), 1000, rates)).toBe('above');
+  });
+
+  it('flags 1 sat that claims a large amount or even one cent', () => {
+    // 1 sat = 0.0005 USD; plus 10 % is 0.055 cents, so only 0.00 fits.
+    expect(checkShownFiatAgainstSpot(fiat({ php: '999999.00' }), 1, rates)).toBe('above');
+    expect(checkShownFiatAgainstSpot(fiat({ usd: '0.01' }), 1, rates)).toBe('above');
+    expect(checkShownFiatAgainstSpot(fiat({ usd: '0.00' }), 1, rates)).toBe('within');
+  });
+
+  it('checks a cent against the exact sats at the smallest amounts', () => {
+    // 1 cent = 20 sats at 50 000 USD/BTC. 18 sats * 1.10 = 0.99 cents; 19 sats = 1.045 cents.
+    expect(checkShownFiatAgainstSpot(fiat({ usd: '0.01' }), 18, rates)).toBe('above');
+    expect(checkShownFiatAgainstSpot(fiat({ usd: '0.01' }), 19, rates)).toBe('within');
+    expect(checkShownFiatAgainstSpot(fiat({ usd: '0.01' }), 20, rates)).toBe('within');
+    expect(checkShownFiatAgainstSpot(fiat({ usd: '0.02' }), 20, rates)).toBe('above');
+  });
+
+  it('lets many tiny gifts claim no more than their sats are worth plus the tolerance', () => {
+    // 500 gifts of 1 sat are worth 0.25 USD. None may show a cent, so together
+    // they claim 0.00 toward a 5.00 goal instead of 5.00.
+    let claimedCents = 0;
+    for (let i = 0; i < 500; i += 1) {
+      if (checkShownFiatAgainstSpot(fiat({ usd: '0.01' }), 1, rates) === 'within') {
+        claimedCents += 1;
+      }
+    }
+    expect(claimedCents).toBe(0);
+    // The smallest gift that may show a cent is 19 sats (0.95 cents), so 500
+    // such gifts claim 5.00 for 4.75 USD of sats, within 4.75 * 1.10 = 5.225.
+    expect(checkShownFiatAgainstSpot(fiat({ usd: '0.01' }), 19, rates)).toBe('within');
+  });
+
+  it('needs no rate for an amount that claims nothing', () => {
+    expect(checkShownFiatAgainstSpot(fiat({ usd: '0.00' }), 1, null)).toBe('within');
+    expect(checkShownFiatAgainstSpot(fiat({}), 1, null)).toBe('within');
+    expect(checkShownFiatAgainstSpot(fiat({ usd: 'nope' }), 1, null)).toBe('within');
+  });
+
+  it('is unchecked without a quote, without a rate, or with an unusable rate', () => {
+    expect(checkShownFiatAgainstSpot(fiat({ usd: '0.50' }), 1000, null)).toBe('unchecked');
+    expect(checkShownFiatAgainstSpot(fiat({ php: '28.00' }), 1000, { USD: '50000' })).toBe(
+      'unchecked',
+    );
+    expect(checkShownFiatAgainstSpot(fiat({ usd: '0.50' }), 1000, { USD: '050000' })).toBe(
+      'unchecked',
+    );
+    expect(checkShownFiatAgainstSpot(fiat({ usd: '0.50' }), 1000, { USD: '0' })).toBe('unchecked');
+  });
+
+  it('reports above even when another currency is unchecked', () => {
+    expect(
+      checkShownFiatAgainstSpot(fiat({ usd: '0.50', php: '999999.00' }), 1000, { PHP: '2800000' }),
+    ).toBe('above');
+  });
+});
+
+describe('spotFiatFromSats', () => {
+  const rates = { USD: '50000.00', CHF: '45000', EUR: '46000.5', PHP: '2800000' };
+
+  it('prices sats at the spot, rounded down to a cent', () => {
+    expect(spotFiatFromSats(1000, rates)).toEqual({
+      usd: '0.50',
+      chf: '0.45',
+      eur: '0.46',
+      php: '28.00',
+    });
+    // 19 sats = 0.95 US cents; 1 sat = 2.8 PHP cents.
+    expect(spotFiatFromSats(19, rates)).toMatchObject({ usd: '0.00' });
+    expect(spotFiatFromSats(1, rates)).toMatchObject({ php: '0.02' });
+    expect(spotFiatFromSats(10_000_000, rates)).toMatchObject({ php: '280000.00' });
+  });
+
+  it('is never above what the shown-amount check accepts', () => {
+    for (const sats of [1, 18, 19, 20, 999, 1000, 123_457]) {
+      expect(checkShownFiatAgainstSpot(spotFiatFromSats(sats, rates), sats, rates)).toBe('within');
+    }
+  });
+
+  it('leaves a currency without a usable rate null', () => {
+    expect(spotFiatFromSats(1000, { USD: '50000', CHF: '0', EUR: 'nope' })).toEqual({
+      usd: '0.50',
+      chf: null,
+      eur: null,
+      php: null,
+    });
   });
 });
 

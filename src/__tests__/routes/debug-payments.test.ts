@@ -268,6 +268,8 @@ describe('debugPaymentsRoutes', () => {
       httpStatus: 400,
       pr: null,
       isNip57Invoice: false,
+      fiatPinned: true,
+      fiatSpotChecked: true,
     };
     await store.recordInvoiceAttempt(early);
     await store.recordInvoiceAttempt(late);
@@ -287,6 +289,10 @@ describe('debugPaymentsRoutes', () => {
     expect(body.invoices[0]?.['isNip57Invoice']).toBe(false);
     expect(body.invoices[1]?.['pr']).toBe('lnbc21n1test');
     expect(body.invoices[1]?.['isNip57Invoice']).toBe(true);
+    // The operator sees whether the server checked the pinned amounts at mint
+    // (the 409 "needs a checked amount" of a manual settle reads this mark).
+    expect(body.invoices[0]?.['fiatSpotChecked']).toBe(true);
+    expect(body.invoices[1]?.['fiatSpotChecked']).toBe(false);
     expect(JSON.stringify(body)).not.toMatch(/nsec/i);
     expect(parsedEvents(warn).some((e) => e['event'] === 'debug.invoices.listed')).toBe(true);
   });
@@ -418,6 +424,109 @@ describe('debugPaymentsRoutes', () => {
     );
     expect(missingMessage.status).toBe(404);
     expect(await missingMessage.json()).toEqual({ error: 'Message not found' });
+  });
+
+  it('maps a settle refused on a collecting fiat credit to 409 without crediting', async () => {
+    const store = new InMemoryMessageStore();
+    await store.create({
+      id: 'credit-message',
+      accountId: 'settle-author',
+      name: 'Ada',
+      text: 'loan',
+      createdAt: new Date('2026-09-18T10:00:00.000Z'),
+      hasPhoto: false,
+      ...unsignedNostrDefaults(),
+      eventId: 'ee'.repeat(32),
+      goalSats: 100,
+      goalRepayable: true,
+      goalTermDays: 1,
+      goalFundedAt: null,
+      goalCurrency: 'CHF',
+      goalAmount: '100.00',
+    });
+    const unpinnedHash = 'e5'.repeat(32);
+    const pinnedHash = 'e6'.repeat(32);
+    const invoice: MessageInvoiceAttempt = {
+      id: 'credit-unpinned',
+      createdAt: new Date('2026-09-18T11:00:00.000Z'),
+      messageId: 'credit-message',
+      payerAccountId: 'settle-payer',
+      authorAccountId: 'settle-author',
+      amountSats: 210_000,
+      lightningAddress: 'ada@example.com',
+      zapRequest: { content: 'Thank you' },
+      result: 'ok',
+      httpStatus: 200,
+      pr: 'lnbc-credit-unpinned',
+      paymentHash: unpinnedHash,
+      description: null,
+      descriptionHash: null,
+      isNip57Invoice: true,
+      lnurlResponse: null,
+      fiatPinned: false,
+    };
+    await store.recordInvoiceAttempt(invoice);
+    await store.recordInvoiceAttempt({
+      ...invoice,
+      id: 'credit-pinned',
+      pr: 'lnbc-credit-pinned',
+      paymentHash: pinnedHash,
+      fiatPinned: true,
+      amountUsd: '2.10',
+      amountChf: null,
+      amountEur: null,
+      amountPhp: null,
+    });
+    // Pinned before the spot check (fiat_spot_checked NULL): the payer chose the CHF.
+    const uncheckedHash = 'e7'.repeat(32);
+    await store.recordInvoiceAttempt({
+      ...invoice,
+      id: 'credit-unchecked',
+      pr: 'lnbc-credit-unchecked',
+      paymentHash: uncheckedHash,
+      fiatPinned: true,
+      amountUsd: null,
+      amountChf: '999999.00',
+      amountEur: null,
+      amountPhp: null,
+    });
+    // The stored quote is one minute old: a manual settle still does not price
+    // the unpinned invoice, because its payment time is not known.
+    const app = mount(store, OP_LOGIN, {
+      fxSpotStore: {
+        latest: async () => ({
+          asOf: '2026-09-18T11:59:00.000Z',
+          source: 'test',
+          rates: { CHF: '100000' },
+        }),
+      },
+    });
+    const settle = async (paymentHash: string): Promise<Response> =>
+      app.request('/debug/invoices/settle', {
+        method: 'POST',
+        headers: { authorization: ADMIN_AUTH, 'content-type': 'application/json' },
+        body: JSON.stringify({ paymentHash, note: 'operator proof' }),
+      });
+
+    const unpriced = await settle(unpinnedHash);
+    expect(unpriced.status).toBe(409);
+    expect(await unpriced.json()).toEqual({
+      error: 'A gift to this credit needs a checked amount',
+    });
+    const pinned = await settle(pinnedHash);
+    expect(pinned.status).toBe(409);
+    expect(await pinned.json()).toEqual({
+      error: 'A gift to this credit needs an amount in its currency',
+    });
+    const unchecked = await settle(uncheckedHash);
+    expect(unchecked.status).toBe(409);
+    expect(await unchecked.json()).toEqual({
+      error: 'A gift to this credit needs a checked amount',
+    });
+    expect((await store.getById('credit-message'))?.sats).toBe(0);
+    expect(await store.zapPaymentReceiptId(unpinnedHash)).toBeUndefined();
+    expect(await store.zapPaymentReceiptId(pinnedHash)).toBeUndefined();
+    expect(await store.zapPaymentReceiptId(uncheckedHash)).toBeUndefined();
   });
 
   it('settles with optional preimage and rejects a second settle', async () => {

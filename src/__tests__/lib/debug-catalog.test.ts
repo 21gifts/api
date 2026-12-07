@@ -541,6 +541,8 @@ describe('loadDebugTables', () => {
           conversationId: threadId,
           conversationMessageId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
           fiatPinned: true,
+          // A conversation invoice is never marked as checked at mint.
+          fiatSpotChecked: false,
           amountUsd: '5.00',
           amountChf: '4.00',
           amountEur: null,
@@ -551,6 +553,7 @@ describe('loadDebugTables', () => {
           conversationId: null,
           conversationMessageId: null,
           fiatPinned: false,
+          fiatSpotChecked: false,
           amountUsd: null,
           amountChf: null,
           amountEur: null,

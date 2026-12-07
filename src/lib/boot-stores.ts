@@ -30,7 +30,7 @@ import {
   migrateFiatSchema,
   type FiatRateBook,
 } from '@/lib/usd-fiat-store';
-import { listDbChanges, migrateDbChangeSchema } from '@/lib/db-change';
+import { holdDbChangeBootLock, listDbChanges, migrateDbChangeSchema } from '@/lib/db-change';
 import { migrateShopPaymentSchema } from '@/lib/shop-payment-store';
 import {
   InMemoryFxSpotStore,
@@ -436,7 +436,8 @@ export interface BootFxOptions {
  * (`nostr_retired_key` and its cleanup triggers on `account` and
  * `shop_identity`), and `migrateSparkViewerSchema` also creates
  * `spark_viewer_retired_key`, both before `migrateDbChangeSchema`.
- * Right after `migrateDbChangeSchema` and before `ensureSparkViewer`,
+ * Right after `migrateDbChangeSchema` and the release of the db_change boot
+ * lock ({@link holdDbChangeBootLock}), and before `ensureSparkViewer`,
  * {@link rotateKeks} renews everything stored under another KEK id (keeping
  * the old Nostr keys and the old viewer as retired keys) and the boot logs
  * `kek.rotation.done` with its counts only. SQL boots return
@@ -581,6 +582,13 @@ export async function openBootStores(
     previousRecoveryShareKek,
   });
 
+  // The db_change history cleanup holds locks this DDL would wait for, and
+  // every write would queue behind the waiting DDL. Held in shared mode until
+  // the DDL below is done, the key keeps the cleanup (exclusive) out meanwhile
+  // and makes this boot wait while a cleanup of another process runs. A boot
+  // that throws before the release ends the process (or loses the connection),
+  // which ends the lock transaction.
+  const releaseBootLock = await holdDbChangeBootLock(sqlClient);
   await migrateBtcUsdSchema(sqlClient);
   await migrateFiatSchema(sqlClient);
   await migrateFxSpotSchema(sqlClient);
@@ -630,7 +638,14 @@ export async function openBootStores(
         );
       });
   });
-  await migrateDbChangeSchema(sqlClient);
+  // The one-time history cleanup runs in the background; the boot goes on.
+  // It starts once the boot lock below is released, after the last DDL on
+  // db_change or a table the cleanup reads (repairGiftKind's DDL on gift
+  // follows and takes no lock the cleanup holds).
+  await migrateDbChangeSchema(sqlClient, { compactHistory: true });
+  await releaseBootLock();
+  // KEK rotation writes rows only (no DDL); a cleanup running meanwhile copies
+  // its db_change rows like those of any other writer.
   const rotation = await rotateKeks(sqlClient, {
     nostrKek,
     previousNostrKek,

@@ -1262,6 +1262,7 @@ describe('mergeAccounts', () => {
     const deletes = [
       'DELETE FROM recovery_share WHERE account_id = $1',
       'DELETE FROM held_share_box WHERE account_id = $1',
+      'UPDATE held_share_box SET owner_account_id = NULL WHERE owner_account_id = $1',
       'DELETE FROM pending_recovery WHERE account_id = $1',
       'DELETE FROM previous_wallet WHERE account_id = $1',
       "DELETE FROM passkey_challenge WHERE account_id = $1 AND type = 'recovery'",
@@ -1305,6 +1306,48 @@ describe('mergeAccounts', () => {
     // The catalog loop still runs over the table, but no source row is left to move.
     expect(deleted).toBeGreaterThanOrEqual(0);
     expect(deleted).toBeLessThan(moved);
+  });
+
+  it('locks the two account rows in id order, as a held-share label does', async () => {
+    const { db, queries } = fakeDatabase();
+
+    await mergeAccounts(db, { from: FROM, into: INTO, verify: 'into' });
+
+    const lock = queries.find(
+      (query) => query.text.includes('FROM account') && query.text.includes('FOR UPDATE'),
+    );
+    expect(lock?.text.replace(/\s+/g, ' ')).toContain(
+      'WHERE id = $1::uuid OR id = $2::uuid ORDER BY id FOR UPDATE',
+    );
+  });
+
+  it('clears owner labels naming the source before the catalog loop could move them to the survivor', async () => {
+    const { db, queries } = fakeDatabase({
+      columns: [
+        { schema_name: 'public', table_name: 'held_share_box', column_name: 'account_id' },
+        { schema_name: 'public', table_name: 'held_share_box', column_name: 'owner_account_id' },
+      ],
+    });
+
+    await expect(mergeAccounts(db, { from: FROM, into: INTO, verify: 'into' })).resolves.toEqual({
+      ok: true,
+      messages: 1,
+    });
+
+    const cleared = queries.findIndex(
+      (query) =>
+        query.text ===
+        'UPDATE held_share_box SET owner_account_id = NULL WHERE owner_account_id = $1',
+    );
+    const moved = queries.findIndex(
+      (query) =>
+        query.text ===
+        'UPDATE "public"."held_share_box" SET "owner_account_id" = $1 WHERE "owner_account_id" = $2',
+    );
+    expect(queries[cleared]?.params).toEqual([FROM]);
+    expect(cleared).toBeGreaterThanOrEqual(0);
+    // The catalog loop still runs over the column, but no label names the source any more.
+    expect(cleared).toBeLessThan(moved);
   });
 
   it('clears the source free first post mark before moving messages when the survivor has one', async () => {

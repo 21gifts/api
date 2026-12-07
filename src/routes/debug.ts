@@ -12,7 +12,7 @@ import { ROLE_ORDER } from '@/lib/auth/roles';
 import { sqlState } from '@/lib/auth/sql';
 import { ensureProfileMessage } from '@/lib/auth/profile-message';
 import { issueSession } from '@/lib/auth/service';
-import type { Account, AccountRole, AuthStore } from '@/lib/auth/store';
+import type { Account, AccountRole, AuthStore, HeldShareBoxLink } from '@/lib/auth/store';
 import { isWrongAccount, WRONG_ACCOUNT_ERROR } from '@/lib/auth/wrong-account';
 import { requireOperator } from '@/lib/operator';
 import type { LnurlServerConfig } from '@/lib/config';
@@ -31,6 +31,8 @@ import { MESSAGE_ID_RE } from '@/routes/messages';
  * Operator debug surface for registered accounts.
  * Authenticated by an operator key token of the SSH key login (Bearer), not by an end-user session.
  * Exposes `GET /` (list), `GET /:id` (detail with nested auth rows),
+ * `GET /:id/held-shares` (held-share boxes the account keeps and those
+ * labeled with it, never a ciphertext),
  * `POST /` (provision), `PATCH /:id`
  * (set role, username alone, the official platform flag, or sessionRefused),
  * `POST /:id/session` (mint a member bearer), and `POST /merge` (fold accounts).
@@ -152,7 +154,7 @@ const mergeBody = z.object({
  * Build the `/debug/accounts` route group.
  *
  * @param deps - Store, optional key login, optional `lnurlServer` for the receiving address, optional `conversationStore`, optional `now`.
- * @returns A Hono app exposing `GET /`, `GET /:id`, `POST /`, `PATCH /:id`, `POST /:id/session`, and `POST /merge`.
+ * @returns A Hono app exposing `GET /`, `GET /:id`, `GET /:id/held-shares`, `POST /`, `PATCH /:id`, `POST /:id/session`, and `POST /merge`.
  */
 export function debugRoutes(deps: DebugRouteDeps): Hono {
   return new Hono()
@@ -246,6 +248,36 @@ export function debugRoutes(deps: DebugRouteDeps): Hono {
           },
           deps.lnurlServer,
         ),
+        200,
+      );
+    })
+    .get('/:id/held-shares', requireOperator('read', deps), async (c) => {
+      const id = c.req.param('id').toLowerCase();
+      if (!MESSAGE_ID_RE.test(id)) {
+        return c.json({ error: 'Not found' }, 404);
+      }
+      if ((await deps.store.getAccount(id)) === undefined) {
+        return c.json({ error: 'Not found' }, 404);
+      }
+      const links = await deps.store.listHeldShareBoxLinks(id);
+      const serialize = (link: HeldShareBoxLink): Record<string, unknown> => ({
+        boxId: link.id,
+        holderAccountId: link.holderAccountId,
+        ownerAccountId: link.ownerAccountId,
+        createdAt: new Date(link.createdAt).toISOString(),
+      });
+      logEvent('debug.accounts.held_shares.shown', {
+        accountId: id,
+        holds: links.holds.length,
+        heldBy: links.heldBy.length,
+      });
+      return c.json(
+        {
+          accountId: id,
+          holds: links.holds.map(serialize),
+          heldBy: links.heldBy.map(serialize),
+          unlabeledElsewhere: links.unlabeledElsewhere,
+        },
         200,
       );
     })

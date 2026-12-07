@@ -6,7 +6,11 @@ import { tmpdir } from 'node:os';
 import { Hono } from 'hono';
 import type { FxSpotQuote } from '@/lib/fx-spot';
 import { InMemoryAuthStore, type Account } from '@/lib/auth/store';
-import { InMemoryMessageStore, type MessageStore } from '@/lib/message-store';
+import {
+  InMemoryMessageStore,
+  type MessageInvoiceAttempt,
+  type MessageStore,
+} from '@/lib/message-store';
 import { InMemoryNotificationStore } from '@/lib/notification-store';
 import {
   MESSAGE_MAX_LENGTH,
@@ -440,6 +444,100 @@ describe('GET /messages', () => {
       goalRepayable: true,
       goalClosedAt: closedAt.toISOString(),
     });
+  });
+
+  it('exposes the stored goalFundedAt in list and single JSON, never on replies', async () => {
+    const fundedId = '18181818-1818-4181-8181-181818181818';
+    const collectingId = '19191919-1919-4191-8191-191919191919';
+    const plainId = '1a1a1a1a-1a1a-41a1-81a1-1a1a1a1a1a1a';
+    const replyId = '1b1b1b1b-1b1b-41b1-81b1-1b1b1b1b1b1b';
+    const fundedAt = new Date('2026-11-10T08:09:10.123Z');
+    // The funded fiat credit collected less than its typed amount today: the
+    // stored stamp (set under the old sats rule) still wins, never a recount.
+    const messageStore = new InMemoryMessageStore([
+      {
+        id: fundedId,
+        accountId: 'acc',
+        name: 'Ada',
+        text: 'funded credit',
+        createdAt: new Date(now()),
+        hasPhoto: false,
+        ...unsignedNostrDefaults(),
+        sats: 1000,
+        amountUsd: '0.50',
+        goalSats: 1000,
+        goalCurrency: 'USD',
+        goalAmount: '10.00',
+        goalRepayable: true,
+        goalTermDays: 30,
+        goalFundedAt: fundedAt,
+      },
+      {
+        id: collectingId,
+        accountId: 'acc',
+        name: 'Ada',
+        text: 'collecting credit',
+        createdAt: new Date(now() + 1),
+        hasPhoto: false,
+        ...unsignedNostrDefaults(),
+        goalSats: 1000,
+        goalRepayable: true,
+        goalTermDays: 30,
+        goalFundedAt: null,
+      },
+      {
+        id: plainId,
+        accountId: 'acc',
+        name: 'Ada',
+        text: 'no ask',
+        createdAt: new Date(now() + 2),
+        hasPhoto: false,
+        ...unsignedNostrDefaults(),
+      },
+      {
+        id: replyId,
+        accountId: 'acc',
+        name: 'Ada',
+        text: 'reply',
+        createdAt: new Date(now() + 3),
+        hasPhoto: false,
+        ...unsignedNostrDefaults(),
+        parentId: fundedId,
+        sats: 21,
+      },
+    ]);
+    const app = mount(await rulesStore(), messageStore);
+
+    const listed = await app.request('/messages', { headers: AUTH });
+    expect(listed.status).toBe(200);
+    const listBody = (await listed.json()) as {
+      messages: Array<{ id: string; goalFundedAt?: string }>;
+    };
+    expect(listBody.messages.find((row) => row.id === fundedId)?.goalFundedAt).toBe(
+      fundedAt.toISOString(),
+    );
+    expect(listBody.messages.find((row) => row.id === collectingId)).not.toHaveProperty(
+      'goalFundedAt',
+    );
+    expect(listBody.messages.find((row) => row.id === plainId)).not.toHaveProperty('goalFundedAt');
+
+    const single = await app.request(`/messages/${fundedId}`);
+    expect(single.status).toBe(200);
+    expect(await single.json()).toMatchObject({
+      id: fundedId,
+      goalRepayable: true,
+      goalCurrency: 'USD',
+      goalFundedAt: fundedAt.toISOString(),
+    });
+    const collecting = await app.request(`/messages/${collectingId}`);
+    expect(collecting.status).toBe(200);
+    expect(await collecting.json()).not.toHaveProperty('goalFundedAt');
+
+    const replies = await app.request(`/messages/${fundedId}/replies`);
+    expect(replies.status).toBe(200);
+    const replyBody = (await replies.json()) as { messages: Array<{ id: string }> };
+    expect(replyBody.messages.map((row) => row.id)).toEqual([replyId]);
+    expect(replyBody.messages[0]).not.toHaveProperty('goalFundedAt');
   });
 
   it('drops missing-file video notes from the list', async () => {
@@ -5559,9 +5657,12 @@ describe('POST /messages/:id/invoice', () => {
     expect(attempts[0]?.result).toBe('bad_body');
   });
 
-  it('stores the fiat shown with the invoice even when the text is rejected', async () => {
+  it('stores the fiat shown unpinned when the text is rejected before the spot check', async () => {
     const messageStore = new InMemoryMessageStore();
-    const app = mount(await namedStore('Ada'), messageStore);
+    const latest = vi.fn(async () => {
+      throw new Error('the spot is not read before the text check');
+    });
+    const app = mount(await namedStore('Ada'), messageStore, { fxSpot: { latest } });
     const res = await app.request('/messages/11111111-1111-4111-8111-111111111111/invoice', {
       method: 'POST',
       headers: { ...AUTH, 'content-type': 'application/json' },
@@ -5575,9 +5676,10 @@ describe('POST /messages/:id/invoice', () => {
       }),
     });
     expect(res.status).toBe(400);
+    expect(latest).not.toHaveBeenCalled();
     const attempt = (await messageStore.listInvoiceAttempts(1))[0];
     expect(attempt?.result).toBe('bad_body');
-    expect(attempt?.fiatPinned).toBe(true);
+    expect(attempt?.fiatPinned).toBe(false);
     expect(attempt?.amountUsd).toBe('5.00');
     expect(attempt?.amountChf).toBe('4.00');
     expect(attempt?.amountEur).toBe('4.50');
@@ -5597,6 +5699,492 @@ describe('POST /messages/:id/invoice', () => {
     expect(attempt?.result).toBe('bad_body');
     expect(attempt?.fiatPinned).toBe(false);
     expect(attempt?.amountUsd).toBeNull();
+  });
+
+  describe('shown amounts against the stored spot', () => {
+    // 1 BTC = 50 000 USD = 45 000 CHF = 46 000 EUR = 2 800 000 PHP.
+    // Stamped one minute before the route clock, so it is fresh.
+    const quote: FxSpotQuote = {
+      asOf: new Date(now() - 60_000).toISOString(),
+      source: 'test',
+      rates: { USD: '50000.00', CHF: '45000.00', EUR: '46000.00', PHP: '2800000.00' },
+    };
+    const missingId = '11111111-1111-4111-8111-111111111111';
+
+    async function invoice(
+      body: Record<string, unknown>,
+      fxSpot: MessagesRouteDeps['fxSpot'],
+    ): Promise<{ res: Response; attempt: MessageInvoiceAttempt | undefined }> {
+      const messageStore = new InMemoryMessageStore();
+      const app = mount(
+        await namedStore('Ada'),
+        messageStore,
+        fxSpot === undefined ? {} : { fxSpot },
+      );
+      const res = await app.request(`/messages/${missingId}/invoice`, {
+        method: 'POST',
+        headers: { ...AUTH, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      return { res, attempt: (await messageStore.listInvoiceAttempts(1))[0] };
+    }
+
+    it('rejects 1 sat whose shown PHP is far above its spot value, so no invoice can fund a credit', async () => {
+      const latest = vi.fn(async () => quote);
+      const { res, attempt } = await invoice({ sats: 1, amountPhp: '999999.00' }, { latest });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: 'Shown amount is above the current price' });
+      expect(latest).toHaveBeenCalledTimes(1);
+      expect(attempt).toMatchObject({
+        result: 'bad_body',
+        httpStatus: 400,
+        amountSats: 1,
+        pr: null,
+        paymentHash: null,
+        fiatPinned: false,
+        amountPhp: '999999.00',
+      });
+    });
+
+    it('pins amounts up to the exact spot value plus 10 percent', async () => {
+      // 1000 sats = 0.50 USD, 0.45 CHF, 0.46 EUR, 28.00 PHP; plus 10 %:
+      // 0.55 USD, 0.495 CHF, 0.506 EUR, 30.80 PHP.
+      const { res, attempt } = await invoice(
+        {
+          sats: 1000,
+          amountUsd: '0.55',
+          amountChf: '0.49',
+          amountEur: '0.50',
+          amountPhp: '30.80',
+        },
+        { latest: async () => quote },
+      );
+      expect(res.status).toBe(404);
+      expect(attempt).toMatchObject({
+        result: 'not_found',
+        fiatPinned: true,
+        amountUsd: '0.55',
+        amountChf: '0.49',
+        amountEur: '0.50',
+        amountPhp: '30.80',
+      });
+    });
+
+    it('rejects one cent above the tolerance', async () => {
+      const { res, attempt } = await invoice(
+        { sats: 1000, amountUsd: '0.56' },
+        { latest: async () => quote },
+      );
+      expect(res.status).toBe(400);
+      expect(attempt?.result).toBe('bad_body');
+    });
+
+    it('rejects one cent on 1 sat, whose value is far below a cent', async () => {
+      // 1 sat = 0.0005 USD; plus 10 % is 0.00055 USD, not rounded up to 0.01.
+      const { res, attempt } = await invoice(
+        { sats: 1, amountUsd: '0.01', amountChf: '0.00', amountEur: null },
+        { latest: async () => quote },
+      );
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: 'Shown amount is above the current price' });
+      expect(attempt).toMatchObject({ result: 'bad_body', fiatPinned: false, amountUsd: '0.01' });
+    });
+
+    it('lets 1 sat show 0.00 and pins it', async () => {
+      const { attempt } = await invoice(
+        { sats: 1, amountUsd: '0.00', amountChf: null },
+        { latest: async () => quote },
+      );
+      expect(attempt).toMatchObject({ result: 'not_found', fiatPinned: true, amountUsd: '0.00' });
+    });
+
+    it('lets one cent through at the smallest sats worth it', async () => {
+      // 1 cent = 20 sats; 19 sats * 1.10 = 1.045 cents, 18 sats * 1.10 = 0.99 cents.
+      const within = await invoice({ sats: 19, amountUsd: '0.01' }, { latest: async () => quote });
+      expect(within.attempt).toMatchObject({ result: 'not_found', fiatPinned: true });
+      const above = await invoice({ sats: 18, amountUsd: '0.01' }, { latest: async () => quote });
+      expect(above.res.status).toBe(400);
+    });
+
+    async function expectUnavailable(
+      body: Record<string, unknown>,
+      fxSpot: MessagesRouteDeps['fxSpot'],
+      sent: Partial<MessageInvoiceAttempt>,
+    ): Promise<void> {
+      const { res, attempt } = await invoice(body, fxSpot);
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({ error: 'Messages are unavailable' });
+      expect(attempt).toMatchObject({
+        result: 'spot_unavailable',
+        httpStatus: 503,
+        pr: null,
+        paymentHash: null,
+        fiatPinned: false,
+        ...sent,
+      });
+    }
+
+    it('mints nothing when no spot quote is stored', async () => {
+      await expectUnavailable(
+        { sats: 1, amountPhp: '999999.00' },
+        { latest: async () => null },
+        { amountPhp: '999999.00' },
+      );
+    });
+
+    it('mints nothing without a spot reader', async () => {
+      await expectUnavailable({ sats: 21, amountUsd: '5.00' }, undefined, { amountUsd: '5.00' });
+    });
+
+    it('mints nothing when the spot read throws', async () => {
+      await expectUnavailable(
+        { sats: 1000, amountUsd: '0.50' },
+        { latest: () => Promise.reject(new Error('spot down')) },
+        { amountUsd: '0.50' },
+      );
+    });
+
+    it('mints nothing when the quote lacks a shown currency', async () => {
+      await expectUnavailable(
+        { sats: 1000, amountUsd: '0.50', amountPhp: '28.00' },
+        { latest: async () => ({ ...quote, rates: { USD: '50000.00' } }) },
+        { amountUsd: '0.50', amountPhp: '28.00' },
+      );
+    });
+
+    it('mints nothing when the quote is 10 minutes old or older', async () => {
+      const stale = { ...quote, asOf: new Date(now() - 10 * 60_000).toISOString() };
+      await expectUnavailable(
+        { sats: 1000, amountUsd: '0.50' },
+        { latest: async () => stale },
+        { amountUsd: '0.50' },
+      );
+      const almost = { ...quote, asOf: new Date(now() - 10 * 60_000 + 1).toISOString() };
+      const { attempt } = await invoice(
+        { sats: 1000, amountUsd: '0.50' },
+        { latest: async () => almost },
+      );
+      expect(attempt).toMatchObject({ result: 'not_found', fiatPinned: true, amountUsd: '0.50' });
+    });
+
+    it('mints nothing when the quote time cannot be read', async () => {
+      await expectUnavailable(
+        { sats: 1000, amountUsd: '0.50' },
+        { latest: async () => ({ ...quote, asOf: 'nope' }) },
+        { amountUsd: '0.50' },
+      );
+    });
+
+    it('needs no spot for amounts that claim nothing', async () => {
+      const latest = vi.fn(async () => null);
+      const { attempt } = await invoice(
+        { sats: 21, amountUsd: '0.00', amountPhp: null },
+        { latest },
+      );
+      expect(attempt).toMatchObject({ result: 'not_found', fiatPinned: true, amountUsd: '0.00' });
+    });
+
+    it('does not read the spot when no amount key is sent', async () => {
+      const latest = vi.fn(async () => null);
+      const { attempt } = await invoice({ sats: 21 }, { latest });
+      expect(latest).not.toHaveBeenCalled();
+      expect(attempt).toMatchObject({ result: 'not_found', fiatPinned: false, amountUsd: null });
+    });
+
+    it('refuses a pinned gift without the currency of a collecting fiat credit', async () => {
+      const messageStore = new InMemoryMessageStore();
+      const app = mount(await namedStore('Ada'), messageStore, {
+        fxSpot: { latest: async () => quote },
+      });
+      const ids = {
+        external: '31313131-3131-4313-8313-313131313131',
+        member: '32323232-3232-4323-8323-323232323232',
+        funded: '33333333-3333-4333-8333-333333333333',
+        bitcoin: '34343434-3434-4343-8343-343434343434',
+        plain: '35353535-3535-4353-8353-353535353535',
+      };
+      const ask = async (id: string, over: Partial<MessageRow>): Promise<void> => {
+        await messageStore.create({
+          id,
+          accountId: null,
+          name: 'External',
+          text: 'fiat credit',
+          createdAt: new Date(now()),
+          hasPhoto: false,
+          ...unsignedNostrDefaults(),
+          goalSats: 2000,
+          goalCurrency: 'USD',
+          goalAmount: '2.00',
+          goalRepayable: true,
+          goalTermDays: 1,
+          goalFundedAt: null,
+          ...over,
+        });
+      };
+      await ask(ids.external, {});
+      await ask(ids.member, { accountId: 'bob', name: 'Bob' });
+      await ask(ids.funded, { goalFundedAt: new Date(now()) });
+      await ask(ids.bitcoin, { goalCurrency: 'BTC', goalAmount: '2000' });
+      await ask(ids.plain, { goalRepayable: null, goalTermDays: null });
+      const pay = async (
+        id: string,
+        body: Record<string, unknown>,
+      ): Promise<{ res: Response; attempt: MessageInvoiceAttempt | undefined }> => {
+        // Every attempt here has the same clock time, so find the new one by id.
+        const before = new Set((await messageStore.listInvoiceAttempts(100)).map((row) => row.id));
+        const res = await app.request(`/messages/${id}/invoice`, {
+          method: 'POST',
+          headers: { ...AUTH, 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        const after = await messageStore.listInvoiceAttempts(100);
+        return { res, attempt: after.find((row) => !before.has(row.id)) };
+      };
+
+      // 1000 sats = 0.50 USD = 0.45 CHF at the quote. CHF alone claims nothing
+      // toward a USD goal, so the gift is refused before any author check.
+      const external = await pay(ids.external, { sats: 1000, amountChf: '0.45' });
+      expect(external.res.status).toBe(400);
+      expect(await external.res.json()).toEqual({
+        error: 'A gift to this credit needs an amount in its currency',
+      });
+      expect(external.attempt).toMatchObject({
+        result: 'bad_body',
+        httpStatus: 400,
+        authorAccountId: 'acc',
+        pr: null,
+        fiatPinned: false,
+        amountUsd: null,
+        amountChf: '0.45',
+      });
+      const member = await pay(ids.member, { sats: 1000, amountChf: '0.45' });
+      expect(member.res.status).toBe(400);
+      expect(member.attempt).toMatchObject({ result: 'bad_body', authorAccountId: 'bob' });
+
+      // With the USD amount, without amount keys (the server pins the spot
+      // value), once funded, on a bitcoin credit, or on a plain ask, the gift
+      // goes on to the author checks.
+      for (const [id, body] of [
+        [ids.external, { sats: 1000, amountUsd: '0.50' }],
+        [ids.external, { sats: 1000, amountUsd: '0.00' }],
+        [ids.external, { sats: 1000 }],
+        [ids.funded, { sats: 1000, amountChf: '0.45' }],
+        [ids.bitcoin, { sats: 1000, amountChf: '0.45' }],
+        [ids.plain, { sats: 1000, amountChf: '0.45' }],
+      ] as const) {
+        const passed = await pay(id, body);
+        expect(passed.attempt?.result).toBe('no_author');
+      }
+    });
+
+    it('pins the spot value of an unpinned gift to a collecting fiat credit, or mints nothing', async () => {
+      const ids = {
+        usd: '36363636-3636-4363-8363-363636363636',
+        chf: '37373737-3737-4373-8373-373737373737',
+        funded: '38383838-3838-4383-8383-383838383838',
+        bitcoin: '39393939-3939-4393-8393-393939393939',
+        plain: '3a3a3a3a-3a3a-43a3-83a3-3a3a3a3a3a3a',
+      };
+      type Pay = (
+        id: string,
+        body: Record<string, unknown>,
+      ) => Promise<{ res: Response; attempt: MessageInvoiceAttempt | undefined }>;
+      const setup = async (fxSpot: MessagesRouteDeps['fxSpot']): Promise<Pay> => {
+        const messageStore = new InMemoryMessageStore();
+        const app = mount(
+          await namedStore('Ada'),
+          messageStore,
+          fxSpot === undefined ? {} : { fxSpot },
+        );
+        const ask = async (id: string, over: Partial<MessageRow>): Promise<void> => {
+          await messageStore.create({
+            id,
+            accountId: null,
+            name: 'External',
+            text: 'fiat credit',
+            createdAt: new Date(now()),
+            hasPhoto: false,
+            ...unsignedNostrDefaults(),
+            goalSats: 2000,
+            goalCurrency: 'USD',
+            goalAmount: '2.00',
+            goalRepayable: true,
+            goalTermDays: 1,
+            goalFundedAt: null,
+            ...over,
+          });
+        };
+        await ask(ids.usd, {});
+        await ask(ids.chf, { goalCurrency: 'CHF' });
+        await ask(ids.funded, { goalFundedAt: new Date(now()) });
+        await ask(ids.bitcoin, { goalCurrency: 'BTC', goalAmount: '2000' });
+        await ask(ids.plain, { goalRepayable: null, goalTermDays: null });
+        return async (id, body) => {
+          const before = new Set((await messageStore.listInvoiceAttempts(100)).map((r) => r.id));
+          const res = await app.request(`/messages/${id}/invoice`, {
+            method: 'POST',
+            headers: { ...AUTH, 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+          });
+          const after = await messageStore.listInvoiceAttempts(100);
+          return { res, attempt: after.find((row) => !before.has(row.id)) };
+        };
+      };
+
+      // 1000 sats at the fresh quote: 0.50 USD, 0.45 CHF, 0.46 EUR, 28.00 PHP.
+      // The server pins them, so the gift goes on to the author checks with an
+      // amount in the credit currency.
+      const fresh = await setup({ latest: async () => quote });
+      for (const id of [ids.usd, ids.chf]) {
+        const pinned = await fresh(id, { sats: 1000 });
+        expect(pinned.attempt).toMatchObject({
+          result: 'no_author',
+          fiatPinned: true,
+          amountUsd: '0.50',
+          amountChf: '0.45',
+          amountEur: '0.46',
+          amountPhp: '28.00',
+        });
+      }
+      // Rounded down, never in the payer's favour: 19 sats is 0.0095 USD.
+      const dust = await fresh(ids.usd, { sats: 19 });
+      expect(dust.attempt).toMatchObject({ fiatPinned: true, amountUsd: '0.00' });
+
+      const expectRefused = async (pay: Pay, id: string): Promise<void> => {
+        const { res, attempt } = await pay(id, { sats: 1000 });
+        expect(res.status).toBe(503);
+        expect(await res.json()).toEqual({ error: 'Messages are unavailable' });
+        expect(attempt).toMatchObject({
+          result: 'spot_unavailable',
+          httpStatus: 503,
+          authorAccountId: 'acc',
+          pr: null,
+          paymentHash: null,
+          fiatPinned: false,
+          amountUsd: null,
+          amountChf: null,
+          amountEur: null,
+          amountPhp: null,
+        });
+      };
+      // No reader, no quote, a failed read, a stale or unreadable quote, or a
+      // quote without the credit currency (an unusable rate counts as none).
+      await expectRefused(await setup(undefined), ids.usd);
+      await expectRefused(await setup({ latest: async () => null }), ids.usd);
+      await expectRefused(
+        await setup({ latest: () => Promise.reject(new Error('spot down')) }),
+        ids.usd,
+      );
+      await expectRefused(
+        await setup({
+          latest: async () => ({ ...quote, asOf: new Date(now() - 10 * 60_000).toISOString() }),
+        }),
+        ids.usd,
+      );
+      await expectRefused(
+        await setup({ latest: async () => ({ ...quote, asOf: 'nope' }) }),
+        ids.usd,
+      );
+      const usdOnly = await setup({
+        latest: async () => ({ ...quote, rates: { USD: '50000.00', CHF: '0' } }),
+      });
+      await expectRefused(usdOnly, ids.chf);
+      expect((await usdOnly(ids.usd, { sats: 1000 })).attempt).toMatchObject({
+        result: 'no_author',
+        fiatPinned: true,
+        amountUsd: '0.50',
+        amountChf: null,
+      });
+
+      // Once funded, on a bitcoin credit, or on a plain ask, an unpinned gift
+      // reads no spot and stays unpinned.
+      const latest = vi.fn(async () => null);
+      const other = await setup({ latest });
+      for (const id of [ids.funded, ids.bitcoin, ids.plain]) {
+        const passed = await other(id, { sats: 1000 });
+        expect(passed.attempt).toMatchObject({
+          result: 'no_author',
+          fiatPinned: false,
+          amountUsd: null,
+        });
+      }
+      expect(latest).not.toHaveBeenCalled();
+    });
+
+    it('stores the server-pinned amount on the minted gift to a collecting fiat credit', async () => {
+      const { parseNostrKek } = await import('@/lib/nostr/kek');
+      const { ensureAccountNostrKey } = await import('@/lib/nostr/keys');
+      const kek = parseNostrKek('11'.repeat(32));
+      const authStore = await namedStore('Ada');
+      await ensureAccountNostrKey(authStore, 'acc', kek);
+      const messageStore = new InMemoryMessageStore();
+      const messageId = '3b3b3b3b-3b3b-43b3-83b3-3b3b3b3b3b3b';
+      await messageStore.create({
+        id: messageId,
+        accountId: 'acc',
+        name: 'Ada',
+        text: 'collecting fiat credit',
+        createdAt: new Date(now()),
+        hasPhoto: false,
+        ...unsignedNostrDefaults(),
+        eventId: 'ee'.repeat(32),
+        goalSats: 2000,
+        goalCurrency: 'PHP',
+        goalAmount: '56.00',
+        goalRepayable: true,
+        goalTermDays: 1,
+        goalFundedAt: null,
+      });
+      const fetchImpl = async (input: string | URL | Request): Promise<Response> => {
+        if (String(input).includes('/.well-known/lnurlp/')) {
+          return Response.json({
+            callback: 'https://example.test/lnurlp/callback',
+            minSendable: 1000,
+            maxSendable: 10_000_000_000,
+            allowsNostr: true,
+            nostrPubkey: 'aa'.repeat(32),
+          });
+        }
+        return Response.json({ pr: 'lnbc21n1test' });
+      };
+      const app = new Hono().route(
+        '/messages',
+        messagesRoutes({
+          store: messageStore,
+          authStore,
+          now,
+          nostrKek: kek,
+          lnurlServer: LNURL_SERVER,
+          fetchImpl,
+          fxSpot: { latest: async () => quote },
+          postLimiter: new PostRateLimiter(),
+          replyLimiter: new PostRateLimiter(REPLY_POST_CAPS),
+          invoiceLimiter: new InvoiceRateLimiter(),
+        }),
+      );
+      await withNip57True(async () => {
+        const res = await app.request(`/messages/${messageId}/invoice`, {
+          method: 'POST',
+          headers: { ...AUTH, 'content-type': 'application/json' },
+          body: JSON.stringify({ sats: 1000 }),
+        });
+        expect(res.status).toBe(200);
+      });
+      // The ok row settles with these amounts (`pinnedInvoiceFiat`), not with
+      // sats priced again at settlement. The server checked them, so a
+      // collecting credit counts them (`fiat_spot_checked`).
+      expect(await messageStore.listInvoiceAttemptsForMessage(messageId)).toEqual([
+        expect.objectContaining({
+          result: 'ok',
+          fiatPinned: true,
+          fiatSpotChecked: true,
+          amountUsd: '0.50',
+          amountChf: '0.45',
+          amountEur: '0.46',
+          amountPhp: '28.00',
+        }),
+      ]);
+    });
   });
 
   it('returns 401 without a session', async () => {
@@ -8662,7 +9250,13 @@ describe('GET /messages/:id/replies', () => {
         olderHash,
         21,
         now(),
-        { amountUsd: '0.02', amountChf: '0.02', amountEur: '0.02', amountPhp: '1.25' },
+        {
+          fiatPinned: true,
+          amountUsd: '0.02',
+          amountChf: '0.02',
+          amountEur: '0.02',
+          amountPhp: '1.25',
+        },
       ],
       [
         'inv-newer',
@@ -8670,7 +9264,13 @@ describe('GET /messages/:id/replies', () => {
         newerHash,
         1,
         now() + 1,
-        { amountUsd: '0.00', amountChf: '0.00', amountEur: '0.00', amountPhp: '0.00' },
+        {
+          fiatPinned: true,
+          amountUsd: '0.00',
+          amountChf: '0.00',
+          amountEur: '0.00',
+          amountPhp: '0.00',
+        },
       ],
       ['inv-missing', 'gone', missingHash, 5, now() + 2, {}],
     ] as const) {
@@ -11128,6 +11728,35 @@ describe('DELETE /messages/:id', () => {
     expect(res.status).toBe(403);
   });
 
+  it('returns 403 for a director (Moderators group member without moderator rights)', async () => {
+    const auth = await namedStore('Ada');
+    const account = await auth.getAccount('acc');
+    expect(account).toBeDefined();
+    if (account === undefined) {
+      throw new Error('expected account');
+    }
+    await auth.updateAccount({ ...account, role: 'director' });
+    const messages = new InMemoryMessageStore();
+    await messages.create({
+      id: NOTE_ID,
+      accountId: 'other',
+      name: 'Bob',
+      text: 'not mine',
+      createdAt: new Date(now()),
+      hasPhoto: false,
+      ...unsignedNostrDefaults(),
+    });
+    const res = await mount(auth, messages).request(`/messages/${NOTE_ID}`, {
+      method: 'DELETE',
+      headers: AUTH,
+    });
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ error: 'Forbidden' });
+    expect((await messages.getById(NOTE_ID))?.deletedAt ?? null).toBeNull();
+    const hidden = await mount(auth, messages).request('/messages/hidden', { headers: AUTH });
+    expect(hidden.status).toBe(403);
+  });
+
   it('returns 404 for a non-uuid id', async () => {
     const { auth, messages } = await staffStore('founder');
     const res = await mount(auth, messages).request('/messages/not-a-uuid', {
@@ -11298,7 +11927,8 @@ describe('DELETE /messages/:id', () => {
       ...unsignedNostrDefaults(),
       goalSats: 100,
       goalCurrency: 'USD',
-      goalAmount: '1.00',
+      // Above the 1.00 collected, so the credit is still collecting when it closes.
+      goalAmount: '2.00',
       goalRepayable: true,
       goalTermDays: 1,
       goalFundedAt: null,
@@ -12469,6 +13099,38 @@ describe('GET /messages/hidden', () => {
       expect(json['goalAmount']).toBe('0.00000001');
       expect(json['goalAmountUsd']).toBe('0.00');
       expect(json['goalSats']).toBe(1);
+    });
+
+    it('refuses a repayable fiat ask below half a cent, which could never be funded', async () => {
+      // A fiat credit is funded when collected cents reach the typed cents
+      // (half-up); 0.004 is 0 cents, a goal that is never reached.
+      const dustSpot = askSpot({ ...spot, rates: { ...spot.rates, USD: '100000000.00' } });
+      const dust = await post(
+        {
+          text: 'dust loan',
+          goalCurrency: 'USD',
+          goalAmount: '0.004',
+          goalRepayable: true,
+          goalTermDays: 30,
+        },
+        dustSpot,
+      );
+      expect(dust.res.status).toBe(400);
+      expect(dust.json).toEqual({ error: 'Ask amount is unavailable' });
+      expect(await dust.messageStore.listLatest(10)).toHaveLength(0);
+      const halfCent = await post(
+        {
+          text: 'half-cent loan',
+          goalCurrency: 'USD',
+          goalAmount: '0.005',
+          goalRepayable: true,
+          goalTermDays: 30,
+        },
+        dustSpot,
+      );
+      expect(halfCent.res.status).toBe(200);
+      expect(halfCent.json['goalAmountUsd']).toBe('0.01');
+      expect(halfCent.json['goalTermDays']).toBe(30);
     });
 
     it('rounds the sat price of a fiat ask half-up', async () => {
