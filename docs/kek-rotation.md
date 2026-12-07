@@ -170,8 +170,10 @@ changed.
 
 ## What members notice
 
-Nothing, and they do nothing. Sessions, accounts, usernames, Lightning
-addresses and wallets are unchanged. The recovery shares keep their content,
+They do nothing. Sessions, accounts, usernames, Lightning
+addresses and wallets are unchanged. Outside Nostr contacts notice the new
+npub: a direct message sent to a member's old npub is no longer received (see
+[Accepted limits](#accepted-limits)). The recovery shares keep their content,
 so the shares held by the two chosen people stay valid. The api announces the
 new Nostr keys of members and shops (kind 0 and kind 10002) as for a new key,
 and `GET /shops`, `GET /shops/:npub` and the NIP-05 directory answer the new
@@ -240,3 +242,13 @@ through the reader on every pass, and its 0 is stored.
   published; it is not signed again.
 - **Old npubs.** The old Nostr public keys are no longer used; an old shop
   npub resolves to no shop.
+- **Direct messages to an old npub.** Inbound direct messages (kind 4 and
+  1059) are fetched only for the current keys, and a retired key never opens
+  one. A message an outside Nostr contact sends to a member's old npub, also
+  one sent shortly before the restart and not yet fetched, is never received;
+  the contact sees the member's replies come from the new npub.
+- **Zaps signed with an old key.** A zap request signed with a retired member
+  or shop key is credited to the note as sats, but attributed to nobody: not
+  to the member (lookups by pubkey use only the current key) and never to an
+  outside zapper (`isRetiredNostrPubkey`), so it creates no outside gift reply
+  and no DM admission.

@@ -785,6 +785,16 @@ LIMIT $2`,
     return row === undefined ? undefined : mapAccount(row);
   }
 
+  async isRetiredNostrPubkey(pubkey: string): Promise<boolean> {
+    const rows = await this.#sql.query<{ retired: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1 FROM nostr_retired_key WHERE pubkey = lower(trim($1))
+       ) AS retired`,
+      [pubkey],
+    );
+    return rows[0]?.retired === true;
+  }
+
   async accountHasPasskey(accountId: string): Promise<boolean> {
     const rows = await this.#sql.query<Record<string, unknown>>(
       'SELECT 1 FROM passkey_credential WHERE account_id = $1 LIMIT 1',

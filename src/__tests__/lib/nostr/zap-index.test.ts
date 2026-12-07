@@ -1236,6 +1236,63 @@ describe('backfillExternalZappers', () => {
     );
     warn.mockRestore();
   });
+
+  it('keeps a zap request signed by a retired member key (KEK rotation) out of the external backfill', async () => {
+    const fixture = externalZapFixture({
+      receiptId: 'retired-key-backfill-receipt',
+      bolt11: 'lnbc-retired-key-backfill',
+    });
+    // The signer is no current account key, but a member's key retired by a
+    // KEK rotation: 21.gifts' own key, never an outside zapper.
+    class RetiredSignerAuthStore extends InMemoryAuthStore {
+      readonly retiredLookups: string[] = [];
+
+      override async isRetiredNostrPubkey(pubkey: string): Promise<boolean> {
+        this.retiredLookups.push(pubkey);
+        return pubkey === fixture.pubkey;
+      }
+    }
+    const auth = new RetiredSignerAuthStore();
+    const row = backfillRow(fixture.receipt.id, { ...fixture.receipt }, 'retired-key-backfill-parent');
+    const store = new BackfillRowsStore([row]);
+    const parentId = await seedStore({
+      store,
+      auth,
+      accountId: 'retired-key-backfill-owner',
+      messageId: row.messageId,
+    });
+    await store.recordZapReceipt(fixture.receipt.id, parentId, 21, null);
+    mockedDecode.mockReturnValue({ paymentHash: '97'.repeat(32), amountMsat: 21_000 });
+    mockedInspect.mockReturnValue({
+      paymentHash: '97'.repeat(32),
+      amountMsat: 21_000,
+      description: null,
+      descriptionHash: fixture.descriptionHash,
+      expirySeconds: null,
+    });
+    const recordZapper = vi.spyOn(store, 'recordZapper');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(
+      backfillExternalZappers(store, {
+        auth,
+        querier: new RecordingQuerier(),
+        urls: URLS,
+        timeoutMs: 50,
+        now: () => 1_800_000_000_000,
+      }),
+    ).resolves.toBe(0);
+
+    // The guard itself ran for this signer.
+    expect(auth.retiredLookups).toEqual([fixture.pubkey]);
+    expect(recordZapper).not.toHaveBeenCalled();
+    expect(await store.listZapperPubkeys()).toEqual([]);
+    expect(await store.listReplies(parentId)).toEqual([]);
+    expect(loggedEvents(warn)).toContainEqual(
+      expect.objectContaining({ verified: 0, attributed: 0, gifts: 0 }),
+    );
+    warn.mockRestore();
+  });
 });
 
 describe('manual invoice settlement', () => {
@@ -4079,6 +4136,61 @@ describe('indexOpenZapReceipts', () => {
       first.requestId,
     );
     expect(await store.getZapReceiptGift('external-receipt-two')).toMatchObject({
+      payerPubkey: null,
+      zapRequestId: null,
+      giftReplyId: null,
+    });
+  });
+
+  it('credits the sats of a zap signed by a retired member key (KEK rotation) without an outside zapper', async () => {
+    const fixture = externalZapFixture({
+      receiptId: 'retired-key-live-receipt',
+      bolt11: 'lnbc-retired-key-live',
+      createdAt: 1_800_000_000,
+    });
+    class RetiredSignerAuthStore extends InMemoryAuthStore {
+      readonly retiredLookups: string[] = [];
+
+      override async isRetiredNostrPubkey(pubkey: string): Promise<boolean> {
+        this.retiredLookups.push(pubkey);
+        return pubkey === fixture.pubkey;
+      }
+    }
+    const store = new InMemoryMessageStore();
+    const auth = new RetiredSignerAuthStore();
+    const parentId = await seedStore({
+      store,
+      auth,
+      accountId: 'retired-key-live-author',
+      lightningAddress: 'retired-key-live-author@example.com',
+      messageId: 'retired-key-live-parent',
+    });
+    mockedDecode.mockReturnValue({ paymentHash: '98'.repeat(32), amountMsat: 21_000 });
+    mockedInspect.mockReturnValue({
+      paymentHash: '98'.repeat(32),
+      amountMsat: 21_000,
+      description: null,
+      descriptionHash: fixture.descriptionHash,
+      expirySeconds: null,
+    });
+    const querier = new RecordingQuerier();
+    querier.events = [fixture.receipt];
+    await ingest({
+      store,
+      auth,
+      querier,
+      urls: URLS,
+      timeoutMs: 50,
+      now: () => 1_700_000_200_000,
+      fetchImpl: lnurlFetch(PROVIDER_PUBKEY),
+      fiatRates: new InMemoryFiatStore(),
+    });
+    expect(auth.retiredLookups).toContain(fixture.pubkey);
+    expect((await store.getById(parentId))?.sats).toBe(21);
+    expect(await store.listZapperPubkeys()).toEqual([]);
+    expect(await store.listReplies(parentId)).toEqual([]);
+    expect(await store.getZapReceiptGift('retired-key-live-receipt')).toMatchObject({
+      payerAccountId: null,
       payerPubkey: null,
       zapRequestId: null,
       giftReplyId: null,

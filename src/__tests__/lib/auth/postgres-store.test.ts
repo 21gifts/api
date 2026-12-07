@@ -644,6 +644,26 @@ describe('PostgresAuthStore', () => {
     ).toBeUndefined();
   });
 
+  it('reports a retired Nostr pubkey from nostr_retired_key by its lowercased pubkey', async () => {
+    const sql = new MockSql();
+    sql.nextRows = [{ retired: true }];
+    const store = new PostgresAuthStore(sql);
+    expect(await store.isRetiredNostrPubkey(' ' + 'AB'.repeat(32) + ' ')).toBe(true);
+    expect(sql.queries[0]?.text).toMatch(
+      /SELECT 1 FROM nostr_retired_key WHERE pubkey = lower\(trim\(\$1\)\)/,
+    );
+    expect(sql.queries[0]?.params).toEqual([' ' + 'AB'.repeat(32) + ' ']);
+  });
+
+  it('reports a pubkey without a retired key as not retired', async () => {
+    const sql = new MockSql();
+    sql.nextRows = [{ retired: false }];
+    expect(await new PostgresAuthStore(sql).isRetiredNostrPubkey('cd'.repeat(32))).toBe(false);
+    expect(await new PostgresAuthStore(new MockSql()).isRetiredNostrPubkey('cd'.repeat(32))).toBe(
+      false,
+    );
+  });
+
   it('looks up an account by username with lower(trim) SQL', async () => {
     const sql = new MockSql();
     sql.nextRows = [{ ...ACCOUNT_ROW, username: 'ada', name: 'Ada' }];

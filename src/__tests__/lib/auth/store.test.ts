@@ -833,6 +833,8 @@ describe('InMemoryAuthStore', () => {
     expect((await store.getAccountByPubkey('AB'.repeat(32)))?.id).toBe('acc');
     expect(await store.getAccountByPubkey('cd'.repeat(32))).toBeUndefined();
     expect(await store.getAccountByPubkey('')).toBeUndefined();
+    // A memory boot never rotates, so no pubkey is retired, the current one neither.
+    expect(await store.isRetiredNostrPubkey('ab'.repeat(32))).toBe(false);
   });
 
   it('refuses createAccount and updateAccount when the username is taken', async () => {

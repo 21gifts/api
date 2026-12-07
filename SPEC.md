@@ -106,7 +106,12 @@ Without retired viewers, current wallets use the current viewer only. Retired
 keys of an earlier rotation are sealed again under the current key. Retired
 pubkeys never attribute inbound events and are returned by no member or public
 route; like other non-secret columns they appear in `db_change` and in the
-operator read `GET /debug/db`.
+operator read `GET /debug/db`. A zap request signed with a retired member or
+shop key is attributed to nobody: it is never taken for an outside zapper
+(`AuthStore.isRetiredNostrPubkey`), so the zap credits its sats without an
+outside gift reply or a DM admission. Inbound direct messages are fetched only
+for current keys, so a message to an old npub is not received
+(docs/kek-rotation.md, Accepted limits).
 Deleting an account or a shop identity, or merging an account away, deletes its
 retired keys. Each recovery share is opened with `RECOVERY_SHARE_KEK_PREVIOUS` and sealed
 again under the current recovery key with the same account id as additional

@@ -5,7 +5,8 @@
 -- 'shop' key is kept only so the shop's old key stays available should a
 -- deletion path for shop events be added; today nothing signs with it. A
 -- retired key never signs anything else and never attributes an inbound
--- event.
+-- event; zap ingest looks its pubkey up (nostr_retired_key_pubkey_idx) only to
+-- keep a zap request it signed from being taken for an outside zapper.
 --
 -- owner_type / owner_id: 'account' and the account id, or 'shop' and the shop
 -- note id (shop_identity.message_id), as text.

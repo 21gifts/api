@@ -10,7 +10,10 @@
  * deleted event). A retired SHOP key is kept only so the shop's old key stays
  * available should a deletion path for shop events be added; today nothing
  * signs with a retired shop key. A retired key never signs anything else, is
- * never used to attribute an inbound event, and is never returned or logged.
+ * never used to attribute an inbound event, and is never returned or logged;
+ * zap ingest checks only whether a pubkey is retired
+ * (`AuthStore.isRetiredNostrPubkey`), so a zap request it signed is never
+ * taken for an outside zapper.
  *
  * Deleting an account or a shop identity deletes its retired keys in the
  * same statement (row triggers `trg_account_nostr_retired_key` and

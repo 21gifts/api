@@ -13139,6 +13139,10 @@ describe('KEK rotation on Postgres', () => {
         expect(publicKeyHexFromSecret(secret)).toBe(account.nostr_pubkey);
         expect((await auth.getAccountByPubkey(oldRecord.pubkey))?.id).toBeUndefined();
         expect((await auth.getAccountByPubkey(account.nostr_pubkey))?.id).toBe(accountId);
+        // The old member key is retired, so zap ingest never takes it for an
+        // outside zapper; the current key is not retired.
+        expect(await auth.isRetiredNostrPubkey(oldRecord.pubkey.toUpperCase())).toBe(true);
+        expect(await auth.isRetiredNostrPubkey(account.nostr_pubkey)).toBe(false);
 
         const shop = await shops.getByMessageId(noteId);
         if (shop === undefined || oldShop === undefined) {
@@ -13175,6 +13179,7 @@ describe('KEK rotation on Postgres', () => {
         ]);
         expect(retired[0]!.pubkey).toBe(oldRecord.pubkey);
         expect(retired.find((row) => row.owner_id === noteId)?.pubkey).toBe(oldShop.nostrPubkey);
+        expect(await auth.isRetiredNostrPubkey(oldShop.nostrPubkey)).toBe(true);
         for (const row of retired) {
           const opened = await decryptNostrSecret(
             new Uint8Array(row.nsec_ciphertext),

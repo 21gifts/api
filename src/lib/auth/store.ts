@@ -748,6 +748,15 @@ export interface AuthStore {
    */
   getAccountByPubkey(pubkey: string): Promise<Account | undefined>;
   /**
+   * Whether `pubkey` is a retired custodial Nostr key of a member or a shop
+   * (`nostr_retired_key`, kept by KEK rotation). Such a key belongs to
+   * 21.gifts, so an event it signed is never treated as an outside zapper's,
+   * and it is never attributed to its owner either (lookups by pubkey use only
+   * the current key). Postgres reads `nostr_retired_key` by its pubkey index;
+   * a memory boot never rotates and holds no retired key.
+   */
+  isRetiredNostrPubkey(pubkey: string): Promise<boolean>;
+  /**
    * Whether the account already has at least one passkey credential.
    * Used to refuse a second claim on a provisioned profile.
    */
@@ -1707,6 +1716,17 @@ export class InMemoryAuthStore implements AuthStore {
       }
     }
     return undefined;
+  }
+
+  /**
+   * Always `false`: KEK rotation runs only on a SQL boot, so a memory store
+   * never holds a retired Nostr key.
+   *
+   * @param _pubkey - 64 hex Nostr public key (not consulted).
+   * @returns `false`.
+   */
+  async isRetiredNostrPubkey(_pubkey: string): Promise<boolean> {
+    return false;
   }
 
   async accountHasPasskey(accountId: string): Promise<boolean> {
