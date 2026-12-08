@@ -95,7 +95,7 @@ const RECOVERY_SIGNATURE_INVALID = 'Invalid recovery signature';
 /** Stable 409 copy when the recovery's new wallet key is held already. */
 const RECOVERY_KEY_IN_USE = 'Wallet key is already in use';
 
-/** Length of the random WebAuthn user handle of each recovery passkey (the WebAuthn maximum). */
+/** Length of the random WebAuthn user handle of each recovery passkey (WebAuthn allows 1 to 64). */
 const RECOVERY_USER_HANDLE_BYTES = 32;
 
 /** Stable 409 copy when the account already has a pending recovery. */
