@@ -95,6 +95,9 @@ const RECOVERY_SIGNATURE_INVALID = 'Invalid recovery signature';
 /** Stable 409 copy when the recovery's new wallet key is held already. */
 const RECOVERY_KEY_IN_USE = 'Wallet key is already in use';
 
+/** Length of the random WebAuthn user handle of each recovery passkey (WebAuthn allows 1 to 64). */
+const RECOVERY_USER_HANDLE_BYTES = 32;
+
 /** Stable 409 copy when the account already has a pending recovery. */
 const RECOVERY_ALREADY_PENDING = 'A recovery is already pending';
 
@@ -805,10 +808,11 @@ export async function finishPasskeySeed(
  * longer holds the account's username is `operator` (log
  * `auth.passkey.recovery.fail`), unless a commit landed during the lookup:
  * when no account holds the key verified any more and a previous wallet has
- * it, that is `done`. Otherwise issues creation options as for a
- * seed passkey (user id and name the account id, no `excludeCredentials`) and
- * stores a `recovery` challenge through `startRecoveryChallenge`, which also
- * consumes earlier ones and drops an unforwarded pending recovery.
+ * it, that is `done`. Otherwise issues creation options for a new passkey
+ * (user id 32 random bytes, drawn anew on every begin and never stored; user
+ * name the account id; no `excludeCredentials`) and stores a `recovery`
+ * challenge through `startRecoveryChallenge`, which also consumes earlier
+ * ones and drops an unforwarded pending recovery.
  *
  * @param deps - Auth store, WebAuthn collaborator and config, LNURL server
  *   config, `fetch`, clock, and the optional login switch check.
@@ -907,7 +911,9 @@ export async function startPasskeyRecovery(
   const generated = await deps.ceremony.generateRegistrationOptions({
     rpName: deps.config.rpName,
     rpID: deps.config.rpId,
-    userID: new TextEncoder().encode(account.id),
+    // A fresh user handle per begin, never stored: the authenticator must
+    // create an independent passkey, not reuse one of this account.
+    userID: crypto.getRandomValues(new Uint8Array(RECOVERY_USER_HANDLE_BYTES)),
     userName: account.id,
     userDisplayName: account.name ?? '21.gifts',
   });

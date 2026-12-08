@@ -2920,10 +2920,11 @@ throw at any step → `503`
 ```
 
 `options` is `PublicKeyCredentialCreationOptionsJSON` as for a seed passkey
-(`POST /auth/passkey/seed/begin`): user id and user name are the account id,
-the display name is the account name or `21.gifts`, and there is no
-`excludeCredentials`, so the new passkey replaces an earlier passkey of this
-account in the same authenticator. Logs `auth.passkey.recovery.begin`
+(`POST /auth/passkey/seed/begin`), except the user id: it is 32 random bytes,
+drawn anew on every begin and never stored, so the authenticator creates an
+independent passkey instead of reusing an earlier passkey of this account.
+The user name is the account id, the display name is the account name or
+`21.gifts`, and there is no `excludeCredentials`. Logs `auth.passkey.recovery.begin`
 `{ accountId, challengeId }`. Every refusal except 429 and the build-check
 403 (`auth.app.outdated`) logs `auth.passkey.recovery.fail` with
 `stage: "begin"`; never the key, the signature, or the timestamp.
@@ -2988,7 +2989,8 @@ In this order:
    the account → `503` `logins_closed` (see Login controls).
 7. `signature.pubkey` is not the account's verified wallet key → `400`
    `{ "error": "Invalid recovery signature" }`. `newSparkPubkey` is that key
-   → **Response** `409` `{ "error": "Wallet key is already in use" }`.
+   → **Response** `409`
+   `{ "error": "Wallet key is already in use", "code": "recovery_key_in_use" }`.
 8. The attestation does not verify for the challenge → `400`
    `{ "error": "Invalid passkey" }`. The signature does not verify → `400`
    `Invalid recovery signature`.
@@ -3002,7 +3004,8 @@ In this order:
    `{ "error": "A recovery is already pending" }` (a forwarded one is never
    replaced); a new key that is any account's wallet key, a previous wallet's
    key, or another pending recovery's new key → `409`
-   `Wallet key is already in use`; a credential id that is a stored passkey
+   `Wallet key is already in use` with `"code": "recovery_key_in_use"`, the
+   same body as step 7; a credential id that is a stored passkey
    or another pending recovery's → `400` `Invalid passkey`. Then it consumes
    the challenge and stores the pending recovery.
 
