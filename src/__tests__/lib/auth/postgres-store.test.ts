@@ -644,6 +644,26 @@ describe('PostgresAuthStore', () => {
     ).toBeUndefined();
   });
 
+  it('reports a retired Nostr pubkey from nostr_retired_key by its lowercased pubkey', async () => {
+    const sql = new MockSql();
+    sql.nextRows = [{ retired: true }];
+    const store = new PostgresAuthStore(sql);
+    expect(await store.isRetiredNostrPubkey(' ' + 'AB'.repeat(32) + ' ')).toBe(true);
+    expect(sql.queries[0]?.text).toMatch(
+      /SELECT 1 FROM nostr_retired_key WHERE pubkey = lower\(trim\(\$1\)\)/,
+    );
+    expect(sql.queries[0]?.params).toEqual([' ' + 'AB'.repeat(32) + ' ']);
+  });
+
+  it('reports a pubkey without a retired key as not retired', async () => {
+    const sql = new MockSql();
+    sql.nextRows = [{ retired: false }];
+    expect(await new PostgresAuthStore(sql).isRetiredNostrPubkey('cd'.repeat(32))).toBe(false);
+    expect(await new PostgresAuthStore(new MockSql()).isRetiredNostrPubkey('cd'.repeat(32))).toBe(
+      false,
+    );
+  });
+
   it('looks up an account by username with lower(trim) SQL', async () => {
     const sql = new MockSql();
     sql.nextRows = [{ ...ACCOUNT_ROW, username: 'ada', name: 'Ada' }];
@@ -2264,6 +2284,9 @@ describe('PostgresAuthStore spark pubkey', () => {
     expect(sql.queries[0]?.text).toMatch(
       /UPDATE account SET spark_pubkey_verified_at = to_timestamp\(\$4::double precision \/ 1000\.0\)/,
     );
+    expect(sql.queries[0]?.text).toMatch(
+      /spark_pubkey_current_since = to_timestamp\(\$4::double precision \/ 1000\.0\)/,
+    );
     expect(sql.queries[0]?.text).toMatch(/spark_pubkey = \$2/);
     expect(sql.queries[0]?.text).toMatch(/spark_pubkey_verified_at IS NULL/);
     expect(sql.queries[0]?.text).toMatch(/lower\(trim\(username\)\) = \$3/);
@@ -2960,8 +2983,8 @@ describe('PostgresAuthStore social recovery', () => {
         ['DELETE FROM auth_session WHERE account_id = $1', ['acc']],
         ['DELETE FROM push_subscription WHERE account_id = $1', ['acc']],
         [
-          'UPDATE account SET spark_pubkey = $2, spark_address = $3, wallet_required = TRUE WHERE id = $1',
-          ['acc', NEW, encodeSparkAddress(NEW)],
+          'UPDATE account SET spark_pubkey = $2, spark_address = $3, wallet_required = TRUE, spark_pubkey_current_since = to_timestamp($4::double precision / 1000.0) WHERE id = $1',
+          ['acc', NEW, encodeSparkAddress(NEW), NOW + 9],
         ],
         [
           "UPDATE passkey_challenge SET consumed = true WHERE account_id = $1 AND type = 'recovery' AND consumed = false",

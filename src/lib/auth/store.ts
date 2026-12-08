@@ -748,6 +748,15 @@ export interface AuthStore {
    */
   getAccountByPubkey(pubkey: string): Promise<Account | undefined>;
   /**
+   * Whether `pubkey` is a retired custodial Nostr key of a member or a shop
+   * (`nostr_retired_key`, kept by KEK rotation). Such a key belongs to
+   * 21.gifts, so an event it signed is never treated as an outside zapper's,
+   * and it is never attributed to its owner either (lookups by pubkey use only
+   * the current key). Postgres reads `nostr_retired_key` by its pubkey index;
+   * a memory boot never rotates and holds no retired key.
+   */
+  isRetiredNostrPubkey(pubkey: string): Promise<boolean>;
+  /**
    * Whether the account already has at least one passkey credential.
    * Used to refuse a second claim on a provisioned profile.
    */
@@ -981,8 +990,10 @@ export interface AuthStore {
    * the account with the pending one, delete every session and push
    * subscription of the account, store the new key (and its Spark address) as
    * the wallet key with `walletRequired` true while keeping
-   * `sparkPubkeyVerifiedAt`, consume open `recovery` challenges, and delete the
-   * pending row. Username, `sessionRefused`, the Nostr key, and the stored
+   * `sparkPubkeyVerifiedAt`, record `now` as the time the new wallet became
+   * current (Postgres: `account.spark_pubkey_current_since`, which dropping a
+   * previous wallet does not change), consume open `recovery` challenges, and
+   * delete the pending row. Username, `sessionRefused`, the Nostr key, and the stored
    * recovery shares stay.
    *
    * @param input - Account, the pending recovery's new key, and epoch ms of the commit.
@@ -1166,6 +1177,12 @@ export class InMemoryAuthStore implements AuthStore {
   readonly #pendingRecoveries = new Map<string, PendingRecovery>();
   /** Previous wallets by `${accountId}:${sparkPubkey}`. */
   readonly #previousWallets = new Map<string, PreviousWallet>();
+  /**
+   * When the current wallet became current, by account id (Postgres:
+   * `account.spark_pubkey_current_since`). Set on verification and on a
+   * recovery commit; dropping a previous wallet leaves it unchanged.
+   */
+  readonly #walletCurrentSince = new Map<string, number>();
   /** Recovery share envelopes by `${accountId}:${sparkPubkey}`. */
   readonly #recoveryShares = new Map<string, { ciphertext: Uint8Array; storedAt: number }>();
   /** Held-share boxes by box id, with their holder account id. */
@@ -1284,7 +1301,22 @@ export class InMemoryAuthStore implements AuthStore {
       return false;
     }
     this.#accounts.set(accountId, { ...current, sparkPubkeyVerifiedAt: now });
+    this.#walletCurrentSince.set(accountId, now);
     return true;
+  }
+
+  /**
+   * Epoch ms when the account's current wallet became current, the in-memory
+   * counterpart of `account.spark_pubkey_current_since`: the time of the
+   * verification or of the latest recovery commit. Null without a verified
+   * wallet (only those two writes verify or replace one here). Dropping a
+   * previous wallet does not change it.
+   *
+   * @param accountId - Account id.
+   * @returns Epoch ms, or null.
+   */
+  sparkPubkeyCurrentSince(accountId: string): number | null {
+    return this.#walletCurrentSince.get(accountId) ?? null;
   }
 
   async getAccountByVerifiedSparkPubkey(sparkPubkey: string): Promise<Account | undefined> {
@@ -1543,6 +1575,7 @@ export class InMemoryAuthStore implements AuthStore {
     }
     this.#accounts.delete(id);
     this.#nostrKeys.delete(id);
+    this.#walletCurrentSince.delete(id);
     this.#accountsByViewKey.delete(previous.viewKey);
     for (const box of this.#heldShareBoxes.values()) {
       if (box.accountId === id) {
@@ -1683,6 +1716,17 @@ export class InMemoryAuthStore implements AuthStore {
       }
     }
     return undefined;
+  }
+
+  /**
+   * Always `false`: KEK rotation runs only on a SQL boot, so a memory store
+   * never holds a retired Nostr key.
+   *
+   * @param _pubkey - 64 hex Nostr public key (not consulted).
+   * @returns `false`.
+   */
+  async isRetiredNostrPubkey(_pubkey: string): Promise<boolean> {
+    return false;
   }
 
   async accountHasPasskey(accountId: string): Promise<boolean> {
@@ -2157,6 +2201,7 @@ export class InMemoryAuthStore implements AuthStore {
       sparkPubkey: pending.newSparkPubkey,
       walletRequired: true,
     });
+    this.#walletCurrentSince.set(input.accountId, input.now);
     this.#consumeRecoveryChallenges(input.accountId);
     this.#pendingRecoveries.delete(input.accountId);
     return 'committed';
