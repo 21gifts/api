@@ -1141,7 +1141,8 @@ async function viewerHasData(viewer: SparkViewer, wallet: PreviousWalletTarget):
  * again: with data it stays; without, a retired viewer that returns data is
  * chosen instead (the grant moved back to it, so no empty read is stored as
  * 0), and when none does the current viewer stays (a wallet emptied after it
- * granted that viewer); a failed probe throws.
+ * granted that viewer). A failed probe of the current viewer throws; a failed
+ * probe of a retired viewer throws only when no retired viewer returns data.
  *
  * @param current - The current deployment viewer.
  * @param retired - Retired viewers with their retirement time, newest first.
@@ -1176,7 +1177,9 @@ export function previousWalletSparkViewer(
           // so check the grant again: the current viewer still returns data,
           // or no retired viewer does (a wallet emptied after granting it).
           // A retired viewer with data means the grant moved back to it. A
-          // failed probe throws, so the worker stores nothing for this read.
+          // failed probe of the current viewer throws, and a failed retired
+          // probe throws when no retired viewer has data, so the worker
+          // stores nothing for this read.
           if (await viewerHasData(current, wallet)) return current;
           const failures: unknown[] = [];
           for (const item of retired) {
