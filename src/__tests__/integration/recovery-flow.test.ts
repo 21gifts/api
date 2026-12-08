@@ -178,7 +178,7 @@ describe('social recovery end to end via createApp', () => {
     expect(started.accountId).toBe(PINNED.accountId);
     expect(started.username).toBe(RECOVERY_USERNAME);
     expect(started.options.challenge).toBe(PINNED.challenge);
-    expect(started.options.user.id).toBe(PINNED.accountId);
+    expect(started.options.user.id).not.toBe(PINNED.accountId);
 
     const finishPath = '/auth/passkey/recovery/finish';
     const finished = await post(app, finishPath, finishBody(started.challengeId));
@@ -247,6 +247,51 @@ describe('social recovery end to end via createApp', () => {
     expect(replay.status).toBe(400);
     expect(await replay.json()).toEqual({ error: 'Invalid recovery signature' });
     expect(await store.listPreviousWallets(PINNED.accountId)).toHaveLength(1);
+  });
+
+  it('refuses a second recovery whose new wallet key is a previous wallet, naming the refusal', async () => {
+    const { app, store } = await boot();
+    await begunAndFinished(app);
+    expect((await claim(app)).status).toBe(200);
+    expect((await store.getAccount(PINNED.accountId))?.sparkPubkey).toBe(PINNED.newSparkPubkey);
+    expect((await store.listPreviousWallets(PINNED.accountId)).map((w) => w.sparkPubkey)).toEqual([
+      PINNED.oldSparkPubkey,
+    ]);
+
+    const secondBegin = await post(app, '/auth/passkey/recovery/begin', {
+      sparkPubkey: PINNED.newSparkPubkey,
+      lookup: signedLookup(PINNED.newSparkPubkey, PINNED_PRIVATE_KEYS.new, TS),
+    });
+    expect(secondBegin.status).toBe(200);
+    const { challengeId } = (await secondBegin.json()) as { challengeId: string };
+    const finishStore = vi.spyOn(store, 'storePendingRecovery');
+    const refused = await post(app, '/auth/passkey/recovery/finish', {
+      challengeId,
+      credential: { test: 'recovery', id: PINNED.credentialId },
+      newSparkPubkey: PINNED.oldSparkPubkey,
+      signature: {
+        pubkey: PINNED.newSparkPubkey,
+        signature: signCompact(
+          recoveryMessage({
+            accountId: PINNED.accountId,
+            challenge: PINNED.challenge,
+            credentialId: PINNED.credentialId,
+            newSparkPubkey: PINNED.oldSparkPubkey,
+          }),
+          PINNED_PRIVATE_KEYS.new,
+        ),
+      },
+    });
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toEqual({
+      error: 'Wallet key is already in use',
+      code: 'recovery_key_in_use',
+    });
+    // The refusal came from the store's key check, which stays as strict as before.
+    expect(finishStore).toHaveBeenCalledTimes(1);
+    expect(await finishStore.mock.results[0]?.value).toBe('key');
+    expect(await store.getPendingRecovery(PINNED.accountId, T0)).toBeUndefined();
+    expect((await store.getAccount(PINNED.accountId))?.sparkPubkey).toBe(PINNED.newSparkPubkey);
   });
 
   it('answers a repeat of the stored finish again and changes nothing', async () => {
