@@ -140,7 +140,16 @@ changed.
   and start again. If that value is lost, the shares cannot be moved: remove
   `RECOVERY_SHARE_KEK_PREVIOUS` so the api boots; the shares stay under the old
   id, `kek.rotation.recovery_share.pending` logs their count at every boot,
-  and they still count as stored for the members.
+  and they still count as stored for the members. Such shares never open
+  again, and they block every later rotation of the recovery key: the
+  read-only pass needs every share under another id to open with the one
+  `RECOVERY_SHARE_KEK_PREVIOUS`, so with it set the boot stops, and without it
+  no share is moved, also none under the newer key. Before the next rotation,
+  clear them: a member stores the share of the current wallet again in the app
+  (`PUT /me/recovery-share` replaces it under the current key), and a share of
+  a previous wallet goes when the member drops that wallet
+  (`DELETE /me/previous-wallets/:sparkPubkey`). The next boot then logs no
+  `kek.rotation.recovery_share.pending`.
 - **`KEK rotation stopped: <n> Nostr key(s) are stored under another NOSTR_NSEC_KEK_ID; set NOSTR_NSEC_KEK_PREVIOUS to the previous NOSTR_NSEC_KEK`**
   — `NOSTR_NSEC_KEK_PREVIOUS` is unset while keys are under an old id.
   Nothing was written. Set it to the exact old value of `NOSTR_NSEC_KEK` and
@@ -231,8 +240,12 @@ remembered viewer; a pass between full scans that returns nothing only skips
 the balance. This line is expected for a previous wallet, or a current wallet
 that became current at or before the newest rotation, that is empty or has not
 granted any viewer; its stored history and last balance stay as they were. A
-current wallet the current viewer returned data for has granted that viewer,
-so every read of it stores its balance, also 0. A current wallet that became
+current wallet the current viewer returned data for is read through it, and
+each read checks that grant again: while the current viewer returns data, or
+no retired viewer does (a wallet emptied after granting it), the read stores
+its balance, also 0; when the current viewer returns nothing but a retired
+viewer returns data (an app granted the old viewer again), the wallet is read
+through that retired viewer and no 0 is stored. A current wallet that became
 current after the newest rotation and that no viewer returns data for is read
 through the reader on every pass, and its 0 is stored.
 

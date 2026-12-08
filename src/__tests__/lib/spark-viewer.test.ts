@@ -565,13 +565,95 @@ describe('previousWalletSparkViewer', () => {
     await expect(reader.viewerFor(member)).resolves.toBe(current);
     expect(calls).toEqual(['current.balance:spark1member']);
     calls.length = 0;
+    // Remembered current viewer: its grant is checked again on every read.
     await expect(reader.viewerFor(member)).resolves.toBe(current);
-    expect(calls).toEqual([]);
+    expect(calls).toEqual(['current.balance:spark1member']);
+    calls.length = 0;
     // A current wallet that already granted the new viewer never probes a retired one.
     await expect(reader.viewerFor({ ...wallet('spark1granted'), current: true })).resolves.toBe(
       current,
     );
     expect(calls).toEqual(['current.balance:spark1granted']);
+  });
+
+  it('moves a current wallet remembered on the current viewer back to a retired viewer that has data again', async () => {
+    const calls: string[] = [];
+    const currentGrants = new Map([['spark1member', { balance: 7, transfers: 0, tokens: 0 }]]);
+    const retiredGrants = new Map<string, { balance: number; transfers: number; tokens: number }>();
+    const current = sdkLikeViewer('current', currentGrants, calls);
+    const newer = sdkLikeViewer('newer', new Map(), calls);
+    const older = sdkLikeViewer('older', retiredGrants, calls);
+    const reader = previousWalletSparkViewer(current, [
+      { viewer: newer, retiredAt: new Date('2026-11-25T00:00:00.000Z') },
+      { viewer: older, retiredAt: new Date('2026-11-20T00:00:00.000Z') },
+    ]);
+    const member = { ...wallet('spark1member'), current: true };
+    await expect(reader.viewerFor(member)).resolves.toBe(current);
+    // An app with the old viewer key granted it again: the current viewer now
+    // reads nothing, the older retired viewer has data, so it is chosen.
+    currentGrants.delete('spark1member');
+    retiredGrants.set('spark1member', { balance: 0, transfers: 2, tokens: 0 });
+    calls.length = 0;
+    await expect(reader.viewerFor(member)).resolves.toBe(older);
+    expect(calls).toEqual([
+      'current.balance:spark1member',
+      'current.transfers:spark1member',
+      'current.tokens:spark1member',
+      'newer.balance:spark1member',
+      'newer.transfers:spark1member',
+      'newer.tokens:spark1member',
+      'older.balance:spark1member',
+      'older.transfers:spark1member',
+    ]);
+  });
+
+  it('keeps the current viewer of an emptied current wallet when no retired viewer has data', async () => {
+    const calls: string[] = [];
+    const currentGrants = new Map([['spark1member', { balance: 7, transfers: 0, tokens: 0 }]]);
+    const current = sdkLikeViewer('current', currentGrants, calls);
+    const retired = sdkLikeViewer('retired', new Map(), calls);
+    const reader = previousWalletSparkViewer(current, [
+      { viewer: retired, retiredAt: new Date('2026-11-20T00:00:00.000Z') },
+    ]);
+    const member = { ...wallet('spark1member'), current: true };
+    await expect(reader.viewerFor(member)).resolves.toBe(current);
+    // The member spent everything: nothing anywhere, the current viewer stays.
+    currentGrants.delete('spark1member');
+    await expect(reader.viewerFor(member)).resolves.toBe(current);
+  });
+
+  it('throws for a current wallet remembered on the current viewer when a re-check probe fails', async () => {
+    const calls: string[] = [];
+    let currentFails = false;
+    let retiredFails = false;
+    const currentGrants = new Map([['spark1member', { balance: 7, transfers: 0, tokens: 0 }]]);
+    const currentSdk = sdkLikeViewer('current', currentGrants, calls);
+    const current: SparkViewer = {
+      ...currentSdk,
+      balance: async (address) => {
+        if (currentFails) throw new Error('current viewer unavailable');
+        return currentSdk.balance(address);
+      },
+    };
+    const retiredSdk = sdkLikeViewer('retired', new Map(), calls);
+    const retired: SparkViewer = {
+      ...retiredSdk,
+      balance: async (address) => {
+        if (retiredFails) throw new Error('retired viewer unavailable');
+        return retiredSdk.balance(address);
+      },
+    };
+    const reader = previousWalletSparkViewer(current, [
+      { viewer: retired, retiredAt: new Date('2026-11-20T00:00:00.000Z') },
+    ]);
+    const member = { ...wallet('spark1member'), current: true };
+    await expect(reader.viewerFor(member)).resolves.toBe(current);
+    currentFails = true;
+    await expect(reader.viewerFor(member)).rejects.toThrow('current viewer unavailable');
+    currentFails = false;
+    currentGrants.delete('spark1member');
+    retiredFails = true;
+    await expect(reader.viewerFor(member)).rejects.toThrow('retired viewer unavailable');
   });
 
   it('keeps the remembered retired viewer of a current wallet when the current probe fails', async () => {

@@ -547,8 +547,9 @@ async function syncWallet(
   // lost the grant). A full scan that saw nothing forgets the choice and
   // fails, so the next read probes the chain again; an incremental read with
   // nothing new only skips the snapshot. A current wallet the reader chose
-  // the current viewer for has granted it (the probe returned data), so its
-  // empty read is a real balance sync and is stored, as is the fallback read
+  // the current viewer for has granted it (the reader checks that grant on
+  // every read and moves the wallet to a retired viewer that has data), so
+  // its empty read is a real balance sync and is stored, as is the fallback read
   // of a wallet that became current after the newest retirement (`reader` is
   // `undefined` then).
   if (

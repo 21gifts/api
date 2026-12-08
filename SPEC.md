@@ -100,8 +100,10 @@ chosen viewer that returns nothing (balance 0, no transfer, no token
 transaction) stores no balance for a previous wallet or for a current wallet
 read through a retired viewer: on a full scan it forgets the viewer and fails
 the same way, on an incremental pass it only skips the snapshot. A current
-wallet whose chosen viewer is the current one has granted it, so such a read
-stores its balance, also 0, and a full scan completes.
+wallet whose chosen viewer is the current one is checked again on each read:
+while the current viewer returns data, or no retired viewer does, the read
+stores its balance, also 0, and a full scan completes; when only a retired
+viewer returns data, the wallet moves to that viewer and no 0 is stored.
 Without retired viewers, current wallets use the current viewer only. Retired
 keys of an earlier rotation are sealed again under the current key. Retired
 pubkeys never attribute inbound events and are returned by no member or public
