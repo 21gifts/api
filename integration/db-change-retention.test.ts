@@ -967,6 +967,20 @@ describe('C: one-time cleanup of the stored history', () => {
         if (comment?.c === DB_CHANGE_COMPACTION_ATTEMPT_MARKER) break;
         await new Promise((resolve) => setTimeout(resolve, 5));
       }
+      // The marker is committed before the cleanup first reads db_change, and
+      // only that read takes its lock on db_change_pkey. A REINDEX sent in
+      // between takes the index first and runs unblocked (the cleanup then
+      // waits and compacts), so send it once the cleanup holds the index.
+      for (;;) {
+        const [held] = await client.query<{ held: boolean }>(
+          `SELECT EXISTS (
+             SELECT 1 FROM pg_locks
+             WHERE relation = 'db_change_pkey'::regclass AND granted AND pid <> pg_backend_pid()
+           ) AS held`,
+        );
+        if (held?.held === true) break;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
       // The batches read db_change through its primary key: an operator's
       // REINDEX of that index waits for the cleanup, which gives way.
       const reindex = client.execute('REINDEX INDEX db_change_pkey');

@@ -833,6 +833,8 @@ describe('InMemoryAuthStore', () => {
     expect((await store.getAccountByPubkey('AB'.repeat(32)))?.id).toBe('acc');
     expect(await store.getAccountByPubkey('cd'.repeat(32))).toBeUndefined();
     expect(await store.getAccountByPubkey('')).toBeUndefined();
+    // A memory boot never rotates, so no pubkey is retired, the current one neither.
+    expect(await store.isRetiredNostrPubkey('ab'.repeat(32))).toBe(false);
   });
 
   it('refuses createAccount and updateAccount when the username is taken', async () => {
@@ -3467,6 +3469,21 @@ describe('InMemoryAuthStore social recovery', () => {
         await store.commitRecovery({ accountId: 'acc', newSparkPubkey: OLD, now: NOW + 6 }),
       ).toBe('committed');
       expect(await store.hasRecoveryShareForVerifiedWallet('acc')).toBe(false);
+    });
+
+    it('keeps the time the wallet became current when its previous wallet is dropped', async () => {
+      const store = new InMemoryAuthStore();
+      expect(store.sparkPubkeyCurrentSince('acc')).toBeNull();
+      await recoverable(store, 'acc', 'ada');
+      expect(store.sparkPubkeyCurrentSince('acc')).toBe(10);
+      await forwarded(store, 'acc', 'ada', OLD, NEW, 'cred-1');
+      await store.commitRecovery({ accountId: 'acc', newSparkPubkey: NEW, now: NOW + 7 });
+      expect(store.sparkPubkeyCurrentSince('acc')).toBe(NOW + 7);
+      expect(await store.dropPreviousWallet('acc', OLD)).toBe(true);
+      expect(store.sparkPubkeyCurrentSince('acc')).toBe(NOW + 7);
+      expect((await store.getAccount('acc'))?.sparkPubkeyVerifiedAt).toBe(10);
+      await store.deleteAccount('acc');
+      expect(store.sparkPubkeyCurrentSince('acc')).toBeNull();
     });
 
     it('orders previous wallets of the same commit time by key whatever the commit order', async () => {

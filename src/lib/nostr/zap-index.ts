@@ -260,7 +260,13 @@ export async function backfillExternalZappers(
         amountMsat: decoded.amountMsat,
         noteEventId,
       });
-      if (request === null || (await deps.auth.getAccountByPubkey(request.pubkey)) !== undefined) {
+      // A member's current key stays on the member path; a retired member or
+      // shop key (KEK rotation) is 21.gifts' own and never an outside zapper.
+      if (
+        request === null ||
+        (await deps.auth.getAccountByPubkey(request.pubkey)) !== undefined ||
+        (await deps.auth.isRetiredNostrPubkey(request.pubkey))
+      ) {
         continue;
       }
       verified += 1;
@@ -2934,6 +2940,11 @@ async function resolveZapPayer(args: {
         },
         invoice: undefined,
       };
+    }
+    // A retired member or shop key (KEK rotation) belongs to 21.gifts: the
+    // payer stays unknown rather than becoming an outside zapper.
+    if (await args.auth.isRetiredNostrPubkey(parsed.pubkey)) {
+      return { payer: undefined, invoice: undefined };
     }
     const external = verifiedExternalZapRequest({
       tags: args.tags,

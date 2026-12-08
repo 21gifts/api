@@ -221,7 +221,8 @@ function quoteIdentifier(identifier: string): string {
  * account's id and words, so the surviving account could never open it. It
  * sets `owner_account_id` to NULL on every box labeled with the merged
  * account: such a box holds a share of the merged account's words, and the
- * surviving account keeps its own wallet, not that one.
+ * surviving account keeps its own wallet, not that one. It deletes the merged
+ * account's `nostr_retired_key` rows (sealed to its id) in the same step.
  * Frozen credit snapshots are combined by message. Before either identity is
  * moved, the merge refuses without writes when both identities gave to one
  * credit with a settled repayment, when either identity has any successfully
@@ -912,7 +913,9 @@ export async function mergeAccounts(db: MergeDb, input: MergeInput): Promise<Mer
     // the survivor could never open it either. A box another holder keeps
     // for the source holds a share of the source's words, whose wallet the
     // survivor does not keep: its owner label is cleared, not moved by the
-    // catalog loop below.
+    // catalog loop below. The source's retired Nostr keys are sealed to the
+    // source id too (and the account delete below would drop them through
+    // trg_account_nostr_retired_key anyway).
     for (const statement of [
       'DELETE FROM recovery_share WHERE account_id = $1',
       'DELETE FROM held_share_box WHERE account_id = $1',
@@ -920,6 +923,7 @@ export async function mergeAccounts(db: MergeDb, input: MergeInput): Promise<Mer
       'DELETE FROM pending_recovery WHERE account_id = $1',
       'DELETE FROM previous_wallet WHERE account_id = $1',
       "DELETE FROM passkey_challenge WHERE account_id = $1 AND type = 'recovery'",
+      "DELETE FROM nostr_retired_key WHERE owner_type = 'account' AND owner_id = $1::text",
     ]) {
       await tx.query(statement, [input.from]);
     }
