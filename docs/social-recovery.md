@@ -358,7 +358,10 @@ new phone with the 21.gifts app.
    ceremonies. The server finds the account whose verified `spark_pubkey` is
    that key, refuses an account with `session_refused`, and returns WebAuthn
    creation options for a new passkey on that account: as for a seed passkey,
-   with a stored passkey challenge of the new type `recovery` and the same
+   except that the WebAuthn user id is 32 random bytes, drawn anew on every
+   begin and never stored, so the authenticator creates an independent
+   passkey instead of reusing an earlier one of the account; with a stored
+   passkey challenge of the new type `recovery` and the same
    `CHALLENGE_TTL_MS` window.
 4. The app creates the new passkey, derives the new 12 words from it and opens
    the new wallet. The new passkey is not linked to the account yet.
