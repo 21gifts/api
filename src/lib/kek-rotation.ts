@@ -170,7 +170,8 @@ async function opensWith(sample: KekSample | undefined, kek: Uint8Array): Promis
 /**
  * One envelope stored under the current Nostr KEK id: an account key, else a
  * shop key, else the Spark viewer mnemonic, else a retired Nostr key, else a
- * retired viewer mnemonic, each with its own additional data.
+ * retired viewer mnemonic, each with its own additional data. Each source
+ * yields its first row by primary key, so every boot checks the same row.
  *
  * @param sql - SQL client.
  * @param kekId - Current `NOSTR_NSEC_KEK_ID`.
@@ -180,6 +181,7 @@ async function nostrKekSample(sql: SqlClient, kekId: number): Promise<KekSample 
   const [account] = await sql.query<{ account_id: string; nostr_nsec_ciphertext: Uint8Array }>(
     `SELECT id::text AS account_id, nostr_nsec_ciphertext FROM account
      WHERE nostr_nsec_ciphertext IS NOT NULL AND nostr_kek_id = $1
+     ORDER BY id
      LIMIT 1`,
     [kekId],
   );
@@ -192,6 +194,7 @@ async function nostrKekSample(sql: SqlClient, kekId: number): Promise<KekSample 
   const [shop] = await sql.query<{ message_id: string; nostr_nsec_ciphertext: Uint8Array }>(
     `SELECT message_id::text AS message_id, nostr_nsec_ciphertext FROM shop_identity
      WHERE nostr_kek_id = $1
+     ORDER BY message_id
      LIMIT 1`,
     [kekId],
   );
@@ -220,6 +223,7 @@ async function nostrKekSample(sql: SqlClient, kekId: number): Promise<KekSample 
   }>(
     `SELECT owner_type, owner_id, pubkey, nsec_ciphertext FROM nostr_retired_key
      WHERE kek_id = $1
+     ORDER BY owner_type, owner_id, pubkey
      LIMIT 1`,
     [kekId],
   );
@@ -237,6 +241,7 @@ async function nostrKekSample(sql: SqlClient, kekId: number): Promise<KekSample 
   }>(
     `SELECT identity_public_key, mnemonic_ciphertext FROM spark_viewer_retired_key
      WHERE kek_id = $1
+     ORDER BY identity_public_key
      LIMIT 1`,
     [kekId],
   );
@@ -249,7 +254,8 @@ async function nostrKekSample(sql: SqlClient, kekId: number): Promise<KekSample 
 }
 
 /**
- * One recovery share stored under the current recovery KEK id.
+ * One recovery share stored under the current recovery KEK id, the first by
+ * primary key, so every boot checks the same share.
  *
  * @param sql - SQL client.
  * @param kekId - Current `RECOVERY_SHARE_KEK_ID`.
@@ -259,6 +265,7 @@ async function recoveryKekSample(sql: SqlClient, kekId: number): Promise<KekSamp
   const [share] = await sql.query<{ account_id: string; recovery_share_ciphertext: Uint8Array }>(
     `SELECT account_id::text AS account_id, recovery_share_ciphertext FROM recovery_share
      WHERE substring(recovery_share_ciphertext FROM 2 FOR 4) = $1::bytea
+     ORDER BY account_id, spark_pubkey
      LIMIT 1`,
     [kekIdBytes(kekId)],
   );

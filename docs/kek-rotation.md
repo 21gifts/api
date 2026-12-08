@@ -40,7 +40,8 @@ KEK rotation); the per-table rules are in
   under the new `RECOVERY_SHARE_KEK`. Its content cannot be renewed without the
   member, so the same bytes are kept.
 - Before anything is written, one stored envelope under each current id is
-  opened with the current key. Then every Nostr key, viewer mnemonic and
+  opened with the current key (the first by primary key, so every boot checks
+  the same row). Then every Nostr key, viewer mnemonic and
   retired key under another id is opened with `NOSTR_NSEC_KEK_PREVIOUS` in a
   read-only pass. Before the first recovery share is written
   (after the Nostr and viewer keys are rotated), every share under another id
