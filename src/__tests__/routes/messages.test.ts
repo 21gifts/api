@@ -8250,6 +8250,32 @@ describe('GET /messages/shops/public', () => {
     );
   });
 
+  it('applies the OpenCryptoPay gate itself even when the store sends an npub', async () => {
+    const res = await mount(
+      await seededStore(),
+      throwingStore({
+        listShopPins: async () => [
+          {
+            id: '99999999-9999-4999-8999-999999999999',
+            text: 'Cafe\n\n#21GiftsShop',
+            place: PIN,
+            shopNpub: 'npub1incomplete',
+            photoContentType: null,
+          },
+          {
+            id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+            text: SHOP_TEXT,
+            place: { ...PIN, label: 'Bahnhofstrasse Stall' },
+            shopNpub: 'npub1nameaddress',
+            photoContentType: null,
+          },
+        ],
+      }),
+    ).request('/messages/shops/public');
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ shops: [] });
+  });
+
   it('reads the store with the 1000 cap', async () => {
     let seen: number | undefined;
     const res = await mount(

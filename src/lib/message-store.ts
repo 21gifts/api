@@ -3689,7 +3689,8 @@ export class InMemoryMessageStore implements MessageStore {
             label: place.label,
             address: place.address === null ? null : { ...place.address },
           },
-          shopNpub: isListedShop(row) ? (row.shopNpub ?? null) : null,
+          // The filter above already kept only rows with an npub.
+          shopNpub: isListedShop(row) ? (row.shopNpub as string) : null,
           photoContentType:
             photo !== undefined && FORUM_PHOTO_TYPES.has(photo.contentType)
               ? photo.contentType
