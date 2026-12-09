@@ -632,9 +632,27 @@ test('Function: startOcpOutboxWorker — OCP map target blank, the listed shop i
   request,
 }) => servedWithoutMap(request, 'OcpW'));
 
-test('Function: shopOcpPlaceInput — OCP map target blank, the listed shop is still served', ({
+test('Function: shopOcpPlaceInput — GET /messages/shops/public lists a listed, complete shop', async ({
   request,
-}) => servedWithoutMap(request, 'OcpIn'));
+}) => {
+  const shop = await listedShop(request, 'OcpIn');
+  const res = await request.get('/messages/shops/public');
+  expect(res.status()).toBe(200);
+  expect(res.headers()['cache-control']).toBe(PUBLIC_CACHE);
+  const body = (await res.json()) as { shops: Array<Record<string, unknown>> };
+  const row = body.shops.find((item) => item['id'] === shop.noteId);
+  expect(row).toEqual({
+    id: shop.noteId,
+    name: shop.name,
+    description: `Coffee roasted on site and served at the bar every morning by ${shop.name}.`,
+    lat: 47.3769,
+    lng: 8.5417,
+    ...ADDRESS,
+    countryCode: 'CH',
+    shopNpub: shop.npub,
+    photoUrl: expect.stringMatching(new RegExp(`/messages/${shop.noteId}/photo\\.png$`)),
+  });
+});
 
 test('Function: debugShopKeyRoutes — POST /debug/shop-keys without bearer is 401', async ({
   request,

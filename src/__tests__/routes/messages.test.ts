@@ -245,6 +245,7 @@ function throwingStore(overrides: Partial<MessageStore> = {}): MessageStore {
     listHidden: boom,
     listIdsByPrefix: boom,
     listPlaces: async () => [],
+    listShopPins: boom,
     listLiveAssignedShops: boom,
     listDirectChildren: boom,
     listChildIds: boom,
@@ -4640,6 +4641,7 @@ describe('POST /messages', () => {
       listHidden: (limit) => base.listHidden(limit),
       listIdsByPrefix: (prefix) => base.listIdsByPrefix(prefix),
       listPlaces: (limit) => base.listPlaces(limit),
+      listShopPins: (limit) => base.listShopPins(limit),
       listLiveAssignedShops: () => base.listLiveAssignedShops(),
       listDirectChildren: (parentId) => base.listDirectChildren(parentId),
       listChildIds: (parentId) => base.listChildIds(parentId),
@@ -4810,6 +4812,7 @@ describe('POST /messages', () => {
       listHidden: (limit) => base.listHidden(limit),
       listIdsByPrefix: (prefix) => base.listIdsByPrefix(prefix),
       listPlaces: (limit) => base.listPlaces(limit),
+      listShopPins: (limit) => base.listShopPins(limit),
       listLiveAssignedShops: () => base.listLiveAssignedShops(),
       listDirectChildren: (parentId) => base.listDirectChildren(parentId),
       listChildIds: (parentId) => base.listChildIds(parentId),
@@ -7691,6 +7694,7 @@ describe('POST /messages/:id/invoice', () => {
       listHidden: (limit) => base.listHidden(limit),
       listIdsByPrefix: (prefix) => base.listIdsByPrefix(prefix),
       listPlaces: (limit) => base.listPlaces(limit),
+      listShopPins: (limit) => base.listShopPins(limit),
       listLiveAssignedShops: () => base.listLiveAssignedShops(),
       listDirectChildren: (parentId) => base.listDirectChildren(parentId),
       listChildIds: (parentId) => base.listChildIds(parentId),
@@ -8122,6 +8126,180 @@ describe('GET /messages/places', () => {
     ).request('/messages/places', { headers: AUTH });
     expect(res.status).toBe(503);
     expect(await res.json()).toEqual({ error: 'Messages are unavailable' });
+  });
+});
+
+describe('GET /messages/shops/public', () => {
+  const SHOP_TEXT = 'Fresh coffee and cake every morning.\n\n#21GiftsShop';
+  const ADDRESS = {
+    street: 'Bahnhofstrasse',
+    houseNumber: '1',
+    postalCode: '8001',
+    city: 'Zürich',
+    country: 'CH',
+  };
+  const PIN = { lat: 47.37, lng: 8.54, label: 'Stall', address: ADDRESS };
+  const TILL = { id: 'till', username: 'stall', name: 'Stall Till' };
+  const KEYS = [
+    'city',
+    'country',
+    'countryCode',
+    'description',
+    'houseNumber',
+    'id',
+    'lat',
+    'lng',
+    'name',
+    'postalCode',
+    'shopNpub',
+    'street',
+  ];
+
+  function shopRow(id: string, extra: Partial<MessageRow> = {}): MessageRow {
+    return {
+      id,
+      accountId: 'acc',
+      name: 'Ada Author',
+      text: SHOP_TEXT,
+      createdAt: new Date(now()),
+      hasPhoto: false,
+      hasVideo: false,
+      videoContentType: null,
+      ...unsignedNostrDefaults(),
+      authorPubkey: 'f'.repeat(64),
+      place: PIN,
+      shopAccount: TILL,
+      shopNpub: `npub1${id}`,
+      ...extra,
+    };
+  }
+
+  async function seeded(): Promise<InMemoryMessageStore> {
+    const store = new InMemoryMessageStore([
+      shopRow('11111111-1111-4111-8111-111111111111'),
+      shopRow('22222222-2222-4222-8222-222222222222', {
+        createdAt: new Date(now() + 1000),
+      }),
+      shopRow('33333333-3333-4333-8333-333333333333', {
+        text: 'Fresh coffee and cake every morning.',
+      }),
+      shopRow('44444444-4444-4444-8444-444444444444', { shopNpub: null }),
+      shopRow('55555555-5555-4555-8555-555555555555', { text: 'Cafe\n\n#21GiftsShop' }),
+      shopRow('66666666-6666-4666-8666-666666666666', {
+        place: { ...PIN, address: null },
+      }),
+      shopRow('77777777-7777-4777-8777-777777777777', {
+        deletedAt: new Date(now()),
+        deletedBy: 'staff',
+      }),
+      shopRow('88888888-8888-4888-8888-888888888888', {
+        parentId: '11111111-1111-4111-8111-111111111111',
+      }),
+    ]);
+    await store.updatePhoto('22222222-2222-4222-8222-222222222222', {
+      contentType: 'image/webp',
+      bytes: JPEG_BYTES,
+    });
+    return store;
+  }
+
+  it('lists only listed, complete, live top-level shops with allowlisted fields and no session', async () => {
+    const res = await mount(await seededStore(), await seeded(), {
+      env: { PUBLIC_BASE_URL: 'https://21.gifts' },
+    }).request('/messages/shops/public');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('cache-control')).toBe('public, max-age=60');
+    const raw = await res.text();
+    const body = JSON.parse(raw) as { shops: Array<Record<string, unknown>> };
+    expect(Object.keys(body)).toEqual(['shops']);
+    expect(body.shops.map((shop) => shop['id'])).toEqual([
+      '22222222-2222-4222-8222-222222222222',
+      '11111111-1111-4111-8111-111111111111',
+    ]);
+    expect(Object.keys(body.shops[0] ?? {}).sort()).toEqual([...KEYS, 'photoUrl'].sort());
+    expect(Object.keys(body.shops[1] ?? {}).sort()).toEqual(KEYS);
+    expect(body.shops[0]).toEqual({
+      id: '22222222-2222-4222-8222-222222222222',
+      name: 'Stall',
+      description: 'Fresh coffee and cake every morning.',
+      lat: 47.37,
+      lng: 8.54,
+      street: 'Bahnhofstrasse',
+      houseNumber: '1',
+      postalCode: '8001',
+      city: 'Zürich',
+      country: 'CH',
+      countryCode: 'CH',
+      shopNpub: 'npub122222222-2222-4222-8222-222222222222',
+      photoUrl: 'https://api.21.gifts/messages/22222222-2222-4222-8222-222222222222/photo.webp',
+    });
+    for (const leaked of ['Ada Author', 'acc', 'createdAt', 'f'.repeat(64), 'till', 'Stall Till']) {
+      expect(raw).not.toContain(`"${leaked}"`);
+    }
+  });
+
+  it('answers without env and ignores a bearer that is not a session', async () => {
+    const res = await mount(await seededStore(), await seeded()).request('/messages/shops/public', {
+      headers: { authorization: 'Bearer nope' },
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { shops: Array<{ photoUrl?: string }> };
+    expect(body.shops).toHaveLength(2);
+    expect(body.shops[0]?.photoUrl).toBe(
+      '/messages/22222222-2222-4222-8222-222222222222/photo.webp',
+    );
+  });
+
+  it('applies the OpenCryptoPay gate itself even when the store sends an npub', async () => {
+    const res = await mount(
+      await seededStore(),
+      throwingStore({
+        listShopPins: async () => [
+          {
+            id: '99999999-9999-4999-8999-999999999999',
+            text: 'Cafe\n\n#21GiftsShop',
+            place: PIN,
+            shopNpub: 'npub1incomplete',
+            photoContentType: null,
+          },
+          {
+            id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+            text: SHOP_TEXT,
+            place: { ...PIN, label: 'Bahnhofstrasse Stall' },
+            shopNpub: 'npub1nameaddress',
+            photoContentType: null,
+          },
+        ],
+      }),
+    ).request('/messages/shops/public');
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ shops: [] });
+  });
+
+  it('reads the store with the 1000 cap', async () => {
+    let seen: number | undefined;
+    const res = await mount(
+      await seededStore(),
+      throwingStore({
+        listShopPins: async (limit: number) => {
+          seen = limit;
+          return [];
+        },
+      }),
+    ).request('/messages/shops/public');
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ shops: [] });
+    expect(seen).toBe(1000);
+  });
+
+  it('returns 503 and logs when the store fails', async () => {
+    const res = await mount(await seededStore(), throwingStore()).request('/messages/shops/public');
+    expect(res.status).toBe(503);
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    expect(await res.json()).toEqual({ error: 'Messages are unavailable' });
+    expect(parsedEvents(warn).map((event) => event['event'])).toContain(
+      'messages.shops_public.failed',
+    );
   });
 });
 

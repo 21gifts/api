@@ -10436,6 +10436,9 @@ describe('shop identity on Postgres', () => {
       expect(
         (await ctx.messages.listPlaces(1000)).find((place) => place.id === row.id)?.shopNpub,
       ).toMatch(/^npub1/);
+      const pin = (await ctx.messages.listShopPins(1000)).find((item) => item.id === row.id);
+      expect(pin?.shopNpub).toMatch(/^npub1/);
+      expect(pin?.photoContentType).toBe('image/png');
 
       const [claim] = await ctx.shops.claimPlaces(20, 60_000);
       expect(claim).toEqual({ messageId: row.id, generation: 1, claim: 1 });
