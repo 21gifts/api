@@ -3268,6 +3268,78 @@ describe('InMemoryMessageStore', () => {
     expect((await store.getById('a'))?.place?.address).toEqual(address);
   });
 
+  it('listShopPins keeps live top-level tagged pins with a till and an identity, newest first', async () => {
+    const hiddenAt = new Date('2026-09-01T00:00:00.000Z');
+    const same = new Date('2026-08-03T00:00:00.000Z');
+    const till = { id: 'shop-acc', username: 'ada', name: 'Ada' };
+    const address = {
+      street: 'Bahnhofstrasse',
+      houseNumber: '1',
+      postalCode: '8001',
+      city: 'Zürich',
+      country: 'CH',
+    };
+    const text = 'Fresh coffee and cake every morning.\n\n#21GiftsShop';
+    const pin = { lat: 47.37, lng: 8.54, label: 'Stall', address };
+    const shop = { ...LATE, text, place: pin, shopAccount: till, shopNpub: 'npub1x' };
+    const store = new InMemoryMessageStore([
+      { ...shop, id: 'listed-a', createdAt: same },
+      { ...shop, id: 'listed-b', createdAt: same },
+      { ...shop, id: 'incomplete', text: 'Cafe\n\n#21GiftsShop' },
+      { ...shop, id: 'untagged', text: 'Fresh coffee and cake every morning.' },
+      { ...shop, id: 'no-till', shopAccount: null },
+      { ...LATE, id: 'no-till-field', text, place: pin, shopNpub: 'npub1x' },
+      { ...shop, id: 'no-identity', shopNpub: null },
+      { ...LATE, id: 'no-npub-field', text, place: pin, shopAccount: till },
+      { ...shop, id: 'no-place', place: null },
+      { ...LATE, id: 'no-place-field', text, shopAccount: till, shopNpub: 'npub1x' },
+      { ...shop, id: 'reply', parentId: 'listed-a' },
+      { ...shop, id: 'hidden', deletedAt: hiddenAt, deletedBy: 'staff' },
+    ]);
+    await store.updatePhoto('listed-b', { contentType: 'image/png', bytes: new Uint8Array([1]) });
+    const listed = await store.listShopPins(10);
+    expect(listed.map((row) => row.id)).toEqual(['listed-b', 'listed-a', 'incomplete']);
+    expect(listed[2]?.shopNpub).toBeNull();
+    expect(listed[0]).toEqual({
+      id: 'listed-b',
+      text,
+      place: pin,
+      shopNpub: 'npub1x',
+      photoContentType: 'image/png',
+    });
+    expect(listed[1]?.photoContentType).toBeNull();
+    const copy = listed[1]?.place.address;
+    if (copy !== null && copy !== undefined) copy.street = 'mutated';
+    expect((await store.listShopPins(1)).map((row) => row.id)).toEqual(['listed-b']);
+    expect((await store.listShopPins(10))[1]?.place.address).toEqual(address);
+  });
+
+  it('listShopPins keeps a pin without an address and drops an unknown photo type', async () => {
+    const store = new InMemoryMessageStore([
+      {
+        ...LATE,
+        id: 'bare',
+        text: 'Fresh coffee and cake every morning.\n\n#21GiftsShop',
+        place: { lat: 1, lng: 2, label: 'Stall', address: null },
+        shopAccount: { id: 'shop-acc', username: 'ada', name: 'Ada' },
+        shopNpub: 'npub1x',
+      },
+    ]);
+    await store.updatePhoto('bare', {
+      contentType: 'image/gif' as 'image/png',
+      bytes: new Uint8Array([1]),
+    });
+    expect(await store.listShopPins(10)).toEqual([
+      {
+        id: 'bare',
+        text: 'Fresh coffee and cake every morning.\n\n#21GiftsShop',
+        place: { lat: 1, lng: 2, label: 'Stall', address: null },
+        shopNpub: null,
+        photoContentType: null,
+      },
+    ]);
+  });
+
   it('listLiveAssignedShops returns live top-level assigned notes and skips the rest', async () => {
     const hiddenAt = new Date('2026-09-01T00:00:00.000Z');
     const shop = { id: 'shop-acc', username: 'ada', name: 'Ada' };
@@ -7715,6 +7787,75 @@ describe('PostgresMessageStore', () => {
     const listed = await new PostgresMessageStore(sql).listPlaces(1);
     expect(listed[0]?.label).toBeNull();
     expect(listed[0]?.address).toBeNull();
+  });
+
+  it('listShopPins selects live tagged shop pins with an identity and maps them', async () => {
+    const sql = new MockSql();
+    const pubkey = 'ab'.repeat(32);
+    const base = {
+      text: 'Fresh coffee and cake every morning.\n\n#21GiftsShop',
+      place_lat: '47.37',
+      place_lng: '8.54',
+      place_label: 'Stall',
+      place_street: 'Bahnhofstrasse',
+      place_house_number: '1',
+      place_postal_code: '8001',
+      place_city: 'Zürich',
+      place_country: 'CH',
+      shop_account_id: 'shop-acc',
+      shop_nostr_pubkey: pubkey,
+    };
+    sql.nextRows = [
+      { ...base, id: 'listed', photo_content_type: 'image/webp' },
+      { ...base, id: 'no-photo', photo_content_type: null },
+      { ...base, id: 'odd-photo', photo_content_type: 'image/gif' },
+      { ...base, id: 'incomplete', text: 'Cafe #21GiftsShop', photo_content_type: null },
+      {
+        ...base,
+        id: 'no-address',
+        place_label: undefined,
+        place_street: null,
+        photo_content_type: null,
+      },
+    ];
+    const listed = await new PostgresMessageStore(sql).listShopPins(5);
+    const query = sql.queries[0]?.text ?? '';
+    expect(query).toMatch(/JOIN shop_identity s ON s\.message_id = m\.id/);
+    expect(query).toMatch(
+      /WHERE m\.parent_id IS NULL AND m\.deleted_at IS NULL\s+AND m\.place_lat IS NOT NULL AND m\.place_lng IS NOT NULL\s+AND m\.shop_account_id IS NOT NULL\s+AND m\.text ~\* \$2/,
+    );
+    expect(query).toMatch(/ORDER BY m\.created_at DESC, m\.id DESC\s+LIMIT \$1/);
+    expect(query).toMatch(/CASE WHEN m\.photo IS NOT NULL THEN m\.photo_content_type END/);
+    expect(query).not.toMatch(/m\.photo,/);
+    expect(sql.queries[0]?.params).toEqual([5, '#21giftsshop([^a-z0-9_]|$)']);
+    expect(listed[0]).toEqual({
+      id: 'listed',
+      text: base.text,
+      place: {
+        lat: 47.37,
+        lng: 8.54,
+        label: 'Stall',
+        address: {
+          street: 'Bahnhofstrasse',
+          houseNumber: '1',
+          postalCode: '8001',
+          city: 'Zürich',
+          country: 'CH',
+        },
+      },
+      shopNpub: nip19.npubEncode(pubkey),
+      photoContentType: 'image/webp',
+    });
+    expect(listed.map((row) => row.photoContentType)).toEqual([
+      'image/webp',
+      null,
+      null,
+      null,
+      null,
+    ]);
+    expect(listed[3]?.shopNpub).toBeNull();
+    expect(listed[4]?.place).toEqual({ lat: 47.37, lng: 8.54, label: null, address: null });
+    expect(listed[4]?.shopNpub).toBeNull();
   });
 
   it('listLiveAssignedShops selects live assigned shops without a hashtag filter', async () => {

@@ -790,6 +790,13 @@ computing it. Same surfaces as `goalClosedAt`.
 - **Used by:** App map of live forum pins and the Shops country filter (its options and shop counts).
 - **Auth:** `Authorization: Bearer` session.
 
+## Endpoint: GET /messages/shops/public
+
+- **Purpose:** Public, read-only list of the shops for the 21.gifts homepage map and table. Reads `listShopPins(1000)` (live top-level notes with both coordinates, the shop tag, a till account and a key in `shop_identity`, newest first) and keeps a row only when it is a listed shop (`shopNpub` set) and `shopOcpPlaceInput` accepts it (`shopPlaceProblem` and `shopTextProblem`), so it is the same set the OpenCryptoPay place push publishes. Body `{ shops: [{ id, name, description, lat, lng, street, houseNumber, postalCode, city, country, countryCode, shopNpub, photoUrl? }] }`: `name` is the pin label, `description` is `shopDescription` of the text, `countryCode` is `placeCountryCode` of the pin (or null), and `photoUrl` is the public `GET /messages/:id/photo.<ext>` URL, present only when the note has a photo. No author name, account id, creation time, author pubkey, non-shop pin, or hidden note. `Cache-Control: public, max-age=60`.
+- **Errors:** 503 `{ error: 'Messages are unavailable' }` with `Cache-Control: no-store` when the store throws (`messages.shops_public.failed`).
+- **Used by:** 21.gifts homepage shop map and shop table.
+- **Auth:** Public; a bearer is ignored.
+
 ## Endpoint: GET /translate
 
 - **Purpose:** `{ available: boolean }` is true only when `TRANSLATE_URL` is a valid http(s) URL and `TRANSLATE_API_KEY` is non-blank after trim. No DeepL call. Always 200.
