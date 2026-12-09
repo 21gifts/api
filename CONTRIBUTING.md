@@ -192,7 +192,7 @@ provider, so their tests assert the empty `GET /fx/spot` result for the pinned r
 `PAYOUT_SIGNER=fond`, and whose invoice path needs the pinned-off LNURL configuration;
 `PostgresShopIdentityStore` and `migrateShopIdentitySchema`, which need `DATABASE_URL`;
 `signEventForShop`, which only the Nostr worker calls (it needs `DATABASE_URL`, `NOSTR_NSEC_KEK`, and a publisher);
-`shopOcpPlaceInput`, `runOcpPlaceOutboxPass`, `runOcpPhotoOutboxPass`, `ocpPhotoSetHash`, `queueAllShopPlaces`, `queueAllShopPhotos`, and `startOcpOutboxWorker`, which need the OpenCryptoPay map target (`OCP_MAP_BASE_URL` + `OCP_PLACE_INGEST_TOKEN`);
+`runOcpPlaceOutboxPass`, `runOcpPhotoOutboxPass`, `ocpPhotoSetHash`, `queueAllShopPlaces`, `queueAllShopPhotos`, and `startOcpOutboxWorker`, which need the OpenCryptoPay map target (`OCP_MAP_BASE_URL` + `OCP_PLACE_INGEST_TOKEN`);
 `normalizeSparkPubkey`, `IpRateLimiter`, `callLnurlServer`, `walletPayRequest`,
 `lnurlServerRoutes`, `accountByReceivingAddress`, `readLookupAnswer`, `forwardRecoveryLookup`, `settleDecision`, `settleAfterLookup`, `fetchSparkAddressBalance` (the previous-wallet list),
 `startPasskeyRecovery` (social recovery begin answers 503 first), `lnurlTransferFromMessage`, `lnurlTransferToMessage`, `verifyLnurlDerSignature` (the address transfer route),

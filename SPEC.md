@@ -300,6 +300,7 @@ Public base URLs used in examples:
 | GET    | `/messages`                                          | none for active / Bearer                                          | Public active window with no header; otherwise Bearer. List top-level notes (+ visible `replyCount`); 409 if rules missing; name-copy notes without photo, extra stills, or video are omitted; About me text stays                                                                                                                                                                                                                                                                                                                                        |
 | GET    | `/messages/compose-target`                           | Bearer                                                            | Platform profile note `{ messageId, sats, firstPostFree }` for a 1-sat compose fee to 21.gifts                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | GET    | `/messages/places`                                   | Bearer                                                            | Live top-level forum pins; 409 if rules missing                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| GET    | `/messages/shops/public`                             | Public                                                            | Homepage map and table: listed, complete shop pins (the OpenCryptoPay set) with allowlisted fields, at most 1000, `Cache-Control: public, max-age=60`; 503 Messages are unavailable                                                                                                                                                                                                                                                                                                                                                                       |
 | GET    | `/shops`                                             | Public                                                            | Public. shops of { npub, name, place }, optional nextCursor, limit default 20 max 100, 400 Invalid limit / Invalid cursor, 503 Shops are unavailable.                                                                                                                                                                                                                                                                                                                                                                                                     |
 | GET    | `/shops/:npub`                                       | Public                                                            | Public shop by npub; known hex redirects; a shop that is no longer public is 410                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | POST   | `/messages`                                          | Bearer                                                            | Post text/photo; 409 if rules/name/username/verified wallet missing; 403 text-only below verified, except the free first post and a reply on the own note                                                                                                                                                                                                                                                                                                                                                                                                 |
@@ -7916,6 +7917,38 @@ stored identity; otherwise it is JSON null.
 `createdAt` is ISO-8601. Newest first (`created_at` desc, `id` desc). Only
 live top-level rows with both coordinates. Replies and hidden notes are
 excluded.
+
+### `GET /messages/shops/public`
+
+Public, read-only, no session; a bearer is ignored. Registered before
+`GET /messages/:id`. Lists the shops for the 21.gifts homepage map and table:
+exactly the set the OpenCryptoPay place push publishes. The store read
+(`listShopPins`) takes live top-level notes with both coordinates, the shop
+tag, a till account and a shop identity, newest first (`created_at` desc,
+`id` desc), capped at **1000** rows. The route then keeps a row only when it
+is a listed shop (`shopNpub` set) and `shopOcpPlaceInput` accepts it
+(`shopPlaceProblem` and `shopTextProblem`). The cap is a bound on rows read,
+applied before that gate: rows the gate drops still count toward it. Body:
+
+```json
+{ "shops": [{ "id", "name", "description", "lat", "lng", "street", "houseNumber", "postalCode", "city", "country", "countryCode", "shopNpub", "photoUrl?" }] }
+```
+
+`name` is the pin label, `description` is `shopDescription` of the note text,
+the address parts are the pin's structured address, `countryCode` is
+`placeCountryCode` of the coordinates (or `null`), and `photoUrl` is the public
+`GET /messages/:id/photo.<ext>` URL, present only when the note has a photo.
+No other field is sent: no author name, account id, creation time, author
+pubkey or till account. Pins that are not shops, unlisted or incomplete shops,
+replies and hidden notes are absent. **200** carries
+`Cache-Control: public, max-age=60`. A store failure is **503**
+`{ "error": "Messages are unavailable" }` with `Cache-Control: no-store` and
+logs `messages.shops_public.failed`.
+
+`GET /shops` stays the paged directory of every public shop (no pin or
+address required, `{ npub, name, place }`, 20 per page by default) that the
+shop pages and NIP-05 use; this route is the unpaged, complete-only map set
+with the map's address and photo fields.
 
 ### `GET /messages/compose-target`
 
