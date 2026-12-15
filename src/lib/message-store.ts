@@ -56,6 +56,20 @@ import {
 /** Live top-level shop note with its current till account. */
 export type ShopNoteRef = { id: string; accountId: string; text: string };
 
+/** One row of {@link MessageStore.listShopPins}. */
+export interface ShopPinRow {
+  /** Note id. */
+  id: string;
+  /** Stored note text. */
+  text: string;
+  /** Pin with coordinates, label and structured address (copies). */
+  place: ForumPlace;
+  /** Listed shop npub, or null when the note is not a listed shop. */
+  shopNpub: string | null;
+  /** Type of photo 0, or null when the note has no photo of a known type. */
+  photoContentType: ForumPhotoContentType | null;
+}
+
 /**
  * Live top-level notes with a current shop account.
  *
@@ -709,6 +723,19 @@ export interface MessageStore {
       shopNpub: string | null;
     }>
   >;
+
+  /**
+   * Live top-level shop pins for the public shop list: `parent_id` null,
+   * `deleted_at` null, both coordinates set, the `#21GiftsShop` token, a
+   * till account and a shop identity. Newest `createdAt` then `id` first,
+   * capped at `limit`. Never selects photo bytes. `shopNpub` is set only for
+   * a listed shop (same rule as {@link MessageStore.listPlaces}); callers
+   * still apply the map's completeness gate.
+   *
+   * @param limit - Maximum rows to return.
+   * @returns Shop pin rows (caller-owned copies).
+   */
+  listShopPins(limit: number): Promise<ShopPinRow[]>;
 
   /**
    * Live top-level notes with a current `shop_account_id` (`parent_id` null,
@@ -3620,6 +3647,54 @@ export class InMemoryMessageStore implements MessageStore {
           accountId: row.accountId,
           shop,
           shopNpub: isListedShop(row) ? (row.shopNpub ?? null) : null,
+        };
+      }),
+    );
+  }
+
+  /**
+   * Live top-level shop pins with a till account and a shop identity,
+   * newest first (see {@link MessageStore.listShopPins}).
+   *
+   * @param limit - Maximum rows.
+   * @returns Shop pin row copies (no photo bytes).
+   */
+  listShopPins(limit: number): Promise<ShopPinRow[]> {
+    const pins = this.#rows.filter(
+      (row) =>
+        row.parentId === null &&
+        row.deletedAt === null &&
+        row.place !== undefined &&
+        row.place !== null &&
+        row.shopAccount !== undefined &&
+        row.shopAccount !== null &&
+        row.shopNpub !== undefined &&
+        row.shopNpub !== null &&
+        textHasHashtagToken(row.text, '21GiftsShop'),
+    );
+    const sorted = [...pins].sort((a, b) => {
+      const byTime = b.createdAt.getTime() - a.createdAt.getTime();
+      return byTime !== 0 ? byTime : b.id.localeCompare(a.id);
+    });
+    return Promise.resolve(
+      sorted.slice(0, limit).map((row) => {
+        const place = row.place as ForumPlace;
+        const photo = this.#photos.get(row.id);
+        return {
+          id: row.id,
+          text: row.text,
+          place: {
+            lat: place.lat,
+            lng: place.lng,
+            label: place.label,
+            address: place.address === null ? null : { ...place.address },
+          },
+          // The filter above already kept only rows with an npub.
+          shopNpub: isListedShop(row) ? (row.shopNpub as string) : null,
+          photoContentType:
+            photo !== undefined && FORUM_PHOTO_TYPES.has(photo.contentType)
+              ? photo.contentType
+              : null,
         };
       }),
     );
@@ -7042,6 +7117,77 @@ export class PostgresMessageStore implements MessageStore {
         shop: row.shop === true,
         shopNpub:
           listed && row.shop_nostr_pubkey !== null ? nip19.npubEncode(row.shop_nostr_pubkey) : null,
+      };
+    });
+  }
+
+  /**
+   * Live top-level shop pins with a till account and a shop identity,
+   * newest `created_at` then `id` first. Never selects `photo` bytea; photo 0
+   * contributes only its content type while it is set.
+   *
+   * @param limit - Maximum rows (`$1`).
+   * @returns Shop pin rows (see {@link MessageStore.listShopPins}).
+   */
+  async listShopPins(limit: number): Promise<ShopPinRow[]> {
+    const rows = await this.#sql.query<{
+      id: string;
+      text: string;
+      place_lat: string | number;
+      place_lng: string | number;
+      place_label: string | null;
+      place_street: string | null;
+      place_house_number: string | null;
+      place_postal_code: string | null;
+      place_city: string | null;
+      place_country: string | null;
+      shop_account_id: string;
+      photo_content_type: string | null;
+      shop_nostr_pubkey: string;
+    }>(
+      `SELECT m.id, m.text, m.place_lat, m.place_lng, m.place_label,
+              m.place_street, m.place_house_number, m.place_postal_code, m.place_city, m.place_country,
+              m.shop_account_id,
+              CASE WHEN m.photo IS NOT NULL THEN m.photo_content_type END AS photo_content_type,
+              s.nostr_pubkey AS shop_nostr_pubkey
+       FROM message m
+       JOIN shop_identity s ON s.message_id = m.id
+       WHERE m.parent_id IS NULL AND m.deleted_at IS NULL
+         AND m.place_lat IS NOT NULL AND m.place_lng IS NOT NULL
+         AND m.shop_account_id IS NOT NULL
+         AND m.text ~* $2
+       ORDER BY m.created_at DESC, m.id DESC
+       LIMIT $1`,
+      [limit, posixHashtagTokenPattern('21GiftsShop')],
+    );
+    return rows.map((row) => {
+      const place: ForumPlace = {
+        lat: Number(row.place_lat),
+        lng: Number(row.place_lng),
+        label: row.place_label ?? null,
+        address: placeAddressFromSql(
+          row.place_street,
+          row.place_house_number,
+          row.place_postal_code,
+          row.place_city,
+          row.place_country,
+        ),
+      };
+      const listed = isListedShop({
+        parentId: null,
+        deletedAt: null,
+        text: row.text,
+        place,
+        shopAccount: { id: row.shop_account_id },
+      });
+      const type = row.photo_content_type;
+      return {
+        id: row.id,
+        text: row.text,
+        place,
+        shopNpub: listed ? nip19.npubEncode(row.shop_nostr_pubkey) : null,
+        photoContentType:
+          type !== null && FORUM_PHOTO_TYPES.has(type) ? (type as ForumPhotoContentType) : null,
       };
     });
   }
