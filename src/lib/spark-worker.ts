@@ -11,7 +11,9 @@
  *
  * The same tick watches the member Spark invoices of `POST /pay/:username/invoice`:
  * one reported `FINALIZED` gets the "You received N sats" push through
- * `notifyPaymentReceived`, keyed by the SHA-256 of the invoice string.
+ * `notifyPaymentReceived`, keyed by the SHA-256 of the invoice string. A push
+ * claim is a lease, and a member row whose payment is confirmed finalized is
+ * kept and retried until its push call returned or its retry window ended.
  *
  * A boot with a database but without free in-app payments does not run the
  * worker; {@link startMemberSparkInvoicePrune} still deletes the expired
@@ -134,24 +136,31 @@ async function settleRow(
 }
 
 /**
- * Claim one finalized member invoice, then push for it.
+ * Claim one member invoice whose payment is confirmed finalized, then push for it.
  *
  * The coordinator call can take a while, so the row is claimed with a fresh
- * clock reading first: only a row that still exists, is `open`, and has not
- * expired (it may have been deleted at the cap or pruned meanwhile) moves to
- * `notified`, and only that claim leads to a push. The push goes through
- * `notifyPaymentReceived` with no zap request and the SHA-256 hex of the
- * invoice string as its payment key, so the once-per-payment claim holds
- * across ticks and restarts. Every outcome logs `payment_received` with that
- * outcome; a rejecting call logs `payment_received.failed` and hands the row
- * back to `open` for the next tick. A process that stops between the claim and
- * the push leaves the row `notified` without a push.
+ * clock reading first: only a row that still exists and either is `open` and
+ * unexpired (it may have been deleted at the cap or pruned meanwhile) or is
+ * due for a retry moves to `notified` with that claim time, and only that
+ * claim leads to a push. The push goes through `notifyPaymentReceived` with no
+ * zap request and the SHA-256 hex of the invoice string as its payment key, so
+ * the once-per-payment claim holds across ticks and restarts. Every outcome
+ * logs `payment_received` with that outcome and then clears the claim time
+ * (`completeMemberNotified`; a failure there logs
+ * `payment_received.complete_failed`, and the row is retried once the lease
+ * ends). A rejecting call logs `payment_received.failed` and hands the row
+ * back to `open` with its claim time kept, so the next tick retries it
+ * (`releaseMemberNotified`; a failure there logs
+ * `payment_received.release_failed`). A claim whose push call never returned
+ * or whose hand-back failed is claimed again once
+ * `MEMBER_SPARK_CLAIM_LEASE_MS` has passed.
  *
  * @param deps - Worker collaborators.
- * @param row - The open member row as listed before the coordinator call.
+ * @param row - The member row as listed before the coordinator call, or a row due for a retry.
  */
 async function notifyMemberRow(deps: SparkWorkerDeps, row: MemberSparkInvoiceRow): Promise<void> {
-  if (!(await deps.store.claimMemberNotified(row.invoice, new Date(deps.now())))) {
+  const claimedAt = new Date(deps.now());
+  if (!(await deps.store.claimMemberNotified(row.invoice, claimedAt))) {
     return;
   }
   let outcome: PaymentReceivedOutcome;
@@ -164,10 +173,22 @@ async function notifyMemberRow(deps: SparkWorkerDeps, row: MemberSparkInvoiceRow
     });
   } catch (error) {
     logEvent('payment_received.failed', { kind: row.kind, ...errorLogFields(error) });
-    await deps.store.releaseMemberNotified(row.invoice);
+    try {
+      await deps.store.releaseMemberNotified(row.invoice, claimedAt);
+    } catch (releaseError) {
+      logEvent('payment_received.release_failed', {
+        kind: row.kind,
+        ...errorLogFields(releaseError),
+      });
+    }
     return;
   }
   logEvent('payment_received', { outcome, kind: row.kind });
+  try {
+    await deps.store.completeMemberNotified(row.invoice, claimedAt);
+  } catch (error) {
+    logEvent('payment_received.complete_failed', { kind: row.kind, ...errorLogFields(error) });
+  }
 }
 
 /**
@@ -222,9 +243,13 @@ async function pollFinalized<Row extends { invoice: string }>(
  * when `finalized`; a second receipt for the same payment hash is a no-op in
  * the ingest (the payment hash is claimed once). Member rows whose
  * `expiresAt` has passed are deleted first, so an unpaid member invoice is
- * never pushed for after its window; an open one reported `finalized` gets
- * one push when it is still open and unexpired after the coordinator call.
- * Rows reported in any other status stay open.
+ * never pushed for after its window; a row whose payment was already
+ * confirmed finalized but whose push has not succeeded is kept until
+ * `MEMBER_SPARK_PUSH_RETRY_MS` after `expiresAt`. Those rows, when due
+ * (`listRetryMember`), are claimed and pushed again without asking the
+ * coordinator. Then an open, unclaimed one reported `finalized` gets one push
+ * when it is still open and unexpired after the coordinator call. Rows
+ * reported in any other status stay open.
  *
  * @param deps - Worker collaborators.
  * @returns Resolves when every batch has been handled.
@@ -235,6 +260,9 @@ export async function runSparkInvoiceTick(deps: SparkWorkerDeps): Promise<void> 
   const rows = await deps.store.listOpen(new Date(now - SPARK_INVOICE_WINDOW_MS));
   await pollFinalized(deps, rows, (row, transferId) => settleRow(deps, row, transferId));
   await deps.store.pruneMember(new Date(now));
+  for (const row of await deps.store.listRetryMember(new Date(now))) {
+    await notifyMemberRow(deps, row);
+  }
   const members = await deps.store.listOpenMember(new Date(now));
   await pollFinalized(deps, members, (row) => notifyMemberRow(deps, row));
 }

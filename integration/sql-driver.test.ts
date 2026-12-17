@@ -63,6 +63,7 @@ import {
 } from '@/lib/shop-payment-store';
 import { encodeSparkAddress } from '@/lib/spark-address';
 import {
+  MEMBER_SPARK_CLAIM_LEASE_MS,
   MEMBER_SPARK_INVOICE_CAP,
   migrateSparkInvoiceSchema,
   PostgresSparkInvoiceStore,
@@ -2528,25 +2529,61 @@ describe('PostgresSparkInvoiceStore member invoices', () => {
       const first = (await store.listOpenMember(issuedAt)).find(
         (row) => row.invoice === invoiceAt(1),
       );
-      expect(first).toMatchObject({ kind: 'pay', amountSats: 21, status: 'open', expiresAt });
+      expect(first).toMatchObject({
+        kind: 'pay',
+        amountSats: 21,
+        status: 'open',
+        expiresAt,
+        claimedAt: null,
+      });
 
+      const retries = async (now: Date): Promise<string[]> =>
+        (await store.listRetryMember(now))
+          .filter((row) => row.accountId === accountId)
+          .map((row) => row.invoice);
       expect(await store.claimMemberNotified(invoiceAt(2), expiresAt)).toBe(false);
       expect(await store.claimMemberNotified(invoiceAt(0), issuedAt)).toBe(false);
       expect(await store.claimMemberNotified(invoiceAt(1), issuedAt)).toBe(true);
       expect(await store.claimMemberNotified(invoiceAt(1), issuedAt)).toBe(false);
-      expect(await store.releaseMemberNotified(invoiceAt(1))).toBe(true);
-      expect(await store.releaseMemberNotified(invoiceAt(1))).toBe(false);
-      expect(await mine(issuedAt)).toContain(invoiceAt(1));
-      expect(await store.claimMemberNotified(invoiceAt(1), issuedAt)).toBe(true);
+      // A failed push hands the claim back: open, claim time kept, retried without the coordinator.
+      expect(
+        await store.releaseMemberNotified(invoiceAt(1), new Date(issuedAt.getTime() + 1)),
+      ).toBe(false);
+      expect(await store.releaseMemberNotified(invoiceAt(1), issuedAt)).toBe(true);
+      expect(await store.releaseMemberNotified(invoiceAt(1), issuedAt)).toBe(false);
       expect(await mine(issuedAt)).not.toContain(invoiceAt(1));
+      expect(await retries(issuedAt)).toEqual([invoiceAt(1)]);
+      // Past expiry the claimed row is kept (and still claimable) until its retry window ends.
+      const afterExpiry = new Date(expiresAt.getTime() + 1000);
+      const reclaimAt = new Date(expiresAt.getTime() + 500);
+      expect(await store.claimMemberNotified(invoiceAt(1), reclaimAt)).toBe(true);
+      expect(await retries(afterExpiry)).toEqual([]);
+      // The lease: a claim whose push never returned is due again after it.
+      const leaseEnd = new Date(reclaimAt.getTime() + MEMBER_SPARK_CLAIM_LEASE_MS);
+      expect(await retries(leaseEnd)).toEqual([invoiceAt(1)]);
+      expect(await store.claimMemberNotified(invoiceAt(1), leaseEnd)).toBe(true);
+      const [claimed] = (
+        await store.listRetryMember(new Date(leaseEnd.getTime() + MEMBER_SPARK_CLAIM_LEASE_MS))
+      ).filter((row) => row.invoice === invoiceAt(1));
+      expect(claimed).toMatchObject({ status: 'notified', claimedAt: leaseEnd });
+      const count = async (): Promise<string | undefined> =>
+        (
+          await client.query<{ n: string }>(
+            `SELECT count(*)::text AS n FROM member_spark_invoice WHERE account_id = $1`,
+            [accountId],
+          )
+        )[0]?.n;
+      expect(await store.pruneMember(afterExpiry)).toBeGreaterThanOrEqual(
+        MEMBER_SPARK_INVOICE_CAP - 1,
+      );
+      expect(await count()).toBe('1');
+      expect(await store.completeMemberNotified(invoiceAt(1), reclaimAt)).toBe(false);
+      expect(await store.completeMemberNotified(invoiceAt(1), leaseEnd)).toBe(true);
+      expect(await retries(new Date(leaseEnd.getTime() + MEMBER_SPARK_CLAIM_LEASE_MS))).toEqual([]);
       expect(await mine(expiresAt)).toEqual([]);
 
-      expect(await store.pruneMember(expiresAt)).toBeGreaterThanOrEqual(MEMBER_SPARK_INVOICE_CAP);
-      const left = await client.query<{ n: string }>(
-        `SELECT count(*)::text AS n FROM member_spark_invoice WHERE account_id = $1`,
-        [accountId],
-      );
-      expect(left[0]?.n).toBe('0');
+      expect(await store.pruneMember(afterExpiry)).toBeGreaterThanOrEqual(1);
+      expect(await count()).toBe('0');
 
       const changes = await client.query<{
         op: string;

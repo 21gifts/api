@@ -5,7 +5,7 @@
 The pages are generated from the schema the server creates at boot. `ENUM` means a fixed set of values: a CHECK constraint that pins the column to a literal list, or a Postgres enum type; the stored type is shown under Database type. Regenerate with `DATABASE_URL=postgres://… bun run db:docs`. Tables created outside this service are built from their `docs/schema/*.sql` definition.
 
 - Tables: 75
-- Columns: 690
+- Columns: 691
 - Foreign keys: 68
 
 | Table                                                                            | Source                                                                   | Columns | Foreign keys |
@@ -39,7 +39,7 @@ The pages are generated from the schema the server creates at boot. `ENUM` means
 | [`member_habit_comment`](tables/member_habit_comment.md)                         | [src/lib/member-habit-store.ts](../../src/lib/member-habit-store.ts)     | 8       | 2            |
 | [`member_habit_log`](tables/member_habit_log.md)                                 | [src/lib/member-habit-store.ts](../../src/lib/member-habit-store.ts)     | 3       | 1            |
 | [`member_habit_revision`](tables/member_habit_revision.md)                       | [src/lib/member-habit-store.ts](../../src/lib/member-habit-store.ts)     | 4       | 1            |
-| [`member_spark_invoice`](tables/member_spark_invoice.md)                         | [src/lib/spark-invoice-store.ts](../../src/lib/spark-invoice-store.ts)   | 8       | 0            |
+| [`member_spark_invoice`](tables/member_spark_invoice.md)                         | [src/lib/spark-invoice-store.ts](../../src/lib/spark-invoice-store.ts)   | 9       | 0            |
 | [`message`](tables/message.md)                                                   | [src/lib/message-store.ts](../../src/lib/message-store.ts)               | 56      | 3            |
 | [`message_credit_payer_snapshot`](tables/message_credit_payer_snapshot.md)       | [src/lib/message-store.ts](../../src/lib/message-store.ts)               | 4       | 1            |
 | [`message_edit`](tables/message_edit.md)                                         | [src/lib/message-store.ts](../../src/lib/message-store.ts)               | 7       | 1            |
