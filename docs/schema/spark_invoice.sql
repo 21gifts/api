@@ -19,12 +19,19 @@ CREATE INDEX IF NOT EXISTS spark_invoice_open_created_idx
   ON spark_invoice (created_at) WHERE status = 'open';
 
 -- Member Spark invoices handed out by POST /pay/:username/invoice without a
--- pending charge. The worker deletes rows whose expires_at has passed, and
--- pushes "You received N sats" once for an open row the Spark coordinator
--- reports finalized. Each account keeps at most 20 open rows: the one just
--- stored plus its 19 newest other open ones; storing one more deletes the
--- oldest of the others. Concurrent stores for one account can briefly leave
--- more open rows; the account's next store trims back.
+-- pending charge. The worker pushes "You received N sats" once for an open
+-- row the Spark coordinator reports finalized: it claims the row (status
+-- notified, claimed_at set), runs the push, and clears claimed_at once the
+-- push call returned. A failed push call moves the row back to open with
+-- claimed_at kept, and the next tick retries it without asking the
+-- coordinator; a claim at least 60 seconds old whose push call never returned
+-- (or whose move back failed) is retried too. The worker deletes rows whose
+-- expires_at has passed, except a row with claimed_at, which it keeps until
+-- 60 minutes after expires_at. Each account keeps at most 20 open rows
+-- without claimed_at: the one just stored plus its 19 newest other ones;
+-- storing one more deletes the oldest of the others. Concurrent stores for
+-- one account can briefly leave more open rows; the account's next store
+-- trims back.
 CREATE TABLE IF NOT EXISTS member_spark_invoice (
   invoice text PRIMARY KEY,
   kind text NOT NULL CHECK (kind IN ('pay')),
@@ -35,6 +42,7 @@ CREATE TABLE IF NOT EXISTS member_spark_invoice (
   expires_at timestamptz NOT NULL,
   status text NOT NULL CHECK (status IN ('open', 'notified'))
 );
+ALTER TABLE member_spark_invoice ADD COLUMN IF NOT EXISTS claimed_at timestamptz;
 CREATE INDEX IF NOT EXISTS member_spark_invoice_account_open_idx
   ON member_spark_invoice (account_id, created_at) WHERE status = 'open';
 CREATE INDEX IF NOT EXISTS member_spark_invoice_expires_idx

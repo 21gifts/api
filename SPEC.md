@@ -2408,10 +2408,12 @@ Invalid username, unknown account, or no receiving address (no verified
 wallet with the LNURL server configured) → **Response** `404`
 `{ "error": "Not found" }`. Missing or invalid JSON, a non-integer, or an
 amount outside the window → **Response** `400`
-`{ "error": "Enter a whole number of sats" }`. Resolve or store failure, an
-empty or non-safe-integer window, a failed invoice fetch, or a BOLT11 that
-is missing, not a safe integer amount, or not the requested amount →
-**Response** `502` `{ "error": "Lightning Address could not be resolved" }`.
+`{ "error": "Enter a whole number of sats" }`. A resolve failure, a failed
+account or charge lookup, an empty or non-safe-integer window, a failed
+invoice fetch, or a BOLT11 that is missing, not a safe integer amount, or not
+the requested amount → **Response** `502`
+`{ "error": "Lightning Address could not be resolved" }`. A failed store of
+the member Spark invoice is not a 502 (see above).
 
 ### `POST /pay/:username/payment`
 
@@ -10392,30 +10394,44 @@ stores its Spark invoice in `member_spark_invoice` (`docs/schema/spark_invoice.s
 `invoice` (primary key), `kind` (`pay`), `account_id`, `receiver_pubkey`
 (the verified wallet key the invoice pays), `amount_sats`, `created_at` (read
 from the clock after `pr` is minted, just before the store), `expires_at` (60
-minutes after `created_at`, the same window as zap invoices), and `status` (`open` / `notified`). Covered by `trg_db_change`.
-The route has no session, so each account keeps at most 20 open member
-invoices: the one just stored plus its 19 newest other open ones. Storing one
-more deletes the oldest of the others in the same statement, and a payment of
-that deleted invoice gets no push. Concurrent requests for one account can
-each miss the others' rows and briefly leave more open rows; the account's
-next store trims back. The same worker tick first deletes every member invoice
-whose `expires_at` has passed, then asks the coordinator about the open ones.
-For one reported `FINALIZED` it first claims the row: one conditional write
-moves it to `notified` only while it still exists, is `open`, and its
-`expires_at` is after a clock reading taken after the coordinator answered, so
-an invoice deleted at the cap or expired during the coordinator call gets no
-push. Only after that claim it runs the receive push of
+minutes after `created_at`, the same window as zap invoices), `status` (`open` / `notified`), and `claimed_at` (the time of the worker's
+last push claim, set once the coordinator reported the invoice finalized, and
+cleared once the push call returned). Covered by `trg_db_change`.
+The route has no session, so each account keeps at most 20 open, unclaimed
+member invoices: the one just stored plus its 19 newest other ones. Storing
+one more deletes the oldest of the others in the same statement, and a
+payment of that deleted invoice gets no push; a row with a `claimed_at` is
+never deleted this way. Concurrent requests for one account can each miss the
+others' rows and briefly leave more open rows; the account's next store trims
+back. The same worker tick first deletes every member invoice whose
+`expires_at` has passed, except one with a `claimed_at` (its payment was
+confirmed finalized and its push has not finished): that row is kept until 60
+minutes after `expires_at`. It then retries the push of every row with a
+`claimed_at` inside that window that is `open` (its push call failed) or
+whose claim is at least 60 seconds old (the push call never returned, for
+example the process stopped, or the hand-back failed), without asking the
+coordinator again. Then it asks the coordinator about the open, unclaimed
+ones. For one reported `FINALIZED` it first claims the row: one conditional
+write moves it to `notified` and sets `claimed_at` only while it still
+exists, is `open`, and its `expires_at` is after a clock reading taken after
+the coordinator answered, so an invoice deleted at the cap or expired during
+the coordinator call gets no push; a retry claims the same way under the
+retry conditions above. Only after that claim it runs the receive push of
 `POST /webhooks/lnurl` (`notifyPaymentReceived`) with the stored wallet key and
 amount, no zap request (so no sender name), and the lower-case SHA-256 hex of
 the invoice string as its payment key, and logs `payment_received` with the
-outcome and `kind`. The push claim (`push_payment_received`) holds that key,
-so a repeated tick or a restart never pushes twice. A failed push call logs
-`payment_received.failed` and moves the row back to `open` for the next tick;
-a process that stops between the claim and the push leaves the row `notified`
-without a push. An unpaid invoice is never pushed for.
+outcome and `kind`; it then clears `claimed_at` (a failed write logs
+`payment_received.complete_failed`, and the row is retried once its claim is
+60 seconds old). The push claim (`push_payment_received`) holds that key,
+so a repeated tick, a retry, or a restart never pushes twice. A failed push
+call logs `payment_received.failed` and moves the row back to `open` with its
+`claimed_at` kept, so the next tick retries it; a failed move back logs
+`payment_received.release_failed`, and the row is retried once its claim is
+60 seconds old. A row whose push never succeeded within 60 minutes after
+`expires_at` is deleted without a push. An unpaid invoice is never pushed for.
 A boot with `DATABASE_URL` whose Spark invoice worker is off (free in-app
 payments or the LNURL server not configured) still deletes the member
-invoices whose `expires_at` has passed: once at boot and then every hour,
+invoices the worker would delete: once at boot and then every hour,
 without asking the coordinator, so rows stored while the feature was on do
 not stay. A failed delete logs `spark.member_invoice.prune_failed`.
 
