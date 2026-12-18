@@ -940,6 +940,7 @@ describe('till payments on POST /pay/:username/invoice', () => {
         createdAt: new Date(NOW_MS),
         expiresAt: new Date(NOW_MS + SPARK_INVOICE_WINDOW_MS),
         status: 'open',
+        claimedAt: null,
       },
     ]);
   });

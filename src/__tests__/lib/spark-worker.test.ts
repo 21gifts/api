@@ -11,7 +11,9 @@ import { notifyPaymentReceived, type PaymentReceived } from '@/lib/payment-recei
 import { InMemoryPushStore } from '@/lib/push-store';
 import {
   InMemorySparkInvoiceStore,
+  MEMBER_SPARK_CLAIM_LEASE_MS,
   MEMBER_SPARK_INVOICE_CAP,
+  MEMBER_SPARK_PUSH_RETRY_MS,
   type MemberSparkInvoiceIssue,
   type SparkInvoiceIssue,
   type SparkInvoiceStore,
@@ -590,10 +592,11 @@ describe('runSparkInvoiceTick member invoices', () => {
     };
     const fetchImpl = operator(new Map([['spark1pay1', { status: 2 }]]));
     await runSparkInvoiceTick(deps(store, fetchImpl, { notifyPayment }));
-    expect(await store.listOpenMember(new Date(NOW))).toHaveLength(1);
+    expect(await store.listRetryMember(new Date(NOW))).toHaveLength(1);
     await runSparkInvoiceTick(deps(store, fetchImpl, { notifyPayment }));
     await runSparkInvoiceTick(deps(store, fetchImpl, { notifyPayment }));
     expect(calls).toBe(2);
+    expect(await store.listRetryMember(new Date(NOW + MEMBER_SPARK_CLAIM_LEASE_MS))).toEqual([]);
     const outbox = await push.listAllOutbox(10);
     expect(outbox).toHaveLength(1);
     expect(JSON.parse(outbox[0]?.payload ?? '{}')).toMatchObject({
@@ -634,15 +637,151 @@ describe('runSparkInvoiceTick member invoices', () => {
       .fn<(payment: PaymentReceived) => Promise<'queued'>>()
       .mockRejectedValueOnce(new Error('db down'))
       .mockResolvedValueOnce('queued');
-    const d = deps(store, operator(new Map([['spark1pay1', { status: 2 }]])), { notifyPayment });
+    const fetchImpl = operator(new Map([['spark1pay1', { status: 2 }]]));
+    const d = deps(store, fetchImpl, { notifyPayment });
     await runSparkInvoiceTick(d);
     expect(events(warn)).toContainEqual(
       expect.objectContaining({ event: 'payment_received.failed', kind: 'pay' }),
     );
-    expect(await store.listOpenMember(new Date(NOW))).toHaveLength(1);
+    expect(events(warn).some((e) => e['event'] === 'payment_received.release_failed')).toBe(false);
+    expect(await store.listRetryMember(new Date(NOW))).toHaveLength(1);
     await runSparkInvoiceTick(d);
     expect(notifyPayment).toHaveBeenCalledTimes(2);
+    // The retry does not ask the coordinator again.
+    expect(fetchImpl.batches).toEqual([['spark1pay1']]);
     expect(await store.listOpenMember(new Date(NOW))).toEqual([]);
+    expect(await store.listRetryMember(new Date(NOW + MEMBER_SPARK_CLAIM_LEASE_MS))).toEqual([]);
+  });
+
+  it('retries a push that failed just before expiry instead of deleting the row first', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const store = new InMemorySparkInvoiceStore();
+    const expiresAt = NOW + 1000;
+    await store.issueMember(memberRow(1, { expiresAt: new Date(expiresAt) }));
+    const notifyPayment = vi
+      .fn<(payment: PaymentReceived) => Promise<'queued'>>()
+      .mockRejectedValueOnce(new Error('db down'))
+      .mockResolvedValueOnce('queued');
+    const fetchImpl = operator(new Map([['spark1pay1', { status: 2 }]]));
+    let clock = NOW;
+    const d = deps(store, fetchImpl, { notifyPayment, now: () => clock });
+    await runSparkInvoiceTick(d);
+    expect(notifyPayment).toHaveBeenCalledTimes(1);
+
+    // The next tick runs after expiresAt: the row is kept and its push retried.
+    clock = expiresAt + SPARK_WORKER_INTERVAL_MS;
+    await runSparkInvoiceTick(d);
+    expect(notifyPayment).toHaveBeenCalledTimes(2);
+    expect(fetchImpl.batches).toEqual([['spark1pay1']]);
+    expect(events(warn)).toContainEqual(
+      expect.objectContaining({ event: 'payment_received', outcome: 'queued', kind: 'pay' }),
+    );
+
+    // Pushed, the expired row goes on the next prune.
+    expect(await store.pruneMember(new Date(clock))).toBe(1);
+  });
+
+  it('stops retrying a finalized row once its retry window after expiry has ended', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const store = new InMemorySparkInvoiceStore();
+    const expiresAt = NOW + 1000;
+    await store.issueMember(memberRow(1, { expiresAt: new Date(expiresAt) }));
+    const notifyPayment = vi
+      .fn<(payment: PaymentReceived) => Promise<'queued'>>()
+      .mockRejectedValue(new Error('db down'));
+    let clock = NOW;
+    const d = deps(store, operator(new Map([['spark1pay1', { status: 2 }]])), {
+      notifyPayment,
+      now: () => clock,
+    });
+    await runSparkInvoiceTick(d);
+    clock = expiresAt + MEMBER_SPARK_PUSH_RETRY_MS - 1;
+    await runSparkInvoiceTick(d);
+    expect(notifyPayment).toHaveBeenCalledTimes(2);
+
+    clock = expiresAt + MEMBER_SPARK_PUSH_RETRY_MS;
+    await runSparkInvoiceTick(d);
+    expect(notifyPayment).toHaveBeenCalledTimes(2);
+    expect(await store.listRetryMember(new Date(0))).toEqual([]);
+    expect(await store.pruneMember(new Date(Number.MAX_SAFE_INTEGER))).toBe(0);
+  });
+
+  it('logs a failed hand-back and retries the row once its claim lease ends', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const store = new InMemorySparkInvoiceStore();
+    await store.issueMember(memberRow(1));
+    vi.spyOn(store, 'releaseMemberNotified').mockRejectedValueOnce(new Error('db still down'));
+    const notifyPayment = vi
+      .fn<(payment: PaymentReceived) => Promise<'queued'>>()
+      .mockRejectedValueOnce(new Error('db down'))
+      .mockResolvedValueOnce('queued');
+    let clock = NOW;
+    const d = deps(store, operator(new Map([['spark1pay1', { status: 2 }]])), {
+      notifyPayment,
+      now: () => clock,
+    });
+    await runSparkInvoiceTick(d);
+    expect(events(warn)).toContainEqual(
+      expect.objectContaining({
+        event: 'payment_received.release_failed',
+        kind: 'pay',
+        name: 'Error',
+      }),
+    );
+
+    // Still claimed: no retry until the lease ends.
+    clock = NOW + MEMBER_SPARK_CLAIM_LEASE_MS - 1;
+    await runSparkInvoiceTick(d);
+    expect(notifyPayment).toHaveBeenCalledTimes(1);
+
+    clock = NOW + MEMBER_SPARK_CLAIM_LEASE_MS;
+    await runSparkInvoiceTick(d);
+    expect(notifyPayment).toHaveBeenCalledTimes(2);
+    expect(await store.listRetryMember(new Date(clock + MEMBER_SPARK_CLAIM_LEASE_MS))).toEqual([]);
+  });
+
+  it('retries a claim whose push call never returned once its lease ends', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const store = new InMemorySparkInvoiceStore();
+    await store.issueMember(memberRow(1));
+    // A process that stopped right after its claim.
+    expect(await store.claimMemberNotified('spark1pay1', new Date(NOW))).toBe(true);
+    const notifyPayment = vi.fn(async () => 'queued' as const);
+    const fetchImpl = operator(new Map([['spark1pay1', { status: 2 }]]));
+    await runSparkInvoiceTick(
+      deps(store, fetchImpl, { notifyPayment, now: () => NOW + MEMBER_SPARK_CLAIM_LEASE_MS }),
+    );
+    expect(notifyPayment).toHaveBeenCalledTimes(1);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('logs a failed completion and does not push twice when the row is retried', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const push = new InMemoryPushStore();
+    const store = new InMemorySparkInvoiceStore();
+    await store.issueMember(memberRow(1));
+    vi.spyOn(store, 'completeMemberNotified').mockRejectedValueOnce(new Error('db down'));
+    const real = realNotify(push);
+    const outcomes: string[] = [];
+    const notifyPayment: SparkWorkerDeps['notifyPayment'] = async (payment) => {
+      const outcome = await real(payment);
+      outcomes.push(outcome);
+      return outcome;
+    };
+    let clock = NOW;
+    const d = deps(store, operator(new Map([['spark1pay1', { status: 2 }]])), {
+      notifyPayment,
+      now: () => clock,
+    });
+    await runSparkInvoiceTick(d);
+    expect(events(warn)).toContainEqual(
+      expect.objectContaining({ event: 'payment_received.complete_failed', kind: 'pay' }),
+    );
+    clock = NOW + MEMBER_SPARK_CLAIM_LEASE_MS;
+    await runSparkInvoiceTick(d);
+    expect(outcomes).toEqual(['queued', 'duplicate']);
+    expect(await push.listAllOutbox(10)).toHaveLength(1);
+    expect(await store.listRetryMember(new Date(clock + MEMBER_SPARK_CLAIM_LEASE_MS))).toEqual([]);
   });
 
   it('does not push for a row that expired during the coordinator call', async () => {
@@ -708,8 +847,10 @@ describe('startSparkInvoiceWorker', () => {
       markSettled: vi.fn(),
       issueMember: vi.fn(),
       listOpenMember: vi.fn(async () => []),
+      listRetryMember: vi.fn(async () => []),
       claimMemberNotified: vi.fn(),
       releaseMemberNotified: vi.fn(),
+      completeMemberNotified: vi.fn(),
       pruneMember: vi.fn(async () => 0),
     };
     const handle = startSparkInvoiceWorker(deps(store, vi.fn()));
@@ -735,8 +876,10 @@ describe('startSparkInvoiceWorker', () => {
       markSettled: vi.fn(),
       issueMember: vi.fn(),
       listOpenMember: vi.fn(),
+      listRetryMember: vi.fn(),
       claimMemberNotified: vi.fn(),
       releaseMemberNotified: vi.fn(),
+      completeMemberNotified: vi.fn(),
       pruneMember: vi.fn(),
     };
     const handle = startSparkInvoiceWorker(deps(store, vi.fn()), 1000);
