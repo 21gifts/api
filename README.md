@@ -92,6 +92,9 @@ bun run handbook:check  # every function and HTTP endpoint must be documented
 bun run e2e:check       # every HTTP endpoint request and Function: <Name> title
 bun run test:coverage   # vitest with 100% threshold
 bun run build           # bun build to dist/
+node --test scripts/db-change-notice.test.mjs scripts/lists/lists.test.mjs
+node scripts/heavy-runs/check.mjs --base origin/develop      # the touched heavy test runs
+node scripts/response-times/check.mjs --base origin/develop  # the touched endpoints
 ```
 
 The Postgres and Playwright tests run by topic: see

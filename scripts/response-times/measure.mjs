@@ -7,10 +7,11 @@
  *   node scripts/response-times/measure.mjs --base <commit>    those the change touches
  *   node scripts/response-times/measure.mjs '<endpoint>' ...   these
  *
- * It always sends every request once (e2e/response-times/), because most of
- * them need what an earlier one made, and enters only the asked rows. The api
- * runs with a Postgres of its own in a Docker network without a way out: no
- * request can reach a real service. Needs Docker and the packages.
+ * It always sends every request (e2e/response-times/), because most of them
+ * need what an earlier one made, and enters only the asked rows, each with its
+ * slowest answer. The api runs with a Postgres of its own in a Docker network
+ * without a way out: no request can reach a real service. Needs Docker and the
+ * packages.
  *
  * Exit 0: every asked endpoint has a value, also when it is over the bound,
  * 1: one was refused and keeps its row, 70: the measurement did not run.
@@ -57,23 +58,26 @@ export function askedOf(args, endpoints, touchedSince) {
 }
 
 /**
- * The records of the asked endpoints in the output of a measurement, and the
- * asked endpoints without an answer that counts, with what was answered.
+ * The record of each asked endpoint in the output of a measurement, the slowest
+ * when it was sent several times, and the asked endpoints without an answer
+ * that counts, with what was answered.
  * @param {string} output
  * @param {string[]} asked
  * @returns {{ records: string[], missing: string[] }}
  */
 export function resultOf(output, asked) {
   const lines = output.split('\n');
-  const isAsked = ({ endpoint }) => asked.includes(endpoint);
-  const records = lines.filter((line) => parseRecords(line).some(isAsked));
-  const answered = new Set(
-    parseRecords(output)
-      .filter(({ status }) => status >= 200 && status < 400)
-      .map(({ endpoint }) => endpoint),
-  );
+  /** @type {Map<string, { ms: number, line: string }>} */
+  const slowest = new Map();
+  for (const line of lines) {
+    const [record] = parseRecords(line);
+    if (!record || record.status < 200 || record.status >= 400) continue;
+    const { endpoint, ms } = record;
+    if (ms > (slowest.get(endpoint)?.ms ?? -1)) slowest.set(endpoint, { ms, line });
+  }
+  const records = asked.flatMap((name) => slowest.get(name)?.line ?? []);
   const missing = asked
-    .filter((name) => !answered.has(name))
+    .filter((name) => !slowest.has(name))
     .map((name) => {
       const refusal = lines.find((line) => line.startsWith(`refused ${name}: `));
       return refusal ?? `not asked ${name}: e2e/response-times/requests.ts has no request for it`;
@@ -107,7 +111,8 @@ async function measure() {
         ...['-v', `${ROOT}:/app:ro`, '-w', '/app'],
         ...['-e', `E2E_PUBLIC_BASE_URL=https://${PUBLIC_HOST}`],
         ...['-e', `DATABASE_URL=postgres://gifts:gifts@${address}:5432/gifts`],
-        ...[IMAGE, 'timeout', TIME_LIMIT, 'bun', 'e2e/response-times/session.ts'],
+        // A local .env stays out: it can name real services.
+        ...[IMAGE, 'timeout', TIME_LIMIT, 'bun', '--no-env-file', 'e2e/response-times/session.ts'],
       ],
       { isQuiet: true },
     );

@@ -529,7 +529,7 @@ The wallet rule in detail:
 - Vitest stays free of `DATABASE_URL`. `bun run test:postgres` is a separate Bun test against
   Postgres. `$n::text[]` and `$n::uuid[]` parameters must be one array-literal string
   (`postgresTextArrayLiteral` for text). A JavaScript array is `malformed array literal` under
-  Bun `SQL.unsafe`. It fails if `DATABASE_URL` is missing; the heavy test runs start it by topic.
+  Bun `SQL.unsafe`. It fails if `DATABASE_URL` is missing; the heavy test runs start its tests by topic.
 - A replay or dedupe test for a signed Nostr event embeds the first event's JSON string byte
   for byte (`externalZapFixture({ …, description: first.description })`), not a freshly
   signed one. `finalizeEvent` keeps the id but gives a new signature, so a re-signed 9734
@@ -567,9 +567,10 @@ wallet or a real payment.
   what it covers.
 
 **A release** into `main` needs every row of both lists green, within the bound and at most 72
-hours old. CI judges this when the pull request into `main` is opened or its head moves; nothing
-renews a row by itself. Whoever releases runs the due rows (`--due` names them), one at a time, and
-brings them into `develop` with a pull request.
+hours old. CI judges this when the head of the pull request into `main` moves; nothing renews a row by
+itself. Whoever releases runs the due rows (`--due` names them), one at a time, brings them into
+`develop` with a pull request. When the last run of the job is older than an hour, whoever releases
+re-runs it right before the merge: that judges the age of the rows again.
 
 **`ignored_until`**, the last column of both lists, takes a row out of this until a time at most 30
 days ahead. The row keeps its value and every report names it. Ignore a row only for a red result, a
@@ -594,9 +595,9 @@ node scripts/response-times/update.mjs --ignore 2027-01-10T00:00:00Z '<endpoint>
 
 A measurement needs Docker and the packages. It boots the api with a Postgres of its own in a network
 without a way out, with the stand-ins of `e2e/shop-payment/` for the outside services, and sends the
-requests of `e2e/response-times/requests.ts` once each. A new endpoint gets its request there. The
-database is small, and a stand-in answers at once: the time an outside service or a large table costs
-in production is not in the values.
+requests of `e2e/response-times/requests.ts`; the slowest answer of an endpoint is its value. A new
+endpoint gets its request there. The database is small, and a stand-in answers at once: the time an
+outside service or a large table costs in production is not in the values.
 
 Both checks take `--due` to print only the names of the due rows. After a change of the endpoints
 run `node scripts/response-times/update.mjs`, after one of the runs
