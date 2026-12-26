@@ -181,6 +181,13 @@ test('the parts of a test file are its top-level tests and groups', () => {
   );
   assert.deepEqual([...units.keys()], ['a', 'b']);
   assert.throws(() => unitsOf('test(name, f);', 'x'), /literal title/);
+
+  // A test holds the helpers it uses, those of the helpers, and the hooks.
+  const text = 'const a = 1;\nconst b = () => a;\nconst c = 2;\ntest.beforeEach(h);\n';
+  const codeOf = (more) => unitsOf(`${text}test('x', () => b());${more}`, 'x').get('x');
+  assert.match(codeOf(''), /beforeEach\(h\)[^]*const a = 1;[^]*const b =/);
+  assert.doesNotMatch(codeOf(''), /const c/);
+  assert.equal(codeOf(''), codeOf("\nconst d = 1;\ntest('y', () => d);"));
 });
 
 const runs = {
@@ -264,6 +271,10 @@ test('a change must renew exactly the runs it touches, after its last change', (
   commit({ 'e2e/x.spec.ts': specOf(2, 2) });
   assert.equal(check('--base', 'develop', '--due').text, 'b');
   git('revert', '--no-edit', 'HEAD');
+  // A helper of the file counts for the tests that use it.
+  commit({ 'e2e/x.spec.ts': `const helper = 1;\n${specOf(2, 'helper')}` });
+  assert.equal(check('--base', 'develop', '--due').text, 'b');
+  git('revert', '--no-edit', 'HEAD');
 
   // An older green result does not replace a newer red one.
   commit(rows(500, 'fail'));
@@ -311,4 +322,9 @@ test('a change touches an endpoint through its handler and what that calls itsel
   const renewed = check('--base', 'develop');
   assert.equal(renewed.code, 0);
   assert.match(renewed.text, /1 over 100 ms[^]*- GET \/a: 300\.0 ms/);
+  commit({ 'src/lib/a.ts': functionOf('a', 'x + 2') });
+  assert.match(
+    check('--base', 'develop').text,
+    /^1 of 2 [^]*- GET \/a: not renewed after the last change/,
+  );
 });

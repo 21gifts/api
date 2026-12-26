@@ -9,8 +9,8 @@
  *
  * Exit 0: passed, 1: a row is due or has a wrong `ignored_until`, 2: not judged.
  *
- * A change touches a run when it changes one of its tests or the code of its
- * topic (runs.json). A changed shared file touches no run; the report names it.
+ * A change touches a run when it changes one of its tests, with the helpers of
+ * the test file it uses, or the code of its topic (runs.json). A changed shared file touches no run; the report names it.
  * An ignored row is never due, but the report always names it.
  */
 import { execFileSync } from 'node:child_process';

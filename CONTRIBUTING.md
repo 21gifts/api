@@ -555,12 +555,13 @@ wallet or a real payment.
 
 **A pull request** renews every row it touches, on its finished state, and no other row:
 
-- It touches a run when it changes one of its tests or a file of its topic, and an endpoint when it
-  changes its handler or a function the handler calls itself.
+- It touches a run when it changes one of its tests, with the helpers of the test file it uses, or a
+  file of its topic, and an endpoint when it changes its handler or a function the handler calls
+  itself.
 - A shared file (`central` in `runs.json`, dependencies, test helpers) touches no row by itself.
 - A touched run has to be green. A response time over the bound is entered as it is and named in
   the pull request.
-- Never run a whole suite for a pull request. One run at a time.
+- Never run a whole suite yourself for a pull request. One run at a time.
 
 **A release** into `main` needs every row of both lists green, within the bound and at most 72
 hours old.
@@ -604,16 +605,15 @@ run of the function or endpoint its title names; any other title goes into `titl
 bun run typecheck
 bun run lint
 node --test scripts/db-change-notice.test.mjs
-node --test scripts/lists/lists.test.mjs
+node --test scripts/lists/lists.test.mjs   # not in CI yet
 bun run handbook:check
 bun run e2e:check
 bun run test:coverage
-# Postgres driver (Bun test, not Vitest); fails if DATABASE_URL is missing
-DATABASE_URL=postgres://gifts:gifts@127.0.0.1:5432/gifts bun run test:postgres
-DATABASE_URL=postgres://gifts:gifts@127.0.0.1:5432/gifts bun run db:docs:check
 bun run build
-bun run e2e
 ```
+
+CI also runs all Postgres and Playwright tests. Yourself start only the heavy test runs your change
+touches, as above.
 
 CI will fail on the same conditions; catching them locally is faster.
 
