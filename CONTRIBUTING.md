@@ -269,7 +269,8 @@ default project keeps the pins above, so its outcomes do not change.
 `request.get/post/delete` or a function has no matching
 `test('Function: <Name> …')` title. The check reads `e2e/**/*.spec.ts` only.
 Adding a route or export without an e2e call in the **same PR** is an
-undeclared deviation and is rejected. CI runs `e2e:check` then `e2e`.
+undeclared deviation and is rejected. CI runs `e2e:check`; the tests themselves run by topic
+([Heavy test runs and response times](#heavy-test-runs-and-response-times)).
 
 ### Durable writes (hard requirement)
 
@@ -363,7 +364,7 @@ prose, no enum values). Every change to a schema (`*_SCHEMA_SQL`,
 `migrate*Schema`, repairs) **must** regenerate it in the same PR with
 `DATABASE_URL=postgres://gifts:gifts@127.0.0.1:5432/gifts bun run db:docs`
 (needs a Postgres 16 where the user may create databases; the generator uses a
-scratch database). `bun run test:postgres` (CI step "Postgres driver") fails
+scratch database). The heavy test run `database reference` fails
 when the committed pages differ; `bun run db:docs:check` prints the differing
 paths. `docs/schema/*.sql` stay the DDL reference per store; they are not
 replaced. Tables created outside this service (today `gift`) are built from
@@ -528,7 +529,7 @@ The wallet rule in detail:
 - Vitest stays free of `DATABASE_URL`. `bun run test:postgres` is a separate Bun test against
   Postgres. `$n::text[]` and `$n::uuid[]` parameters must be one array-literal string
   (`postgresTextArrayLiteral` for text). A JavaScript array is `malformed array literal` under
-  Bun `SQL.unsafe`. CI runs this script and fails if `DATABASE_URL` is missing.
+  Bun `SQL.unsafe`. It fails if `DATABASE_URL` is missing; the heavy test runs start it by topic.
 - A replay or dedupe test for a signed Nostr event embeds the first event's JSON string byte
   for byte (`externalZapFixture({ …, description: first.description })`), not a freshly
   signed one. `finalizeEvent` keeps the id but gives a new signature, so a re-signed 9734
@@ -561,7 +562,9 @@ wallet or a real payment.
 - A shared file (`central` in `runs.json`, dependencies, test helpers) touches no row by itself.
 - A touched run has to be green. A response time over the bound is entered as it is and named in
   the pull request.
-- Never run a whole suite yourself for a pull request. One run at a time.
+- Never run a whole suite for a pull request. One run at a time.
+- CI starts no heavy test. It is red until every touched row is renewed, after the last change of
+  what it covers.
 
 **A release** into `main` needs every row of both lists green, within the bound and at most 72
 hours old.
@@ -605,15 +608,14 @@ run of the function or endpoint its title names; any other title goes into `titl
 bun run typecheck
 bun run lint
 node --test scripts/db-change-notice.test.mjs
-node --test scripts/lists/lists.test.mjs   # not in CI yet
+node --test scripts/lists/lists.test.mjs
 bun run handbook:check
 bun run e2e:check
 bun run test:coverage
 bun run build
+node scripts/heavy-runs/check.mjs --base origin/develop
+node scripts/response-times/check.mjs --base origin/develop
 ```
-
-CI also runs all Postgres and Playwright tests. Yourself start only the heavy test runs your change
-touches, as above.
 
 CI will fail on the same conditions; catching them locally is faster.
 
@@ -626,13 +628,14 @@ at commit `b421c4a7c957738187aa620a44e2f115dd939bd1`. Repo job selection:
 `.github/pr-guard.json`. `dfx pr guard` is
 [wired in](https://github.com/DFXswiss/agent/blob/b421c4a7c957738187aa620a44e2f115dd939bd1/docs/a38-guard.md#how-fork-github-actions-are-meant-to-work).
 
-This is a **public** repository. GitHub-hosted runners execute the heavy suite
+This is a **public** repository. GitHub-hosted runners execute the light checks
 (typecheck, handbook completeness, e2e completeness, Vitest with the coverage
-gate, the Postgres driver test, the production build, and the end-to-end HTTP
-tests). A38 does not replace those GitHub checks. The author report only
-covers the light local job in `.github/a38.json` (`bun install --frozen-lockfile`,
-then `bun run lint` and `node --test scripts/db-change-notice.test.mjs`, with `CI=true`). Do not run Vitest, the Postgres driver
-test, the production build, or Playwright locally for A38.
+gate, the production build, and the check of the entered results of the touched
+heavy test runs and response times). A38 does not replace those GitHub checks.
+The author report only covers the light local job in `.github/a38.json`
+(`bun install --frozen-lockfile`, then `bun run lint` and the two script tests
+`scripts/db-change-notice.test.mjs` and `scripts/lists/lists.test.mjs`, with
+`CI=true`). Do not run Vitest, the production build, or a heavy test locally for A38.
 
 Draft pull requests run the GitHub CI jobs. GitHub holds fork runs from
 external contributors as `action_required`. Ready does not start CI. After a
@@ -734,7 +737,7 @@ More will be added as concrete subsystems that need runtime configuration
 
 | Workflow                | Trigger                                                                           | Action                                                                                                                                                                                                                      |
 | ----------------------- | --------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ci.yaml`               | PR (including drafts); not `ready_for_review`                                     | Lint (`bun run lint` on Bun) + typecheck + handbook + e2e-check + test (100% coverage) + test:postgres + build + e2e; **10 minutes** for Lint, **15** for the rest                                                          |
+| `ci.yaml`               | PR (including drafts); not `ready_for_review`                                     | Lint (`bun run lint` on Bun) + script tests + typecheck + handbook + e2e-check + test (100% coverage) + build + results of the touched heavy test runs and response times; **10 minutes** for Lint, **15** for the rest     |
 | `db-change-notice.yaml` | PR into `develop`, `staging`, or `main` (opened, edited, synchronize, reopened)   | Require the visible `⚠️ 🗄️ Attention: database change` line for schema or database-access changes; rules from the base commit; runs no PR code. A same-repository release `staging` → `develop` or `develop` → `main` skips |
 | `loan-e2e.yml`          | `workflow_dispatch` only                                                          | Checks out this repo and `21gifts/app` (default ref `staging`) and runs the live loan through the app screens. Not a pull-request job. Six-hour cap. Pays real Spark invoices.                                              |
 | `deploy-dev.yaml`       | push to `develop`                                                                 | Docker build → push `21gifts/api:beta` and `21gifts/api:beta-<sha>` → notify → wait for deploy                                                                                                                              |
