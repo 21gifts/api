@@ -529,7 +529,7 @@ The wallet rule in detail:
 - Vitest stays free of `DATABASE_URL`. `bun run test:postgres` is a separate Bun test against
   Postgres. `$n::text[]` and `$n::uuid[]` parameters must be one array-literal string
   (`postgresTextArrayLiteral` for text). A JavaScript array is `malformed array literal` under
-  Bun `SQL.unsafe`. It fails if `DATABASE_URL` is missing; the heavy test runs start it by topic.
+  Bun `SQL.unsafe`. It fails if `DATABASE_URL` is missing; the heavy test runs start its tests by topic.
 - A replay or dedupe test for a signed Nostr event embeds the first event's JSON string byte
   for byte (`externalZapFixture({ …, description: first.description })`), not a freshly
   signed one. `finalizeEvent` keeps the id but gives a new signature, so a re-signed 9734
@@ -569,8 +569,8 @@ wallet or a real payment.
 **A release** into `main` needs every row of both lists green, within the bound and at most 72
 hours old. CI judges this when the head of the pull request into `main` moves; nothing renews a row by
 itself. Whoever releases runs the due rows (`--due` names them), one at a time, brings them into
-`develop` with a pull request, and re-runs the job of the release right before the merge when its last
-run is older: that judges the age of the rows again.
+`develop` with a pull request. When the last run of the job is older than an hour, whoever releases
+re-runs it right before the merge: that judges the age of the rows again.
 
 **`ignored_until`**, the last column of both lists, takes a row out of this until a time at most 30
 days ahead. The row keeps its value and every report names it. Ignore a row only for a red result, a

@@ -2,8 +2,9 @@
  * The stack one measurement of response times runs against: the api as it
  * boots in production (`bun src/index.ts` with Postgres), without the relay
  * publisher, the map push and free in-app payments, and the stand-ins of the
- * shop payments in place of every other service. `scripts/response-times/measure.mjs` starts it in a container whose
- * network has no way out, so no request can reach a real service.
+ * shop payments in place of every other service.
+ * `scripts/response-times/measure.mjs` starts it in a container whose network
+ * has no way out, so no request can reach a real service.
  */
 import { randomBytes } from 'node:crypto';
 import { createSocket } from 'node:dgram';
