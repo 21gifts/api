@@ -172,8 +172,10 @@ describe('issueSparkInvoice', () => {
       markSettled: () => Promise.resolve(false),
       issueMember: () => Promise.resolve(),
       listOpenMember: () => Promise.resolve([]),
+      listRetryMember: () => Promise.resolve([]),
       claimMemberNotified: () => Promise.resolve(false),
       releaseMemberNotified: () => Promise.resolve(false),
+      completeMemberNotified: () => Promise.resolve(false),
       pruneMember: () => Promise.resolve(0),
     };
     expect(await issueSparkInvoice({ now: () => 1, sparkInvoices: store }, wallet, zap)).toBeNull();

@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import type { SqlClient } from '@/lib/auth/sql';
 import {
   InMemorySparkInvoiceStore,
+  MEMBER_SPARK_CLAIM_LEASE_MS,
   MEMBER_SPARK_INVOICE_CAP,
+  MEMBER_SPARK_PUSH_RETRY_MS,
   PostgresSparkInvoiceStore,
   SPARK_INVOICE_SCHEMA_SQL,
   migrateSparkInvoiceSchema,
@@ -110,7 +112,9 @@ describe('InMemorySparkInvoiceStore member invoices', () => {
     const store = new InMemorySparkInvoiceStore();
     await store.issueMember(member());
     await store.issueMember(member({ amountSats: 99 }));
-    expect(await store.listOpenMember(new Date(T0))).toEqual([{ ...member(), status: 'open' }]);
+    expect(await store.listOpenMember(new Date(T0))).toEqual([
+      { ...member(), status: 'open', claimedAt: null },
+    ]);
     expect(await store.listOpenMember(new Date(T0 + HOUR))).toEqual([]);
   });
 
@@ -146,6 +150,7 @@ describe('InMemorySparkInvoiceStore member invoices', () => {
     const store = new InMemorySparkInvoiceStore();
     await store.issueMember(member({ invoice: 'paid', createdAt: new Date(T0 - 1) }));
     expect(await store.claimMemberNotified('paid', new Date(T0))).toBe(true);
+    expect(await store.completeMemberNotified('paid', new Date(T0))).toBe(true);
     for (let i = 0; i < MEMBER_SPARK_INVOICE_CAP; i += 1) {
       await store.issueMember(
         member({ invoice: `m${String(i).padStart(2, '0')}`, createdAt: new Date(T0) }),
@@ -175,15 +180,87 @@ describe('InMemorySparkInvoiceStore member invoices', () => {
     expect(await store.listOpenMember(new Date(T0))).toHaveLength(1);
   });
 
-  it('releases a claimed member invoice back to open once', async () => {
+  it('releases its own claim back to open once and keeps the claim time', async () => {
     const store = new InMemorySparkInvoiceStore();
-    expect(await store.releaseMemberNotified('spark1m')).toBe(false);
+    const claimedAt = new Date(T0);
+    expect(await store.releaseMemberNotified('spark1m', claimedAt)).toBe(false);
     await store.issueMember(member());
-    expect(await store.releaseMemberNotified('spark1m')).toBe(false);
+    expect(await store.releaseMemberNotified('spark1m', claimedAt)).toBe(false);
+    expect(await store.claimMemberNotified('spark1m', claimedAt)).toBe(true);
+    expect(await store.releaseMemberNotified('spark1m', new Date(T0 + 1))).toBe(false);
+    expect(await store.releaseMemberNotified('spark1m', claimedAt)).toBe(true);
+    expect(await store.releaseMemberNotified('spark1m', claimedAt)).toBe(false);
+    // Released, it is no longer polled at the coordinator but due for a retry at once.
+    expect(await store.listOpenMember(new Date(T0))).toEqual([]);
+    expect(await store.listRetryMember(new Date(T0))).toEqual([
+      { ...member(), status: 'open', claimedAt },
+    ]);
+  });
+
+  it('completes its own claim once, after which the row is never retried', async () => {
+    const store = new InMemorySparkInvoiceStore();
+    const claimedAt = new Date(T0);
+    expect(await store.completeMemberNotified('spark1m', claimedAt)).toBe(false);
+    await store.issueMember(member());
+    expect(await store.completeMemberNotified('spark1m', claimedAt)).toBe(false);
+    expect(await store.claimMemberNotified('spark1m', claimedAt)).toBe(true);
+    expect(await store.completeMemberNotified('spark1m', new Date(T0 + 1))).toBe(false);
+    expect(await store.completeMemberNotified('spark1m', claimedAt)).toBe(true);
+    expect(await store.completeMemberNotified('spark1m', claimedAt)).toBe(false);
+    const later = new Date(T0 + MEMBER_SPARK_CLAIM_LEASE_MS);
+    expect(await store.listRetryMember(later)).toEqual([]);
+    expect(await store.claimMemberNotified('spark1m', later)).toBe(false);
+    expect(await store.releaseMemberNotified('spark1m', claimedAt)).toBe(false);
+    expect(await store.pruneMember(new Date(T0 + HOUR))).toBe(1);
+  });
+
+  it('lets a claim whose push never finished be claimed again once its lease ends', async () => {
+    const store = new InMemorySparkInvoiceStore();
+    await store.issueMember(member());
     expect(await store.claimMemberNotified('spark1m', new Date(T0))).toBe(true);
-    expect(await store.releaseMemberNotified('spark1m')).toBe(true);
-    expect(await store.releaseMemberNotified('spark1m')).toBe(false);
-    expect(await store.listOpenMember(new Date(T0))).toHaveLength(1);
+    const leaseEnd = T0 + MEMBER_SPARK_CLAIM_LEASE_MS;
+    expect(await store.listRetryMember(new Date(leaseEnd - 1))).toEqual([]);
+    expect(await store.claimMemberNotified('spark1m', new Date(leaseEnd - 1))).toBe(false);
+    const due = await store.listRetryMember(new Date(leaseEnd));
+    expect(due).toEqual([{ ...member(), status: 'notified', claimedAt: new Date(T0) }]);
+    due[0]?.claimedAt?.setTime(0);
+    expect(await store.claimMemberNotified('spark1m', new Date(leaseEnd))).toBe(true);
+    expect(
+      (await store.listRetryMember(new Date(leaseEnd + MEMBER_SPARK_CLAIM_LEASE_MS)))[0],
+    ).toMatchObject({ claimedAt: new Date(leaseEnd) });
+  });
+
+  it('keeps a claimed row past expiry until its retry window ends, and retries it there', async () => {
+    const store = new InMemorySparkInvoiceStore();
+    await store.issueMember(member());
+    await store.issueMember(member({ invoice: 'unpaid' }));
+    const claimedAt = new Date(T0 + HOUR - 1);
+    expect(await store.claimMemberNotified('spark1m', claimedAt)).toBe(true);
+    expect(await store.releaseMemberNotified('spark1m', claimedAt)).toBe(true);
+    // Past expiry the unpaid row goes, the claimed one stays and is still claimable.
+    expect(await store.pruneMember(new Date(T0 + HOUR))).toBe(1);
+    expect(await store.listOpenMember(new Date(T0 + HOUR))).toEqual([]);
+    const lastChance = new Date(T0 + HOUR + MEMBER_SPARK_PUSH_RETRY_MS - 1);
+    expect(await store.listRetryMember(lastChance)).toHaveLength(1);
+    expect(await store.pruneMember(lastChance)).toBe(0);
+    const over = new Date(T0 + HOUR + MEMBER_SPARK_PUSH_RETRY_MS);
+    expect(await store.listRetryMember(over)).toEqual([]);
+    expect(await store.claimMemberNotified('spark1m', over)).toBe(false);
+    expect(await store.pruneMember(over)).toBe(1);
+  });
+
+  it('never drops a claimed row at the cap', async () => {
+    const store = new InMemorySparkInvoiceStore();
+    await store.issueMember(member({ invoice: 'paid', createdAt: new Date(T0 - 1) }));
+    expect(await store.claimMemberNotified('paid', new Date(T0))).toBe(true);
+    expect(await store.releaseMemberNotified('paid', new Date(T0))).toBe(true);
+    for (let i = 0; i < MEMBER_SPARK_INVOICE_CAP; i += 1) {
+      await store.issueMember(
+        member({ invoice: `m${String(i).padStart(2, '0')}`, createdAt: new Date(T0) }),
+      );
+    }
+    expect(await store.listOpenMember(new Date(T0))).toHaveLength(MEMBER_SPARK_INVOICE_CAP);
+    expect((await store.listRetryMember(new Date(T0))).map((row) => row.invoice)).toEqual(['paid']);
   });
 
   it('prunes member invoices that expired at or before now', async () => {
@@ -304,6 +381,9 @@ describe('PostgresSparkInvoiceStore', () => {
     expect(sql.executes).toHaveLength(1);
     expect(sql.executes[0]?.text).toContain('ON CONFLICT (invoice) DO NOTHING');
     expect(sql.executes[0]?.text).toContain('DELETE FROM member_spark_invoice');
+    expect(sql.executes[0]?.text).toContain(
+      "WHERE account_id = $3 AND status = 'open' AND claimed_at IS NULL AND invoice <> $1",
+    );
     expect(sql.executes[0]?.params).toEqual([
       'spark1m',
       'pay',
@@ -328,44 +408,106 @@ describe('PostgresSparkInvoiceStore', () => {
         created_at: new Date(T0),
         expires_at: new Date(T0 + HOUR).toISOString(),
         status: 'open',
+        claimed_at: null,
       },
     ];
     const rows = await new PostgresSparkInvoiceStore(sql).listOpenMember(new Date(T0));
-    expect(sql.queries[0]?.text).toContain("WHERE status = 'open' AND expires_at > $1");
+    expect(sql.queries[0]?.text).toContain(
+      "WHERE status = 'open' AND claimed_at IS NULL AND expires_at > $1",
+    );
     expect(sql.queries[0]?.params).toEqual([new Date(T0).toISOString()]);
-    expect(rows).toEqual([{ ...member({ invoice: 'i1', receiverPubkey: 'p1' }), status: 'open' }]);
+    expect(rows).toEqual([
+      { ...member({ invoice: 'i1', receiverPubkey: 'p1' }), status: 'open', claimedAt: null },
+    ]);
   });
 
-  it('claims only an open, unexpired member invoice', async () => {
+  it('lists member invoices due for a push retry and maps their claim time', async () => {
+    const sql = new MockSql();
+    const base = {
+      kind: 'pay',
+      account_id: ACCOUNT,
+      receiver_pubkey: 'p1',
+      amount_sats: 21,
+      created_at: new Date(T0),
+      expires_at: new Date(T0 + HOUR),
+    };
+    sql.rows = [
+      { ...base, invoice: 'i1', status: 'open', claimed_at: new Date(T0 + 5) },
+      { ...base, invoice: 'i2', status: 'notified', claimed_at: new Date(T0 + 6).toISOString() },
+    ];
+    const now = new Date(T0 + 2 * HOUR);
+    const rows = await new PostgresSparkInvoiceStore(sql).listRetryMember(now);
+    expect(sql.queries[0]?.text).toContain(
+      "WHERE claimed_at IS NOT NULL AND expires_at > $1 AND (status = 'open' OR claimed_at <= $2)",
+    );
+    expect(sql.queries[0]?.params).toEqual([
+      new Date(now.getTime() - MEMBER_SPARK_PUSH_RETRY_MS).toISOString(),
+      new Date(now.getTime() - MEMBER_SPARK_CLAIM_LEASE_MS).toISOString(),
+    ]);
+    expect(rows.map((row) => [row.invoice, row.status, row.claimedAt])).toEqual([
+      ['i1', 'open', new Date(T0 + 5)],
+      ['i2', 'notified', new Date(T0 + 6)],
+    ]);
+  });
+
+  it('claims an open, unexpired member invoice or one due for a retry, with a claim time', async () => {
     const sql = new MockSql();
     const store = new PostgresSparkInvoiceStore(sql);
     sql.rows = [{ invoice: 'i1' }];
     expect(await store.claimMemberNotified('i1', new Date(T0))).toBe(true);
+    expect(sql.queries[0]?.text).toContain("SET status = 'notified', claimed_at = $2");
+    expect(sql.queries[0]?.text).toContain("(status = 'open' AND expires_at > $2)");
     expect(sql.queries[0]?.text).toContain(
-      "WHERE invoice = $1 AND status = 'open' AND expires_at > $2",
+      "OR (claimed_at IS NOT NULL AND expires_at > $3 AND (status = 'open' OR claimed_at <= $4))",
     );
-    expect(sql.queries[0]?.params).toEqual(['i1', new Date(T0).toISOString()]);
+    expect(sql.queries[0]?.params).toEqual([
+      'i1',
+      new Date(T0).toISOString(),
+      new Date(T0 - MEMBER_SPARK_PUSH_RETRY_MS).toISOString(),
+      new Date(T0 - MEMBER_SPARK_CLAIM_LEASE_MS).toISOString(),
+    ]);
     sql.rows = [];
     expect(await store.claimMemberNotified('i1', new Date(T0))).toBe(false);
   });
 
-  it('releases only a notified member invoice', async () => {
+  it('releases only its own notified claim and keeps the claim time', async () => {
     const sql = new MockSql();
     const store = new PostgresSparkInvoiceStore(sql);
     sql.rows = [{ invoice: 'i1' }];
-    expect(await store.releaseMemberNotified('i1')).toBe(true);
-    expect(sql.queries[0]?.text).toContain("SET status = 'open'");
-    expect(sql.queries[0]?.text).toContain("WHERE invoice = $1 AND status = 'notified'");
-    expect(sql.queries[0]?.params).toEqual(['i1']);
+    expect(await store.releaseMemberNotified('i1', new Date(T0))).toBe(true);
+    expect(sql.queries[0]?.text).toContain("SET status = 'open'\n");
+    expect(sql.queries[0]?.text).toContain(
+      "WHERE invoice = $1 AND status = 'notified' AND claimed_at = $2",
+    );
+    expect(sql.queries[0]?.params).toEqual(['i1', new Date(T0).toISOString()]);
     sql.rows = [];
-    expect(await store.releaseMemberNotified('i1')).toBe(false);
+    expect(await store.releaseMemberNotified('i1', new Date(T0))).toBe(false);
   });
 
-  it('prunes expired member invoices and counts them', async () => {
+  it('completes only its own notified claim by clearing the claim time', async () => {
+    const sql = new MockSql();
+    const store = new PostgresSparkInvoiceStore(sql);
+    sql.rows = [{ invoice: 'i1' }];
+    expect(await store.completeMemberNotified('i1', new Date(T0))).toBe(true);
+    expect(sql.queries[0]?.text).toContain('SET claimed_at = NULL');
+    expect(sql.queries[0]?.text).toContain(
+      "WHERE invoice = $1 AND status = 'notified' AND claimed_at = $2",
+    );
+    expect(sql.queries[0]?.params).toEqual(['i1', new Date(T0).toISOString()]);
+    sql.rows = [];
+    expect(await store.completeMemberNotified('i1', new Date(T0))).toBe(false);
+  });
+
+  it('prunes expired member invoices, keeping claimed ones in their retry window, and counts them', async () => {
     const sql = new MockSql();
     sql.rows = [{ invoice: 'a' }, { invoice: 'b' }];
     expect(await new PostgresSparkInvoiceStore(sql).pruneMember(new Date(T0))).toBe(2);
-    expect(sql.queries[0]?.text).toContain('WHERE expires_at <= $1');
-    expect(sql.queries[0]?.params).toEqual([new Date(T0).toISOString()]);
+    expect(sql.queries[0]?.text).toContain(
+      'WHERE expires_at <= $1 AND (claimed_at IS NULL OR expires_at <= $2)',
+    );
+    expect(sql.queries[0]?.params).toEqual([
+      new Date(T0).toISOString(),
+      new Date(T0 - MEMBER_SPARK_PUSH_RETRY_MS).toISOString(),
+    ]);
   });
 });

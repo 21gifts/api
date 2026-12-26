@@ -300,6 +300,7 @@ Public base URLs used in examples:
 | GET    | `/messages`                                          | none for active / Bearer                                          | Public active window with no header; otherwise Bearer. List top-level notes (+ visible `replyCount`); 409 if rules missing; name-copy notes without photo, extra stills, or video are omitted; About me text stays                                                                                                                                                                                                                                                                                                                                        |
 | GET    | `/messages/compose-target`                           | Bearer                                                            | Platform profile note `{ messageId, sats, firstPostFree }` for a 1-sat compose fee to 21.gifts                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | GET    | `/messages/places`                                   | Bearer                                                            | Live top-level forum pins; 409 if rules missing                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| GET    | `/messages/shops/public`                             | Public                                                            | Homepage map and table: listed, complete shop pins (the OpenCryptoPay set) with allowlisted fields, at most 1000, `Cache-Control: public, max-age=60`; 503 Messages are unavailable                                                                                                                                                                                                                                                                                                                                                                       |
 | GET    | `/shops`                                             | Public                                                            | Public. shops of { npub, name, place }, optional nextCursor, limit default 20 max 100, 400 Invalid limit / Invalid cursor, 503 Shops are unavailable.                                                                                                                                                                                                                                                                                                                                                                                                     |
 | GET    | `/shops/:npub`                                       | Public                                                            | Public shop by npub; known hex redirects; a shop that is no longer public is 410                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | POST   | `/messages`                                          | Bearer                                                            | Post text/photo; 409 if rules/name/username/verified wallet missing; 403 text-only below verified, except the free first post and a reply on the own note                                                                                                                                                                                                                                                                                                                                                                                                 |
@@ -2407,10 +2408,12 @@ Invalid username, unknown account, or no receiving address (no verified
 wallet with the LNURL server configured) → **Response** `404`
 `{ "error": "Not found" }`. Missing or invalid JSON, a non-integer, or an
 amount outside the window → **Response** `400`
-`{ "error": "Enter a whole number of sats" }`. Resolve or store failure, an
-empty or non-safe-integer window, a failed invoice fetch, or a BOLT11 that
-is missing, not a safe integer amount, or not the requested amount →
-**Response** `502` `{ "error": "Lightning Address could not be resolved" }`.
+`{ "error": "Enter a whole number of sats" }`. A resolve failure, a failed
+account or charge lookup, an empty or non-safe-integer window, a failed
+invoice fetch, or a BOLT11 that is missing, not a safe integer amount, or not
+the requested amount → **Response** `502`
+`{ "error": "Lightning Address could not be resolved" }`. A failed store of
+the member Spark invoice is not a 502 (see above).
 
 ### `POST /pay/:username/payment`
 
@@ -4663,6 +4666,14 @@ Set the owner fan-out filter. Bearer session required (same as
 ```
 
 `level` must be `all`, `active`, `mentions`, or `none`.
+
+`all` keeps every living-room event. `mentions` keeps only events personal
+to the owner: a reply or zap on the owner's own note, or an `@username`
+mark of the owner (`forum_mention`). `active` keeps everything `mentions`
+keeps, plus events whose related top-level note has sats (a zap also counts
+when it has an amount). `none` keeps none of the living-room stream,
+including the dedicated `@username` channel. Fan-out and
+`GET /notifications` apply the same rule.
 
 Missing/invalid bearer → **Response** `401` `{ "error": "Unauthorized" }`.
 
@@ -7917,6 +7928,38 @@ stored identity; otherwise it is JSON null.
 live top-level rows with both coordinates. Replies and hidden notes are
 excluded.
 
+### `GET /messages/shops/public`
+
+Public, read-only, no session; a bearer is ignored. Registered before
+`GET /messages/:id`. Lists the shops for the 21.gifts homepage map and table:
+exactly the set the OpenCryptoPay place push publishes. The store read
+(`listShopPins`) takes live top-level notes with both coordinates, the shop
+tag, a till account and a shop identity, newest first (`created_at` desc,
+`id` desc), capped at **1000** rows. The route then keeps a row only when it
+is a listed shop (`shopNpub` set) and `shopOcpPlaceInput` accepts it
+(`shopPlaceProblem` and `shopTextProblem`). The cap is a bound on rows read,
+applied before that gate: rows the gate drops still count toward it. Body:
+
+```json
+{ "shops": [{ "id", "name", "description", "lat", "lng", "street", "houseNumber", "postalCode", "city", "country", "countryCode", "shopNpub", "photoUrl?" }] }
+```
+
+`name` is the pin label, `description` is `shopDescription` of the note text,
+the address parts are the pin's structured address, `countryCode` is
+`placeCountryCode` of the coordinates (or `null`), and `photoUrl` is the public
+`GET /messages/:id/photo.<ext>` URL, present only when the note has a photo.
+No other field is sent: no author name, account id, creation time, author
+pubkey or till account. Pins that are not shops, unlisted or incomplete shops,
+replies and hidden notes are absent. **200** carries
+`Cache-Control: public, max-age=60`. A store failure is **503**
+`{ "error": "Messages are unavailable" }` with `Cache-Control: no-store` and
+logs `messages.shops_public.failed`.
+
+`GET /shops` stays the paged directory of every public shop (no pin or
+address required, `{ npub, name, place }`, 20 per page by default) that the
+shop pages and NIP-05 use; this route is the unpaged, complete-only map set
+with the map's address and photo fields.
+
 ### `GET /messages/compose-target`
 
 Bearer session required. After auth, `requireAction(account, 'forum.post')`
@@ -10016,7 +10059,17 @@ the 1000, and not necessarily the page length). A generic row whose
 matching mention is outside the 1000-row scan stays. Member JSON never
 includes recipient or actor account ids. Each
 item `type` is `"forum_post"`, `"forum_reply"`, `"forum_mention"`, `"zap"`,
-`"moderator_appointed"`, or `"moderator_proposal"`.
+`"heart"`, `"moderator_appointed"`, or `"moderator_proposal"`.
+
+Each item carries a required boolean `personal`: true exactly when level
+`mentions` would keep that row (`notificationsMatchingLevel` at
+`mentions`, whatever the owner's own level is). `moderator_appointed`,
+`moderator_proposal`, `heart`, and `forum_mention` are always personal.
+`forum_reply` and `zap` are personal when the parent note's author is the
+recipient, so a `forum_reply` or `zap` whose parent is missing is not
+personal. `forum_post` is never
+personal. `personal` does not change which rows are listed, their order,
+the 200 cap, or `unreadCount`, and it exposes no account id.
 
 Missing/invalid/expired bearer → **Response** `401`:
 
@@ -10043,7 +10096,8 @@ Success → **Response** `200`:
       "name": "Bob",
       "text": "bob reply",
       "createdAt": "2026-09-12T12:00:00.000Z",
-      "readAt": null
+      "readAt": null,
+      "personal": true
     }
   ],
   "unreadCount": 1
@@ -10136,7 +10190,10 @@ Success → **Response** `200`:
 ### `POST /notifications/:id/read`
 
 Bearer session required. `:id` is a UUID. Marks one notification read and
-returns that `PublicNotification` with `readAt` set. A `moderator_proposal`
+returns that `PublicNotification` with `readAt` set, including `personal`
+from the same rule as the list (the parent note is looked up; a `forum_reply`
+or `zap` whose parent is missing is not personal; a failed parent lookup still answers **200** with
+`personal: false` and logs `notifications.read.personal_failed`). A `moderator_proposal`
 row is **200** with `readAt` still `null` (mark-read does not dismiss it).
 Unknown id, another account's notification, or a non-uuid `:id` → **404**
 `{ "error": "Not found" }`. Same **401** / **503** as list.
@@ -10337,30 +10394,44 @@ stores its Spark invoice in `member_spark_invoice` (`docs/schema/spark_invoice.s
 `invoice` (primary key), `kind` (`pay`), `account_id`, `receiver_pubkey`
 (the verified wallet key the invoice pays), `amount_sats`, `created_at` (read
 from the clock after `pr` is minted, just before the store), `expires_at` (60
-minutes after `created_at`, the same window as zap invoices), and `status` (`open` / `notified`). Covered by `trg_db_change`.
-The route has no session, so each account keeps at most 20 open member
-invoices: the one just stored plus its 19 newest other open ones. Storing one
-more deletes the oldest of the others in the same statement, and a payment of
-that deleted invoice gets no push. Concurrent requests for one account can
-each miss the others' rows and briefly leave more open rows; the account's
-next store trims back. The same worker tick first deletes every member invoice
-whose `expires_at` has passed, then asks the coordinator about the open ones.
-For one reported `FINALIZED` it first claims the row: one conditional write
-moves it to `notified` only while it still exists, is `open`, and its
-`expires_at` is after a clock reading taken after the coordinator answered, so
-an invoice deleted at the cap or expired during the coordinator call gets no
-push. Only after that claim it runs the receive push of
+minutes after `created_at`, the same window as zap invoices), `status` (`open` / `notified`), and `claimed_at` (the time of the worker's
+last push claim, set once the coordinator reported the invoice finalized, and
+cleared once the push call returned). Covered by `trg_db_change`.
+The route has no session, so each account keeps at most 20 open, unclaimed
+member invoices: the one just stored plus its 19 newest other ones. Storing
+one more deletes the oldest of the others in the same statement, and a
+payment of that deleted invoice gets no push; a row with a `claimed_at` is
+never deleted this way. Concurrent requests for one account can each miss the
+others' rows and briefly leave more open rows; the account's next store trims
+back. The same worker tick first deletes every member invoice whose
+`expires_at` has passed, except one with a `claimed_at` (its payment was
+confirmed finalized and its push has not finished): that row is kept until 60
+minutes after `expires_at`. It then retries the push of every row with a
+`claimed_at` inside that window that is `open` (its push call failed) or
+whose claim is at least 60 seconds old (the push call never returned, for
+example the process stopped, or the hand-back failed), without asking the
+coordinator again. Then it asks the coordinator about the open, unclaimed
+ones. For one reported `FINALIZED` it first claims the row: one conditional
+write moves it to `notified` and sets `claimed_at` only while it still
+exists, is `open`, and its `expires_at` is after a clock reading taken after
+the coordinator answered, so an invoice deleted at the cap or expired during
+the coordinator call gets no push; a retry claims the same way under the
+retry conditions above. Only after that claim it runs the receive push of
 `POST /webhooks/lnurl` (`notifyPaymentReceived`) with the stored wallet key and
 amount, no zap request (so no sender name), and the lower-case SHA-256 hex of
 the invoice string as its payment key, and logs `payment_received` with the
-outcome and `kind`. The push claim (`push_payment_received`) holds that key,
-so a repeated tick or a restart never pushes twice. A failed push call logs
-`payment_received.failed` and moves the row back to `open` for the next tick;
-a process that stops between the claim and the push leaves the row `notified`
-without a push. An unpaid invoice is never pushed for.
+outcome and `kind`; it then clears `claimed_at` (a failed write logs
+`payment_received.complete_failed`, and the row is retried once its claim is
+60 seconds old). The push claim (`push_payment_received`) holds that key,
+so a repeated tick, a retry, or a restart never pushes twice. A failed push
+call logs `payment_received.failed` and moves the row back to `open` with its
+`claimed_at` kept, so the next tick retries it; a failed move back logs
+`payment_received.release_failed`, and the row is retried once its claim is
+60 seconds old. A row whose push never succeeded within 60 minutes after
+`expires_at` is deleted without a push. An unpaid invoice is never pushed for.
 A boot with `DATABASE_URL` whose Spark invoice worker is off (free in-app
 payments or the LNURL server not configured) still deletes the member
-invoices whose `expires_at` has passed: once at boot and then every hour,
+invoices the worker would delete: once at boot and then every hour,
 without asking the coordinator, so rows stored while the feature was on do
 not stay. A failed delete logs `spark.member_invoice.prune_failed`.
 

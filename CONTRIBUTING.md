@@ -192,7 +192,7 @@ provider, so their tests assert the empty `GET /fx/spot` result for the pinned r
 `PAYOUT_SIGNER=fond`, and whose invoice path needs the pinned-off LNURL configuration;
 `PostgresShopIdentityStore` and `migrateShopIdentitySchema`, which need `DATABASE_URL`;
 `signEventForShop`, which only the Nostr worker calls (it needs `DATABASE_URL`, `NOSTR_NSEC_KEK`, and a publisher);
-`shopOcpPlaceInput`, `runOcpPlaceOutboxPass`, `runOcpPhotoOutboxPass`, `ocpPhotoSetHash`, `queueAllShopPlaces`, `queueAllShopPhotos`, and `startOcpOutboxWorker`, which need the OpenCryptoPay map target (`OCP_MAP_BASE_URL` + `OCP_PLACE_INGEST_TOKEN`);
+`runOcpPlaceOutboxPass`, `runOcpPhotoOutboxPass`, `ocpPhotoSetHash`, `queueAllShopPlaces`, `queueAllShopPhotos`, and `startOcpOutboxWorker`, which need the OpenCryptoPay map target (`OCP_MAP_BASE_URL` + `OCP_PLACE_INGEST_TOKEN`);
 `normalizeSparkPubkey`, `IpRateLimiter`, `callLnurlServer`, `walletPayRequest`,
 `lnurlServerRoutes`, `accountByReceivingAddress`, `readLookupAnswer`, `forwardRecoveryLookup`, `settleDecision`, `settleAfterLookup`, `fetchSparkAddressBalance` (the previous-wallet list),
 `startPasskeyRecovery` (social recovery begin answers 503 first), `lnurlTransferFromMessage`, `lnurlTransferToMessage`, `verifyLnurlDerSignature` (the address transfer route),
@@ -269,7 +269,8 @@ default project keeps the pins above, so its outcomes do not change.
 `request.get/post/delete` or a function has no matching
 `test('Function: <Name> …')` title. The check reads `e2e/**/*.spec.ts` only.
 Adding a route or export without an e2e call in the **same PR** is an
-undeclared deviation and is rejected. CI runs `e2e:check` then `e2e`.
+undeclared deviation and is rejected. CI runs `e2e:check`; the tests themselves run by topic
+([Heavy test runs and response times](#heavy-test-runs-and-response-times)).
 
 ### Durable writes (hard requirement)
 
@@ -363,7 +364,7 @@ prose, no enum values). Every change to a schema (`*_SCHEMA_SQL`,
 `migrate*Schema`, repairs) **must** regenerate it in the same PR with
 `DATABASE_URL=postgres://gifts:gifts@127.0.0.1:5432/gifts bun run db:docs`
 (needs a Postgres 16 where the user may create databases; the generator uses a
-scratch database). `bun run test:postgres` (CI step "Postgres driver") fails
+scratch database). The heavy test run `database reference` fails
 when the committed pages differ; `bun run db:docs:check` prints the differing
 paths. `docs/schema/*.sql` stay the DDL reference per store; they are not
 replaced. Tables created outside this service (today `gift`) are built from
@@ -528,7 +529,7 @@ The wallet rule in detail:
 - Vitest stays free of `DATABASE_URL`. `bun run test:postgres` is a separate Bun test against
   Postgres. `$n::text[]` and `$n::uuid[]` parameters must be one array-literal string
   (`postgresTextArrayLiteral` for text). A JavaScript array is `malformed array literal` under
-  Bun `SQL.unsafe`. CI runs this script and fails if `DATABASE_URL` is missing.
+  Bun `SQL.unsafe`. It fails if `DATABASE_URL` is missing; the heavy test runs start its tests by topic.
 - A replay or dedupe test for a signed Nostr event embeds the first event's JSON string byte
   for byte (`externalZapFixture({ …, description: first.description })`), not a freshly
   signed one. `finalizeEvent` keeps the id but gives a new signature, so a re-signed 9734
@@ -539,20 +540,84 @@ The wallet rule in detail:
   only the end state. Line hit counts: `bun run test:coverage -- --coverage.reporter=json`,
   then `coverage/coverage-final.json`; the text table shortens line numbers.
 
+### Heavy test runs and response times
+
+Two lists hold the last real result of everything that is too slow to repeat for every change:
+
+- `docs/test-results.csv`: one row per heavy test run. Heavy are the Postgres tests in
+  `integration/` and the Playwright tests in `e2e/`; every other check is light. The runs are cut
+  by topic in `scripts/heavy-runs/runs.json`. The live loan (`scripts/loan-e2e/`) pays real
+  invoices and is no run of the list.
+- `docs/response-times.csv`: one row per HTTP endpoint of the code. The bound is 100 ms.
+
+A row of zeros has no result yet. Values come only from a real run, through the scripts, never by
+hand and never estimated. Nothing is run or measured against production, a real provider, a real
+wallet or a real payment.
+
+**A pull request** renews every row it touches, on its finished state, and no other row:
+
+- It touches a run when it changes one of its tests, with the helpers of the test file it uses, or a
+  file of its topic, and an endpoint when it changes its handler or a function the handler calls
+  itself.
+- A shared file (`central` in `runs.json`, dependencies, test helpers) touches no row by itself.
+- A touched run has to be green. A response time over the bound is entered as it is and named in
+  the pull request.
+- Never run a whole suite for a pull request. One run at a time.
+- CI starts no heavy test. It is red until every touched row is renewed, after the last change of
+  what it covers.
+
+**A release** into `main` needs every row of both lists green, within the bound and at most 72
+hours old. CI judges this when the head of the pull request into `main` moves; nothing renews a row by
+itself. Whoever releases runs the due rows (`--due` names them), one at a time, brings them into
+`develop` with a pull request. When the last run of the job is older than an hour, whoever releases
+re-runs it right before the merge: that judges the age of the rows again.
+
+**`ignored_until`**, the last column of both lists, takes a row out of this until a time at most 30
+days ahead. The row keeps its value and every report names it. Ignore a row only for a red result, a
+time over the bound or a missing measurement the pull request did not cause, and name the row and its
+cause in the pull request. A green result, or a time within the bound, empties the column.
+
+```bash
+node scripts/heavy-runs/run.mjs                          # names the runs and what each needs
+node scripts/heavy-runs/run.mjs '<name>' | tee run.log   # one run; Docker for a Postgres run
+node scripts/heavy-runs/enter.mjs run.log                # enters its result
+node scripts/heavy-runs/check.mjs --base origin/develop  # the runs a change touches
+node scripts/heavy-runs/check.mjs                        # what a release finds due
+
+node scripts/response-times/measure.mjs --base origin/develop # measures and enters what a change touches
+node scripts/response-times/measure.mjs '<endpoint>' ...      # these; without a name every endpoint
+node scripts/response-times/check.mjs --base origin/develop   # the endpoints a change touches
+node scripts/response-times/check.mjs                         # what a release finds due
+
+node scripts/heavy-runs/enter.mjs --ignore 2027-01-10T00:00:00Z '<name>'         # or --unignore
+node scripts/response-times/update.mjs --ignore 2027-01-10T00:00:00Z '<endpoint>'
+```
+
+A measurement needs Docker and the packages. It boots the api with a Postgres of its own in a network
+without a way out, with the stand-ins of `e2e/shop-payment/` for the outside services, and sends the
+requests of `e2e/response-times/requests.ts`; the slowest answer of an endpoint is its value. A new
+endpoint gets its request there. The database is small, and a stand-in answers at once: the time an
+outside service or a large table costs in production is not in the values.
+
+Both checks take `--due` to print only the names of the due rows. After a change of the endpoints
+run `node scripts/response-times/update.mjs`, after one of the runs
+`node scripts/heavy-runs/enter.mjs --sync`: they add the new rows and remove the old ones. A new
+file of `src/` needs an entry in `runs.json`. A Playwright test in `e2e/*.spec.ts` belongs to the
+run of the function or endpoint its title names; any other title goes into `titles` of its run.
+
 ### Before every push (the same checks CI runs)
 
 ```bash
 bun run typecheck
 bun run lint
 node --test scripts/db-change-notice.test.mjs
+node --test scripts/lists/lists.test.mjs
 bun run handbook:check
 bun run e2e:check
 bun run test:coverage
-# Postgres driver (Bun test, not Vitest); fails if DATABASE_URL is missing
-DATABASE_URL=postgres://gifts:gifts@127.0.0.1:5432/gifts bun run test:postgres
-DATABASE_URL=postgres://gifts:gifts@127.0.0.1:5432/gifts bun run db:docs:check
 bun run build
-bun run e2e
+node scripts/heavy-runs/check.mjs --base origin/develop
+node scripts/response-times/check.mjs --base origin/develop
 ```
 
 CI will fail on the same conditions; catching them locally is faster.
@@ -566,13 +631,14 @@ at commit `b421c4a7c957738187aa620a44e2f115dd939bd1`. Repo job selection:
 `.github/pr-guard.json`. `dfx pr guard` is
 [wired in](https://github.com/DFXswiss/agent/blob/b421c4a7c957738187aa620a44e2f115dd939bd1/docs/a38-guard.md#how-fork-github-actions-are-meant-to-work).
 
-This is a **public** repository. GitHub-hosted runners execute the heavy suite
+This is a **public** repository. GitHub-hosted runners execute the light checks
 (typecheck, handbook completeness, e2e completeness, Vitest with the coverage
-gate, the Postgres driver test, the production build, and the end-to-end HTTP
-tests). A38 does not replace those GitHub checks. The author report only
-covers the light local job in `.github/a38.json` (`bun install --frozen-lockfile`,
-then `bun run lint` and `node --test scripts/db-change-notice.test.mjs`, with `CI=true`). Do not run Vitest, the Postgres driver
-test, the production build, or Playwright locally for A38.
+gate, the production build, and the check of the entered results of the touched
+heavy test runs and response times). A38 does not replace those GitHub checks.
+The author report only covers the light local job in `.github/a38.json`
+(`bun install --frozen-lockfile`, then `bun run lint` and the two script tests
+`scripts/db-change-notice.test.mjs` and `scripts/lists/lists.test.mjs`, with
+`CI=true`). Do not run Vitest, the production build, or a heavy test locally for A38.
 
 Draft pull requests run the GitHub CI jobs. GitHub holds fork runs from
 external contributors as `action_required`. Ready does not start CI. After a
@@ -672,16 +738,16 @@ More will be added as concrete subsystems that need runtime configuration
 
 ## CI / CD
 
-| Workflow                | Trigger                                                                           | Action                                                                                                                                                                                                                      |
-| ----------------------- | --------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ci.yaml`               | PR (including drafts); not `ready_for_review`                                     | Lint (`bun run lint` on Bun) + typecheck + handbook + e2e-check + test (100% coverage) + test:postgres + build + e2e; **10 minutes** for Lint, **15** for the rest                                                          |
-| `db-change-notice.yaml` | PR into `develop`, `staging`, or `main` (opened, edited, synchronize, reopened)   | Require the visible `⚠️ 🗄️ Attention: database change` line for schema or database-access changes; rules from the base commit; runs no PR code. A same-repository release `staging` → `develop` or `develop` → `main` skips |
-| `loan-e2e.yml`          | `workflow_dispatch` only                                                          | Checks out this repo and `21gifts/app` (default ref `staging`) and runs the live loan through the app screens. Not a pull-request job. Six-hour cap. Pays real Spark invoices.                                              |
-| `deploy-dev.yaml`       | push to `develop`                                                                 | Docker build → push `21gifts/api:beta` and `21gifts/api:beta-<sha>` → notify → wait for deploy                                                                                                                              |
-| `deploy-staging.yaml`   | push to `staging`                                                                 | Docker build → push `21gifts/api:staging` and `21gifts/api:staging-<sha>` → notify → wait for deploy                                                                                                                        |
-| `deploy-prd.yaml`       | push to `main`                                                                    | Docker build → push `21gifts/api:latest` and `21gifts/api:latest-<sha>` → notify → wait for deploy                                                                                                                          |
-| `auto-release-pr.yaml`  | push to `develop` or `staging`                                                    | Open a missing release only (`staging → develop`, and `develop → main`). Leave an open release unchanged. Skip `staging → develop` when that diff has no file changes.                                                      |
-| `a38-guard.yml`         | `pull_request_target`; PR comments; `workflow_run`; schedule; `workflow_dispatch` | `dfx pr guard` verifies the A38 report, releases held fork runs of `ci.yaml` and `db-change-notice.yaml`, and sets ready; never checks out the PR code                                                                      |
+| Workflow                | Trigger                                                                           | Action                                                                                                                                                                                                                                                |
+| ----------------------- | --------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ci.yaml`               | PR (including drafts); not `ready_for_review`                                     | Lint (`bun run lint` on Bun) + script tests + typecheck + handbook + e2e-check + test (100% coverage) + build + results of the touched heavy test runs and response times (into `main`: of all of them); **10 minutes** for Lint, **15** for the rest |
+| `db-change-notice.yaml` | PR into `develop`, `staging`, or `main` (opened, edited, synchronize, reopened)   | Require the visible `⚠️ 🗄️ Attention: database change` line for schema or database-access changes; rules from the base commit; runs no PR code. A same-repository release `staging` → `develop` or `develop` → `main` skips                           |
+| `loan-e2e.yml`          | `workflow_dispatch` only                                                          | Checks out this repo and `21gifts/app` (default ref `staging`) and runs the live loan through the app screens. Not a pull-request job. Six-hour cap. Pays real Spark invoices.                                                                        |
+| `deploy-dev.yaml`       | push to `develop`                                                                 | Docker build → push `21gifts/api:beta` and `21gifts/api:beta-<sha>` → notify → wait for deploy                                                                                                                                                        |
+| `deploy-staging.yaml`   | push to `staging`                                                                 | Docker build → push `21gifts/api:staging` and `21gifts/api:staging-<sha>` → notify → wait for deploy                                                                                                                                                  |
+| `deploy-prd.yaml`       | push to `main`                                                                    | Docker build → push `21gifts/api:latest` and `21gifts/api:latest-<sha>` → notify → wait for deploy                                                                                                                                                    |
+| `auto-release-pr.yaml`  | push to `develop` or `staging`                                                    | Open a missing release only (`staging → develop`, and `develop → main`). Leave an open release unchanged. Skip `staging → develop` when that diff has no file changes.                                                                                |
+| `a38-guard.yml`         | `pull_request_target`; PR comments; `workflow_run`; schedule; `workflow_dispatch` | `dfx pr guard` verifies the A38 report, releases held fork runs of `ci.yaml` and `db-change-notice.yaml`, and sets ready; never checks out the PR code                                                                                                |
 
 Images target `linux/arm64`. Every deploy also pushes the image as
 `21gifts/api:<tag>-<sha>`, where `<tag>` is that workflow's moving tag (`beta`,

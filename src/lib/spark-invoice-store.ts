@@ -42,6 +42,18 @@ export type SparkInvoiceIssue = Omit<SparkInvoiceRow, 'status' | 'transferId' | 
 /** Open member Spark invoices kept per receiving account; older ones are dropped. */
 export const MEMBER_SPARK_INVOICE_CAP = 20;
 
+/**
+ * How long a push claim on a member invoice holds. A claim whose push call
+ * never returned (or whose hand-back failed) can be claimed again after it.
+ */
+export const MEMBER_SPARK_CLAIM_LEASE_MS = 60_000;
+
+/**
+ * How long after `expiresAt` a member invoice whose payment was confirmed
+ * finalized is kept and its push retried while the push has not succeeded.
+ */
+export const MEMBER_SPARK_PUSH_RETRY_MS = 60 * 60_000;
+
 /** One member Spark invoice handed out by `POST /pay/:username/invoice`. */
 export interface MemberSparkInvoiceRow {
   /** The `spark1…` invoice string; primary key. */
@@ -56,17 +68,30 @@ export interface MemberSparkInvoiceRow {
   amountSats: number;
   /** When the invoice was handed out. */
   createdAt: Date;
-  /** End of the watch window; the worker stops polling the row and deletes it after it. */
+  /**
+   * End of the watch window: the worker stops polling the row after it and
+   * deletes it, unless its payment was confirmed finalized and its push has not
+   * succeeded (then it is kept up to {@link MEMBER_SPARK_PUSH_RETRY_MS} longer).
+   */
   expiresAt: Date;
   /**
-   * `open` until the worker handled the finalized transfer, then `notified`,
-   * whether or not that queued a push (for example no device or notifications off).
+   * `notified` while the worker holds a push claim on the row and once the push
+   * call returned, whether or not that queued a push (for example no device or
+   * notifications off); `open` otherwise, also after a failed push call.
    */
   status: 'open' | 'notified';
+  /**
+   * When the worker last claimed the row for its push, after the coordinator
+   * reported the transfer finalized; `null` before that and again once the
+   * push call returned. A row with a claim time is retried without asking the
+   * coordinator again: at once when `open`, after
+   * {@link MEMBER_SPARK_CLAIM_LEASE_MS} when still `notified`.
+   */
+  claimedAt: Date | null;
 }
 
-/** Fields the caller sets when storing a member invoice; the store sets status `open`. */
-export type MemberSparkInvoiceIssue = Omit<MemberSparkInvoiceRow, 'status'>;
+/** Fields the caller sets when storing a member invoice; the store sets status `open` and no claim. */
+export type MemberSparkInvoiceIssue = Omit<MemberSparkInvoiceRow, 'status' | 'claimedAt'>;
 
 /** Persistence port for issued Spark invoices. */
 export interface SparkInvoiceStore {
@@ -102,43 +127,73 @@ export interface SparkInvoiceStore {
   ): Promise<boolean>;
   /**
    * Store a member Spark invoice and keep it plus that account's newest
-   * other open member invoices, {@link MEMBER_SPARK_INVOICE_CAP} open rows in
-   * all; older open ones are deleted. Concurrent calls for one account can
-   * briefly leave more open rows; the next call trims back.
+   * other open, unclaimed member invoices, {@link MEMBER_SPARK_INVOICE_CAP}
+   * such rows in all; older ones are deleted. A row with a claim time (its
+   * payment was confirmed finalized) is never trimmed. Concurrent calls for one
+   * account can briefly leave more open rows; the next call trims back.
    *
    * @param row - New member invoice.
    * @returns Resolves when stored.
    */
   issueMember(row: MemberSparkInvoiceIssue): Promise<void>;
   /**
-   * Open member invoices that expire after `now`, oldest first.
+   * Open member invoices never claimed (`claimedAt` null) that expire after
+   * `now`, oldest first: the rows to ask the coordinator about.
    *
    * @param now - Current time.
-   * @returns Open rows, oldest first.
+   * @returns Open unclaimed rows, oldest first.
    */
   listOpenMember(now: Date): Promise<MemberSparkInvoiceRow[]>;
   /**
-   * Claim a member invoice for its push: change it from `open` to `notified`
-   * only while it still exists, is `open`, and expires after `now`, in one
-   * conditional write.
+   * Member invoices whose payment was confirmed finalized and whose push is
+   * due again, oldest first: a claim time is set, `expiresAt` plus
+   * {@link MEMBER_SPARK_PUSH_RETRY_MS} is after `now`, and the row is `open`
+   * (its push call failed) or its claim is at least
+   * {@link MEMBER_SPARK_CLAIM_LEASE_MS} old (the push call never returned or
+   * the hand-back failed).
+   *
+   * @param now - Current time.
+   * @returns Rows to claim again without asking the coordinator, oldest first.
+   */
+  listRetryMember(now: Date): Promise<MemberSparkInvoiceRow[]>;
+  /**
+   * Claim a member invoice for its push, in one conditional write: set it to
+   * `notified` with claim time `now` while it still exists and either is
+   * `open` and expires after `now`, or is due again as
+   * {@link SparkInvoiceStore.listRetryMember} describes.
    *
    * @param invoice - The `spark1…` invoice string.
-   * @param now - Current time.
+   * @param now - Current time; stored as the claim time.
    * @returns `true` only when this call claimed the row; `false` when it was
-   *   deleted (pruned, or dropped at the cap), is already `notified`, or has
-   *   expired.
+   *   deleted (pruned, or dropped at the cap), is `notified` under a live claim
+   *   or after its push, has expired unclaimed, or is past its retry window.
    */
   claimMemberNotified(invoice: string, now: Date): Promise<boolean>;
   /**
-   * Hand a claimed member invoice back: change it from `notified` to `open`,
-   * so the next worker tick tries its push again.
+   * Hand a claim back after a failed push call: change the row from
+   * `notified` to `open` while it still carries the claim time `claimedAt`.
+   * The claim time stays, so the next tick retries the push without asking the
+   * coordinator and a prune keeps the row until its retry window ends.
    *
    * @param invoice - The `spark1…` invoice string.
-   * @returns `true` only when this call changed the row from `notified`.
+   * @param claimedAt - The claim time this worker stored.
+   * @returns `true` only when this call changed the row.
    */
-  releaseMemberNotified(invoice: string): Promise<boolean>;
+  releaseMemberNotified(invoice: string, claimedAt: Date): Promise<boolean>;
   /**
-   * Delete member invoices that expired at or before `now`.
+   * Finish a claim after the push call returned: clear the claim time of a
+   * `notified` row that still carries `claimedAt`, so it is never retried and
+   * a prune deletes it once `expiresAt` has passed.
+   *
+   * @param invoice - The `spark1…` invoice string.
+   * @param claimedAt - The claim time this worker stored.
+   * @returns `true` only when this call changed the row.
+   */
+  completeMemberNotified(invoice: string, claimedAt: Date): Promise<boolean>;
+  /**
+   * Delete member invoices that expired at or before `now`, except a row with
+   * a claim time (payment confirmed finalized, push not finished) while
+   * `expiresAt` plus {@link MEMBER_SPARK_PUSH_RETRY_MS} is after `now`.
    *
    * @param now - Current time.
    * @returns How many rows were deleted.
@@ -172,6 +227,7 @@ export const SPARK_INVOICE_SCHEMA_SQL: readonly string[] = [
   expires_at timestamptz NOT NULL,
   status text NOT NULL CHECK (status IN ('open', 'notified'))
 )`,
+  `ALTER TABLE member_spark_invoice ADD COLUMN IF NOT EXISTS claimed_at timestamptz`,
   `CREATE INDEX IF NOT EXISTS member_spark_invoice_account_open_idx
   ON member_spark_invoice (account_id, created_at) WHERE status = 'open'`,
   `CREATE INDEX IF NOT EXISTS member_spark_invoice_expires_idx
@@ -202,7 +258,17 @@ function copyMemberRow(row: MemberSparkInvoiceRow): MemberSparkInvoiceRow {
     ...row,
     createdAt: new Date(row.createdAt.getTime()),
     expiresAt: new Date(row.expiresAt.getTime()),
+    claimedAt: row.claimedAt === null ? null : new Date(row.claimedAt.getTime()),
   };
+}
+
+/** A claimed member row whose push is due again at `now` (see `listRetryMember`). */
+function memberPushDue(row: MemberSparkInvoiceRow, now: number): boolean {
+  return (
+    row.claimedAt !== null &&
+    row.expiresAt.getTime() + MEMBER_SPARK_PUSH_RETRY_MS > now &&
+    (row.status === 'open' || row.claimedAt.getTime() + MEMBER_SPARK_CLAIM_LEASE_MS <= now)
+  );
 }
 
 /** Oldest first, ties by invoice string. */
@@ -273,21 +339,22 @@ export class InMemorySparkInvoiceStore implements SparkInvoiceStore {
 
   /**
    * Store a member invoice (an existing invoice string is kept), then keep
-   * it plus that account's newest other open member invoices,
-   * {@link MEMBER_SPARK_INVOICE_CAP} open rows in all.
+   * it plus that account's newest other open, unclaimed member invoices,
+   * {@link MEMBER_SPARK_INVOICE_CAP} such rows in all.
    *
    * @param row - New member invoice.
    * @returns Resolves when stored.
    */
   async issueMember(row: MemberSparkInvoiceIssue): Promise<void> {
     if (!this.#members.has(row.invoice)) {
-      this.#members.set(row.invoice, copyMemberRow({ ...row, status: 'open' }));
+      this.#members.set(row.invoice, copyMemberRow({ ...row, status: 'open', claimedAt: null }));
     }
     const others = [...this.#members.values()]
       .filter(
         (member) =>
           member.accountId === row.accountId &&
           member.status === 'open' &&
+          member.claimedAt === null &&
           member.invoice !== row.invoice,
       )
       .sort(byCreatedAt);
@@ -300,43 +367,71 @@ export class InMemorySparkInvoiceStore implements SparkInvoiceStore {
   }
 
   /**
-   * Open member invoices that expire after `now`, oldest first.
+   * Open, never claimed member invoices that expire after `now`, oldest first.
    *
    * @param now - Current time.
    * @returns Copies of the matching rows.
    */
   async listOpenMember(now: Date): Promise<MemberSparkInvoiceRow[]> {
     return [...this.#members.values()]
-      .filter((row) => row.status === 'open' && row.expiresAt.getTime() > now.getTime())
+      .filter(
+        (row) =>
+          row.status === 'open' &&
+          row.claimedAt === null &&
+          row.expiresAt.getTime() > now.getTime(),
+      )
       .sort(byCreatedAt)
       .map(copyMemberRow);
   }
 
   /**
-   * Claim an open member invoice that expires after `now`.
+   * Claimed member invoices whose push is due again at `now`, oldest first.
+   *
+   * @param now - Current time.
+   * @returns Copies of the matching rows.
+   */
+  async listRetryMember(now: Date): Promise<MemberSparkInvoiceRow[]> {
+    return [...this.#members.values()]
+      .filter((row) => memberPushDue(row, now.getTime()))
+      .sort(byCreatedAt)
+      .map(copyMemberRow);
+  }
+
+  /**
+   * Claim an open member invoice that expires after `now`, or one whose push
+   * is due again, with claim time `now`.
    *
    * @param invoice - The `spark1…` invoice string.
    * @param now - Current time.
-   * @returns `true` only when this call changed the row from `open`.
+   * @returns `true` only when this call claimed the row.
    */
   async claimMemberNotified(invoice: string, now: Date): Promise<boolean> {
     const row = this.#members.get(invoice);
-    if (row === undefined || row.status !== 'open' || row.expiresAt.getTime() <= now.getTime()) {
+    if (row === undefined) {
       return false;
     }
-    this.#members.set(invoice, { ...row, status: 'notified' });
+    const fresh = row.status === 'open' && row.expiresAt.getTime() > now.getTime();
+    if (!fresh && !memberPushDue(row, now.getTime())) {
+      return false;
+    }
+    this.#members.set(invoice, { ...row, status: 'notified', claimedAt: new Date(now.getTime()) });
     return true;
   }
 
   /**
-   * Hand a claimed member invoice back to `open`.
+   * Hand this worker's claim back to `open`, keeping the claim time.
    *
    * @param invoice - The `spark1…` invoice string.
-   * @returns `true` only when this call changed the row from `notified`.
+   * @param claimedAt - The claim time this worker stored.
+   * @returns `true` only when this call changed the row.
    */
-  async releaseMemberNotified(invoice: string): Promise<boolean> {
+  async releaseMemberNotified(invoice: string, claimedAt: Date): Promise<boolean> {
     const row = this.#members.get(invoice);
-    if (row === undefined || row.status !== 'notified') {
+    if (
+      row === undefined ||
+      row.status !== 'notified' ||
+      row.claimedAt?.getTime() !== claimedAt.getTime()
+    ) {
       return false;
     }
     this.#members.set(invoice, { ...row, status: 'open' });
@@ -344,7 +439,29 @@ export class InMemorySparkInvoiceStore implements SparkInvoiceStore {
   }
 
   /**
-   * Delete member invoices that expired at or before `now`.
+   * Clear the claim time of a `notified` row that still carries this
+   * worker's claim.
+   *
+   * @param invoice - The `spark1…` invoice string.
+   * @param claimedAt - The claim time this worker stored.
+   * @returns `true` only when this call changed the row.
+   */
+  async completeMemberNotified(invoice: string, claimedAt: Date): Promise<boolean> {
+    const row = this.#members.get(invoice);
+    if (
+      row === undefined ||
+      row.status !== 'notified' ||
+      row.claimedAt?.getTime() !== claimedAt.getTime()
+    ) {
+      return false;
+    }
+    this.#members.set(invoice, { ...row, claimedAt: null });
+    return true;
+  }
+
+  /**
+   * Delete member invoices that expired at or before `now`, keeping claimed
+   * rows until their retry window ends.
    *
    * @param now - Current time.
    * @returns How many rows were deleted.
@@ -352,7 +469,9 @@ export class InMemorySparkInvoiceStore implements SparkInvoiceStore {
   async pruneMember(now: Date): Promise<number> {
     let deleted = 0;
     for (const row of [...this.#members.values()]) {
-      if (row.expiresAt.getTime() <= now.getTime()) {
+      const expired = row.expiresAt.getTime() <= now.getTime();
+      const retryOver = row.expiresAt.getTime() + MEMBER_SPARK_PUSH_RETRY_MS <= now.getTime();
+      if (expired && (row.claimedAt === null || retryOver)) {
         this.#members.delete(row.invoice);
         deleted += 1;
       }
@@ -401,7 +520,12 @@ interface MemberSparkInvoiceSqlRow {
   created_at: Date | string;
   expires_at: Date | string;
   status: 'open' | 'notified';
+  claimed_at: Date | string | null;
 }
+
+/** Columns of a `member_spark_invoice` read. */
+const MEMBER_COLUMNS =
+  'invoice, kind, account_id, receiver_pubkey, amount_sats, created_at, expires_at, status, claimed_at';
 
 /** Driver timestamp as a `Date`. */
 function toDate(value: Date | string): Date {
@@ -419,6 +543,7 @@ function mapMemberRow(row: MemberSparkInvoiceSqlRow): MemberSparkInvoiceRow {
     createdAt: toDate(row.created_at),
     expiresAt: toDate(row.expires_at),
     status: row.status,
+    claimedAt: row.claimed_at === null ? null : toDate(row.claimed_at),
   };
 }
 
@@ -514,8 +639,9 @@ RETURNING payment_hash`,
   /**
    * One statement, so the insert and the trim commit together: a
    * data-modifying CTE inserts the invoice (`ON CONFLICT (invoice) DO NOTHING`),
-   * and the outer `DELETE` removes that account's other open member invoices
-   * outside the newest {@link MEMBER_SPARK_INVOICE_CAP} − 1. Concurrent calls
+   * and the outer `DELETE` removes that account's other open, unclaimed
+   * (`claimed_at IS NULL`) member invoices outside the newest
+   * {@link MEMBER_SPARK_INVOICE_CAP} − 1. Concurrent calls
    * for one account can each miss the others' rows and briefly leave more
    * open rows; that account's next call trims back.
    *
@@ -533,9 +659,10 @@ RETURNING payment_hash`,
   RETURNING invoice
 )
 DELETE FROM member_spark_invoice
-WHERE account_id = $3 AND status = 'open' AND invoice <> $1 AND invoice NOT IN (
+WHERE account_id = $3 AND status = 'open' AND claimed_at IS NULL AND invoice <> $1
+AND invoice NOT IN (
   SELECT invoice FROM member_spark_invoice
-  WHERE account_id = $3 AND status = 'open' AND invoice <> $1
+  WHERE account_id = $3 AND status = 'open' AND claimed_at IS NULL AND invoice <> $1
   ORDER BY created_at DESC, invoice DESC
   LIMIT $8
 )`,
@@ -553,7 +680,8 @@ WHERE account_id = $3 AND status = 'open' AND invoice <> $1 AND invoice NOT IN (
   }
 
   /**
-   * Open member invoices with `expires_at` after `now`, ordered by `created_at`.
+   * Open, unclaimed member invoices with `expires_at` after `now`, ordered by
+   * `created_at`.
    *
    * @param now - Current time.
    * @returns The matching rows.
@@ -561,9 +689,9 @@ WHERE account_id = $3 AND status = 'open' AND invoice <> $1 AND invoice NOT IN (
    */
   async listOpenMember(now: Date): Promise<MemberSparkInvoiceRow[]> {
     const rows = await this.#sql.query<MemberSparkInvoiceSqlRow>(
-      `SELECT invoice, kind, account_id, receiver_pubkey, amount_sats, created_at, expires_at, status
+      `SELECT ${MEMBER_COLUMNS}
 FROM member_spark_invoice
-WHERE status = 'open' AND expires_at > $1
+WHERE status = 'open' AND claimed_at IS NULL AND expires_at > $1
 ORDER BY created_at ASC, invoice ASC`,
       [now.toISOString()],
     );
@@ -571,44 +699,101 @@ ORDER BY created_at ASC, invoice ASC`,
   }
 
   /**
-   * One conditional `UPDATE … WHERE status = 'open' AND expires_at > now`.
+   * Claimed member invoices still in their retry window that are `open` or
+   * whose claim is at least {@link MEMBER_SPARK_CLAIM_LEASE_MS} old, ordered
+   * by `created_at`.
+   *
+   * @param now - Current time.
+   * @returns The matching rows.
+   * @throws Propagates SQL failures.
+   */
+  async listRetryMember(now: Date): Promise<MemberSparkInvoiceRow[]> {
+    const rows = await this.#sql.query<MemberSparkInvoiceSqlRow>(
+      `SELECT ${MEMBER_COLUMNS}
+FROM member_spark_invoice
+WHERE claimed_at IS NOT NULL AND expires_at > $1 AND (status = 'open' OR claimed_at <= $2)
+ORDER BY created_at ASC, invoice ASC`,
+      [
+        new Date(now.getTime() - MEMBER_SPARK_PUSH_RETRY_MS).toISOString(),
+        new Date(now.getTime() - MEMBER_SPARK_CLAIM_LEASE_MS).toISOString(),
+      ],
+    );
+    return rows.map(mapMemberRow);
+  }
+
+  /**
+   * One conditional `UPDATE … SET status = 'notified', claimed_at = now` for
+   * an open row that expires after `now`, or a claimed row in its retry window
+   * that is `open` or whose claim is at least {@link MEMBER_SPARK_CLAIM_LEASE_MS} old.
    *
    * @param invoice - The `spark1…` invoice string.
    * @param now - Current time.
-   * @returns `true` only when this call changed the row from `open`.
+   * @returns `true` only when this call claimed the row.
    * @throws Propagates SQL failures.
    */
   async claimMemberNotified(invoice: string, now: Date): Promise<boolean> {
     const rows = await this.#sql.query<{ invoice: string }>(
       `UPDATE member_spark_invoice
-SET status = 'notified'
-WHERE invoice = $1 AND status = 'open' AND expires_at > $2
+SET status = 'notified', claimed_at = $2
+WHERE invoice = $1 AND (
+  (status = 'open' AND expires_at > $2)
+  OR (claimed_at IS NOT NULL AND expires_at > $3 AND (status = 'open' OR claimed_at <= $4))
+)
 RETURNING invoice`,
-      [invoice, now.toISOString()],
+      [
+        invoice,
+        now.toISOString(),
+        new Date(now.getTime() - MEMBER_SPARK_PUSH_RETRY_MS).toISOString(),
+        new Date(now.getTime() - MEMBER_SPARK_CLAIM_LEASE_MS).toISOString(),
+      ],
     );
     return rows.length > 0;
   }
 
   /**
-   * One conditional `UPDATE … WHERE status = 'notified'`.
+   * One conditional `UPDATE … SET status = 'open'` of a `notified` row whose
+   * `claimed_at` is `claimedAt`; the claim time stays.
    *
    * @param invoice - The `spark1…` invoice string.
-   * @returns `true` only when this call changed the row from `notified`.
+   * @param claimedAt - The claim time this worker stored.
+   * @returns `true` only when this call changed the row.
    * @throws Propagates SQL failures.
    */
-  async releaseMemberNotified(invoice: string): Promise<boolean> {
+  async releaseMemberNotified(invoice: string, claimedAt: Date): Promise<boolean> {
     const rows = await this.#sql.query<{ invoice: string }>(
       `UPDATE member_spark_invoice
 SET status = 'open'
-WHERE invoice = $1 AND status = 'notified'
+WHERE invoice = $1 AND status = 'notified' AND claimed_at = $2
 RETURNING invoice`,
-      [invoice],
+      [invoice, claimedAt.toISOString()],
     );
     return rows.length > 0;
   }
 
   /**
-   * Delete member invoices with `expires_at` at or before `now`.
+   * One conditional `UPDATE … SET claimed_at = NULL` of a `notified` row
+   * whose `claimed_at` is `claimedAt`.
+   *
+   * @param invoice - The `spark1…` invoice string.
+   * @param claimedAt - The claim time this worker stored.
+   * @returns `true` only when this call changed the row.
+   * @throws Propagates SQL failures.
+   */
+  async completeMemberNotified(invoice: string, claimedAt: Date): Promise<boolean> {
+    const rows = await this.#sql.query<{ invoice: string }>(
+      `UPDATE member_spark_invoice
+SET claimed_at = NULL
+WHERE invoice = $1 AND status = 'notified' AND claimed_at = $2
+RETURNING invoice`,
+      [invoice, claimedAt.toISOString()],
+    );
+    return rows.length > 0;
+  }
+
+  /**
+   * Delete member invoices with `expires_at` at or before `now`, except
+   * claimed rows whose `expires_at` plus {@link MEMBER_SPARK_PUSH_RETRY_MS}
+   * is after `now`.
    *
    * @param now - Current time.
    * @returns How many rows were deleted.
@@ -616,8 +801,10 @@ RETURNING invoice`,
    */
   async pruneMember(now: Date): Promise<number> {
     const rows = await this.#sql.query<{ invoice: string }>(
-      `DELETE FROM member_spark_invoice WHERE expires_at <= $1 RETURNING invoice`,
-      [now.toISOString()],
+      `DELETE FROM member_spark_invoice
+WHERE expires_at <= $1 AND (claimed_at IS NULL OR expires_at <= $2)
+RETURNING invoice`,
+      [now.toISOString(), new Date(now.getTime() - MEMBER_SPARK_PUSH_RETRY_MS).toISOString()],
     );
     return rows.length;
   }

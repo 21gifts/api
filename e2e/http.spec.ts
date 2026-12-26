@@ -1894,6 +1894,34 @@ test('GET /messages/places without bearer is 401', async ({ request }) => {
   expect(res.status()).toBe(401);
 });
 
+test('GET /messages/shops/public without bearer lists shops with allowlisted fields only', async ({
+  request,
+}) => {
+  const res = await request.get('/messages/shops/public');
+  expect(res.status()).toBe(200);
+  expect(res.headers()['cache-control']).toBe('public, max-age=60');
+  const body = (await res.json()) as { shops: Array<Record<string, unknown>> };
+  expect(Object.keys(body)).toEqual(['shops']);
+  const allowed = new Set([
+    'id',
+    'name',
+    'description',
+    'lat',
+    'lng',
+    'street',
+    'houseNumber',
+    'postalCode',
+    'city',
+    'country',
+    'countryCode',
+    'shopNpub',
+    'photoUrl',
+  ]);
+  for (const shop of body.shops) {
+    expect(Object.keys(shop).filter((key) => !allowed.has(key))).toEqual([]);
+  }
+});
+
 // Shop payment in USDT and USDC (docs/shop-stablecoin-payment.md): the default boot leaves
 // LNURL_SERVER_URL and the four shop variables blank, so each new route answers its default.
 

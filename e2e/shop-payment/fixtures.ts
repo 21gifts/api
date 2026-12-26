@@ -12,9 +12,10 @@
  * the key verified.
  */
 
-import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { expect, type APIRequestContext } from '@playwright/test';
 import { operatorHeaders } from '../helpers/operator-keys';
+import { TestPasskey } from '../helpers/passkey';
 import type {
   Broadcast,
   ReplaceResult,
@@ -40,96 +41,6 @@ import {
   type WalletBundler,
   type WalletHttp,
 } from './tether-client';
-
-// ---------------------------------------------------------------------------
-// CBOR (only what a `none` attestation needs).
-
-type Cbor = number | string | Uint8Array | Map<Cbor, Cbor>;
-
-function cborHead(major: number, length: number): number[] {
-  if (length < 24) {
-    return [(major << 5) | length];
-  }
-  if (length < 256) {
-    return [(major << 5) | 24, length];
-  }
-  return [(major << 5) | 25, (length >> 8) & 0xff, length & 0xff];
-}
-
-function cbor(value: Cbor): number[] {
-  if (typeof value === 'number') {
-    return value >= 0 ? cborHead(0, value) : cborHead(1, -1 - value);
-  }
-  if (typeof value === 'string') {
-    const bytes = new TextEncoder().encode(value);
-    return [...cborHead(3, bytes.length), ...bytes];
-  }
-  if (value instanceof Uint8Array) {
-    return [...cborHead(2, value.length), ...value];
-  }
-  const out = cborHead(5, value.size);
-  for (const [key, entry] of value) {
-    out.push(...cbor(key), ...cbor(entry));
-  }
-  return out;
-}
-
-function b64url(bytes: Uint8Array | Buffer): string {
-  return Buffer.from(bytes).toString('base64url');
-}
-
-/** A `none`-attestation registration response for `challenge` on RP `localhost`. */
-function noneAttestation(challenge: string, origin: string): Record<string, unknown> {
-  const { publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
-  const jwk = publicKey.export({ format: 'jwk' });
-  const x = Buffer.from(String(jwk.x), 'base64url');
-  const y = Buffer.from(String(jwk.y), 'base64url');
-  const cose = new Map<Cbor, Cbor>([
-    [1, 2],
-    [3, -7],
-    [-1, 1],
-    [-2, new Uint8Array(x)],
-    [-3, new Uint8Array(y)],
-  ]);
-  const credentialId = randomBytes(32);
-  const authData = new Uint8Array([
-    ...createHash('sha256').update('localhost').digest(),
-    0x45, // user present, user verified, attested credential data
-    0,
-    0,
-    0,
-    0,
-    ...new Uint8Array(16),
-    (credentialId.length >> 8) & 0xff,
-    credentialId.length & 0xff,
-    ...credentialId,
-    ...cbor(cose),
-  ]);
-  const attestationObject = new Uint8Array(
-    cbor(
-      new Map<Cbor, Cbor>([
-        ['fmt', 'none'],
-        ['attStmt', new Map()],
-        ['authData', authData],
-      ]),
-    ),
-  );
-  const clientDataJSON = Buffer.from(
-    JSON.stringify({ type: 'webauthn.create', challenge, origin, crossOrigin: false }),
-  );
-  return {
-    id: b64url(credentialId),
-    rawId: b64url(credentialId),
-    type: 'public-key',
-    response: {
-      clientDataJSON: b64url(clientDataJSON),
-      attestationObject: b64url(attestationObject),
-      transports: ['internal'],
-    },
-    clientExtensionResults: {},
-    authenticatorAttachment: 'platform',
-  };
-}
 
 // ---------------------------------------------------------------------------
 // Shop with a verified wallet.
@@ -187,7 +98,7 @@ export async function verifiedShop(request: APIRequestContext, prefix = 'shop'):
     headers: { origin: WEBAUTHN_ORIGIN },
     data: {
       challengeId: begun.challengeId,
-      credential: noneAttestation(begun.options.challenge, WEBAUTHN_ORIGIN),
+      credential: new TestPasskey(WEBAUTHN_ORIGIN).attest(begun.options.challenge),
     },
   });
   expect(finish.status(), await finish.text()).toBe(200);

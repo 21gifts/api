@@ -75,6 +75,7 @@ import {
   type MessageInvoiceAttempt,
   type MessageInvoiceResult,
   type MessageStore,
+  type ShopPinRow,
 } from '@/lib/message-store';
 import type { TranslateTarget } from '@/lib/translate-config';
 import {
@@ -101,7 +102,9 @@ import {
   REPLY_POST_CAPS,
   type RateRefusal,
 } from '@/lib/nostr/rate-limit';
-import { resolveZapRelays } from '@/lib/nostr/relays';
+import { resolvePublicApiBase, resolveZapRelays } from '@/lib/nostr/relays';
+import { forumPhotoUrl } from '@/lib/nostr/event';
+import { shopOcpPlaceInput } from '@/lib/ocp-place';
 import { retractHiddenForumNotes } from '@/lib/nostr/retract';
 import type { NostrRetiredKeyStore } from '@/lib/nostr/retired-key';
 import { signEventForAccount } from '@/lib/nostr/sign';
@@ -740,6 +743,63 @@ function publicEditField(field: MessageEditRow['field']): 'text' | 'place' | 'sh
 
 /** Hex UUID as stored on `message.id` (rejects values Postgres would error on). */
 export const MESSAGE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Most pins one map read returns (`GET /places`, `GET /shops/public`). */
+const MAP_PIN_LIMIT = 1000;
+
+/** Short shared cache for the public shop list. */
+const PUBLIC_SHOPS_CACHE = { 'Cache-Control': 'public, max-age=60' } as const;
+
+/** One entry of `GET /messages/shops/public`. Nothing else may be added by accident. */
+export interface PublicShopPin {
+  id: string;
+  name: string;
+  description: string;
+  lat: number;
+  lng: number;
+  street: string;
+  houseNumber: string;
+  postalCode: string;
+  city: string;
+  country: string;
+  countryCode: string | null;
+  shopNpub: string;
+  photoUrl?: string;
+}
+
+/**
+ * Public entry for one shop pin, or null when the pin is not listed or not
+ * complete. Completeness is the OpenCryptoPay gate ({@link shopOcpPlaceInput}),
+ * so this list is the same set of shops the map push publishes. The photo URL
+ * is the public `GET /messages/:id/photo.<ext>` route and is present only when
+ * the note has a photo.
+ *
+ * @param apiBase - Public API origin for the photo URL.
+ * @param row - Store row.
+ * @returns The allowlisted fields, or null.
+ */
+function publicShopPin(apiBase: string, row: ShopPinRow): PublicShopPin | null {
+  if (row.shopNpub === null) return null;
+  const input = shopOcpPlaceInput(row.id, row.text, row.place);
+  if (input === null) return null;
+  return {
+    id: row.id,
+    name: input.name,
+    description: input.description,
+    lat: input.lat,
+    lng: input.lon,
+    street: input.street,
+    houseNumber: input.houseNumber,
+    postalCode: input.postalCode,
+    city: input.city,
+    country: input.country,
+    countryCode: placeCountryCode(row.place),
+    shopNpub: row.shopNpub,
+    ...(row.photoContentType === null
+      ? {}
+      : { photoUrl: forumPhotoUrl(apiBase, row.id, row.photoContentType) }),
+  };
+}
 
 /**
  * Default sleep between `sinceSats` polls when no test inject is provided.
@@ -2025,7 +2085,9 @@ const translateBody = z.object({
  * optional `goalSats` whole-sat ask on a top-level note; optional
  * `goalRepayable` and `goalTermDays` on that ask; replies 400),
  * `GET /messages/places` (live top-level map pins, each with the `countryCode` of
- * its coordinates), optional `?country=` on signed-in `GET /messages` (notes
+ * its coordinates), public `GET /messages/shops/public` (no session; listed,
+ * complete shop pins only, allowlisted fields, a public cache of 60
+ * seconds), optional `?country=` on signed-in `GET /messages` (notes
  * pinned in that ISO 3166-1 alpha-2 country),
  * `GET /messages/compose-target` (platform profile note for a 1-sat write, plus
  * `firstPostFree` while the caller has no top-level note besides its profile note),
@@ -2044,7 +2106,7 @@ const translateBody = z.object({
  * value 400), `POST /messages/:id/invoice`, and
  * `POST /:id/translate` / `POST /messages/:id/translate`.
  * Photo, video, replies, DELETE, `GET /stats`, `GET /hidden`, `GET /places`,
- * `GET /:id/external-posts`, `GET /:id/external-shops`, `GET /:id/external-credits`, and `GET /:id/external-replies` register before the public single-note `GET /:id`. Soft-hidden rows (`deletedAt`) are omitted from
+ * `GET /shops/public`, `GET /:id/external-posts`, `GET /:id/external-shops`, `GET /:id/external-credits`, and `GET /:id/external-replies` register before the public single-note `GET /:id`. Soft-hidden rows (`deletedAt`) are omitted from
  * lists and 404 on unsigned/non-staff reads; a founder/moderator session may
  * GET the hidden permalink, its replies (including hidden children), and
  * photo/video bytes. `getById` still returns hidden rows for workers. Public
@@ -3465,10 +3527,10 @@ export function messagesRoutes(deps: MessagesRouteDeps): Hono {
       const limitQuery = c.req.query('limit');
       let limit: number;
       if (limitQuery === undefined) {
-        limit = 1000;
+        limit = MAP_PIN_LIMIT;
       } else if (/^\d+$/.test(limitQuery)) {
         const n = Number(limitQuery);
-        if (n < 1 || n > 1000) {
+        if (n < 1 || n > MAP_PIN_LIMIT) {
           return c.json({ error: 'Invalid limit' }, 400);
         }
         limit = n;
@@ -3498,6 +3560,21 @@ export function messagesRoutes(deps: MessagesRouteDeps): Hono {
       } catch {
         logEvent('messages.places.failed');
         return c.json({ error: 'Messages are unavailable' }, 503);
+      }
+    })
+    .get('/shops/public', async (c) => {
+      try {
+        const rows = await deps.store.listShopPins(MAP_PIN_LIMIT);
+        const apiBase = resolvePublicApiBase(deps.env ?? {});
+        const shops = [];
+        for (const row of rows) {
+          const shop = publicShopPin(apiBase, row);
+          if (shop !== null) shops.push(shop);
+        }
+        return c.json({ shops }, 200, PUBLIC_SHOPS_CACHE);
+      } catch {
+        logEvent('messages.shops_public.failed');
+        return c.json({ error: 'Messages are unavailable' }, 503, { 'Cache-Control': 'no-store' });
       }
     })
     .post('/:id/translate', async (c) => {

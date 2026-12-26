@@ -35,24 +35,16 @@ jobs:
       - name: Test database change notice
         run: node --test scripts/db-change-notice.test.mjs
 
+      - name: Test the lists of heavy test runs and response times
+        run: node --test scripts/lists/lists.test.mjs
+
+  # The heavy tests run by topic, outside of this workflow (CONTRIBUTING.md, "Heavy test runs
+  # and response times"); here their entered results are checked. The name of the job stays,
+  # because the required checks and .github/pr-guard.json name it.
   check:
     name: Typecheck, Handbook, E2E-check, Test (100% coverage), Postgres, Build, E2E
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: gifts
-          POSTGRES_PASSWORD: gifts
-          POSTGRES_DB: gifts
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U gifts -d gifts"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -77,15 +69,35 @@ jobs:
       - name: Test with 100% coverage gate
         run: bun run test:coverage
 
-      - name: Postgres driver
-        env:
-          DATABASE_URL: postgres://gifts:gifts@localhost:5432/gifts
-        run: bun run test:postgres
-
       - name: Build
         run: bun run build
 
-      - name: End-to-end HTTP tests
+      # The head itself, not its merge commit: its history shows which result was entered after
+      # which change. A release into main has no change of its own.
+      - name: Fetch the history of the pull request
+        id: history
+        if: github.base_ref != 'main'
         env:
-          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
-        run: bun run e2e
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git fetch --quiet --no-tags --unshallow origin "${HEAD_SHA}" "+refs/heads/${BASE_REF}:refs/remotes/origin/base"
+          git checkout --quiet --detach "${HEAD_SHA}"
+
+      - name: Results of the touched heavy test runs
+        if: steps.history.outcome == 'success'
+        run: node scripts/heavy-runs/check.mjs --base origin/base
+
+      - name: Response times of the touched endpoints
+        if: ${{ !cancelled() && steps.history.outcome == 'success' }}
+        run: node scripts/response-times/check.mjs --base origin/base
+
+      # A release needs every row of both lists: green, within the bound, at most 72 hours old or
+      # validly ignored.
+      - name: Every heavy test run, for a release
+        if: github.base_ref == 'main'
+        run: node scripts/heavy-runs/check.mjs
+
+      - name: Every response time, for a release
+        if: ${{ !cancelled() && github.base_ref == 'main' }}
+        run: node scripts/response-times/check.mjs

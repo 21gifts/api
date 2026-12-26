@@ -16,6 +16,7 @@ Source: [src/lib/spark-invoice-store.ts](../../../src/lib/spark-invoice-store.ts
 | `created_at`      | Date/time               | `timestamp with time zone` | No       | –       | –          |
 | `expires_at`      | Date/time               | `timestamp with time zone` | No       | –       | –          |
 | `status`          | ENUM                    | `text`                     | No       | –       | –          |
+| `claimed_at`      | Date/time               | `timestamp with time zone` | Yes      | –       | –          |
 
 ## Indexes
 
