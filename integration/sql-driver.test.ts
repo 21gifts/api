@@ -2417,6 +2417,7 @@ describe('PostgresSparkInvoiceStore', () => {
   test('issue, re-issue, list open, settle once, and db_change', async () => {
     const { client, sql } = createBunSqlClient(databaseUrl);
     try {
+      await migrateAuthSchema(client);
       await migrateSparkInvoiceSchema(client);
       await migrateDbChangeSchema(client);
 
@@ -2498,6 +2499,7 @@ describe('PostgresSparkInvoiceStore member invoices', () => {
   test('store, cap per account, list open, notify once, prune, and db_change', async () => {
     const { client, sql } = createBunSqlClient(databaseUrl);
     try {
+      await migrateAuthSchema(client);
       await migrateSparkInvoiceSchema(client);
       await migrateDbChangeSchema(client);
 
@@ -6209,6 +6211,7 @@ describe('PostgresDebugDbStore member data tables', () => {
     const { client, sql } = createBunSqlClient(databaseUrl);
     try {
       await migrateAuthSchema(client);
+      await migrateMessageSchema(client);
       await migrateWalletSchema(client);
       await migrateMemberEventSchema(client);
 

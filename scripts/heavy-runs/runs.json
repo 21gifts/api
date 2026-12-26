@@ -1,0 +1,568 @@
+{
+  "heavy": "^integration/.*\\.test\\.ts$|^e2e/.*\\.spec\\.ts$",
+  "byTitle": "^e2e/[^/]+\\.spec\\.ts$",
+  "central": [
+    "src/index.ts",
+    "src/server.ts",
+    "src/types",
+    "src/lib/boot-stores.ts",
+    "src/lib/capped-body.ts",
+    "src/lib/client-instant.ts",
+    "src/lib/cloudflare-purge.ts",
+    "src/lib/config.ts",
+    "src/lib/ip-rate-limit.ts",
+    "src/lib/log.ts",
+    "src/lib/meta.ts",
+    "src/lib/postgres-connection-closed.ts",
+    "src/lib/postgres-text-array.ts",
+    "src/lib/public-ip.ts",
+    "src/lib/request-meta.ts",
+    "src/lib/sql-pool.ts",
+    "src/lib/uuid.ts",
+    "src/routes/health.ts",
+    "src/routes/info.ts"
+  ],
+  "kinds": {
+    "postgres": {
+      "text": "Docker: a Postgres 16 of its own",
+      "runner": "bun",
+      "postgres": "postgres:16",
+      "env": {
+        "DATABASE_URL": "postgres://gifts:gifts@127.0.0.1:{port}/gifts"
+      }
+    },
+    "http": {
+      "text": "port 3000 of 127.0.0.1; it boots the api without a database and every outside service off",
+      "runner": "playwright",
+      "project": "default",
+      "lock": 27921,
+      "env": {
+        "CI": "true",
+        "DATABASE_URL": null
+      }
+    },
+    "shop": {
+      "text": "ports of 127.0.0.1; it boots the api against stand-ins for every outside service",
+      "runner": "playwright",
+      "project": "shop-payment",
+      "lock": 27921,
+      "env": {
+        "CI": "true",
+        "DATABASE_URL": null
+      }
+    }
+  },
+  "topics": {
+    "accounts": [
+      "src/lib/auth",
+      "src/lib/auth/schema.ts",
+      "src/lib/about-me.ts",
+      "src/lib/account-activity.ts",
+      "src/lib/account-merge.ts",
+      "src/lib/aes-gcm-envelope.ts",
+      "src/lib/banner-store.ts",
+      "src/lib/encoded-secret.ts",
+      "src/lib/kek-rotation.ts",
+      "src/lib/location.ts",
+      "src/lib/login-gate-store.ts",
+      "src/lib/login-gate.ts",
+      "src/lib/name.ts",
+      "src/lib/nip05.ts",
+      "src/lib/recovery-signature.ts",
+      "src/lib/request-auth.ts",
+      "src/lib/secret-shape.ts",
+      "src/lib/username.ts",
+      "src/routes/accounts.ts",
+      "src/routes/auth.ts",
+      "src/routes/banner.ts",
+      "src/routes/brand.ts",
+      "src/routes/debug-logins.ts",
+      "src/routes/debug-passkey-renew.ts",
+      "src/routes/debug.ts",
+      "src/routes/me.ts",
+      "src/routes/members.ts",
+      "src/routes/pictures.ts",
+      "src/routes/well-known.ts"
+    ],
+    "operators": [
+      "src/lib/api-log.ts",
+      "src/lib/contact-store.ts",
+      "src/lib/contact.ts",
+      "src/lib/debug-catalog.ts",
+      "src/lib/debug-db.ts",
+      "src/lib/diagnostic-log.ts",
+      "src/lib/operator-login-store.ts",
+      "src/lib/operator-login.ts",
+      "src/lib/operator-signers.ts",
+      "src/lib/operator.ts",
+      "src/routes/contact.ts",
+      "src/routes/debug-api-log.ts",
+      "src/routes/debug-auth.ts",
+      "src/routes/debug-catalog.ts",
+      "src/routes/debug-contacts.ts",
+      "src/routes/debug-db.ts",
+      "src/routes/debug-diagnostics.ts",
+      "src/routes/diagnostics.ts"
+    ],
+    "wallets": [
+      "src/lib/bolt11.ts",
+      "src/lib/invoice-store.ts",
+      "src/lib/lightning-address.ts",
+      "src/lib/ln-address-cache.ts",
+      "src/lib/lnurl-pay.ts",
+      "src/lib/lnurl-relay.ts",
+      "src/lib/lnurl-server.ts",
+      "src/lib/lnurlp.ts",
+      "src/lib/payment-hash-claim.ts",
+      "src/lib/payment-received.ts",
+      "src/lib/protobuf.ts",
+      "src/lib/receiving-address.ts",
+      "src/lib/spark-address.ts",
+      "src/lib/spark-explorer.ts",
+      "src/lib/spark-invoice-store.ts",
+      "src/lib/spark-invoice.ts",
+      "src/lib/spark-operator.ts",
+      "src/lib/spark-pubkey.ts",
+      "src/lib/spark-viewer.ts",
+      "src/lib/spark-worker.ts",
+      "src/lib/wallet-category.ts",
+      "src/lib/wallet-report.ts",
+      "src/lib/wallet-stats.ts",
+      "src/lib/wallet-store.ts",
+      "src/lib/wallet-transfer-store.ts",
+      "src/lib/wallet-transfer-worker.ts",
+      "src/lib/wallet-usage-store.ts",
+      "src/lib/wallet-usage.ts",
+      "src/routes/debug-payments.ts",
+      "src/routes/debug-wallet.ts",
+      "src/routes/invoices.ts",
+      "src/routes/lightning-address.ts",
+      "src/routes/lnurl-server.ts",
+      "src/routes/lnurl.ts",
+      "src/routes/wallet-counterparties.ts",
+      "src/routes/wallet-hearts.ts",
+      "src/routes/wallet-report.ts",
+      "src/routes/wallets.ts",
+      "src/routes/webhooks.ts"
+    ],
+    "forum": [
+      "src/lib/conversation-push.ts",
+      "src/lib/conversation-store.ts",
+      "src/lib/conversation.ts",
+      "src/lib/heart-stats.ts",
+      "src/lib/member-public-feed.ts",
+      "src/lib/mention-query.ts",
+      "src/lib/mention.ts",
+      "src/lib/message-store.ts",
+      "src/lib/message.ts",
+      "src/lib/post-stats.ts",
+      "src/lib/sunday-rest.ts",
+      "src/lib/translate-config.ts",
+      "src/lib/translate-deepl.ts",
+      "src/lib/translate-note.ts",
+      "src/lib/translation-store.ts",
+      "src/lib/video.ts",
+      "src/routes/conversations.ts",
+      "src/routes/debug-messages.ts",
+      "src/routes/links.ts",
+      "src/routes/mentions.ts",
+      "src/routes/messages.ts",
+      "src/routes/translate.ts",
+      "src/routes/view.ts"
+    ],
+    "nostr": [
+      "src/lib/nostr",
+      "src/lib/nostr/retired-key.ts",
+      "src/lib/cutover-replay.ts",
+      "src/routes/debug-external.ts"
+    ],
+    "gifts and funding": [
+      "src/lib/daily-roster-store.ts",
+      "src/lib/daily-roster.ts",
+      "src/lib/fond-paid-worker.ts",
+      "src/lib/fond-payout-store.ts",
+      "src/lib/funding-payout-today.ts",
+      "src/lib/funding-payouts.ts",
+      "src/lib/funding-ping.ts",
+      "src/lib/funding-store.ts",
+      "src/lib/funding.ts",
+      "src/lib/gift-invoice.ts",
+      "src/lib/gift-recorder.ts",
+      "src/lib/gift-store.ts",
+      "src/lib/gift.ts",
+      "src/lib/goal-rate.ts",
+      "src/lib/grant-continuation.ts",
+      "src/lib/payout-eligibility.ts",
+      "src/lib/spend-instruction.ts",
+      "src/lib/spend-ping.ts",
+      "src/lib/welcome-media.ts",
+      "src/lib/welcome-reservation.ts",
+      "src/routes/fond.ts",
+      "src/routes/funding.ts",
+      "src/routes/gifts.ts",
+      "src/routes/grant-continuation.ts",
+      "src/routes/stats.ts"
+    ],
+    "loans": ["src/lib/credit-repayment.ts", "src/routes/repayment.ts"],
+    "shops": [
+      "src/lib/dev-shop-places.ts",
+      "src/lib/ocp-activity.ts",
+      "src/lib/ocp-outbox.ts",
+      "src/lib/ocp-place.ts",
+      "src/lib/place.ts",
+      "src/lib/pos-charge.ts",
+      "src/lib/pos-paid-worker.ts",
+      "src/lib/pos-store.ts",
+      "src/lib/shop-activity.ts",
+      "src/lib/shop-identity.ts",
+      "src/lib/shop-place-push-enabled.ts",
+      "src/lib/shop-place.ts",
+      "src/lib/shop-spend-minimum.ts",
+      "src/routes/debug-shop-keys.ts",
+      "src/routes/debug-shop-notes.ts",
+      "src/routes/pay.ts",
+      "src/routes/pos.ts",
+      "src/routes/shop-activity.ts",
+      "src/routes/shops.ts"
+    ],
+    "shop payments": [
+      "src/lib/evm-rpc.ts",
+      "src/lib/evm-transfer.ts",
+      "src/lib/orchestra.ts",
+      "src/lib/proof.ts",
+      "src/lib/shop-payment-store.ts",
+      "src/lib/shop-payment-worker.ts",
+      "src/lib/shop-payment.ts",
+      "src/lib/shop-proof.ts",
+      "src/routes/debug-shop-proofs.ts",
+      "e2e/shop-payment"
+    ],
+    "notifications": [
+      "src/lib/notification-store.ts",
+      "src/lib/notification.ts",
+      "src/lib/push-config.ts",
+      "src/lib/push-sender.ts",
+      "src/lib/push-store.ts",
+      "src/lib/push-worker.ts",
+      "src/lib/push.ts",
+      "src/routes/debug-push-broadcast.ts",
+      "src/routes/debug-push.ts",
+      "src/routes/notifications.ts",
+      "src/routes/push.ts"
+    ],
+    "prices": [
+      "src/lib/btc-usd-candles.ts",
+      "src/lib/btc-usd-spot.ts",
+      "src/lib/btc-usd-store.ts",
+      "src/lib/decimal.ts",
+      "src/lib/fx-spot-store.ts",
+      "src/lib/fx-spot.ts",
+      "src/lib/money.ts",
+      "src/lib/usd-fiat-candles.ts",
+      "src/lib/usd-fiat-store.ts",
+      "src/routes/fx.ts"
+    ],
+    "trust and habits": [
+      "src/lib/member-event-store.ts",
+      "src/lib/member-event.ts",
+      "src/lib/member-habit-store.ts",
+      "src/lib/member-habit.ts",
+      "src/lib/trust-store.ts",
+      "src/lib/trust.ts",
+      "src/routes/debug-trust.ts",
+      "src/routes/member-events.ts",
+      "src/routes/member-habits.ts",
+      "src/routes/trust-chain.ts",
+      "src/routes/trust.ts"
+    ],
+    "database history": ["src/lib/db-change.ts"],
+    "database reference": [
+      "docs/database",
+      "integration/db-schema-reference.ts",
+      "src/lib/api-log.ts",
+      "src/lib/auth/schema.ts",
+      "src/lib/banner-store.ts",
+      "src/lib/btc-usd-store.ts",
+      "src/lib/contact-store.ts",
+      "src/lib/conversation-store.ts",
+      "src/lib/daily-roster-store.ts",
+      "src/lib/db-change.ts",
+      "src/lib/diagnostic-log.ts",
+      "src/lib/fond-payout-store.ts",
+      "src/lib/funding-store.ts",
+      "src/lib/fx-spot-store.ts",
+      "src/lib/gift-store.ts",
+      "src/lib/login-gate-store.ts",
+      "src/lib/member-event-store.ts",
+      "src/lib/member-habit-store.ts",
+      "src/lib/message-store.ts",
+      "src/lib/nostr/retired-key.ts",
+      "src/lib/notification-store.ts",
+      "src/lib/operator-login-store.ts",
+      "src/lib/pos-store.ts",
+      "src/lib/push-store.ts",
+      "src/lib/shop-identity.ts",
+      "src/lib/shop-payment-store.ts",
+      "src/lib/spark-invoice-store.ts",
+      "src/lib/spark-viewer.ts",
+      "src/lib/translation-store.ts",
+      "src/lib/trust-store.ts",
+      "src/lib/usd-fiat-store.ts",
+      "src/lib/wallet-store.ts",
+      "src/lib/welcome-reservation.ts"
+    ]
+  },
+  "runs": [
+    {
+      "name": "accounts in Postgres",
+      "kind": "postgres",
+      "topic": "accounts",
+      "groups": {
+        "integration/sql-driver.test.ts": [
+          "Bun SQL text[] binding",
+          "staff_tag role migration on Postgres",
+          "PostgresAuthStore spark pubkey",
+          "PostgresAuthStore social recovery",
+          "PostgresAuthStore setUsername",
+          "PostgresAuthStore renameUsername",
+          "PostgresAuthStore stored external address",
+          "PostgresAuthStore getAccounts",
+          "PostgresAuthStore wallet intro seen",
+          "PostgresAuthStore heart amount",
+          "PostgresLoginGateStore and session wipe",
+          "KEK rotation on Postgres",
+          "Postgres wallet-transfer account merge reconciliation",
+          "Postgres zap settlement during account merge"
+        ]
+      }
+    },
+    {
+      "name": "operators in Postgres",
+      "kind": "postgres",
+      "topic": "operators",
+      "groups": {
+        "integration/sql-driver.test.ts": [
+          "PostgresDebugDbStore member data tables",
+          "PostgresOperatorLoginStore and api_log.operator"
+        ]
+      }
+    },
+    {
+      "name": "wallets in Postgres",
+      "kind": "postgres",
+      "topic": "wallets",
+      "groups": {
+        "integration/sql-driver.test.ts": [
+          "PostgresSparkInvoiceStore",
+          "PostgresSparkInvoiceStore member invoices",
+          "wallet transfer sync: a repeated full scan of the same day",
+          "PostgresWalletTransferStore re-read of an unchanged observation",
+          "PostgresWalletTransferStore UTC shop window",
+          "PostgresWalletTransferStore verified counterparty ownership",
+          "POST /me/wallet/counterparties sources in Postgres",
+          "PostgresWalletStore",
+          "PostgresWalletStore pairing by payment id",
+          "PostgresWalletUsageStore"
+        ]
+      }
+    },
+    {
+      "name": "forum in Postgres",
+      "kind": "postgres",
+      "topic": "forum",
+      "groups": {
+        "integration/sql-driver.test.ts": [
+          "PostgresConversationStore memberWroteToDamus",
+          "removeUnadmittedDamusThreads on Postgres",
+          "PostgresMessageStore free first post",
+          "PostgresMessageStore deleteById on a credit",
+          "PostgresMessageStore.updateZapReceiptGift on an unchanged receipt"
+        ]
+      }
+    },
+    {
+      "name": "gifts and funding in Postgres",
+      "kind": "postgres",
+      "topic": "gifts and funding",
+      "groups": {
+        "integration/sql-driver.test.ts": [
+          "daily roster keyed by account",
+          "PostgresMessageStore welcome gift",
+          "PostgresWelcomeInvoiceReservationStore concurrency",
+          "PostgresFondPayoutStore",
+          "Postgres welcome reservation account merge"
+        ]
+      }
+    },
+    {
+      "name": "loans in Postgres",
+      "kind": "postgres",
+      "topic": "loans",
+      "groups": {
+        "integration/sql-driver.test.ts": [
+          "PostgresMessageStore loan ledger fiat",
+          "Postgres repayment retry after account merge"
+        ]
+      }
+    },
+    {
+      "name": "shops in Postgres",
+      "kind": "postgres",
+      "topic": "shops",
+      "groups": {
+        "integration/sql-driver.test.ts": [
+          "PostgresPosStore paid tracking",
+          "PostgresPosStore listLatestCreatedByAccount",
+          "GET /pos received without a till charge in Postgres",
+          "shop identity on Postgres"
+        ]
+      }
+    },
+    {
+      "name": "shop payments in Postgres",
+      "kind": "postgres",
+      "topic": "shop payments",
+      "groups": {
+        "integration/sql-driver.test.ts": [
+          "PostgresShopPaymentStore",
+          "mergeAccounts and the shop payment rows"
+        ]
+      }
+    },
+    {
+      "name": "notifications in Postgres",
+      "kind": "postgres",
+      "topic": "notifications",
+      "groups": {
+        "integration/sql-driver.test.ts": [
+          "PostgresPushStore countBroadcastOutbox",
+          "PostgresPushStore enqueuePaymentReceived"
+        ]
+      }
+    },
+    {
+      "name": "prices in Postgres",
+      "kind": "postgres",
+      "topic": "prices",
+      "groups": {
+        "integration/sql-driver.test.ts": ["PostgresFxSpotStore"]
+      }
+    },
+    {
+      "name": "trust and habits in Postgres",
+      "kind": "postgres",
+      "topic": "trust and habits",
+      "groups": {
+        "integration/sql-driver.test.ts": [
+          "member habit revision checks",
+          "PostgresMemberEventStore"
+        ]
+      }
+    },
+    {
+      "name": "database history",
+      "kind": "postgres",
+      "topic": "database history",
+      "files": ["integration/db-change-retention.test.ts"]
+    },
+    {
+      "name": "database reference",
+      "kind": "postgres",
+      "topic": "database reference",
+      "files": ["integration/db-schema-reference.test.ts"]
+    },
+    {
+      "name": "accounts over HTTP",
+      "kind": "http",
+      "topic": "accounts",
+      "titles": [
+        "GET /auth/lnurl is gone",
+        "GET /auth/session is gone",
+        "held-share boxes: create, replace, list, foreign id, and idempotent delete",
+        "held-share owner labels: PUT with owner, label route, refusals, list, and GET /debug/accounts/:id/held-shares",
+        "removed address-linking routes are 404",
+        "Function: addSeedPasskeyCredential — POST seed begin without Bearer is 401"
+      ]
+    },
+    {
+      "name": "operators over HTTP",
+      "kind": "http",
+      "topic": "operators"
+    },
+    {
+      "name": "wallets over HTTP",
+      "kind": "http",
+      "topic": "wallets",
+      "titles": ["Function: WALLET_RELEASE_AT_MS — the public releasedAt matches the release"]
+    },
+    {
+      "name": "forum over HTTP",
+      "kind": "http",
+      "topic": "forum",
+      "titles": [
+        "e2e: a member without a verified wallet reads the forum but cannot post",
+        "GET /view/not-a-key is 404",
+        "GET /view/<64-hex> is 404 on default boot",
+        "Function: heartSenders — replies for a live note return a real empty-hearts list"
+      ]
+    },
+    {
+      "name": "nostr over HTTP",
+      "kind": "http",
+      "topic": "nostr"
+    },
+    {
+      "name": "gifts and funding over HTTP",
+      "kind": "http",
+      "topic": "gifts and funding",
+      "titles": ["welcome sweep switch turns on and off", "removed payout worker routes are 404"]
+    },
+    {
+      "name": "loans over HTTP",
+      "kind": "http",
+      "topic": "loans"
+    },
+    {
+      "name": "shops over HTTP",
+      "kind": "http",
+      "topic": "shops",
+      "titles": ["e2e: listed shop is 200, hex is 301, hide is 410, restore is 200 again"]
+    },
+    {
+      "name": "shop payments over HTTP",
+      "kind": "http",
+      "topic": "shop payments"
+    },
+    {
+      "name": "notifications over HTTP",
+      "kind": "http",
+      "topic": "notifications"
+    },
+    {
+      "name": "prices over HTTP",
+      "kind": "http",
+      "topic": "prices"
+    },
+    {
+      "name": "trust and habits over HTTP",
+      "kind": "http",
+      "topic": "trust and habits"
+    },
+    {
+      "name": "shared code over HTTP",
+      "kind": "http",
+      "isShared": true,
+      "titles": [
+        "Function: listDbChanges — default boot has no DATABASE_URL",
+        "Function: DB_CHANGE_SCHEMA_SQL — default boot has no DATABASE_URL",
+        "Function: TRANSLATION_SCHEMA_SQL — GET /healthz is 200"
+      ]
+    },
+    {
+      "name": "shop payments against stand-ins",
+      "kind": "shop",
+      "topic": "shop payments",
+      "files": ["e2e/shop-payment"]
+    }
+  ]
+}
