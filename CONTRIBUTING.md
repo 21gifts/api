@@ -568,7 +568,7 @@ wallet or a real payment.
 
 **A release** into `main` needs every row of both lists green, within the bound and at most 72
 hours old. CI judges this when the head of the pull request into `main` moves; nothing renews a row by
-itself. Whoever releases runs the due rows (`--due` names them), one at a time, brings them into
+itself. Whoever releases runs the due rows (`--due` names them), one at a time, and brings them into
 `develop` with a pull request. When the last run of the job is older than an hour, whoever releases
 re-runs it right before the merge: that judges the age of the rows again.
 
