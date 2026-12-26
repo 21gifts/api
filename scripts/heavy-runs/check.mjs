@@ -147,8 +147,8 @@ function judgeTouched(runs, rows, base, root, now) {
       : touchedByFile(runs, file, '', []);
     for (const name of found) commit.names.add(name);
   }
-  // The commits of the base since then that changed the list.
-  const ofBase = git('log', '--full-history', '--format=%H', `${from}..${base}`, '--', FILE)
+  // The commits of the base that changed the list.
+  const ofBase = git('log', '--full-history', '--format=%H', base, '--', FILE)
     .split('\n')
     .filter(Boolean);
   const open = new Set(treeSince('HEAD').flatMap((entry) => entry.names));
