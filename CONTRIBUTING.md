@@ -567,9 +567,10 @@ wallet or a real payment.
   what it covers.
 
 **A release** into `main` needs every row of both lists green, within the bound and at most 72
-hours old. CI judges this when the pull request into `main` is opened or its head moves; nothing
-renews a row by itself. Whoever releases runs the due rows (`--due` names them), one at a time, and
-brings them into `develop` with a pull request.
+hours old. CI judges this when the head of the pull request into `main` moves; nothing renews a row by
+itself. Whoever releases runs the due rows (`--due` names them), one at a time, brings them into
+`develop` with a pull request, and re-runs the job of the release right before the merge when its last
+run is older: that judges the age of the rows again.
 
 **`ignored_until`**, the last column of both lists, takes a row out of this until a time at most 30
 days ahead. The row keeps its value and every report names it. Ignore a row only for a red result, a
@@ -594,8 +595,8 @@ node scripts/response-times/update.mjs --ignore 2027-01-10T00:00:00Z '<endpoint>
 
 A measurement needs Docker and the packages. It boots the api with a Postgres of its own in a network
 without a way out, with the stand-ins of `e2e/shop-payment/` for the outside services, and sends the
-requests of `e2e/response-times/requests.ts` once each. A new endpoint gets its request there. The
-database is small, and a stand-in answers at once: the time an outside service or a large table costs
+requests of `e2e/response-times/requests.ts`; the slowest answer of an endpoint is its value. A new
+endpoint gets its request there. The database is small, and a stand-in answers at once: the time an outside service or a large table costs
 in production is not in the values.
 
 Both checks take `--due` to print only the names of the due rows. After a change of the endpoints

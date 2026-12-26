@@ -153,9 +153,11 @@ test('a measurement enters the asked endpoints and names each one without a valu
   const good = `response-time ${agoMs(1)} 3.000ms 200 GET /a`;
   const other = `response-time ${agoMs(1)} 3.000ms 200 GET /other`;
   const refused = `response-time ${agoMs(1)} 3.000ms 403 GET /b`;
-  const output = ['api listening', good, other, refused, 'refused GET /b: {"error":"no"}'];
+  const slower = `response-time ${agoMs(2)} 12.000ms 200 GET /a`;
+  const slowerRefused = `response-time ${agoMs(3)} 20.000ms 400 GET /a`;
+  const output = [slowerRefused, slower, good, other, refused, 'refused GET /b: {"error":"no"}'];
   const { records, missing } = resultOf(output.join('\n'), all);
-  assert.deepEqual(records, [good, refused]);
+  assert.deepEqual(records, [slower]);
   assert.equal(missing[0], 'refused GET /b: {"error":"no"}');
   assert.match(missing[1], /^not asked GET \/c/);
   assert.equal(missing.length, 2);

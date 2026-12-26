@@ -1,6 +1,6 @@
 /**
  * One measurement: starts the stack, sends every request of `requests.ts`
- * once, in order, and prints a record per answer:
+ * in order, and prints a record per answer:
  *
  *   response-time <when> <duration>ms <status> <METHOD> <pattern of the route>
  *

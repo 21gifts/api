@@ -1,8 +1,8 @@
 /**
  * The stack one measurement of response times runs against: the api as it
- * boots in production (`bun src/index.ts` with Postgres and every optional
- * service on) and the stand-ins of the shop payments in place of every other
- * service. `scripts/response-times/measure.mjs` starts it in a container whose
+ * boots in production (`bun src/index.ts` with Postgres), without the relay
+ * publisher, the map push and free in-app payments, and the stand-ins of the
+ * shop payments in place of every other service. `scripts/response-times/measure.mjs` starts it in a container whose
  * network has no way out, so no request can reach a real service.
  */
 import { randomBytes } from 'node:crypto';
@@ -110,7 +110,7 @@ export async function startStack(databaseUrl: string, sql: SQL): Promise<() => v
     stdout: 'inherit',
     stderr: 'inherit',
   });
-  const api = Bun.spawn(['bun', 'src/index.ts'], {
+  const api = Bun.spawn(['bun', '--no-env-file', 'src/index.ts'], {
     stdout: 'inherit',
     stderr: 'inherit',
     env: {
