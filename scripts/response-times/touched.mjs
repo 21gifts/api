@@ -206,8 +206,8 @@ export function changeSince(root, base) {
     const other = lists.findIndex(({ text }) => timeIn(text, endpoint) !== time);
     return lists.slice(0, other < 0 ? undefined : other).at(-1)?.commit;
   };
-  /** The lists of the base since then: a row copied from one was measured without the change. */
-  const listsOfBase = git('log', '--full-history', '--format=%H', `${start}..${base}`, '--', FILE)
+  /** Every list of the base: a row copied from one was measured without the change. */
+  const listsOfBase = git('log', '--full-history', '--format=%H', base, '--', FILE)
     .split('\n')
     .filter(Boolean)
     .map(listAt);
