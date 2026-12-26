@@ -91,3 +91,13 @@ jobs:
       - name: Response times of the touched endpoints
         if: ${{ !cancelled() && steps.history.outcome == 'success' }}
         run: node scripts/response-times/check.mjs --base origin/base
+
+      # A release needs every row of both lists: green, within the bound, at most 72 hours old or
+      # validly ignored.
+      - name: Every heavy test run, for a release
+        if: github.base_ref == 'main'
+        run: node scripts/heavy-runs/check.mjs
+
+      - name: Every response time, for a release
+        if: ${{ !cancelled() && github.base_ref == 'main' }}
+        run: node scripts/response-times/check.mjs
