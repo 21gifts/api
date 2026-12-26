@@ -290,6 +290,20 @@ test('a change must renew exactly the runs it touches, after its last change', (
   assert.match(ignored.text, /1 ignored[^]*- a: red at .*, until/);
 });
 
+test('a time copied from the base is no result of the change', (t) => {
+  const { commit, git, times: check } = repository(t);
+  const rows = (ms) => ({
+    'docs/response-times.csv': `${times.HEADER}\nGET /a,1.0,${agoMs(ms)},\nGET /b,0,0,\n`,
+  });
+  git('checkout', '-q', 'develop');
+  commit(rows(2000));
+  git('checkout', '-q', 'feature');
+  commit({ ...rows(2000), 'src/lib/a.ts': functionOf('a', 'x + 1') });
+  assert.equal(check('--base', 'develop', '--due').text, 'GET /a');
+  commit(rows(1000));
+  assert.equal(check('--base', 'develop').code, 0);
+});
+
 test('what a merge brings from the base is no change and no result of the branch', (t) => {
   const { commit, git, runs: check } = repository(t);
   commit({ 'src/lib/a.ts': functionOf('a', 'x + 1') });
