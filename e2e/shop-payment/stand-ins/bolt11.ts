@@ -14,7 +14,7 @@ import { sign } from 'viem/accounts';
 const NODE_KEY = `0x${'11'.repeat(32)}` as const;
 
 /** BOLT11 tagged field codes (bech32 character values). */
-const TAG = { p: 1, s: 16, d: 13, x: 6, c: 24, features: 5 } as const;
+const TAG = { p: 1, s: 16, d: 13, h: 23, x: 6, c: 24, features: 5 } as const;
 
 /** Big-endian 5-bit words of a non-negative integer, at least `minWords` long. */
 function intWords(value: number, minWords = 1): number[] {
@@ -67,7 +67,7 @@ export interface MintedInvoice {
  * Mint one signed BOLT11 for whole sats.
  *
  * @param amountMsat - Amount in millisats; must be a whole number of sats.
- * @param description - `d` field.
+ * @param description - `d` field, or the 32 bytes of the `h` field (a zap's description hash).
  * @param expirySeconds - `x` field.
  * @param nowSeconds - Timestamp field.
  * @returns The invoice (`pr`), its payment hash and preimage, its amount, and its expiry.
@@ -75,7 +75,7 @@ export interface MintedInvoice {
  */
 export async function mintBolt11(
   amountMsat: number,
-  description: string,
+  description: string | Uint8Array,
   expirySeconds: number,
   nowSeconds = Math.floor(Date.now() / 1000),
 ): Promise<MintedInvoice> {
@@ -91,7 +91,9 @@ export async function mintBolt11(
     ...intWords(nowSeconds, 7),
     ...tagged(TAG.p, bech32.toWords(paymentHash)),
     ...tagged(TAG.s, bech32.toWords(secret)),
-    ...tagged(TAG.d, bech32.toWords(new TextEncoder().encode(description))),
+    ...(typeof description === 'string'
+      ? tagged(TAG.d, bech32.toWords(new TextEncoder().encode(description)))
+      : tagged(TAG.h, bech32.toWords(description))),
     ...tagged(TAG.x, intWords(expirySeconds)),
     ...tagged(TAG.c, intWords(18)),
     // var_onion_optin (bit 8) and payment_secret (bit 14), both required.

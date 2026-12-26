@@ -71,7 +71,13 @@ export function runCommand([program, ...args], { cwd, env, isQuiet, stop } = {})
   });
 }
 
-async function docker(args, options) {
+/**
+ * Runs docker and gives what it printed; throws when it failed.
+ * @param {string[]} args
+ * @param {{ stop?: AbortSignal }} [options]
+ * @returns {Promise<string>}
+ */
+export async function docker(args, options) {
   const { code, output } = await runCommand(['docker', ...args], { ...options, isQuiet: true });
   if (code !== 0) throw new Error(`docker ${args[0]} failed: ${output || code}`);
   return output.trim();
@@ -92,10 +98,18 @@ async function hold(port, log, stop) {
   }
 }
 
-async function startDatabase(image, name, stop) {
+/**
+ * Starts a database server and waits until it answers.
+ * @param {string} image
+ * @param {string} name The name of its container.
+ * @param {string[]} reach The options of `docker run` that make it reachable.
+ * @param {AbortSignal} [stop]
+ * @returns {Promise<void>}
+ */
+export async function startDatabase(image, name, reach, stop) {
   const settings = ['USER', 'PASSWORD', 'DB'].flatMap((key) => ['-e', `POSTGRES_${key}=gifts`]);
   // Without the stop: docker could make the container after its removal.
-  await docker(['run', '-d', '--name', name, ...settings, '-p', '127.0.0.1::5432', image]);
+  await docker(['run', '-d', '--name', name, ...settings, ...reach, image]);
   for (let left = DATABASE_TRIES; ; await sleep(WAIT_MS, undefined, { signal: stop })) {
     try {
       // Over TCP: the server that only sets the database up does not listen there.
@@ -105,7 +119,6 @@ async function startDatabase(image, name, stop) {
       if (!--left) throw error;
     }
   }
-  return (await docker(['port', name, '5432/tcp'], { stop })).split(':').pop();
 }
 
 /**
@@ -124,7 +137,8 @@ export async function prepare(need, undo, { log, stop }) {
   let port = '';
   if (need.postgres) {
     undo.push(() => docker(['rm', '-f', '-v', id]));
-    port = await startDatabase(need.postgres, id, stop);
+    await startDatabase(need.postgres, id, ['-p', '127.0.0.1::5432'], stop);
+    port = (await docker(['port', id, '5432/tcp'], { stop })).split(':').pop();
   }
   const env = { ...process.env, TMPDIR: dir };
   for (const [name, value] of Object.entries(need.env ?? {})) {
