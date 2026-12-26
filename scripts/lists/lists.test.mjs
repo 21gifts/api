@@ -327,9 +327,15 @@ test('what a merge brings from the base is no change and no result of the branch
 
   // The same when the base has taken its result back.
   git('checkout', '-q', 'develop');
-  commit({ 'docs/test-results.csv': list(`a,${NEVER},`, `b,${NEVER},`) });
+  const taken = { 'docs/test-results.csv': list(`a,${NEVER},`, `b,${NEVER},`) };
+  commit(taken);
   git('checkout', '-q', 'feature');
   git('merge', '-q', '--no-edit', '-s', 'ours', 'develop');
+  assert.equal(check('--base', 'develop', '--due').text, 'a');
+
+  // Nor is it one when a commit of the branch enters it again.
+  commit(taken);
+  commit(row);
   assert.equal(check('--base', 'develop', '--due').text, 'a');
 });
 
