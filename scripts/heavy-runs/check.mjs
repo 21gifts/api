@@ -147,10 +147,11 @@ function judgeTouched(runs, rows, base, root, now) {
       : touchedByFile(runs, file, '', []);
     for (const name of found) commit.names.add(name);
   }
-  // The commits of the base that changed the list.
+  // The rows of every list of the base.
   const ofBase = git('log', '--full-history', '--format=%H', base, '--', FILE)
     .split('\n')
-    .filter(Boolean);
+    .filter(Boolean)
+    .map((hash) => rowsOf(textAt(hash, FILE)));
   const open = new Set(treeSince('HEAD').flatMap((entry) => entry.names));
 
   // A result counts when the commit that entered it holds every own change of
@@ -159,7 +160,7 @@ function judgeTouched(runs, rows, base, root, now) {
     // A result of the base is no own one, also when it was copied.
     if (
       timeOf(row) <= timeOf(rowAt(from, name)) ||
-      ofBase.some((hash) => rowAt(hash, name) === row)
+      ofBase.some((rowsThen) => rowsThen.get(name) === row)
     )
       return false;
     // An own result stands until a newer one is entered, above all a red one.
