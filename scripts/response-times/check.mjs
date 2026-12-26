@@ -79,7 +79,8 @@ function judge(root, base, now) {
   const names = change ? endpoints.filter((name) => change.touched.includes(name)) : endpoints;
   const reasonOf = (name) =>
     change
-      ? changeReason(rows.get(name), before.get(name), now)
+      ? (changeReason(rows.get(name), before.get(name), now) ??
+        (change.stale.includes(name) ? 'not renewed after the last change' : undefined))
       : releaseReason(rows.get(name), now);
   const due = names
     .filter((name) => rows.has(name) && !ignores.ignored.has(name))

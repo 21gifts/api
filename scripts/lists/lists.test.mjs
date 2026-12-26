@@ -16,6 +16,7 @@ import { enter, ignore, reportsOf, sync } from '../heavy-runs/enter.mjs';
 import { HEADER, NEVER, parseList } from '../heavy-runs/list.mjs';
 import { commandsOf } from '../heavy-runs/run.mjs';
 import * as timeCheck from '../response-times/check.mjs';
+import { askedOf, resultOf } from '../response-times/measure.mjs';
 import { codeByEndpoint } from '../response-times/touched.mjs';
 import * as times from '../response-times/update.mjs';
 import { ignoreOf, ignoresOf } from './ignored-until.mjs';
@@ -140,6 +141,26 @@ test('only an answered request of an endpoint renews its row', () => {
   assert.throws(() => times.parseCsv(`${times.HEADER}\nGET /a,1,0,\n`), /not a row/);
 });
 
+test('a measurement enters the asked endpoints and names each one without a value', () => {
+  const all = ['GET /a', 'GET /b', 'GET /c'];
+  const touched = (base) => (base === 'develop' ? ['GET /b'] : []);
+  assert.deepEqual(askedOf([], all, touched), all);
+  assert.deepEqual(askedOf(['--base', 'develop'], all, touched), ['GET /b']);
+  assert.deepEqual(askedOf(['GET /a'], all, touched), ['GET /a']);
+  assert.throws(() => askedOf(['GET /d'], all, touched), /no endpoint: GET \/d/);
+  assert.throws(() => askedOf(['--base'], all, touched), /usage/);
+
+  const good = `response-time ${agoMs(1)} 3.000ms 200 GET /a`;
+  const other = `response-time ${agoMs(1)} 3.000ms 200 GET /other`;
+  const refused = `response-time ${agoMs(1)} 3.000ms 403 GET /b`;
+  const output = ['api listening', good, other, refused, 'refused GET /b: {"error":"no"}'];
+  const { records, missing } = resultOf(output.join('\n'), all);
+  assert.deepEqual(records, [good, refused]);
+  assert.equal(missing[0], 'refused GET /b: {"error":"no"}');
+  assert.match(missing[1], /^not asked GET \/c/);
+  assert.equal(missing.length, 2);
+});
+
 test('a run starts exactly its tests', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lists-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -160,6 +181,13 @@ test('the parts of a test file are its top-level tests and groups', () => {
   );
   assert.deepEqual([...units.keys()], ['a', 'b']);
   assert.throws(() => unitsOf('test(name, f);', 'x'), /literal title/);
+
+  // A test holds the helpers it uses, those of the helpers, and the hooks.
+  const text = 'const a = 1;\nconst b = () => a;\nconst c = 2;\ntest.beforeEach(h);\n';
+  const codeOf = (more) => unitsOf(`${text}test('x', () => b());${more}`, 'x').get('x');
+  assert.match(codeOf(''), /beforeEach\(h\)[^]*const a = 1;[^]*const b =/);
+  assert.doesNotMatch(codeOf(''), /const c/);
+  assert.equal(codeOf(''), codeOf("\nconst d = 1;\ntest('y', () => d);"));
 });
 
 const runs = {
@@ -243,6 +271,10 @@ test('a change must renew exactly the runs it touches, after its last change', (
   commit({ 'e2e/x.spec.ts': specOf(2, 2) });
   assert.equal(check('--base', 'develop', '--due').text, 'b');
   git('revert', '--no-edit', 'HEAD');
+  // A helper of the file counts for the tests that use it.
+  commit({ 'e2e/x.spec.ts': `const helper = 1;\n${specOf(2, 'helper')}` });
+  assert.equal(check('--base', 'develop', '--due').text, 'b');
+  git('revert', '--no-edit', 'HEAD');
 
   // An older green result does not replace a newer red one.
   commit(rows(500, 'fail'));
@@ -290,4 +322,9 @@ test('a change touches an endpoint through its handler and what that calls itsel
   const renewed = check('--base', 'develop');
   assert.equal(renewed.code, 0);
   assert.match(renewed.text, /1 over 100 ms[^]*- GET \/a: 300\.0 ms/);
+  commit({ 'src/lib/a.ts': functionOf('a', 'x + 2') });
+  assert.match(
+    check('--base', 'develop').text,
+    /^1 of 2 [^]*- GET \/a: not renewed after the last change/,
+  );
 });

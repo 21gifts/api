@@ -28,8 +28,12 @@ export const CONTROL_PORT = 3417;
 /** Loopback host of every server. */
 export const HOST = '127.0.0.1';
 
-/** `PUBLIC_BASE_URL` of the shop api. */
-export const PUBLIC_BASE_URL = `https://${HOST}:${FRONT_PORT}`;
+/**
+ * `PUBLIC_BASE_URL` of the shop api: the front, unless the caller names one
+ * (the response times are measured with a host a Lightning address can have).
+ */
+export const PUBLIC_BASE_URL =
+  process.env['E2E_PUBLIC_BASE_URL'] ?? `https://${HOST}:${FRONT_PORT}`;
 /** Base URL of the control endpoint. */
 export const CONTROL_URL = `http://${HOST}:${CONTROL_PORT}`;
 /** Direct api URL (health check, debug routes). */

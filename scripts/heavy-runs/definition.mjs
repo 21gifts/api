@@ -73,8 +73,27 @@ export function topicsOf({ topics }, file) {
   return Object.keys(topics).filter((topic) => topics[topic].includes(longest));
 }
 
+const WORD = /[A-Za-z_$][\w$]*/g;
+
+/** An import changes a test only together with the test that uses it. */
+const WITHOUT_CODE = new Set([
+  ts.SyntaxKind.ImportDeclaration,
+  ts.SyntaxKind.InterfaceDeclaration,
+  ts.SyntaxKind.TypeAliasDeclaration,
+]);
+
+/** The names a top-level statement declares. */
+function declaredBy(statement) {
+  if (ts.isVariableStatement(statement)) {
+    return statement.declarationList.declarations.flatMap(({ name }) => name.getText().match(WORD));
+  }
+  const isNamed = ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement);
+  return isNamed && statement.name ? [statement.name.text] : [];
+}
+
 /**
- * The top-level tests and groups of a test file: title and text. Two of the
+ * The top-level tests and groups of a test file: title and code, with the code
+ * of the file it uses, further levels included, and with the hooks. Two of the
  * same title are one entry.
  * @param {string} text
  * @param {string} file
@@ -83,20 +102,34 @@ export function topicsOf({ topics }, file) {
 export function unitsOf(text, file) {
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
   const units = new Map();
+  const declared = new Map();
+  let hooks = '';
   for (const statement of source.statements) {
     const call = ts.isExpressionStatement(statement) ? statement.expression : undefined;
-    if (!call || !ts.isCallExpression(call)) continue;
-    if (!/^(test|describe|it)\b/.test(call.expression.getText())) continue;
-    const [title] = call.arguments;
+    const callee = call && ts.isCallExpression(call) ? call.expression.getText() : '';
     // test.describe.configure(...) and hooks name no test.
     if (
-      /\.(configure|beforeEach|afterEach|beforeAll|afterAll|use)$/.test(call.expression.getText())
-    )
+      !/^(test|describe|it)\b/.test(callee) ||
+      /\.(configure|beforeEach|afterEach|beforeAll|afterAll|use)$/.test(callee)
+    ) {
+      const names = declaredBy(statement);
+      for (const name of names) declared.set(name, statement.getText());
+      if (!names.length && !WITHOUT_CODE.has(statement.kind)) hooks += `${statement.getText()}\n`;
       continue;
+    }
+    const [title] = call.arguments;
     if (!title || !ts.isStringLiteralLike(title)) {
       throw new Error(`${file}: a top-level test without a literal title: ${call.getText()}`);
     }
     units.set(title.text, `${units.get(title.text) ?? ''}${statement.getText()}\n`);
+  }
+  const namesIn = (code) => (code.match(WORD) ?? []).filter((name) => declared.has(name));
+  for (const [title, own] of units) {
+    const used = new Set(namesIn(own + hooks));
+    // A name added on the way is visited as well.
+    for (const name of used) for (const next of namesIn(declared.get(name))) used.add(next);
+    const helpers = [...new Set([...used].sort().map((name) => declared.get(name)))];
+    units.set(title, [own, hooks, ...helpers].join('\n'));
   }
   return units;
 }

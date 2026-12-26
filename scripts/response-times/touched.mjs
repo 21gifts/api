@@ -151,45 +151,70 @@ export function codeByEndpoint(root, central) {
   return byEndpoint;
 }
 
-/**
- * The endpoints of `root` whose code differs from the one below `before`.
- * @param {string} before
- * @param {string} root
- * @param {string[]} central
- * @returns {string[]}
- */
-export function touchedBetween(before, root, central) {
-  const old = codeByEndpoint(before, central);
-  return [...codeByEndpoint(root, central)]
-    .filter(([endpoint, code]) => old.get(endpoint) !== code)
-    .map(([endpoint]) => endpoint);
-}
+/** The time in the row of an endpoint, also of a list with other columns. */
+const timeIn = (text, endpoint) =>
+  text
+    .split('\n')
+    .find((line) => line.startsWith(`${endpoint},`))
+    ?.split(',')[2];
 
 /**
  * What the working tree of `root` changed since it left `base`: the touched
- * endpoints, the changed shared files and the list as the base has it.
+ * endpoints, those of them that changed again after their row was entered, the
+ * changed shared files and the list as the base has it.
  * @param {string} root
  * @param {string} base
- * @returns {{ touched: string[], shared: string[], before: string }}
+ * @returns {{ touched: string[], stale: string[], shared: string[], before: string }}
  */
 export function changeSince(root, base) {
   const git = (...args) =>
     execFileSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28 });
+  const { central } = readDefinition(root);
+  const codes = new Map();
+  const codeAt = (commit) => {
+    if (codes.has(commit)) return codes.get(commit);
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'response-times-'));
+    try {
+      const archive = path.join(directory, 'src.tar');
+      git('archive', '--output', archive, commit, 'src');
+      execFileSync('tar', ['-xf', archive, '-C', directory]);
+      codes.set(commit, codeByEndpoint(directory, central));
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+    return codes.get(commit);
+  };
+  const listAt = (commit) =>
+    git('ls-tree', '--name-only', commit, '--', FILE).trim() === FILE
+      ? git('show', `${commit}:${FILE}`)
+      : '';
+
   const start = git('merge-base', base, 'HEAD').trim();
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'response-times-'));
-  try {
-    const archive = path.join(directory, 'base.tar');
-    git('archive', '--output', archive, start, 'src');
-    execFileSync('tar', ['-xf', archive, '-C', directory]);
-    const { central } = readDefinition(root);
-    const changed = git('diff', '--name-only', '--no-renames', '-z', start).split('\0');
-    const hasList = git('ls-tree', '--name-only', start, '--', FILE).trim() === FILE;
-    return {
-      touched: touchedBetween(directory, root, central),
-      shared: changed.filter((file) => isIn([...central, 'package.json', 'bun.lock'], file)),
-      before: hasList ? git('show', `${start}:${FILE}`) : '',
-    };
-  } finally {
-    fs.rmSync(directory, { recursive: true, force: true });
-  }
+  const now = codeByEndpoint(root, central);
+  const before = codeAt(start);
+  const touched = [...now.keys()].filter((endpoint) => before.get(endpoint) !== now.get(endpoint));
+
+  // The own commits that changed the list, the newest first.
+  const lists = git('log', '--format=%H', `${start}..HEAD`, '--', FILE)
+    .split('\n')
+    .filter(Boolean)
+    .map((commit) => ({ commit, text: listAt(commit) }));
+  const listNow = fs.readFileSync(path.join(root, FILE), 'utf8');
+  /** The commit that entered the row as it is now; none when it is not committed. */
+  const enteredIn = (endpoint) => {
+    const time = timeIn(listNow, endpoint);
+    const other = lists.findIndex(({ text }) => timeIn(text, endpoint) !== time);
+    return lists.slice(0, other < 0 ? undefined : other).at(-1)?.commit;
+  };
+  const isStale = (endpoint) => {
+    const commit = enteredIn(endpoint);
+    return commit !== undefined && codeAt(commit).get(endpoint) !== now.get(endpoint);
+  };
+  const changed = git('diff', '--name-only', '--no-renames', '-z', start).split('\0');
+  return {
+    touched,
+    stale: touched.filter(isStale),
+    shared: changed.filter((file) => isIn([...central, 'package.json', 'bun.lock'], file)),
+    before: listAt(start),
+  };
 }
