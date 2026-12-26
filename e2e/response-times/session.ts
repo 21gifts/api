@@ -10,6 +10,7 @@
 import { SQL } from 'bun';
 import { API_URL } from '../shop-payment/stand-ins/ports';
 import { e2eOperatorKeys, e2eSign, type E2eOperatorLevel } from '../helpers/operator-keys';
+import { text } from './answer';
 import { sendAll } from './requests';
 import { startStack } from './stack';
 
@@ -28,12 +29,10 @@ export interface Input {
   body?: string | Uint8Array<ArrayBuffer> | FormData;
 }
 
-/** An answer; `json` is empty when the body is no JSON object. */
+/** An answer; `json` is undefined when the body is no JSON. */
 export interface Answer {
   status: number;
-  // The fields a later request needs differ per route, and a missing one shows as its refusal.
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  json: any;
+  json: unknown;
 }
 
 /** Sends the requests and prints their records. */
@@ -74,19 +73,20 @@ export class Session {
       redirect: 'manual',
       ...(body === undefined ? {} : { body }),
     });
-    const text = Buffer.from(await response.arrayBuffer()).toString('utf8');
+    const answer = Buffer.from(await response.arrayBuffer()).toString('utf8');
     const ms = performance.now() - start;
-    console.log(`response-time ${when} ${ms.toFixed(3)}ms ${response.status} ${endpoint}`);
-    if (response.status < 200 || response.status >= 400) {
-      console.log(`refused ${endpoint}: ${text.slice(0, 300)}`);
+    const { status } = response;
+    process.stdout.write(`response-time ${when} ${ms.toFixed(3)}ms ${status} ${endpoint}\n`);
+    if (status < 200 || status >= 400) {
+      process.stdout.write(`refused ${endpoint}: ${answer.slice(0, 300)}\n`);
     }
     let json: unknown;
     try {
-      json = JSON.parse(text);
+      json = JSON.parse(answer);
     } catch {
-      json = {};
+      json = undefined;
     }
-    return { status: response.status, json: json ?? {} };
+    return { status, json };
   }
 
   /** Log the operator in at every level. */
@@ -94,10 +94,11 @@ export class Session {
     const { readKey, writeKey, adminKey } = e2eOperatorKeys();
     const keys = { read: readKey, write: writeKey, admin: adminKey };
     for (const level of ['read', 'write', 'admin'] as const) {
-      const { challenge } = (await this.send('GET /debug/auth/challenge')).json;
+      const asked = await this.send('GET /debug/auth/challenge');
+      const challenge = text(asked.json, 'challenge');
       const signature = e2eSign(keys[level], challenge);
       const login = await this.send('POST /debug/auth', { json: { challenge, signature } });
-      this.operator[level] = login.json.token;
+      this.operator[level] = text(login.json, 'token');
     }
   }
 }
