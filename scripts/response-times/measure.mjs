@@ -9,9 +9,9 @@
  *
  * It always sends every request (e2e/response-times/), because most of them
  * need what an earlier one made, and enters only the asked rows, each with its
- * slowest answer. The api
- * runs with a Postgres of its own in a Docker network without a way out: no
- * request can reach a real service. Needs Docker and the packages.
+ * slowest answer. The api runs with a Postgres of its own in a Docker network
+ * without a way out: no request can reach a real service. Needs Docker and the
+ * packages.
  *
  * Exit 0: every asked endpoint has a value, also when it is over the bound,
  * 1: one was refused and keeps its row, 70: the measurement did not run.

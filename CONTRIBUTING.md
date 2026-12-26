@@ -596,8 +596,8 @@ node scripts/response-times/update.mjs --ignore 2027-01-10T00:00:00Z '<endpoint>
 A measurement needs Docker and the packages. It boots the api with a Postgres of its own in a network
 without a way out, with the stand-ins of `e2e/shop-payment/` for the outside services, and sends the
 requests of `e2e/response-times/requests.ts`; the slowest answer of an endpoint is its value. A new
-endpoint gets its request there. The database is small, and a stand-in answers at once: the time an outside service or a large table costs
-in production is not in the values.
+endpoint gets its request there. The database is small, and a stand-in answers at once: the time an
+outside service or a large table costs in production is not in the values.
 
 Both checks take `--due` to print only the names of the due rows. After a change of the endpoints
 run `node scripts/response-times/update.mjs`, after one of the runs
