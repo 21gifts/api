@@ -539,12 +539,65 @@ The wallet rule in detail:
   only the end state. Line hit counts: `bun run test:coverage -- --coverage.reporter=json`,
   then `coverage/coverage-final.json`; the text table shortens line numbers.
 
+### Heavy test runs and response times
+
+Two lists hold the last real result of everything that is too slow to repeat for every change:
+
+- `docs/test-results.csv`: one row per heavy test run. Heavy are the Postgres tests in
+  `integration/` and the Playwright tests in `e2e/`; every other check is light. The runs are cut
+  by topic in `scripts/heavy-runs/runs.json`. The live loan (`scripts/loan-e2e/`) pays real
+  invoices and is no run of the list.
+- `docs/response-times.csv`: one row per HTTP endpoint of the code. The bound is 100 ms.
+
+A row of zeros has no result yet. Values come only from a real run, through the scripts, never by
+hand and never estimated. Nothing is run or measured against production, a real provider, a real
+wallet or a real payment.
+
+**A pull request** renews every row it touches, on its finished state, and no other row:
+
+- It touches a run when it changes one of its tests or a file of its topic, and an endpoint when it
+  changes its handler or a function the handler calls itself.
+- A shared file (`central` in `runs.json`, dependencies, test helpers) touches no row by itself.
+- A touched run has to be green. A response time over the bound is entered as it is and named in
+  the pull request.
+- Never run a whole suite for a pull request. One run at a time.
+
+**A release** into `main` needs every row of both lists green, within the bound and at most 72
+hours old.
+
+**`ignored_until`**, the last column of both lists, takes a row out of this until a time at most 30
+days ahead. The row keeps its value and every report names it. Ignore a row only for a red result, a
+time over the bound or a missing measurement the pull request did not cause, and name the row and its
+cause in the pull request. A green result, or a time within the bound, empties the column.
+
+```bash
+node scripts/heavy-runs/run.mjs                          # names the runs and what each needs
+node scripts/heavy-runs/run.mjs '<name>' | tee run.log   # one run; Docker for a Postgres run
+node scripts/heavy-runs/enter.mjs run.log                # enters its result
+node scripts/heavy-runs/check.mjs --base origin/develop  # the runs a change touches
+node scripts/heavy-runs/check.mjs                        # what a release finds due
+
+node scripts/response-times/update.mjs <log>                # enters measured times
+node scripts/response-times/check.mjs --base origin/develop # the endpoints a change touches
+node scripts/response-times/check.mjs                       # what a release finds due
+
+node scripts/heavy-runs/enter.mjs --ignore 2027-01-10T00:00:00Z '<name>'         # or --unignore
+node scripts/response-times/update.mjs --ignore 2027-01-10T00:00:00Z '<endpoint>'
+```
+
+Both checks take `--due` to print only the names of the due rows. After a change of the endpoints
+run `node scripts/response-times/update.mjs`, after one of the runs
+`node scripts/heavy-runs/enter.mjs --sync`: they add the new rows and remove the old ones. A new
+file of `src/` needs an entry in `runs.json`. A Playwright test in `e2e/*.spec.ts` belongs to the
+run of the function or endpoint its title names; any other title goes into `titles` of its run.
+
 ### Before every push (the same checks CI runs)
 
 ```bash
 bun run typecheck
 bun run lint
 node --test scripts/db-change-notice.test.mjs
+node --test scripts/lists/lists.test.mjs
 bun run handbook:check
 bun run e2e:check
 bun run test:coverage
