@@ -427,13 +427,10 @@ they are eligible, on the in-app wallet only, when all of these hold:
    row then belongs to an account with a username, except the one recipient
    without an account, and the link keeps every listed amount. A row that
    belongs to no account stays stored without one and is never paid. Both payment switches in `daily_roster` (`payments_enabled`, `moderator_payments_enabled`) are on, and its comment is not `Welcome`, which would let a daily payout through on a welcome day and mark payments as welcome payments.
-5. Production runs the released heads: in each repository every
-   `deploy-prd.yaml` run has status `completed`, and the run that finished
-   last, whatever its result, succeeded and is on the `main` merge commit of
-   the release. The workflow pushes the movable tag `latest`
-   before it waits for the deploy, so a later run that failed or was
-   cancelled may already have moved `latest`, and a re-run of an older run
-   keeps its creation time but pushes `latest` again.
+5. Production runs the released heads: for each repository the commit pinned for
+   production is the `main` merge commit of the release or a later commit of
+   `main`, and that pin is rolled out. A merge into `main` alone deploys
+   nothing (`CONTRIBUTING.md`, CI / CD).
 6. From the UTC day `RECOVERY_SHARE_REQUIRED_FROM`, with social recovery on `main`: the
    member has stored the 21.gifts recovery share of their current verified
    wallet. From that day a member in the grant program without it is not paid
@@ -493,17 +490,7 @@ member additionally needs a row whose `spark_pubkey` equals the account's
 Check the three settings of condition 3 in the production deployment
 configuration, and the fourth, `RECOVERY_SHARE_KEK`, when the release brings
 social recovery to `main`.
-After both `develop → main` merges, list every production deploy of each
-repository:
-`gh run list -R 21gifts/api --workflow deploy-prd.yaml -L 1000 --json headSha,status,conclusion,createdAt,updatedAt`
-and the same for `21gifts/app`. The list must hold every run: its length
-equals `total_count` of
-`gh api "repos/21gifts/api/actions/workflows/deploy-prd.yaml/runs?per_page=1"`
-(on 2026-10-16: 128 runs for the api, 145 for the app). Every run must have
-`status` `completed`. The run with the latest `updatedAt`, whatever its
-conclusion, must have `conclusion` `success` and the release merge commit as
-`headSha`. Each run pushes `latest` and then waits for the infrastructure run
-titled `image-published 21gifts/api:latest <sha>` or
-`image-published 21gifts/app:latest <sha>`, so that last completed run shows
-which merge commit `latest` points to. A re-run keeps its creation time, which
-is why the whole list is read and not only its newest rows.
+After both `develop → main` merges, the operator pins both merge commits and
+rolls them out. Then check that production runs them: the scripts of
+`https://21.gifts` contain the pinned app commit (`NEXT_PUBLIC_BUILD_ID`), and
+the operator's rollout record names the pinned api commit as built and started.

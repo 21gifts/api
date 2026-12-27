@@ -52,13 +52,13 @@ brew install oven-sh/bun/bun
 
 | Branch    | Purpose                                                          | Deploy target |
 | --------- | ---------------------------------------------------------------- | ------------- |
-| `develop` | Default branch, active development                               | DEV           |
-| `staging` | Experimental testing (branch currently absent, no pull requests) | staging       |
+| `develop` | Default branch, active development                               | none          |
+| `staging` | Experimental testing (branch currently absent, no pull requests) | none          |
 | `main`    | Production releases                                              | PRD           |
 
 - Changes go through a **feature branch + PR**; the bullet below on feature pull requests sets its base
 - `main` is protected — updates flow via an auto-generated Release PR (`develop → main`)
-- **Hard requirement:** `staging` is the environment for experimental testing. It publishes `21gifts/api:staging`. No pull request targets `staging` at present. Opening pull requests against `staging` again (and how experimental changes reach it) is a product-owner decision that updates this section first. When the `staging` branch exists, its changes reach `develop` only through `Release: staging -> develop`. `main` receives changes only from `develop` (`Release: develop -> main`). `staging` is never released directly to `main`. An open release pull request is left unchanged. The staging release is not opened when the three-dot diff against `develop` has no file changes.
+- **Hard requirement:** `staging` is the environment for experimental testing. No pull request targets `staging` at present. Opening pull requests against `staging` again (and how experimental changes reach it) is a product-owner decision that updates this section first. When the `staging` branch exists, its changes reach `develop` only through `Release: staging -> develop`. `main` receives changes only from `develop` (`Release: develop -> main`). `staging` is never released directly to `main`. An open release pull request is left unchanged. The staging release is not opened when the three-dot diff against `develop` has no file changes.
 - Feature pull requests target `develop`, never `main` or `staging`.
 - Never force-push, never amend published commits, except publishing a rebase of `staging` onto `develop` with `git push --force-with-lease` to `staging` only, and only when the `staging` branch exists.
 
@@ -743,41 +743,21 @@ More will be added as concrete subsystems that need runtime configuration
 | `ci.yaml`               | PR (including drafts); not `ready_for_review`                                     | Lint (`bun run lint` on Bun) + script tests + typecheck + handbook + e2e-check + test (100% coverage) + build + results of the touched heavy test runs and response times (into `main`: of all of them); **10 minutes** for Lint, **15** for the rest |
 | `db-change-notice.yaml` | PR into `develop`, `staging`, or `main` (opened, edited, synchronize, reopened)   | Require the visible `⚠️ 🗄️ Attention: database change` line for schema or database-access changes; rules from the base commit; runs no PR code. A same-repository release `staging` → `develop` or `develop` → `main` skips                           |
 | `loan-e2e.yml`          | `workflow_dispatch` only                                                          | Checks out this repo and `21gifts/app` (default ref `staging`) and runs the live loan through the app screens. Not a pull-request job. Six-hour cap. Pays real Spark invoices.                                                                        |
-| `deploy-dev.yaml`       | push to `develop`                                                                 | Docker build → push `21gifts/api:beta` and `21gifts/api:beta-<sha>` → notify → wait for deploy                                                                                                                                                        |
-| `deploy-staging.yaml`   | push to `staging`                                                                 | Docker build → push `21gifts/api:staging` and `21gifts/api:staging-<sha>` → notify → wait for deploy                                                                                                                                                  |
-| `deploy-prd.yaml`       | push to `main`                                                                    | Docker build → push `21gifts/api:latest` and `21gifts/api:latest-<sha>` → notify → wait for deploy                                                                                                                                                    |
 | `auto-release-pr.yaml`  | push to `develop` or `staging`                                                    | Open a missing release only (`staging → develop`, and `develop → main`). Leave an open release unchanged. Skip `staging → develop` when that diff has no file changes.                                                                                |
 | `a38-guard.yml`         | `pull_request_target`; PR comments; `workflow_run`; schedule; `workflow_dispatch` | `dfx pr guard` verifies the A38 report, releases held fork runs of `ci.yaml` and `db-change-notice.yaml`, and sets ready; never checks out the PR code                                                                                                |
 
-Images target `linux/arm64`. Every deploy also pushes the image as
-`21gifts/api:<tag>-<sha>`, where `<tag>` is that workflow's moving tag (`beta`,
-`staging`, or `latest`) and `<sha>` is the full 40-character `github.sha` of the
-built commit, for example `21gifts/api:latest-<sha>`. No later commit writes
-that tag, so a running image can be traced to its commit and environment. A
-re-run for the same commit pushes the same tag again from the same source. The
-moving tags and the deploy dispatch are unchanged.
-
-Deploy workflows require these GitHub Actions secrets:
-
-| Secret            | Purpose                                             |
-| ----------------- | --------------------------------------------------- |
-| `DOCKER_USERNAME` | Docker Hub username for image push                  |
-| `DOCKER_PASSWORD` | Docker Hub token for image push                     |
-| `DISPATCH_TOKEN`  | PAT to dispatch `image-published` and read that run |
-| `DISPATCH_REPO`   | Target `owner/repo` that receives `image-published` |
-
-If `DISPATCH_TOKEN` or `DISPATCH_REPO` is missing, deploy fails loud (the image
-may already be on Hub). After `image-published`, the job waits for the
-infrastructure run whose title is `image-published 21gifts/api:<tag> <sha>`
-and fails if that run does not succeed. The wait is what makes a failed DEV
-deploy visible on the develop→main PR.
+No workflow of this repository builds or deploys an image, and none is pushed to
+a registry. The operator's separate infrastructure repository pins one full
+commit SHA of `main`; a rollout there builds the image for `linux/arm64` from
+this repository's `Dockerfile` at that commit and starts it. A merge into `main`
+therefore reaches production only with a new pin. DEV and staging have no
+deployment at present.
 
 ## Breez SDK Spark
 
 This repository stores three GitHub Actions secrets for the Breez SDK (Spark).
-Deploy workflows do not read them. A later workflow can read them as
-`secrets.BREEZ_API_KEY_PRD`, `secrets.BREEZ_API_KEY_DEV`, and
-`secrets.BREEZ_API_KEY_STAGING`. GitHub does not show the values again, and
+A workflow can read them as `secrets.BREEZ_API_KEY_PRD`,
+`secrets.BREEZ_API_KEY_DEV`, and `secrets.BREEZ_API_KEY_STAGING`. GitHub does not show the values again, and
 the values are not in git.
 
 | Secret                  | Use                                                            |
