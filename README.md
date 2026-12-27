@@ -1,9 +1,5 @@
 # 21.gifts — api
 
-[![Docker Hub](https://img.shields.io/badge/Docker%20Hub-21gifts%2Fapi-2496ED?logo=docker&logoColor=white)](https://hub.docker.com/r/21gifts/api)
-[![Image size (beta)](https://img.shields.io/docker/image-size/21gifts/api/beta?label=beta%20size)](https://hub.docker.com/r/21gifts/api/tags?name=beta)
-[![Image size (latest)](https://img.shields.io/docker/image-size/21gifts/api/latest?label=latest%20size)](https://hub.docker.com/r/21gifts/api/tags?name=latest)
-[![Pulls](https://img.shields.io/docker/pulls/21gifts/api?label=pulls)](https://hub.docker.com/r/21gifts/api)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
 
 Backend service for [21.gifts](https://21.gifts) — a peer-to-peer Bitcoin
@@ -20,25 +16,17 @@ middleman; Bitcoin is the most effective money available today. The
 argument is in [`CONCEPT.md`](./CONCEPT.md) (Convictions) and on
 [`21.gifts/about`](https://21.gifts/about).
 
-## 🐳 Docker images
+## 🐳 Docker image
 
-Pre-built images are published to Docker Hub on every push to `develop` (`:beta`),
-`staging` (`:staging`), and `main` (`:latest`).
-
-| Tag                                                                             | Source    | Deploy target | Public URL                     |
-| ------------------------------------------------------------------------------- | --------- | ------------- | ------------------------------ |
-| [`21gifts/api:beta`](https://hub.docker.com/r/21gifts/api/tags?name=beta)       | `develop` | DEV           | `https://dev-api.21.gifts`     |
-| [`21gifts/api:staging`](https://hub.docker.com/r/21gifts/api/tags?name=staging) | `staging` | staging       | `https://staging-api.21.gifts` |
-| [`21gifts/api:latest`](https://hub.docker.com/r/21gifts/api/tags?name=latest)   | `main`    | PRD           | `https://api.21.gifts`         |
-
-**Pull and run locally:**
+No pre-built image is published. Build and run it locally:
 
 ```bash
-docker run --rm -p 3000:3000 21gifts/api:beta
+docker build -t 21gifts/api:dev .
+docker run --rm -p 3000:3000 21gifts/api:dev
 # → http://localhost:3000/healthz
 ```
 
-Full image list and history: **[hub.docker.com/r/21gifts/api](https://hub.docker.com/r/21gifts/api/tags)**.
+How production gets its image: [`CONTRIBUTING.md`](./CONTRIBUTING.md) (CI / CD).
 
 ## What this service does
 

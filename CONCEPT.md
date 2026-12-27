@@ -879,29 +879,25 @@ GitHub organization: **`21gifts`** (created 2026-05-25).
 
 ## Docker
 
-- Docker Hub organization: **`21gifts`** (created 2026-05-25)
-- Image names match the repo: `21gifts/app`, `21gifts/api`
-- Tag convention per image:
-  - `:beta` — built from `develop`, deployed to DEV
-  - `:staging` — built from `staging`, deployed to staging
-  - `:latest` — built from `main`, deployed to PRD. `:latest` is an independent rebuild from `main`, not a retag of `:staging`
-- **One image, multiple environments** — for the app, build-time placeholders
-  for `NEXT_PUBLIC_*` variables are replaced at container start by an
-  `entrypoint.sh` with runtime values; the api reads its config purely from
-  environment variables at startup. Same image runs DEV and PRD without rebuild.
+- No image is published to a registry. Production builds the app and the api from
+  their `Dockerfile` at one pinned commit of `main` each (see
+  [CI / CD](#ci--cd-per-product-repo)).
+- **Configuration**: the app has its Breez API key and its build id baked in at
+  build time, so an image belongs to one environment; its other
+  `NEXT_PUBLIC_*` variables are placeholders that `entrypoint.sh` replaces at
+  container start. The api reads its config purely from environment variables at
+  startup.
 
 ---
 
 ## CI / CD (per product repo)
 
-Five GitHub Actions workflows, identical structure for `app` and `api`:
+Two GitHub Actions workflows with the same purpose in `app` and `api` (each repository's
+`CONTRIBUTING.md` lists all of its workflows):
 
 | Workflow               | Trigger                    | Action                                                                             |
 | ---------------------- | -------------------------- | ---------------------------------------------------------------------------------- |
 | `ci.yaml`              | PR, push to develop        | Lint + build + test (required for merge)                                           |
-| `deploy-dev.yaml`      | push to develop            | Docker build → push `:beta` → notify infra repo                                    |
-| `deploy-staging.yaml`  | push to staging            | Docker build → push `:staging` → notify infra repo                                 |
-| `deploy-prd.yaml`      | push to main               | Docker build → push `:latest` → notify infra repo                                  |
 | `auto-release-pr.yaml` | push to develop or staging | Auto-create `staging → develop` and `develop → main` only. Never `staging → main`. |
 
 **Pre-push local checks**:
@@ -917,26 +913,26 @@ code (behind a build-time flag or a server-side capability gate) is excluded —
 gated code does not need coverage as long as the gate stays off in production
 builds.
 
-**Image-build → deploy hand-off**: the product repo's `deploy-*.yaml`
-workflow pushes the image to Docker Hub and sends a `repository_dispatch`
-event to a separate infrastructure repository (private, not part of this
-project's scope). That repo handles the actual host-level deploy, secrets,
-DNS, and reverse-proxy routing.
+**Deploy**: no workflow of a product repo builds or deploys an image. A separate
+infrastructure repository (private, not part of this project's scope) pins one
+full commit of `main` per service; a rollout there builds the image from that
+commit and starts it. That repo also handles secrets, DNS, and reverse-proxy
+routing.
 
 ---
 
 ## Hosting & Operations
 
-Three environments per service. Staging is the environment for experimental testing. A change that is good there is released to `develop` first. `main` receives changes only from `develop`. Staging is never released directly to `main`. Feature pull requests of app and api target `develop`, never `main` or `staging`; no pull request targets `staging` at present. Opening pull requests against `staging` again (and how experimental changes reach it) is a product-owner decision that updates this section first.
+Production is the only deployed environment at present; DEV and staging have no deployment, and the table names the public URL each has when it is deployed. Staging is the environment for experimental testing. A change that is good there is released to `develop` first. `main` receives changes only from `develop`. Staging is never released directly to `main`. Feature pull requests of app and api target `develop`, never `main` or `staging`; no pull request targets `staging` at present. Opening pull requests against `staging` again (and how experimental changes reach it) is a product-owner decision that updates this section first.
 
-| Service | Env     | Source branch | Image tag  | Public URL             |
-| ------- | ------- | ------------- | ---------- | ---------------------- |
-| app     | DEV     | `develop`     | `:beta`    | `dev.21.gifts`         |
-| app     | PRD     | `main`        | `:latest`  | `21.gifts`             |
-| api     | DEV     | `develop`     | `:beta`    | `dev-api.21.gifts`     |
-| api     | PRD     | `main`        | `:latest`  | `api.21.gifts`         |
-| app     | staging | `staging`     | `:staging` | `staging.21.gifts`     |
-| api     | staging | `staging`     | `:staging` | `staging-api.21.gifts` |
+| Service | Env     | Source branch | Public URL             |
+| ------- | ------- | ------------- | ---------------------- |
+| app     | DEV     | `develop`     | `dev.21.gifts`         |
+| app     | PRD     | `main`        | `21.gifts`             |
+| api     | DEV     | `develop`     | `dev-api.21.gifts`     |
+| api     | PRD     | `main`        | `api.21.gifts`         |
+| app     | staging | `staging`     | `staging.21.gifts`     |
+| api     | staging | `staging`     | `staging-api.21.gifts` |
 
 `app.21.gifts` / `dev-app.21.gifts` remain transitional aliases for the app
 container. `staging-app.21.gifts` redirects to the apex `staging.21.gifts`.
@@ -1207,6 +1203,7 @@ repository — they're intentionally not part of this project's scope.
 | 2026-10-27 | A Web Push subscription belongs to the login that registered it. `POST /me/push-subscriptions` records the session; a re-POST from another session rebinds the endpoint. When that session expires, is removed, or its account is refused sessions, the worker stops sending to the endpoint and deletes it (also hourly, without a send). Subscriptions stored before this rule have no session and are deleted; a still logged-in device registers again on its next app start. Sent and failed outbox rows are deleted 7 days after they finished; pending rows stay.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | 2026-11-12 | Level `active` keeps everything level `mentions` keeps: an @username mark, a reply to the recipient's own note, and a zap on it arrive at `active` even when the related top-level note has no sats. Fan-out and `GET /notifications` give the same answer. Each `GET /notifications` item carries `personal`, true exactly when level `mentions` would keep that row. `all`, `mentions`, and `none` are unchanged. **Supersedes** the `active`-is-only-paid rule of the 2026-09-16 level.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | 2026-11-14 | The api no longer delivers payout instructions to an external spend worker. `PAYOUT_SIGNER=fond` queues them in `fond_payout` as before; unset or blank `PAYOUT_SIGNER` means no payout sink; `spend` is rejected at boot like any other invalid value. The routes only that worker called are removed: `GET /invoices/passkey`, `GET /invoices/eligible`, `GET /invoices/posted`, `POST /invoices`, `POST /invoices/proof`, `POST /spend/daily-instruction`, `GET` and `POST /funding/daily-roster/document`, and `POST /funding/daily-roster/worker/*`. `SPEND_URL` is no longer read. `SPEND_API_TOKEN` authenticates nothing and stays the key for `addressRef` on log lines. **Supersedes** the spend-worker parts of the 2026-08-23, 2026-08-24, and 2026-09-14 entries.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| 2026-12-27 | No workflow builds, publishes, or deploys an image any more. Production builds the app and the api from one pinned commit of `main` each, pinned in the operator's infrastructure repository; a merge into `main` deploys nothing by itself. DEV and staging have no deployment at present. This replaces the image tags `:beta`, `:staging`, and `:latest` named in earlier entries.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 
 ## Next Steps
 

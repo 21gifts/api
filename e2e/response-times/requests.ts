@@ -16,6 +16,7 @@ import {
 } from '../../src/lib/recovery-signature';
 import { TestPasskey } from '../helpers/passkey';
 import { FOND_USERNAME } from './stack';
+import { at, list, text } from './answer';
 import type { Answer, Input, Session } from './session';
 import {
   CONTROL_URL,
@@ -131,19 +132,19 @@ class Story {
       as: operator.write,
       json: { accounts: [{ name: `Member ${username}`, username }] },
     });
-    const { viewKey } = made.json.accounts.find(
-      (row: { username: string }) => row.username === username,
-    );
+    const row = list(made.json, 'accounts').find((one) => text(one, 'username') === username);
+    const viewKey = text(row, 'viewKey');
     const passkey = new TestPasskey(WEBAUTHN_ORIGIN);
     const begun = await send('POST /auth/passkey/register/begin', { json: { viewKey } });
     const finished = await send('POST /auth/passkey/register/finish', {
       headers: ORIGIN,
       json: {
-        challengeId: begun.json.challengeId,
-        credential: passkey.attest(begun.json.options.challenge),
+        challengeId: text(begun.json, 'challengeId'),
+        credential: passkey.attest(text(begun.json, 'options', 'challenge')),
       },
     });
-    const { token, account } = finished.json;
+    const token = text(finished.json, 'token');
+    const id = text(finished.json, 'account', 'id');
     const wallet = new Wallet();
     if (hasWallet) {
       await send('PUT /me/wallet', { as: token, json: { sparkPubkey: wallet.pubkey } });
@@ -155,10 +156,10 @@ class Story {
     await send('POST /me/rules-agreement', { as: token });
     await send('PATCH /debug/accounts/:id', {
       as: operator.admin,
-      params: { id: account.id },
+      params: { id },
       json: { role },
     });
-    return { id: account.id, username, viewKey, token, passkey, wallet };
+    return { id, username, viewKey, token, passkey, wallet };
   }
 
   /** Changes the database where no request can. */
@@ -169,10 +170,11 @@ class Story {
   /** Pays an invoice of the api: the operator settles it with a note. */
   async settle(pr: string): Promise<void> {
     const listed = await this.send('GET /debug/invoices', { as: this.operator.read });
-    const row = listed.json.invoices?.find((one: { pr: string | null }) => one.pr === pr);
+    const row = list(listed.json, 'invoices').find((one) => text(one, 'pr') === pr);
+    const paymentHash = text(row, 'paymentHash');
     await this.send('POST /debug/invoices/settle', {
       as: this.operator.admin,
-      json: { paymentHash: row?.paymentHash, note: 'Measurement of the response times' },
+      json: { paymentHash, note: 'Measurement of the response times' },
     });
   }
 }
@@ -240,8 +242,8 @@ async function signIn(story: Story, author: Member, beginner: Member): Promise<v
   await send('POST /auth/passkey/authenticate/finish', {
     headers: ORIGIN,
     json: {
-      challengeId: begun.json.challengeId,
-      credential: author.passkey.assert(begun.json.options.challenge),
+      challengeId: text(begun.json, 'challengeId'),
+      credential: author.passkey.assert(text(begun.json, 'options', 'challenge')),
     },
   });
   // An account from before every passkey carried a recovery phrase.
@@ -267,8 +269,8 @@ async function signIn(story: Story, author: Member, beginner: Member): Promise<v
     as: beginner.token,
     headers: ORIGIN,
     json: {
-      challengeId: seed.json.challengeId,
-      credential: new TestPasskey(WEBAUTHN_ORIGIN).attest(seed.json.options?.challenge ?? ''),
+      challengeId: text(seed.json, 'challengeId'),
+      credential: new TestPasskey(WEBAUTHN_ORIGIN).attest(text(seed.json, 'options', 'challenge')),
     },
   });
   // Both refuse on purpose: a passkey is only replaced by a recovery.
@@ -328,7 +330,7 @@ async function settings(story: Story, author: Member, beginner: Member): Promise
   });
   await send('POST /habits', {
     as,
-    json: { action: 'comment', habitId: made.json.id ?? '', text: 'Well done' },
+    json: { action: 'comment', habitId: text(made.json, 'id'), text: 'Well done' },
   });
   await send('GET /habits', { as });
   await send('POST /contact', { as, json: { text: 'Hello, I have a question.' } });
@@ -364,7 +366,7 @@ async function forum(
   const post = async (member: Member, content: Input): Promise<string> => {
     // An account may post once per second.
     await Bun.sleep(1000);
-    return (await send('POST /messages', { as: member.token, ...content })).json.id ?? '';
+    return text((await send('POST /messages', { as: member.token, ...content })).json, 'id');
   };
   const note = await post(author, {
     json: {
@@ -415,7 +417,7 @@ async function forum(
   // A worker signs the notes; only a signed one can be paid.
   for (let tries = 40; tries > 0; tries -= 1) {
     const signed = await send('GET /messages/:id', { as: giver.token, params: { id: credit } });
-    if (signed.json.payable === true) {
+    if (at(signed.json, 'payable') === true) {
       break;
     }
     await Bun.sleep(250);
@@ -439,11 +441,11 @@ async function payments(
     params: { id: posts.note },
     json: { sats: 21 },
   });
-  await story.settle(gift.json.pr);
+  await story.settle(text(gift.json, 'pr'));
   const inspected = await send('GET /debug/invoices', { as: story.operator.read });
   await send('POST /me/wallet/hearts', {
     as: giver.token,
-    json: { hashes: [inspected.json.invoices?.[0]?.paymentHash ?? '0'.repeat(64)] },
+    json: { hashes: [text(inspected.json, 'invoices', 0, 'paymentHash') || '0'.repeat(64)] },
   });
   // A member may ask for one invoice per second.
   await Bun.sleep(1000);
@@ -452,7 +454,7 @@ async function payments(
     params: { id: posts.credit },
     json: { sats: 500, amountUsd: '0.50' },
   });
-  await story.settle(loan.json.pr);
+  await story.settle(text(loan.json, 'pr'));
   const own = { as: author.token, params: { id: posts.credit } };
   await send('GET /messages/:id/repayment', own);
   await send('POST /messages/:id/repayment/close', own);
@@ -489,7 +491,7 @@ async function payments(
 
   // The till of a shop, paid over Lightning or with a stablecoin.
   const charged = await send('POST /pos', { as: shop.token, json: { amountSats: 2100 } });
-  const id = charged.json.charge?.id ?? charged.json.id ?? '';
+  const id = text(charged.json, 'charge', 'id') || text(charged.json, 'id');
   await send('GET /pos', { as: shop.token });
   await send('GET /pay/:username', { params: { username } });
   await send('GET /pay/charges/:id', { params: { id } });
@@ -500,7 +502,7 @@ async function payments(
     params: { username },
     json: { amountSats: 50_000 },
   });
-  await send('GET /lnurlp/wait/:payment', { params: { payment: opened.json.payment ?? '' } });
+  await send('GET /lnurlp/wait/:payment', { params: { payment: text(opened.json, 'payment') } });
   await proof(story, username);
 
   const invoice = await send('GET /lnurlp/:username/invoice', {
@@ -508,7 +510,7 @@ async function payments(
     query: 'amount=21000',
   });
   await send('GET /verify/:paymentHash', {
-    params: { paymentHash: String(invoice.json.verify).split('/').at(-1) ?? '' },
+    params: { paymentHash: text(invoice.json, 'verify').split('/').at(-1) ?? '' },
   });
   await send('GET /lnurlpay/:pubkey/metadata', { params: { pubkey: author.wallet.pubkey } });
   await send('POST /lnurlpay/:pubkey/recover', {
@@ -555,10 +557,10 @@ async function proof(story: Story, username: string): Promise<void> {
     await Bun.sleep(250);
     offered = await send('GET /.well-known/lnurlp/:username', { params: { username } });
   }
-  const quote = String(offered.json.quote?.id ?? '');
+  const quote = text(offered.json, 'quote', 'id');
   const asked = `quote=${quote}&method=Arbitrum&asset=USDT`;
   const detail = await send('GET /lnurlp/cb/:username', { params: { username }, query: asked });
-  const uri = String(detail.json.uri ?? '');
+  const uri = text(detail.json, 'uri');
   const found = /^ethereum:(0x\w{40})@(\d+)\/transfer\?address=(0x\w{40})&uint256=(\d+)/.exec(uri);
   const [, token = '', chainId = '42161', to = '', amount = '0'] = found ?? [];
   const paid = await fetch(`${CONTROL_URL}/__control/transfer`, {
@@ -574,7 +576,7 @@ async function proof(story: Story, username: string): Promise<void> {
 }
 
 const hasStablecoin = (offered: Answer): boolean =>
-  JSON.stringify(offered.json.transferAmounts ?? []).includes('USDT');
+  JSON.stringify(list(offered.json, 'transferAmounts')).includes('USDT');
 
 async function reads(
   story: Story,
@@ -602,7 +604,7 @@ async function reads(
   await send('GET /links/:code', { params: { code: id.slice(0, 8) } });
 
   const shops = await send('GET /shops');
-  await send('GET /shops/:npub', { params: { npub: shops.json.shops?.[0]?.npub ?? '' } });
+  await send('GET /shops/:npub', { params: { npub: text(shops.json, 'shops', 0, 'npub') } });
   await send('GET /shops/activity', { as });
   await send('GET /shops/activity/shops', { as: people.moderator.token });
   await send('GET /.well-known/nostr.json');
@@ -615,7 +617,7 @@ async function reads(
   await send('GET /view/:viewKey/about/photo', { params: { viewKey: author.viewKey } });
 
   const listed = await send('GET /notifications', { as: author.token });
-  const first = listed.json.notifications?.[0]?.id ?? '';
+  const first = text(listed.json, 'notifications', 0, 'id');
   await send('POST /notifications/:id/read', { as: author.token, params: { id: first } });
   await send('POST /notifications/read-visible', {
     as: author.token,
@@ -655,13 +657,13 @@ async function conversations(
   const { author, giver, moderator, posts } = people;
   const as = giver.token;
   const opened = await send('POST /conversations', { as, json: { forumMessageId: posts.note } });
-  const params = { id: opened.json.id ?? opened.json.conversation?.id ?? '' };
+  const params = { id: text(opened.json, 'id') || text(opened.json, 'conversation', 'id') };
   const sent = await send('POST /conversations/:id', {
     as,
     params,
     json: { text: 'How are you?', photos: [photo(640, 480), photo(320, 240)] },
   });
-  const messageId = sent.json.id ?? sent.json.message?.id ?? '';
+  const messageId = text(sent.json, 'id') || text(sent.json, 'message', 'id');
   await send('GET /conversations', { as });
   await send('GET /conversations/:id', { as, params });
   await send('POST /conversations/:id/read', { as: author.token, params });
@@ -788,10 +790,10 @@ async function funding(
   await send('GET /fond/summary');
   const payouts = await send('GET /fond/payouts', { as: fond.token });
   // The first payout whose receiver may still have it.
-  for (const { id } of payouts.json.payouts ?? []) {
+  for (const payout of list(payouts.json, 'payouts')) {
     const { status } = await send('POST /fond/payouts/:id/invoice', {
       as: fond.token,
-      params: { id },
+      params: { id: text(payout, 'id') },
     });
     if (status === 200) {
       break;
@@ -832,7 +834,7 @@ async function recovery(
     json: { sparkPubkey: old.pubkey, lookup: old.lookup() },
   });
   const passkey = new TestPasskey(WEBAUTHN_ORIGIN);
-  const challenge = begun.json.options?.challenge ?? '';
+  const challenge = text(begun.json, 'options', 'challenge');
   const message = recoveryMessage({
     accountId: lost.id,
     challenge,
@@ -842,7 +844,7 @@ async function recovery(
   await send('POST /auth/passkey/recovery/finish', {
     headers: ORIGIN,
     json: {
-      challengeId: begun.json.challengeId,
+      challengeId: text(begun.json, 'challengeId'),
       credential: passkey.attest(challenge),
       newSparkPubkey: next.pubkey,
       signature: { pubkey: old.pubkey, signature: old.sign(message, 'compact') },
@@ -872,13 +874,14 @@ async function recovery(
   const back = await send('POST /auth/passkey/authenticate/finish', {
     headers: ORIGIN,
     json: {
-      challengeId: signing.json.challengeId,
-      credential: passkey.assert(signing.json.options.challenge),
+      challengeId: text(signing.json, 'challengeId'),
+      credential: passkey.assert(text(signing.json, 'options', 'challenge')),
     },
   });
-  await send('GET /me/previous-wallets', { as: back.json.token });
+  const as = text(back.json, 'token');
+  await send('GET /me/previous-wallets', { as });
   await send('DELETE /me/previous-wallets/:sparkPubkey', {
-    as: back.json.token,
+    as,
     params: { sparkPubkey: old.pubkey },
   });
 }
@@ -940,7 +943,7 @@ async function operate(
   });
   await send('GET /debug/push-broadcast/:id', {
     ...read,
-    params: { id: broadcast.json.id ?? randomUUID() },
+    params: { id: text(broadcast.json, 'id') || randomUUID() },
   });
   await send('DELETE /me/push-subscriptions', {
     as: author.token,
