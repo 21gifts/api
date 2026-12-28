@@ -100,26 +100,30 @@ function enteredSince(git, time, branches, list) {
   return new Set(resultsOf(added.map((line) => line.slice(1))));
 }
 
-/**
- * The results a head has of main or of a release, merged, open or closed, that
- * develop itself never had. `known` is what the head is compared with, `develop`
- * the branches whose own results are none of a release.
- */
-function takenResults(git, head, known, develop, own = '') {
+/** Main and the branches of releases, without that of `own`. */
+const releasesBut = (git, own) => {
   const branches = git('for-each-ref', '--format=%(refname)', 'refs/remotes/origin/release/');
-  const others = linesOf(branches).filter((ref) => ref !== `refs/remotes/origin/${own}`);
+  return [MAIN, ...linesOf(branches).filter((ref) => ref !== `refs/remotes/origin/${own}`)];
+};
+
+/**
+ * The results a head has that came into the lists on a branch of `foreign` and
+ * on none of `rightful`. `known` is what the head is compared with.
+ */
+function takenResults(git, head, known, rightful, foreign) {
   return LISTS.flatMap((list) => {
     const bases = [known, ...basesOf(git, head, known)];
     const before = new Set(bases.flatMap((commit) => resultsAt(git, commit, list)));
     const added = resultsAt(git, head, list).filter((row) => !before.has(row));
     if (!added.length) return [];
-    // A result is entered after it was measured, so no older commit has one of these.
+    // A result is entered after it was measured, so no older commit has one of these. The day is
+    // for a clock that is wrong.
     const times = added.map((row) => /,(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)/.exec(row)[1]);
-    const first = `${times.sort()[0]}Z`;
-    const ofReleases = enteredSince(git, first, [MAIN, ...others], list);
-    const ofDevelop = enteredSince(git, first, develop, list);
+    const first = new Date(Date.parse(`${times.sort()[0]}Z`) - 24 * 3_600_000).toISOString();
+    const ofOthers = enteredSince(git, first, foreign, list);
+    const ofOwn = enteredSince(git, first, rightful, list);
     return added
-      .filter((row) => ofReleases.has(row) && !ofDevelop.has(row))
+      .filter((row) => ofOthers.has(row) && !ofOwn.has(row))
       .map((row) => `- ${list}: ${row}`);
   });
 }
@@ -135,7 +139,9 @@ function judge(git, head, branch) {
   const [, start] = /^release\/([0-9a-f]{12})$/.exec(branch) ?? [];
   if (!start) throw new Error(`${branch} is no release/<first 12 digits of a commit of develop>`);
   const source = git('rev-parse', '--verify', `${start}^{commit}`);
-  if (!holds(git, DEVELOP, source)) throw new Error(`${source} is no commit of develop`);
+  // A commit from within a merged branch is a state develop itself never had.
+  const states = linesOf(git('rev-list', '--first-parent', DEVELOP));
+  if (!states.includes(source)) throw new Error(`${source} is no commit of develop`);
   if (!holds(git, head, source)) throw new Error(`${branch} does not hold ${source}`);
 
   const some = (files) => `${files.slice(0, 5).join(', ')}${files.length > 5 ? ', …' : ''}`;
@@ -150,8 +156,12 @@ function judge(git, head, branch) {
   }
   const own = changedBetween(git, source, head);
   if (own.length) problems.push(`differs from its commit of develop: ${some(own)}`);
-  const taken = takenResults(git, head, source, [source], branch);
-  if (taken.length) problems.push(`has results of another release:\n  ${taken.join('\n  ')}`);
+  // What develop got after the commit of the release was measured with other code, too.
+  const foreign = [DEVELOP, ...releasesBut(git, branch)];
+  const taken = takenResults(git, head, source, [source], foreign);
+  if (taken.length) {
+    problems.push(`has results of another release or of newer code:\n  ${taken.join('\n  ')}`);
+  }
   const only = onlyOnMain(git, source);
   if (only.length) problems.push(`main has changes that develop lacks: ${some(only)}`);
   return { source, problems };
@@ -169,7 +179,7 @@ function check({ git, log }, head, branch) {
 }
 
 function results({ git, log }, base) {
-  const taken = takenResults(git, 'HEAD', base, [base, DEVELOP]);
+  const taken = takenResults(git, 'HEAD', base, [base, DEVELOP], releasesBut(git));
   log(
     taken.length
       ? ['results of main or of a release, keep the rows of develop:', ...taken].join('\n')

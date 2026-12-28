@@ -13,7 +13,8 @@
  *
  * A change touches a run when it changes one of its tests, with the helpers of
  * the test file it uses, or the code of its topic (runs.json). A changed shared file touches no run; the report names it.
- * For a release every run is due that ran before the last change of a shared file.
+ * For a release every run is due that ran before the last change of a shared file
+ * or of what it tests itself.
  * An ignored row is never due, but the report always names it.
  */
 import { execFileSync } from 'node:child_process';
@@ -66,42 +67,73 @@ export function judgeAge(rows, now) {
   });
 }
 
-/**
- * The green rows whose run is older than the last change of a shared file. A
- * change counts from the time its commit reached the branch (first parent), also
- * when that commit entered the row: the history does not show which came first.
- */
-function judgeShared(runs, rows, root) {
+/** Git in a repository, and a file and a row of the list as a commit has them. */
+function historyOf(root) {
   const git = (...args) =>
-    execFileSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28 }).trim();
-  if (git('rev-parse', '--is-shallow-repository') === 'true')
+    execFileSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28 });
+  const existsAt = (commit, file) =>
+    git('ls-tree', '--name-only', commit, '--', file).trim() === file;
+  const textAt = (commit, file) => (existsAt(commit, file) ? git('show', `${commit}:${file}`) : '');
+  const rowAt = (commit, name) => rowsOf(textAt(commit, FILE)).get(name);
+  return { git, textAt, rowAt };
+}
+
+/**
+ * The green rows whose run is older than the last change of a shared file, or of
+ * what the run itself tests. A change counts from the time its commit reached the
+ * branch (first parent). The commit that entered the row may hold a change of the
+ * run: its pull request had to renew the row after it. For a shared file it did
+ * not have to, and the history does not show which came first.
+ */
+function judgeChanges(runs, rows, root) {
+  const { git, textAt, rowAt } = historyOf(root);
+  if (git('rev-parse', '--is-shallow-repository').trim() === 'true')
     throw new Error('the history is not complete: git fetch --unshallow');
   const green = rows.filter(({ row }) => !redOf(row));
   if (!green.length) return [];
   const first = Math.min(...green.map(({ row }) => timeOf(row)));
   const log = git(
     ...['log', '--first-parent', '--diff-merges=first-parent', '--no-renames', '--name-only'],
-    ...['--format=/%H %ct', `--since=${new Date(first).toISOString()}`],
+    ...['--format=/%H %ct %P', `--since=${new Date(first).toISOString()}`],
   );
   const commits = [];
   for (const line of log.split('\n').filter(Boolean)) {
-    const [, hash, time] = /^\/([0-9a-f]{40,64}) (\d+)$/.exec(line) ?? [];
-    if (hash) commits.push({ hash, time: Number(time) * 1000, files: [] });
+    const [, hash, time, parent] =
+      /^\/([0-9a-f]{40,64}) (\d+) ?([0-9a-f]{40,64})?/.exec(line) ?? [];
+    if (hash) commits.push({ hash, time: Number(time) * 1000, parent, files: [] });
     else commits.at(-1).files.push(line);
   }
   // The checks and their lists change no result, and a test changes only that of its own run.
   const isTest = (file) => new RegExp(runs.definition.heavy).test(file);
   const isShared = (file) =>
     isNote(file) && !file.startsWith('scripts/') && !isTest(file) && !runs.runsOfFile(file).length;
-  const changes = commits.flatMap(({ hash, time, files }) => {
-    const file = files.find(isShared);
-    return file ? [{ hash, time, file }] : [];
-  });
+  /** Per run a file of the commit that touches it. */
+  const touchedIn = ({ hash, parent, files }) =>
+    new Map(
+      files.flatMap((file) => {
+        const isUnitFile = runs.isHeavy(file) && runs.isSplit(file);
+        const textOf = (commit) => (isUnitFile && commit ? textAt(commit, file) : '');
+        return touchedByFile(runs, file, textOf(hash), [textOf(parent)]).map((name) => [
+          name,
+          file,
+        ]);
+      }),
+    );
+  const changes = commits.map((commit) => ({
+    ...commit,
+    shared: commit.files.find(isShared),
+    touched: touchedIn(commit),
+  }));
+  const hasEntered = ({ hash, parent, files }, name, row) =>
+    files.includes(FILE) && rowAt(hash, name) === row && !(parent && rowAt(parent, name) === row);
   return green.flatMap(({ name, row }) => {
-    const change = changes.find(({ time }) => time > timeOf(row));
-    return change
-      ? [{ name, reason: `ran before ${change.file} changed (${change.hash.slice(0, 8)})` }]
-      : [];
+    for (const change of changes.filter(({ time }) => time > timeOf(row))) {
+      const own = change.touched.get(name);
+      const file = change.shared ?? (own && !hasEntered(change, name, row) ? own : undefined);
+      if (file)
+        return [{ name, reason: `ran before ${file} changed (${change.hash.slice(0, 8)})` }];
+    }
+    return [];
   });
 }
 
@@ -109,7 +141,7 @@ function judgeShared(runs, rows, root) {
 function judgeRelease(runs, rows, root, now) {
   const due = judgeAge(rows, now);
   const named = new Set(due.map(({ name }) => name));
-  return [...due, ...judgeShared(runs, rows, root).filter(({ name }) => !named.has(name))];
+  return [...due, ...judgeChanges(runs, rows, root).filter(({ name }) => !named.has(name))];
 }
 
 /**
@@ -139,13 +171,8 @@ function touchedByFile(runs, file, after, before) {
  * committed yet counts as changed.
  */
 function judgeTouched(runs, rows, base, root, now) {
-  const git = (...args) =>
-    execFileSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28 });
+  const { git, textAt, rowAt } = historyOf(root);
   const list = (output) => output.split('\0').filter(Boolean);
-  const existsAt = (commit, file) =>
-    git('ls-tree', '--name-only', commit, '--', file).trim() === file;
-  const textAt = (commit, file) => (existsAt(commit, file) ? git('show', `${commit}:${file}`) : '');
-  const rowAt = (commit, name) => rowsOf(textAt(commit, FILE)).get(name);
   const textNow = (file) => {
     const full = path.join(root, file);
     return fs.existsSync(full) ? fs.readFileSync(full, 'utf8') : '';

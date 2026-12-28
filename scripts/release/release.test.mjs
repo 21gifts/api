@@ -348,7 +348,7 @@ test('a result of a release stays one after main was merged into develop', (t) =
   assert.equal(run('open').code, 0);
   assert.equal(pulls.length, 1);
   commit(checkout(), { [RUNS]: row('13:00:00') });
-  assert.match(run('check').text, /\n- has results of another release:\n/);
+  assert.match(run('check').text, /\n- has results of another release or of newer code:\n/);
 
   // An older result of develop itself is none of a release.
   commit('develop', { [RUNS]: row('14:00:00') });
@@ -377,11 +377,44 @@ test('a release takes no result of another one along with main', (t) => {
   git('push', '-q', 'origin', branch);
   assert.match(
     run('check').text,
-    /^no release of .*\n- has results of another release:\n {2}- docs\/test-results\.csv: a,2026-12-28T13:00:00Z,1$/,
+    /^no release of .*\n- has results of another release or of newer code:\n {2}- docs\/test-results\.csv: a,2026-12-28T13:00:00Z,1$/,
   );
   // Its own result is none of another one, also when it is on its branch at GitHub.
   commit(branch, { [RUNS]: row('14:00:00') });
   assert.equal(run('check').code, 0, run('check').text);
+});
+
+test('a release takes no result that develop got after its commit', (t) => {
+  const { checkout, commit, git, run } = repository(t);
+  const row = (time) => `test,last_run,x,ignored_until\na,2026-12-28T${time}Z,1,\n`;
+  commit('develop', { [RUNS]: row('09:00:00') });
+  run('open');
+  commit('develop', { 'src/a.ts': '3', [RUNS]: row('13:00:00') });
+  const branch = checkout();
+  assert.equal(run('check').code, 0, run('check').text);
+  commit(branch, { [RUNS]: row('13:00:00') });
+  assert.match(
+    run('check').text,
+    /of newer code:\n {2}- docs\/test-results\.csv: a,.*T13:00:00Z,1$/,
+  );
+  commit(branch, { [RUNS]: row('14:00:00') });
+  assert.equal(run('check').code, 0, run('check').text);
+  // What the commit of the release has is its own.
+  commit(branch, { [RUNS]: row('09:00:00') });
+  assert.equal(run('check').code, 0, run('check').text);
+  assert.equal(git('show', `origin/develop:${RUNS}`), row('13:00:00').trim());
+});
+
+test('a commit from within a merged branch is no release', (t) => {
+  const { commit, git, run } = repository(t);
+  git('checkout', '-q', '-b', 'feature', 'develop');
+  const inner = commit('feature', { 'src/a.ts': '3' });
+  commit('feature', { 'src/a.ts': '4' });
+  git('checkout', '-q', 'develop');
+  git('merge', '-q', '--no-ff', '--no-edit', 'feature');
+  git('push', '-q', 'origin', 'develop');
+  git('checkout', '-q', '-b', `release/${inner.slice(0, 12)}`, inner);
+  assert.match(run('check').text, /^refused: .* is no commit of develop$/);
 });
 
 test('the results are judged in a branch that is older than the script', (t) => {

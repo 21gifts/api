@@ -406,15 +406,12 @@ test('a release finds the runs due that ran before a shared file changed', (t) =
   commit(rows(9 * HOUR, 9 * HOUR), ago(8 * HOUR));
   assert.equal(check().code, 0);
   // Neither a file of a topic nor a test nor a check is shared.
-  commit(
-    {
-      'src/lib/a.ts': functionOf('a', 'x + 1'),
-      'e2e/x.spec.ts': specOf(2, 2),
-      'scripts/heavy-runs/check.mjs': '//',
-    },
-    ago(7 * HOUR),
-  );
+  commit({ 'scripts/heavy-runs/check.mjs': '//' }, ago(7 * HOUR));
   assert.equal(check().code, 0);
+  commit({ 'src/lib/a.ts': functionOf('a', 'x + 1') }, ago(7 * HOUR));
+  assert.equal(check('--due').text, 'a');
+  commit({ 'e2e/x.spec.ts': specOf(1, 2) }, ago(7 * HOUR));
+  assert.match(check().text, /- b: ran before e2e\/x\.spec\.ts changed \(/);
   // Also in the commit that enters a row: the change may be newer than the run.
   commit({ ...rows(7 * HOUR, 9 * HOUR), 'src/server.ts': '//' }, ago(6 * HOUR));
   assert.match(check().text, /^2 of 2 [^]*- a: ran before src\/server\.ts changed \(/);
@@ -438,6 +435,32 @@ test('a release finds the runs due that ran before a shared file changed', (t) =
   // A release opened from develop itself is judged by its rows alone.
   assert.equal(check('--rows').code, 0);
   assert.equal(check('--rows', '--due').text, '');
+});
+
+test('a release finds a run due that never ran with two changes of its topic together', (t) => {
+  const { commit, git, runs: check } = repository(t);
+  const rows = (a) => ({
+    'docs/test-results.csv': list(`a,${ago(a)},9.0,1,pass,`, `b,${ago(9 * HOUR)},9.0,1,pass,`),
+  });
+  const code = (value) => functionOf('a', value);
+  commit(rows(9 * HOUR), ago(8 * HOUR));
+  // The change and its result arrive in one commit: the pull request had to renew the row.
+  commit({ ...rows(6 * HOUR), 'src/lib/a.ts': code('x + 1') }, ago(4 * HOUR));
+  assert.equal(check().code, 0);
+  // Another one was measured before that and arrives after it.
+  commit({ ...rows(5 * HOUR), 'src/routes/a.ts': route('a', '2') }, ago(3 * HOUR));
+  assert.match(check().text, /^1 of 2 [^]*- a: ran before src\/lib\/a\.ts changed \(/);
+  commit(rows(2 * HOUR), ago(HOUR));
+  assert.equal(check().code, 0);
+
+  // A change that arrives without a result counts, also with a merge.
+  git('checkout', '-q', '-b', 'other');
+  commit({ 'src/lib/a.ts': code('x + 2') }, ago(5 * HOUR));
+  git('checkout', '-q', 'feature');
+  commit({ 'README.md': 'x' }, ago(HOUR));
+  assert.equal(check().code, 0);
+  git('merge', '-q', '--no-edit', 'other');
+  assert.equal(check('--due').text, 'a');
 });
 
 test('a change touches an endpoint through its handler and what that calls itself', (t) => {
