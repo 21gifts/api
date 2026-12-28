@@ -80,6 +80,37 @@ function onlyOnMain(git, source) {
   return [...new Set(files)].filter((file) => !LISTS.includes(file)).sort();
 }
 
+/** The results a commit holds in a list, without `ignored_until`; a row of zeros is none. */
+const resultsAt = (git, commit, list) =>
+  git('ls-tree', '--name-only', commit, '--', list)
+    ? linesOf(git('show', `${commit}:${list}`))
+        .map((row) => row.replace(/,[^,]*$/, ''))
+        .filter((row) => /,\d{4}-\d\d-\d\dT/.test(row))
+    : [];
+
+/**
+ * The results a head has of a release, merged, open or closed, and not of the
+ * history of develop it is compared with. Only what that history lacks is read.
+ */
+function takenResults(git, head, known, own = '') {
+  const branches = git('for-each-ref', '--format=%(refname)', 'refs/remotes/origin/release/');
+  const others = linesOf(branches).filter((ref) => ref !== `refs/remotes/origin/${own}`);
+  const range = [MAIN, ...others, '--not', known];
+  const at = (commits, list) => commits.flatMap((commit) => resultsAt(git, commit, list));
+  return LISTS.flatMap((list) => {
+    const before = new Set(at([known, ...basesOf(git, head, known)], list));
+    const added = resultsAt(git, head, list).filter((row) => !before.has(row));
+    if (!added.length) return [];
+    const commits = linesOf(git('log', '--first-parent', '--format=%H', ...range, '--', list));
+    // What a release has of its commit of develop is no result of its own.
+    const entered = commits.flatMap((commit) => {
+      const inherited = new Set(at(basesOf(git, commit, known), list));
+      return resultsAt(git, commit, list).filter((row) => !inherited.has(row));
+    });
+    return added.filter((row) => entered.includes(row)).map((row) => `- ${list}: ${row}`);
+  });
+}
+
 /**
  * Why a head is no release, or nothing.
  * @param {(...args: string[]) => string} git
@@ -106,6 +137,8 @@ function judge(git, head, branch) {
   }
   const own = changedBetween(git, source, head);
   if (own.length) problems.push(`differs from its commit of develop: ${some(own)}`);
+  const taken = takenResults(git, head, source, branch);
+  if (taken.length) problems.push(`has results of another release:\n  ${taken.join('\n  ')}`);
   const only = onlyOnMain(git, source);
   if (only.length) problems.push(`main has changes that develop lacks: ${some(only)}`);
   return { source, problems };
@@ -122,27 +155,8 @@ function check({ git, log }, head, branch) {
   return problems.length ? 1 : 0;
 }
 
-/** The results a commit holds in a list, without `ignored_until`; a row of zeros is none. */
-const resultsAt = (git, commit, list) =>
-  git('ls-tree', '--name-only', commit, '--', list)
-    ? linesOf(git('show', `${commit}:${list}`))
-        .map((row) => row.replace(/,[^,]*$/, ''))
-        .filter((row) => /,\d{4}-\d\d-\d\dT/.test(row))
-    : [];
-
 function results({ git, log }, base) {
-  const [from] = basesOf(git, 'HEAD', base);
-  // Of the merged releases and of those that are open or were closed.
-  const branches = git('for-each-ref', '--format=%(refname)', 'refs/remotes/origin/release/');
-  const releases = [MAIN, ...linesOf(branches)];
-  const taken = LISTS.flatMap((list) => {
-    const before = new Set([from, base].flatMap((commit) => resultsAt(git, commit, list)));
-    const added = resultsAt(git, 'HEAD', list).filter((row) => !before.has(row));
-    if (!added.length) return [];
-    const commits = linesOf(git('log', '--first-parent', '--format=%H', ...releases, '--', list));
-    const ofReleases = new Set(commits.flatMap((commit) => resultsAt(git, commit, list)));
-    return added.filter((row) => ofReleases.has(row)).map((row) => `- ${list}: ${row}`);
-  });
+  const taken = takenResults(git, 'HEAD', base);
   log(
     taken.length
       ? ['results of main or of a release, keep the rows of develop:', ...taken].join('\n')

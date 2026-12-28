@@ -310,6 +310,48 @@ test('a merge of main into develop brings no results of a release', (t) => {
   assert.equal(run('results').code, 0);
 });
 
+test('a release takes no result of another one along with main', (t) => {
+  const { checkout, commit, git, pulls, release, run } = repository(t);
+  const row = (time) => `test,last_run,x,ignored_until\na,2026-12-28T${time}Z,1,\n`;
+  commit('develop', { [RUNS]: row('09:00:00') });
+  run('open');
+  const first = pulls.pop();
+  commit('develop', { 'src/a.ts': '3' });
+  run('open');
+  const second = pulls.pop();
+  // The older one is taken up again, measured and merged.
+  pulls.push(first);
+  commit(checkout(), { [RUNS]: row('13:00:00') });
+  release();
+
+  pulls.push(second);
+  const branch = checkout();
+  git('merge', '-q', '--no-edit', 'main');
+  git('push', '-q', 'origin', branch);
+  assert.match(
+    run('check').text,
+    /^no release of .*\n- has results of another release:\n {2}- docs\/test-results\.csv: a,2026-12-28T13:00:00Z,1$/,
+  );
+  // Its own result is none of another one, also when it is on its branch at GitHub.
+  commit(branch, { [RUNS]: row('14:00:00') });
+  assert.equal(run('check').code, 0, run('check').text);
+});
+
+test('the results are judged in a branch that is older than the script', (t) => {
+  const { commit, git } = repository(t);
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'script-'));
+  t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+  // As in ci.yaml: a copy from before the checkout of the head.
+  const copy = path.join(fs.realpathSync(folder), 'release.mjs');
+  fs.copyFileSync(path.join(import.meta.dirname, 'release.mjs'), copy);
+  git('checkout', '-q', '-b', 'old', 'develop');
+  commit('old', { [RUNS]: 'test,last_run,x,ignored_until\na,2026-12-28T09:00:00Z,1,\n' });
+  git('fetch', '-q', 'origin');
+  const cwd = git('rev-parse', '--show-toplevel');
+  const text = execFileSync('node', [copy, 'results', 'origin/develop'], { cwd, encoding: 'utf8' });
+  assert.equal(text, 'no results of main or of a release\n');
+});
+
 test('a wrong command is refused', (t) => {
   const { run } = repository(t);
   assert.match(run('close').text, /^refused: usage/);

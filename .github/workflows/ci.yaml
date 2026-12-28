@@ -90,12 +90,14 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           git fetch --quiet --no-tags --unshallow origin "${HEAD_SHA}" "+refs/heads/${BASE_REF}:refs/remotes/origin/base" "+refs/heads/develop:refs/remotes/origin/develop" "+refs/heads/main:refs/remotes/origin/main" "+refs/heads/release/*:refs/remotes/origin/release/*"
+          cp scripts/release/release.mjs "${RUNNER_TEMP}/release.mjs"
           git checkout --quiet --detach "${HEAD_SHA}"
 
-      # A result of a release was measured on older code than develop has.
+      # A result of a release was measured on older code than develop has. The script is the one of
+      # the merge: the branch may be older than it.
       - name: No results of a release
         if: env.IS_RELEASE != 'true'
-        run: node scripts/release/release.mjs results origin/base
+        run: node "${RUNNER_TEMP}/release.mjs" results origin/base
 
       # A release has no change of its own.
       - name: Results of the touched heavy test runs
