@@ -27,6 +27,7 @@
  * Exit 0: done or passed, 1: refused.
  */
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
 /** The lists of results, all a release changes of its commit of develop. */
@@ -80,34 +81,46 @@ function onlyOnMain(git, source) {
   return [...new Set(files)].filter((file) => !LISTS.includes(file)).sort();
 }
 
-/** The results a commit holds in a list, without `ignored_until`; a row of zeros is none. */
+/** The results among rows, without `ignored_until`; a row of zeros is none. */
+const resultsOf = (rows) =>
+  rows
+    .map((row) => row.replace(/,[^,]*$/, ''))
+    .filter((row) => /,\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d/.test(row));
+
 const resultsAt = (git, commit, list) =>
   git('ls-tree', '--name-only', commit, '--', list)
-    ? linesOf(git('show', `${commit}:${list}`))
-        .map((row) => row.replace(/,[^,]*$/, ''))
-        .filter((row) => /,\d{4}-\d\d-\d\dT/.test(row))
+    ? resultsOf(linesOf(git('show', `${commit}:${list}`)))
     : [];
 
+/** The results that came into a list on these branches since a time, each along its first parents. */
+function enteredSince(git, time, branches, list) {
+  const options = ['--first-parent', '--diff-merges=first-parent', '-p', '--format='];
+  const text = git('log', ...options, `--since=${time}`, ...branches, '--', list);
+  const added = linesOf(text).filter((line) => line.startsWith('+') && !line.startsWith('+++ '));
+  return new Set(resultsOf(added.map((line) => line.slice(1))));
+}
+
 /**
- * The results a head has of a release, merged, open or closed, and not of the
- * history of develop it is compared with. Only what that history lacks is read.
+ * The results a head has of main or of a release, merged, open or closed, that
+ * develop itself never had. `known` is what the head is compared with, `develop`
+ * the branches whose own results are none of a release.
  */
-function takenResults(git, head, known, own = '') {
+function takenResults(git, head, known, develop, own = '') {
   const branches = git('for-each-ref', '--format=%(refname)', 'refs/remotes/origin/release/');
   const others = linesOf(branches).filter((ref) => ref !== `refs/remotes/origin/${own}`);
-  const range = [MAIN, ...others, '--not', known];
-  const at = (commits, list) => commits.flatMap((commit) => resultsAt(git, commit, list));
   return LISTS.flatMap((list) => {
-    const before = new Set(at([known, ...basesOf(git, head, known)], list));
+    const bases = [known, ...basesOf(git, head, known)];
+    const before = new Set(bases.flatMap((commit) => resultsAt(git, commit, list)));
     const added = resultsAt(git, head, list).filter((row) => !before.has(row));
     if (!added.length) return [];
-    const commits = linesOf(git('log', '--first-parent', '--format=%H', ...range, '--', list));
-    // What a release has of its commit of develop is no result of its own.
-    const entered = commits.flatMap((commit) => {
-      const inherited = new Set(at(basesOf(git, commit, known), list));
-      return resultsAt(git, commit, list).filter((row) => !inherited.has(row));
-    });
-    return added.filter((row) => entered.includes(row)).map((row) => `- ${list}: ${row}`);
+    // A result is entered after it was measured, so no older commit has one of these.
+    const times = added.map((row) => /,(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)/.exec(row)[1]);
+    const first = `${times.sort()[0]}Z`;
+    const ofReleases = enteredSince(git, first, [MAIN, ...others], list);
+    const ofDevelop = enteredSince(git, first, develop, list);
+    return added
+      .filter((row) => ofReleases.has(row) && !ofDevelop.has(row))
+      .map((row) => `- ${list}: ${row}`);
   });
 }
 
@@ -137,7 +150,7 @@ function judge(git, head, branch) {
   }
   const own = changedBetween(git, source, head);
   if (own.length) problems.push(`differs from its commit of develop: ${some(own)}`);
-  const taken = takenResults(git, head, source, branch);
+  const taken = takenResults(git, head, source, [source], branch);
   if (taken.length) problems.push(`has results of another release:\n  ${taken.join('\n  ')}`);
   const only = onlyOnMain(git, source);
   if (only.length) problems.push(`main has changes that develop lacks: ${some(only)}`);
@@ -156,7 +169,7 @@ function check({ git, log }, head, branch) {
 }
 
 function results({ git, log }, base) {
-  const taken = takenResults(git, 'HEAD', base);
+  const taken = takenResults(git, 'HEAD', base, [base, DEVELOP]);
   log(
     taken.length
       ? ['results of main or of a release, keep the rows of develop:', ...taken].join('\n')
@@ -249,6 +262,7 @@ export function main(args, { root = process.cwd(), log = console.log, gh } = {})
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// The real path: through a link the script would end without a word.
+if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
   process.exitCode = main(process.argv.slice(2));
 }

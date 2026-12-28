@@ -310,6 +310,53 @@ test('a merge of main into develop brings no results of a release', (t) => {
   assert.equal(run('results').code, 0);
 });
 
+test('a result of a release stays one after main was merged into develop', (t) => {
+  const { checkout, commit, git, pulls, release, run } = repository(t);
+  const row = (time) => `test,last_run,x,ignored_until\na,2026-12-28T${time}Z,1,\n`;
+  /** Merges main into develop and keeps the lists of develop, as CONTRIBUTING.md says. */
+  const sync = () => {
+    git('checkout', '-q', 'develop');
+    git('merge', '-q', '--no-ff', '--no-commit', 'main');
+    git('checkout', '-q', 'HEAD', '--', ...LISTS);
+    commit('develop', {});
+  };
+  const copied = (name) => {
+    git('checkout', '-q', '-b', name, 'develop');
+    git('checkout', '-q', 'main', '--', RUNS);
+    commit(name, {});
+    return run('results').code;
+  };
+  commit('develop', { [RUNS]: row('09:00:00') });
+  commit('main', { 'src/fix.ts': '1' });
+  sync();
+  assert.equal(run('open').code, 0);
+  // Nothing reaches develop while this release is open, and its branch is deleted.
+  const branch = checkout();
+  commit(branch, { [RUNS]: row('13:00:00') });
+  assert.equal(run('check').code, 0, run('check').text);
+  release();
+  git('push', '-q', 'origin', '--delete', branch);
+  git('update-ref', '-d', `refs/remotes/origin/${branch}`);
+  assert.equal(copied('before'), 1);
+  git('checkout', '-q', '-b', 'merged', 'develop');
+  git('merge', '-q', '--no-ff', '--no-edit', 'main');
+  assert.equal(run('results').code, 1);
+
+  sync();
+  assert.equal(copied('after'), 1);
+  commit('develop', { 'src/a.ts': '3' });
+  assert.equal(run('open').code, 0);
+  assert.equal(pulls.length, 1);
+  commit(checkout(), { [RUNS]: row('13:00:00') });
+  assert.match(run('check').text, /\n- has results of another release:\n/);
+
+  // An older result of develop itself is none of a release.
+  commit('develop', { [RUNS]: row('14:00:00') });
+  git('checkout', '-q', '-b', 'back', 'develop');
+  commit('back', { [RUNS]: row('09:00:00') });
+  assert.equal(run('results').code, 0);
+});
+
 test('a release takes no result of another one along with main', (t) => {
   const { checkout, commit, git, pulls, release, run } = repository(t);
   const row = (time) => `test,last_run,x,ignored_until\na,2026-12-28T${time}Z,1,\n`;
@@ -342,7 +389,9 @@ test('the results are judged in a branch that is older than the script', (t) => 
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'script-'));
   t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
   // As in ci.yaml: a copy from before the checkout of the head.
-  const copy = path.join(fs.realpathSync(folder), 'release.mjs');
+  fs.mkdirSync(path.join(folder, 'real'));
+  fs.symlinkSync(path.join(folder, 'real'), path.join(folder, 'link'));
+  const copy = path.join(folder, 'link', 'release.mjs');
   fs.copyFileSync(path.join(import.meta.dirname, 'release.mjs'), copy);
   git('checkout', '-q', '-b', 'old', 'develop');
   commit('old', { [RUNS]: 'test,last_run,x,ignored_until\na,2026-12-28T09:00:00Z,1,\n' });
