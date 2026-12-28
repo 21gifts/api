@@ -5,8 +5,11 @@ on:
     branches: [develop, staging]
   workflow_dispatch:
 
+# contents: the branch of a release. actions: its checks, which GitHub does not start for a pull
+# request that this workflow opens.
 permissions:
-  contents: read
+  actions: write
+  contents: write
   pull-requests: write
 
 concurrency:
@@ -81,5 +84,12 @@ jobs:
           # Hard requirement: staging is experimental testing. Release it
           # into develop, and release develop into main. Never open a
           # release from staging directly into main.
-          open_release develop main production false
           open_release staging develop develop true
+
+      # A release into main is a fixed commit of develop, so a merge into develop changes neither
+      # the release nor its results.
+      - name: Open a missing release into main
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/release/release.mjs open
