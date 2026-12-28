@@ -108,7 +108,14 @@ test('the code of a release is all of it but the lists', (t) => {
   for (const file of ['docs/test-results.csv', 'docs/response-times.csv', 'run.log', 'dist/a.js']) {
     assert.equal(codeWith(file, 'x'), last, file);
   }
-  const other = ['src/a.ts', 'e2e/a.ts', 'integration/a.ts', 'docs/a.md', 'scripts/a.mjs'];
+  const other = [
+    'src/a.ts',
+    'e2e/a.ts',
+    'integration/a.ts',
+    'public/a.ico',
+    'docs/a.md',
+    'scripts/a.mjs',
+  ];
   for (const file of [...other, 'bun.lock', 'playwright.config.ts', 'package.json']) {
     const code = codeWith(file, '2');
     assert.notEqual(code, last, file);

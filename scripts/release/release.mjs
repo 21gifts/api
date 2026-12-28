@@ -4,7 +4,7 @@
  * that goes to production. Later merges into develop do not move it.
  *
  *   node scripts/release/release.mjs open     opens a release of origin/develop, unless one is open
- *   node scripts/release/release.mjs check    judges the checked-out head of a release
+ *   node scripts/release/release.mjs check <head> <branch>    judges a head of this branch
  *
  * `open` makes the branch release/<commit of develop>: one commit with exactly
  * the files of that commit, whose second parent is main. So main is part of the
@@ -12,9 +12,10 @@
  * were judged. It starts the checks, because GitHub starts none for a pull
  * request that a workflow opens.
  *
- * `check` passes when the head holds main and differs from its commit of develop
- * in nothing but the two lists of results. A result measured for the release is
- * entered on its branch and stays there: develop may hold other code by then.
+ * `check` passes when the head holds main, is of the commit of develop its branch
+ * is named after, and differs from that in nothing but the two lists of results.
+ * A result measured for the release is entered on its branch and stays there:
+ * develop may hold other code by then.
  *
  * Both need the whole history of develop and main as origin/develop and
  * origin/main. Exit 0: done or passed, 1: refused.
@@ -35,6 +36,9 @@ const runIn =
 
 const linesOf = (text) => text.split('\n').filter(Boolean);
 
+/** The branch of the release of a commit of develop. */
+const branchOf = (source) => `release/${source.slice(0, 12)}`;
+
 /** The one commit two histories have last in common. */
 function commonOf(git, one, other) {
   const bases = linesOf(git('merge-base', '--all', one, other));
@@ -52,12 +56,16 @@ const changedBetween = (git, from, to) =>
  * Why a head is no release, or nothing.
  * @param {(...args: string[]) => string} git
  * @param {string} head
+ * @param {string} branch
  * @returns {{ source: string, problems: string[] }} `source` is its commit of develop.
  */
-function judge(git, head) {
+function judge(git, head, branch) {
   const source = commonOf(git, head, DEVELOP);
   const some = (files) => `${files.slice(0, 5).join(', ')}${files.length > 5 ? ', …' : ''}`;
   const problems = [];
+  if (branch !== branchOf(source)) {
+    problems.push(`${branch} is not ${branchOf(source)}: its results are of other code`);
+  }
   if (commonOf(git, head, MAIN) !== git('rev-parse', MAIN)) {
     problems.push('main moved on: the merge would not have the files of this head');
   }
@@ -68,8 +76,8 @@ function judge(git, head) {
   return { source, problems };
 }
 
-function check({ git, log }) {
-  const { source, problems } = judge(git, 'HEAD');
+function check({ git, log }, head, branch) {
+  const { source, problems } = judge(git, head, branch);
   log(
     [
       `${problems.length ? 'no release' : 'a release'} of ${source}`,
@@ -86,7 +94,7 @@ const bodyOf = (source, count) =>
     `**Commits:** ${count} new commit(s), up to ${source} of \`develop\``,
     '',
     'Later merges into `develop` do not change this release. Its results are entered on this branch',
-    '(CONTRIBUTING.md, "Heavy test runs and response times").',
+    '(CONTRIBUTING.md, "A release").',
     '',
     '- [ ] Review all changes',
     '- [ ] Verify CI passes',
@@ -111,7 +119,7 @@ function open({ git, gh, log }) {
   const only = changedBetween(git, commonOf(git, source, MAIN), MAIN);
   if (only.length) throw new Error(`main has changes that develop lacks: ${only.join(', ')}`);
 
-  const branch = `release/${source.slice(0, 12)}`;
+  const branch = branchOf(source);
   const title = `Release: ${branch} -> main`;
   // A closed release of the same commit goes on where it stopped, with its results.
   const [stopped] = git('ls-remote', '--heads', 'origin', `refs/heads/${branch}`).split(/\s/);
@@ -152,9 +160,10 @@ export function main(args, { root = process.cwd(), log = console.log, gh } = {})
     log,
   };
   try {
-    const command = { open, check }[args[0]];
-    if (!command || args.length !== 1) throw new Error('usage: release.mjs open | check');
-    return command(tools);
+    const [command, ...rest] = args;
+    if (command === 'open' && !rest.length) return open(tools);
+    if (command === 'check' && rest.length === 2) return check(tools, ...rest);
+    throw new Error('usage: release.mjs open | check <head> <branch>');
   } catch (error) {
     log(`refused: ${error.message}`);
     return 1;

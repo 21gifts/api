@@ -13,7 +13,8 @@
  * refuses, and then writes nothing, a report that is not complete, one that is
  * not newer than the row, and one whose tests or topic code are no longer those
  * of this checkout; for a release, one of any other code than this checkout. On
- * a branch release/… that holds without --release; a copy without git needs it.
+ * a branch release/… that holds without --release; a copy without git, or
+ * without the branch checked out, needs it.
  * A green result ends the ignoring of its row.
  */
 import { execFileSync } from 'node:child_process';
@@ -103,7 +104,7 @@ export function sync(text, names) {
   return formatList(names.map((name) => known.get(name) ?? { row: `${name},${NEVER}`, until: '' }));
 }
 
-/** Whether the checkout is the branch of a release; a copy without git needs `--release`. */
+/** Whether the checkout is the branch of a release; a detached copy is not seen as one. */
 function isReleaseBranch(root) {
   if (!fs.existsSync(path.join(root, '.git'))) return false;
   const branch = execFileSync('git', ['branch', '--show-current'], { cwd: root, encoding: 'utf8' });

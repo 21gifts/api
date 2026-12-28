@@ -258,7 +258,7 @@ export function codeOf(root = ROOT) {
     .filter((entry) => entry.isFile() && /\.(json|lock|[cm]?[jt]s)$/.test(entry.name))
     .map((entry) => entry.name)
     .sort();
-  const folders = ['docs', 'e2e', 'integration', 'scripts', 'src'];
+  const folders = ['docs', 'e2e', 'integration', 'public', 'scripts', 'src'];
   const files = [...settings, ...folders.flatMap((folder) => filesBelow(folder, root))];
   const code = crypto.createHash('sha256');
   for (const file of files.filter((name) => !LIST.test(name))) {

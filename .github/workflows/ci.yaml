@@ -12,9 +12,10 @@ concurrency:
 permissions:
   contents: read
 
-# A pull request into main, or the start on the branch of a release by auto-release-pr.yaml.
+# A pull request into main, or a start without a pull request, as auto-release-pr.yaml makes it for
+# a release. Its checks count for the commit, so it is never judged by less than a release.
 env:
-  IS_RELEASE: ${{ github.base_ref == 'main' || startsWith(github.ref_name, 'release/') }}
+  IS_RELEASE: ${{ github.base_ref == 'main' || github.event_name == 'workflow_dispatch' }}
 
 jobs:
   lint:
@@ -105,7 +106,9 @@ jobs:
       # is judged by its rows alone.
       - name: The fixed state of a release
         if: env.IS_RELEASE == 'true' && github.event.pull_request.number != 660
-        run: node scripts/release/release.mjs check
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: node scripts/release/release.mjs check HEAD "${BRANCH}"
 
       # A release needs every row of both lists: green, within the bound, at most 72 hours old or
       # validly ignored.

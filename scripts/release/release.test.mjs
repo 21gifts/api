@@ -69,10 +69,14 @@ function repository(t) {
     }
     return '';
   };
-  const run = (command) => {
+  const run = (command, branch = git('branch', '--show-current')) => {
     git('fetch', '-q', 'origin');
     const lines = [];
-    const code = main([command], { root: clone, gh, log: (line) => lines.push(line) });
+    const code = main(command === 'check' ? [command, 'HEAD', branch] : [command], {
+      root: clone,
+      gh,
+      log: (line) => lines.push(line),
+    });
     return { code, text: lines.join('\n') };
   };
   /** Checks out the branch of the open release. */
@@ -129,6 +133,23 @@ test('a release changes the lists of results and nothing else', (t) => {
   const { code, text } = run('check');
   assert.equal(code, 1);
   assert.match(text, /^no release of .*\n- differs from its commit of develop: src\/a\.ts$/);
+});
+
+test('a release keeps its commit: newer code would be under old results', (t) => {
+  const { checkout, commit, git, run } = repository(t);
+  run('open');
+  const branch = checkout();
+  commit('develop', { 'src/a.ts': '3' });
+  git('checkout', '-q', branch);
+  git('merge', '-q', '--no-edit', 'develop');
+  const { code, text } = run('check');
+  assert.equal(code, 1);
+  assert.match(
+    text,
+    new RegExp(`\\n- ${branch} is not release/.*: its results are of other code$`),
+  );
+  // The same head under the name of a feature branch is no release either.
+  assert.equal(run('check', 'feature').code, 1);
 });
 
 test('the next release has no conflict with the results of the last one', (t) => {
