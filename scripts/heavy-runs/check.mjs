@@ -6,11 +6,14 @@
  *   node scripts/heavy-runs/check.mjs --base <commit>    the runs the change since <commit> touches
  *   ... --root <directory>                               the files of another checkout
  *   ... --due                                            only the names of the due runs
+ *   node scripts/heavy-runs/check.mjs --rows             a release opened from develop itself: age and
+ *                                                        result of every row alone
  *
  * Exit 0: passed, 1: a row is due or has a wrong `ignored_until`, 2: not judged.
  *
  * A change touches a run when it changes one of its tests, with the helpers of
  * the test file it uses, or the code of its topic (runs.json). A changed shared file touches no run; the report names it.
+ * For a release every run is due that ran before the last change of a shared file.
  * An ignored row is never due, but the report always names it.
  */
 import { execFileSync } from 'node:child_process';
@@ -29,7 +32,7 @@ import { FILE, parseList, partsOf } from './list.mjs';
 
 /** What several runs share: a change of it is a note of the report. */
 const SHARED =
-  /^(src|e2e|integration|scripts\/heavy-runs)\/|^(playwright\.config\.ts|tsconfig\.json|package\.json|bun\.lock)$/;
+  /^(src|e2e|integration|public|scripts\/heavy-runs)\/|^(playwright\.config\.ts|tsconfig\.json|package\.json|bun\.lock)$/;
 
 const isNote = (file) => SHARED.test(file) && !/(^|\/)__tests__\/|\.test\.mjs$/.test(file);
 const timeOf = (row) => Date.parse(row?.split(',')[1] ?? '') || 0;
@@ -49,7 +52,7 @@ function redOf(row) {
 }
 
 /**
- * What a release finds due.
+ * What a release finds due by the rows alone.
  * @param {Array<{ name: string, row: string }>} rows
  * @param {number} now
  * @returns {Array<{ name: string, reason: string }>}
@@ -61,6 +64,52 @@ export function judgeAge(rows, now) {
     const reason = redOf(row) ?? (age < 0 ? 'in the future' : old);
     return reason ? [{ name, reason }] : [];
   });
+}
+
+/**
+ * The green rows whose run is older than the last change of a shared file. A
+ * change counts from the time its commit reached the branch (first parent), also
+ * when that commit entered the row: the history does not show which came first.
+ */
+function judgeShared(runs, rows, root) {
+  const git = (...args) =>
+    execFileSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28 }).trim();
+  if (git('rev-parse', '--is-shallow-repository') === 'true')
+    throw new Error('the history is not complete: git fetch --unshallow');
+  const green = rows.filter(({ row }) => !redOf(row));
+  if (!green.length) return [];
+  const first = Math.min(...green.map(({ row }) => timeOf(row)));
+  const log = git(
+    ...['log', '--first-parent', '--diff-merges=first-parent', '--no-renames', '--name-only'],
+    ...['--format=/%H %ct', `--since=${new Date(first).toISOString()}`],
+  );
+  const commits = [];
+  for (const line of log.split('\n').filter(Boolean)) {
+    const [, hash, time] = /^\/([0-9a-f]{40,64}) (\d+)$/.exec(line) ?? [];
+    if (hash) commits.push({ hash, time: Number(time) * 1000, files: [] });
+    else commits.at(-1).files.push(line);
+  }
+  // The checks and their lists change no result, and a test changes only that of its own run.
+  const isTest = (file) => new RegExp(runs.definition.heavy).test(file);
+  const isShared = (file) =>
+    isNote(file) && !file.startsWith('scripts/') && !isTest(file) && !runs.runsOfFile(file).length;
+  const changes = commits.flatMap(({ hash, time, files }) => {
+    const file = files.find(isShared);
+    return file ? [{ hash, time, file }] : [];
+  });
+  return green.flatMap(({ name, row }) => {
+    const change = changes.find(({ time }) => time > timeOf(row));
+    return change
+      ? [{ name, reason: `ran before ${change.file} changed (${change.hash.slice(0, 8)})` }]
+      : [];
+  });
+}
+
+/** What a release finds due, each run with one reason. */
+function judgeRelease(runs, rows, root, now) {
+  const due = judgeAge(rows, now);
+  const named = new Set(due.map(({ name }) => name));
+  return [...due, ...judgeShared(runs, rows, root).filter(({ name }) => !named.has(name))];
 }
 
 /**
@@ -244,7 +293,11 @@ function report({ due, ignored, wrong, rows, touched, shared }) {
  */
 export function main(args, { log = console.log, now = Date.now() } = {}) {
   try {
-    const { root, base, isDue } = checkOptions(args, ROOT);
+    const isRowsOnly = args.includes('--rows');
+    const { root, base, isDue } = checkOptions(
+      args.filter((arg) => arg !== '--rows'),
+      ROOT,
+    );
     const runs = readRuns(root);
     if (runs.problems.length) throw new Error(runs.problems.join('\n'));
     const names = runs.definition.runs.map((run) => run.name);
@@ -252,7 +305,11 @@ export function main(args, { log = console.log, now = Date.now() } = {}) {
     const ignores = ignoresOf(rows, now);
     const judged = base
       ? judgeTouched(runs, rows, base, root, now)
-      : { due: judgeAge(rows, now), touched: undefined, shared: [] };
+      : {
+          due: isRowsOnly ? judgeAge(rows, now) : judgeRelease(runs, rows, root, now),
+          touched: undefined,
+          shared: [],
+        };
     const due = judged.due.filter(({ name }) => !ignores.ignored.has(name));
     if (isDue) {
       for (const { name } of due) log(name);

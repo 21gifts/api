@@ -844,7 +844,7 @@ GitHub organization: **`21gifts`** (created 2026-05-25).
 - `develop` is the default branch
 - `main` is the production branch
 - Feature branch → PR; feature pull requests of both app and api target `develop`. No pull request targets `staging` at present. No feature pull request targets `main`.
-- `main` is protected; updates flow via an auto-generated Release PR (`develop → main`)
+- `main` is protected; updates flow via an auto-generated Release PR of one fixed commit of `develop` (`release/<commit> → main`)
 - Every repo has `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE`
 - Strict linting (Prettier + ESLint)
 - No `console.log` in committed code
@@ -882,11 +882,12 @@ GitHub organization: **`21gifts`** (created 2026-05-25).
 - No image is published to a registry. Production builds the app and the api from
   their `Dockerfile` at one pinned commit of `main` each (see
   [CI / CD](#ci--cd-per-product-repo)).
-- **Configuration**: the app has its Breez API key and its build id baked in at
-  build time, so an image belongs to one environment; its other
-  `NEXT_PUBLIC_*` variables are placeholders that `entrypoint.sh` replaces at
-  container start. The api reads its config purely from environment variables at
-  startup.
+- **Configuration**: the app has its Breez API key, its build id, and its version
+  (`NEXT_PUBLIC_APP_VERSION`) baked in at build time, so an image belongs to one
+  environment; its other `NEXT_PUBLIC_*` variables are placeholders that
+  `entrypoint.sh` replaces at container start. The api reads its config from
+  environment variables at startup, except the operator allowed-signers files in
+  the directory that `DEBUG_ALLOWED_SIGNERS_DIR` names (mounted read-only).
 
 ---
 
@@ -895,10 +896,10 @@ GitHub organization: **`21gifts`** (created 2026-05-25).
 Two GitHub Actions workflows with the same purpose in `app` and `api` (each repository's
 `CONTRIBUTING.md` lists all of its workflows):
 
-| Workflow               | Trigger                    | Action                                                                             |
-| ---------------------- | -------------------------- | ---------------------------------------------------------------------------------- |
-| `ci.yaml`              | PR, push to develop        | Lint + build + test (required for merge)                                           |
-| `auto-release-pr.yaml` | push to develop or staging | Auto-create `staging → develop` and `develop → main` only. Never `staging → main`. |
+| Workflow               | Trigger                    | Action                                                                                                 |
+| ---------------------- | -------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `ci.yaml`              | PR, push to develop        | Lint + build + test (required for merge)                                                               |
+| `auto-release-pr.yaml` | push to develop or staging | Auto-create `staging → develop` and `release/<commit of develop> → main` only. Never `staging → main`. |
 
 **Pre-push local checks**:
 
