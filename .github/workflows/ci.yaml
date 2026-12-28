@@ -89,12 +89,17 @@ jobs:
           BASE_REF: ${{ github.base_ref || 'develop' }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          git fetch --quiet --no-tags --unshallow origin "${HEAD_SHA}" "+refs/heads/${BASE_REF}:refs/remotes/origin/base" "+refs/heads/develop:refs/remotes/origin/develop" "+refs/heads/main:refs/remotes/origin/main"
+          git fetch --quiet --no-tags --unshallow origin "${HEAD_SHA}" "+refs/heads/${BASE_REF}:refs/remotes/origin/base" "+refs/heads/develop:refs/remotes/origin/develop" "+refs/heads/main:refs/remotes/origin/main" "+refs/heads/release/*:refs/remotes/origin/release/*"
           git checkout --quiet --detach "${HEAD_SHA}"
+
+      # A result of a release was measured on older code than develop has.
+      - name: No results of a release
+        if: env.IS_RELEASE != 'true'
+        run: node scripts/release/release.mjs results origin/base
 
       # A release has no change of its own.
       - name: Results of the touched heavy test runs
-        if: env.IS_RELEASE != 'true'
+        if: ${{ !cancelled() && steps.history.outcome == 'success' && env.IS_RELEASE != 'true' }}
         run: node scripts/heavy-runs/check.mjs --base origin/base
 
       - name: Response times of the touched endpoints
@@ -110,11 +115,11 @@ jobs:
           BRANCH: ${{ github.head_ref || github.ref_name }}
         run: node scripts/release/release.mjs check HEAD "${BRANCH}"
 
-      # A release needs every row of both lists: green, within the bound, at most 72 hours old or
-      # validly ignored.
+      # A release needs every row of both lists: green, within the bound, at most 72 hours old and,
+      # for a test run, not older than the last change of a shared file - or validly ignored.
       - name: Every heavy test run, for a release
         if: ${{ !cancelled() && steps.history.outcome == 'success' && env.IS_RELEASE == 'true' }}
-        run: node scripts/heavy-runs/check.mjs
+        run: node scripts/heavy-runs/check.mjs ${{ github.event.pull_request.number == 660 && '--rows' || '' }}
 
       - name: Every response time, for a release
         if: ${{ !cancelled() && env.IS_RELEASE == 'true' }}

@@ -69,10 +69,11 @@ function repository(t) {
     }
     return '';
   };
-  const run = (command, branch = git('branch', '--show-current')) => {
+  const run = (command, name = git('branch', '--show-current')) => {
     git('fetch', '-q', 'origin');
     const lines = [];
-    const code = main(command === 'check' ? [command, 'HEAD', branch] : [command], {
+    const rest = { check: ['HEAD', name], results: ['origin/develop'] }[command] ?? [];
+    const code = main([command, ...rest], {
       root: clone,
       gh,
       log: (line) => lines.push(line),
@@ -268,6 +269,39 @@ test('a closed release from before the last one is not opened again', (t) => {
   assert.deepEqual(calls, ['pr list']);
   git('push', '-q', 'origin', '--delete', headRefName);
   assert.equal(run('open').code, 0);
+});
+
+test('a merge of main into develop brings no results of a release', (t) => {
+  const { checkout, commit, git, release, run } = repository(t);
+  const row = (time) => `test,last_run,x,ignored_until\na,2026-12-28T${time}Z,1,\nb,0,0,\n`;
+  commit('develop', { [RUNS]: row('09:00:00') });
+  run('open');
+  // A shared file changes on develop; after that the older release gets a newer result.
+  commit('develop', { 'src/a.ts': '3' });
+  const branch = checkout();
+  commit(branch, { [RUNS]: row('13:00:00') });
+  // Also when it comes from the branch of a release that is not merged.
+  git('checkout', '-q', '-b', 'taken', 'develop');
+  git('checkout', '-q', branch, '--', RUNS);
+  commit('taken', {});
+  assert.equal(run('results').code, 1);
+  release();
+
+  git('checkout', '-q', '-b', 'sync', 'develop');
+  git('merge', '-q', '--no-edit', 'main');
+  assert.equal(git('show', `HEAD:${RUNS}`), row('13:00:00').trim());
+  assert.deepEqual(run('results'), {
+    code: 1,
+    text:
+      'results of a release, keep the lists of develop:\n' + `- ${RUNS}: a,2026-12-28T13:00:00Z,1`,
+  });
+
+  git('checkout', '-q', 'origin/develop', '--', ...LISTS);
+  commit('sync', {});
+  assert.equal(run('results').code, 0);
+  // A result of its own is none of a release.
+  commit('sync', { [RUNS]: row('14:00:00') });
+  assert.equal(run('results').code, 0);
 });
 
 test('a wrong command is refused', (t) => {

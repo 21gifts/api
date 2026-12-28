@@ -248,7 +248,8 @@ function repository(t) {
   const env = { ...process.env, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' };
   const user = ['-c', 'user.name=test', '-c', 'user.email=test@example.com'];
   const git = (...args) => execFileSync('git', [...user, ...args], { cwd: root, env });
-  const commit = (files) => {
+  const commit = (files, date = ago(100 * HOUR)) => {
+    env.GIT_COMMITTER_DATE = date;
     for (const [file, text] of Object.entries(files)) {
       fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
       fs.writeFileSync(path.join(root, file), text);
@@ -395,6 +396,42 @@ test('the release judges every run and every endpoint', (t) => {
   commit({ 'src/routes/c.ts': route('c') });
   assert.match(checkTimes().text, /- GET \/c: without a row/);
   assert.equal(check().code, 2);
+});
+
+test('a release finds the runs due that ran before a shared file changed', (t) => {
+  const { commit, git, runs: check } = repository(t);
+  const rows = (a, b) => ({
+    'docs/test-results.csv': list(`a,${ago(a)},9.0,1,pass,`, `b,${ago(b)},9.0,1,pass,`),
+  });
+  commit(rows(9 * HOUR, 9 * HOUR), ago(8 * HOUR));
+  assert.equal(check().code, 0);
+  // Neither a file of a topic nor a test nor a check is shared.
+  commit(
+    {
+      'src/lib/a.ts': functionOf('a', 'x + 1'),
+      'e2e/x.spec.ts': specOf(2, 2),
+      'scripts/heavy-runs/check.mjs': '//',
+    },
+    ago(7 * HOUR),
+  );
+  assert.equal(check().code, 0);
+  // Also in the commit that enters a row: the change may be newer than the run.
+  commit({ ...rows(7 * HOUR, 9 * HOUR), 'src/server.ts': '//' }, ago(6 * HOUR));
+  assert.match(check().text, /^2 of 2 [^]*- a: ran before src\/server\.ts changed \(/);
+  commit(rows(5 * HOUR, 5 * HOUR), ago(4 * HOUR));
+  assert.equal(check().code, 0);
+
+  // What a merge brings counts from the merge.
+  git('checkout', '-q', '-b', 'other');
+  commit({ 'package.json': '{}' }, ago(6 * HOUR));
+  git('checkout', '-q', 'feature');
+  commit({ 'README.md': 'x' }, ago(3 * HOUR));
+  git('merge', '-q', '--no-edit', 'other');
+  assert.equal(check('--due').text, 'a\nb');
+
+  // A release opened from develop itself is judged by its rows alone.
+  assert.equal(check('--rows').code, 0);
+  assert.equal(check('--rows', '--due').text, '');
 });
 
 test('a change touches an endpoint through its handler and what that calls itself', (t) => {

@@ -5,6 +5,7 @@
  *
  *   node scripts/release/release.mjs open     opens a release of origin/develop, unless one is open
  *   node scripts/release/release.mjs check <head> <branch>    judges a head of this branch
+ *   node scripts/release/release.mjs results <base>           refuses results of a release in a change
  *
  * `open` makes the branch release/<commit of develop>: one commit with exactly
  * the files of that commit, whose second parent is main. So main is part of the
@@ -17,8 +18,13 @@
  * A result measured for the release is entered on its branch and stays there:
  * develop may hold other code by then.
  *
- * Both need the whole history of develop and main as origin/develop and
- * origin/main. Exit 0: done or passed, 1: refused.
+ * `results` judges the checked-out change since it left <base>. A merge of main
+ * into develop must not carry the results of a release along: they are newer than
+ * the changes develop got meanwhile, and would count for code they never tested.
+ *
+ * All need the whole history of develop and main as origin/develop and
+ * origin/main, `results` also the branches of releases as origin/release/…
+ * Exit 0: done or passed, 1: refused.
  */
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
@@ -116,6 +122,35 @@ function check({ git, log }, head, branch) {
   return problems.length ? 1 : 0;
 }
 
+/** The results a commit holds in a list, without `ignored_until`; a row of zeros is none. */
+const resultsAt = (git, commit, list) =>
+  git('ls-tree', '--name-only', commit, '--', list)
+    ? linesOf(git('show', `${commit}:${list}`))
+        .filter((row) => /,\d{4}-\d\d-\d\dT/.test(row))
+        .map((row) => row.replace(/,[^,]*$/, ''))
+    : [];
+
+function results({ git, log }, base) {
+  const [from] = basesOf(git, 'HEAD', base);
+  // Of the merged releases and of those that are open or were closed.
+  const branches = git('for-each-ref', '--format=%(refname)', 'refs/remotes/origin/release/');
+  const releases = [MAIN, ...linesOf(branches)];
+  const taken = LISTS.flatMap((list) => {
+    const before = new Set([from, base].flatMap((commit) => resultsAt(git, commit, list)));
+    const added = resultsAt(git, 'HEAD', list).filter((row) => !before.has(row));
+    if (!added.length) return [];
+    const commits = linesOf(git('log', '--first-parent', '--format=%H', ...releases, '--', list));
+    const ofReleases = new Set(commits.flatMap((commit) => resultsAt(git, commit, list)));
+    return added.filter((row) => ofReleases.has(row)).map((row) => `- ${list}: ${row}`);
+  });
+  log(
+    taken.length
+      ? ['results of a release, keep the lists of develop:', ...taken].join('\n')
+      : 'no results of a release',
+  );
+  return taken.length ? 1 : 0;
+}
+
 const bodyOf = (source, count) =>
   [
     '## Automatic Release PR',
@@ -192,7 +227,8 @@ export function main(args, { root = process.cwd(), log = console.log, gh } = {})
     const [command, ...rest] = args;
     if (command === 'open' && !rest.length) return open(tools);
     if (command === 'check' && rest.length === 2) return check(tools, ...rest);
-    throw new Error('usage: release.mjs open | check <head> <branch>');
+    if (command === 'results' && rest.length === 1) return results(tools, ...rest);
+    throw new Error('usage: release.mjs open | check <head> <branch> | results <base>');
   } catch (error) {
     log(`refused: ${error.message}`);
     return 1;
