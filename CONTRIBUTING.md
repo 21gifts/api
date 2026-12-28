@@ -624,7 +624,8 @@ for its merge: they change neither its code nor its results, and nobody holds th
 - A red run is repaired in `develop`, and the release opened anew from there.
 - CI judges the release when its head moves: `scripts/release/release.mjs check` its files, the two
   other checks every row. When the last run of the job is older than an hour, whoever releases re-runs
-  it right before the merge: that judges the age of the rows again.
+  it right before the merge: that judges the age of the rows again. A manual start of `ci.yaml` is
+  always judged as a release, so on any other branch it is red.
 - Merge it with a merge commit. When `main` has changes that the history of `develop` lacks, also
   after a squash, no release opens until `main` is merged into `develop`.
 

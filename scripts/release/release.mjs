@@ -39,18 +39,32 @@ const linesOf = (text) => text.split('\n').filter(Boolean);
 /** The branch of the release of a commit of develop. */
 const branchOf = (source) => `release/${source.slice(0, 12)}`;
 
-/** The one commit two histories have last in common. */
-function commonOf(git, one, other) {
+/** The commits two histories have last in common: more than one after merges both ways. */
+const basesOf = (git, one, other) => {
   const bases = linesOf(git('merge-base', '--all', one, other));
-  if (bases.length !== 1) throw new Error(`${one} and ${other} have ${bases.length} merge bases`);
-  return bases[0];
-}
+  if (!bases.length) throw new Error(`${one} and ${other} have no commit in common`);
+  return bases;
+};
+
+/** Whether a history holds a commit. */
+const holds = (git, history, commit) =>
+  basesOf(git, history, commit).includes(git('rev-parse', commit));
 
 /** The files, without the lists, that differ between two commits. */
 const changedBetween = (git, from, to) =>
   linesOf(git('diff', '--name-only', '--no-renames', from, to)).filter(
     (file) => !LISTS.includes(file),
   );
+
+/**
+ * The files of main that no commit of the history of develop has. None when main
+ * has the files of one commit both have: that is the last release, or main as it
+ * was merged into develop.
+ */
+const onlyOnMain = (git, source) =>
+  basesOf(git, source, MAIN)
+    .map((base) => changedBetween(git, base, MAIN))
+    .sort((one, other) => one.length - other.length)[0];
 
 /**
  * Why a head is no release, or nothing.
@@ -60,18 +74,25 @@ const changedBetween = (git, from, to) =>
  * @returns {{ source: string, problems: string[] }} `source` is its commit of develop.
  */
 function judge(git, head, branch) {
-  const source = commonOf(git, head, DEVELOP);
+  const [, start] = /^release\/([0-9a-f]{12})$/.exec(branch) ?? [];
+  if (!start) throw new Error(`${branch} is no release/<first 12 digits of a commit of develop>`);
+  const source = git('rev-parse', '--verify', `${start}^{commit}`);
+  if (!holds(git, DEVELOP, source)) throw new Error(`${source} is no commit of develop`);
+  if (!holds(git, head, source)) throw new Error(`${branch} does not hold ${source}`);
+
   const some = (files) => `${files.slice(0, 5).join(', ')}${files.length > 5 ? ', …' : ''}`;
   const problems = [];
-  if (branch !== branchOf(source)) {
-    problems.push(`${branch} is not ${branchOf(source)}: its results are of other code`);
+  // Main may be merged into develop meanwhile: what the head has of it is not newer code.
+  const isOwn = (base) => holds(git, source, base) || holds(git, MAIN, base);
+  if (!basesOf(git, head, DEVELOP).every(isOwn)) {
+    problems.push('holds newer commits of develop: its results are of other code');
   }
-  if (commonOf(git, head, MAIN) !== git('rev-parse', MAIN)) {
+  if (!holds(git, head, MAIN)) {
     problems.push('main moved on: the merge would not have the files of this head');
   }
   const own = changedBetween(git, source, head);
   if (own.length) problems.push(`differs from its commit of develop: ${some(own)}`);
-  const only = changedBetween(git, commonOf(git, source, MAIN), MAIN);
+  const only = onlyOnMain(git, source);
   if (only.length) problems.push(`main has changes that develop lacks: ${some(only)}`);
   return { source, problems };
 }
@@ -116,7 +137,7 @@ function open({ git, gh, log }) {
     log('no commits on develop beyond main');
     return 0;
   }
-  const only = changedBetween(git, commonOf(git, source, MAIN), MAIN);
+  const only = onlyOnMain(git, source);
   if (only.length) throw new Error(`main has changes that develop lacks: ${only.join(', ')}`);
 
   const branch = branchOf(source);
@@ -124,7 +145,7 @@ function open({ git, gh, log }) {
   // A closed release of the same commit goes on where it stopped, with its results.
   const [stopped] = git('ls-remote', '--heads', 'origin', `refs/heads/${branch}`).split(/\s/);
   if (stopped) {
-    if (commonOf(git, stopped, MAIN) !== git('rev-parse', MAIN)) {
+    if (!holds(git, stopped, MAIN)) {
       throw new Error(`${branch} is from before the last release: delete it and start again`);
     }
   } else {

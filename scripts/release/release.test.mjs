@@ -144,12 +144,38 @@ test('a release keeps its commit: newer code would be under old results', (t) =>
   git('merge', '-q', '--no-edit', 'develop');
   const { code, text } = run('check');
   assert.equal(code, 1);
-  assert.match(
-    text,
-    new RegExp(`\\n- ${branch} is not release/.*: its results are of other code$`),
-  );
-  // The same head under the name of a feature branch is no release either.
-  assert.equal(run('check', 'feature').code, 1);
+  assert.match(text, /\n- holds newer commits of develop: its results are of other code\n/);
+  // The same head under another name is no release either.
+  assert.match(run('check', 'feature').text, /^refused: feature is no release/);
+  const feature = commit('develop', { 'src/a.ts': '4' });
+  git('checkout', '-q', branch);
+  assert.match(run('check', `release/${feature.slice(0, 12)}`).text, /^refused: .* does not hold/);
+  // A commit that is not on develop.
+  const own = git('rev-parse', 'HEAD');
+  assert.match(run('check', `release/${own.slice(0, 12)}`).text, /is no commit of develop$/);
+});
+
+test('main merged into develop changes no open release and stops no next one', (t) => {
+  const { checkout, commit, git, release, run } = repository(t);
+  run('open');
+  release();
+  commit('develop', { 'src/a.ts': '3' });
+  run('open');
+  const branch = checkout();
+  commit(branch, { [RUNS]: 'r' });
+  git('checkout', '-q', 'develop');
+  git('merge', '-q', '--no-edit', 'main');
+  commit('develop', { 'src/a.ts': '5' });
+  git('checkout', '-q', branch);
+  assert.equal(git('merge-base', '--all', 'HEAD', 'develop').split('\n').length, 2);
+  assert.equal(run('check').code, 0, run('check').text);
+
+  release();
+  assert.equal(git('merge-base', '--all', 'main', 'develop').split('\n').length, 2);
+  const opened = run('open');
+  assert.equal(opened.code, 0, opened.text);
+  checkout();
+  assert.equal(run('check').code, 0, run('check').text);
 });
 
 test('the next release has no conflict with the results of the last one', (t) => {
