@@ -1,0 +1,211 @@
+#!/usr/bin/env node
+/**
+ * Tests of release.mjs with real git repositories and a stand-in for GitHub.
+ * No network and no extra packages.
+ */
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { FILE as RUNS } from '../heavy-runs/list.mjs';
+import { FILE as TIMES } from '../response-times/update.mjs';
+import { LISTS, main } from './release.mjs';
+
+/** A clone with develop one commit ahead of main, both also on its origin. */
+function repository(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'release-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const clone = path.join(root, 'clone');
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' };
+  const user = ['-c', 'user.name=test', '-c', 'user.email=test@example.com'];
+  const git = (...args) =>
+    execFileSync('git', [...user, ...args], { cwd: clone, env, encoding: 'utf8' }).trim();
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'develop', path.join(root, 'origin')], {
+    env,
+  });
+  fs.mkdirSync(clone);
+  git('init', '-q', '-b', 'develop');
+  git('remote', 'add', 'origin', path.join(root, 'origin'));
+  /** Commits files on a branch and pushes it. */
+  const commit = (branch, files) => {
+    // Before the first commit there is no branch to check out.
+    if (git('branch', '--show-current') !== branch) git('checkout', '-q', branch);
+    for (const [file, text] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(clone, file)), { recursive: true });
+      fs.writeFileSync(path.join(clone, file), text);
+    }
+    git('add', '-A');
+    git('commit', '-q', '-m', 'x');
+    git('push', '-q', 'origin', branch);
+    return git('rev-parse', 'HEAD');
+  };
+  commit('develop', { 'src/a.ts': '1', [RUNS]: '1', [TIMES]: '1' });
+  git('branch', 'main');
+  git('push', '-q', 'origin', 'main');
+  commit('develop', { 'src/a.ts': '2', [RUNS]: '2' });
+
+  const calls = [];
+  const pulls = [];
+  /** What the script asks of gh, done in the origin. */
+  const gh = (...args) => {
+    calls.push(args.slice(0, 2).join(' '));
+    const value = (name) =>
+      args.filter((arg) => arg.startsWith(`${name}=`)).map((arg) => arg.slice(name.length + 1));
+    const option = (name) => args[args.indexOf(name) + 1];
+    if (args[0] === 'api' && args[1].endsWith('/git/commits')) {
+      const parents = value('parents[]').flatMap((parent) => ['-p', parent]);
+      return git('commit-tree', ...value('tree'), ...parents, '-m', ...value('message'));
+    }
+    if (args[0] === 'api') {
+      git('push', '-q', 'origin', `${value('sha')}:${value('ref')}`);
+      return '';
+    }
+    if (args[1] === 'list') return JSON.stringify(pulls);
+    if (args[1] === 'create') {
+      pulls.push({ number: 1, headRefName: option('--head'), isCrossRepository: false });
+      return `${option('--title')}\n${option('--body')}`;
+    }
+    return '';
+  };
+  const run = (command) => {
+    git('fetch', '-q', 'origin');
+    const lines = [];
+    const code = main([command], { root: clone, gh, log: (line) => lines.push(line) });
+    return { code, text: lines.join('\n') };
+  };
+  /** Checks out the branch of the open release. */
+  const checkout = () => {
+    git('fetch', '-q', 'origin');
+    git('checkout', '-q', pulls[0].headRefName);
+    return pulls[0].headRefName;
+  };
+  /** Merges the open release into main, as GitHub does. */
+  const release = () => {
+    const branch = checkout();
+    git('checkout', '-q', 'main');
+    git('merge', '-q', '--no-ff', '--no-edit', branch);
+    git('push', '-q', 'origin', 'main');
+    pulls.length = 0;
+  };
+  return { calls, checkout, commit, git, pulls, release, run };
+}
+
+test('the lists of a release are those of the scripts', () => {
+  assert.deepEqual(LISTS, [RUNS, TIMES]);
+});
+
+test('a release stays at its commit while develop moves on', (t) => {
+  const { calls, checkout, commit, git, pulls, run } = repository(t);
+  const source = git('rev-parse', 'develop');
+  const opened = run('open');
+  assert.equal(opened.code, 0, opened.text);
+  assert.match(opened.text, new RegExp(`1 new commit\\(s\\), up to ${source}`));
+  assert.equal(pulls[0].headRefName, `release/${source.slice(0, 12)}`);
+  // GitHub starts no checks for what a workflow opens.
+  assert.ok(calls.indexOf('workflow run') < calls.indexOf('pr create'));
+
+  const branch = checkout();
+  assert.equal(git('rev-parse', 'HEAD^{tree}'), git('rev-parse', `${source}^{tree}`));
+  assert.equal(git('rev-parse', 'HEAD^1', 'HEAD^2'), `${source}\n${git('rev-parse', 'main')}`);
+  assert.equal(run('check').code, 0);
+
+  const head = git('rev-parse', 'HEAD');
+  commit('develop', { 'src/a.ts': '3', [RUNS]: '3', 'package.json': '{}' });
+  assert.match(run('open').text, /^#1 from release\/.* stays as it is$/);
+  assert.equal(git('rev-parse', `origin/${branch}`), head);
+  git('checkout', '-q', branch);
+  assert.deepEqual(run('check'), { code: 0, text: `a release of ${source}` });
+});
+
+test('a release changes the lists of results and nothing else', (t) => {
+  const { checkout, commit, run } = repository(t);
+  run('open');
+  const branch = checkout();
+  commit(branch, { [RUNS]: 'r', [TIMES]: 'r' });
+  assert.equal(run('check').code, 0);
+  commit(branch, { 'src/a.ts': '4' });
+  const { code, text } = run('check');
+  assert.equal(code, 1);
+  assert.match(text, /^no release of .*\n- differs from its commit of develop: src\/a\.ts$/);
+});
+
+test('the next release has no conflict with the results of the last one', (t) => {
+  const { checkout, commit, git, release, run } = repository(t);
+  run('open');
+  commit(checkout(), { [RUNS]: 'r' });
+  commit('develop', { 'src/a.ts': '3', [RUNS]: '3' });
+  release();
+  assert.equal(git('show', 'main:src/a.ts'), '2');
+  assert.equal(git('show', `main:${RUNS}`), 'r');
+
+  assert.equal(run('open').code, 0);
+  checkout();
+  assert.equal(run('check').code, 0);
+  release();
+  assert.equal(git('rev-parse', 'main^{tree}'), git('rev-parse', 'develop^{tree}'));
+  assert.equal(run('open').text, 'no commits on develop beyond main');
+});
+
+test('a release drops no change that only main has', (t) => {
+  const { checkout, commit, git, pulls, run } = repository(t);
+  run('open');
+  const branch = checkout();
+  commit('main', { 'src/fix.ts': '1' });
+  git('checkout', '-q', branch);
+  assert.match(
+    run('check').text,
+    /main moved on.*\n- main has changes that develop lacks: src\/fix/,
+  );
+
+  pulls.length = 0;
+  commit('develop', { 'src/a.ts': '3' });
+  const refused = run('open');
+  assert.equal(refused.code, 1);
+  assert.match(refused.text, /^refused: main has changes that develop lacks: src\/fix\.ts$/);
+  assert.equal(pulls.length, 0);
+});
+
+test('an open release of develop itself stays, one of a fork does not count', (t) => {
+  const { pulls, run } = repository(t);
+  pulls.push({ number: 7, headRefName: 'develop', isCrossRepository: false });
+  assert.match(run('open').text, /^#7 from develop into main is open/);
+  pulls[0].isCrossRepository = true;
+  run('open');
+  assert.equal(pulls.length, 2);
+});
+
+test('a closed release of the same commit goes on with its results', (t) => {
+  const { calls, checkout, commit, git, pulls, run } = repository(t);
+  run('open');
+  const head = commit(checkout(), { [RUNS]: 'r' });
+  pulls.length = 0;
+  calls.length = 0;
+  assert.equal(run('open').code, 0);
+  assert.deepEqual(calls, ['pr list', 'workflow run', 'pr create']);
+  assert.equal(git('rev-parse', `origin/${checkout()}`), head);
+});
+
+test('a closed release from before the last one is not opened again', (t) => {
+  const { calls, commit, git, pulls, release, run } = repository(t);
+  run('open');
+  const [first] = pulls;
+  pulls.length = 0;
+  commit('develop', { 'src/a.ts': '3' });
+  run('open');
+  const { headRefName } = pulls[0];
+  // The older one is taken up again and merged.
+  pulls[0] = first;
+  release();
+  calls.length = 0;
+  assert.match(run('open').text, new RegExp(`^refused: ${headRefName} is from before`));
+  assert.deepEqual(calls, ['pr list']);
+  git('push', '-q', 'origin', '--delete', headRefName);
+  assert.equal(run('open').code, 0);
+});
+
+test('a wrong command is refused', (t) => {
+  const { run } = repository(t);
+  assert.match(run('close').text, /^refused: usage/);
+});

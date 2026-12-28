@@ -1,0 +1,166 @@
+#!/usr/bin/env node
+/**
+ * A release into main is judged at one fixed commit of develop, and exactly
+ * that goes to production. Later merges into develop do not move it.
+ *
+ *   node scripts/release/release.mjs open     opens a release of origin/develop, unless one is open
+ *   node scripts/release/release.mjs check    judges the checked-out head of a release
+ *
+ * `open` makes the branch release/<commit of develop>: one commit with exactly
+ * the files of that commit, whose second parent is main. So main is part of the
+ * release, the merge into it has no conflict and gives exactly the files that
+ * were judged. It starts the checks, because GitHub starts none for a pull
+ * request that a workflow opens.
+ *
+ * `check` passes when the head holds main and differs from its commit of develop
+ * in nothing but the two lists of results. A result measured for the release is
+ * entered on its branch and stays there: develop may hold other code by then.
+ *
+ * Both need the whole history of develop and main as origin/develop and
+ * origin/main. Exit 0: done or passed, 1: refused.
+ */
+import { execFileSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+
+/** The lists of results, all a release changes of its commit of develop. */
+export const LISTS = ['docs/test-results.csv', 'docs/response-times.csv'];
+
+const DEVELOP = 'origin/develop';
+const MAIN = 'origin/main';
+
+const runIn =
+  (cwd) =>
+  (program, ...args) =>
+    execFileSync(program, args, { cwd, encoding: 'utf8', maxBuffer: 1 << 28 }).trim();
+
+const linesOf = (text) => text.split('\n').filter(Boolean);
+
+/** The one commit two histories have last in common. */
+function commonOf(git, one, other) {
+  const bases = linesOf(git('merge-base', '--all', one, other));
+  if (bases.length !== 1) throw new Error(`${one} and ${other} have ${bases.length} merge bases`);
+  return bases[0];
+}
+
+/** The files, without the lists, that differ between two commits. */
+const changedBetween = (git, from, to) =>
+  linesOf(git('diff', '--name-only', '--no-renames', from, to)).filter(
+    (file) => !LISTS.includes(file),
+  );
+
+/**
+ * Why a head is no release, or nothing.
+ * @param {(...args: string[]) => string} git
+ * @param {string} head
+ * @returns {{ source: string, problems: string[] }} `source` is its commit of develop.
+ */
+function judge(git, head) {
+  const source = commonOf(git, head, DEVELOP);
+  const some = (files) => `${files.slice(0, 5).join(', ')}${files.length > 5 ? ', …' : ''}`;
+  const problems = [];
+  if (commonOf(git, head, MAIN) !== git('rev-parse', MAIN)) {
+    problems.push('main moved on: the merge would not have the files of this head');
+  }
+  const own = changedBetween(git, source, head);
+  if (own.length) problems.push(`differs from its commit of develop: ${some(own)}`);
+  const only = changedBetween(git, commonOf(git, source, MAIN), MAIN);
+  if (only.length) problems.push(`main has changes that develop lacks: ${some(only)}`);
+  return { source, problems };
+}
+
+function check({ git, log }) {
+  const { source, problems } = judge(git, 'HEAD');
+  log(
+    [
+      `${problems.length ? 'no release' : 'a release'} of ${source}`,
+      ...problems.map((problem) => `- ${problem}`),
+    ].join('\n'),
+  );
+  return problems.length ? 1 : 0;
+}
+
+const bodyOf = (source, count) =>
+  [
+    '## Automatic Release PR',
+    '',
+    `**Commits:** ${count} new commit(s), up to ${source} of \`develop\``,
+    '',
+    'Later merges into `develop` do not change this release. Its results are entered on this branch',
+    '(CONTRIBUTING.md, "Heavy test runs and response times").',
+    '',
+    '- [ ] Review all changes',
+    '- [ ] Verify CI passes',
+    '- [ ] Merge with a merge commit when ready for production',
+    '',
+  ].join('\n');
+
+function open({ git, gh, log }) {
+  const fields = 'number,headRefName,isCrossRepository';
+  const list = gh('pr', 'list', '--base', 'main', '--state', 'open', '--json', fields);
+  const [known] = JSON.parse(list).filter((pull) => !pull.isCrossRepository);
+  if (known) {
+    log(`#${known.number} from ${known.headRefName} into main is open and stays as it is`);
+    return 0;
+  }
+  const source = git('rev-parse', DEVELOP);
+  const count = git('rev-list', '--count', `${MAIN}..${source}`);
+  if (count === '0') {
+    log('no commits on develop beyond main');
+    return 0;
+  }
+  const only = changedBetween(git, commonOf(git, source, MAIN), MAIN);
+  if (only.length) throw new Error(`main has changes that develop lacks: ${only.join(', ')}`);
+
+  const branch = `release/${source.slice(0, 12)}`;
+  const title = `Release: ${branch} -> main`;
+  // A closed release of the same commit goes on where it stopped, with its results.
+  const [stopped] = git('ls-remote', '--heads', 'origin', `refs/heads/${branch}`).split(/\s/);
+  if (stopped) {
+    if (commonOf(git, stopped, MAIN) !== git('rev-parse', MAIN)) {
+      throw new Error(`${branch} is from before the last release: delete it and start again`);
+    }
+  } else {
+    // Made by GitHub, which signs it.
+    const commit = gh(
+      ...['api', 'repos/{owner}/{repo}/git/commits', '--jq', '.sha', '-f', `message=${title}`],
+      ...['-f', `tree=${git('rev-parse', `${source}^{tree}`)}`],
+      ...['-f', `parents[]=${source}`, '-f', `parents[]=${git('rev-parse', MAIN)}`],
+    );
+    gh(
+      ...['api', 'repos/{owner}/{repo}/git/refs', '--silent'],
+      ...['-f', `ref=refs/heads/${branch}`, '-f', `sha=${commit}`],
+    );
+  }
+  // Before the pull request: when this fails, the next start tries it again.
+  gh('workflow', 'run', 'ci.yaml', '--ref', branch);
+  const head = ['--base', 'main', '--head', branch];
+  log(gh('pr', 'create', ...head, '--title', title, '--body', bodyOf(source, count)));
+  return 0;
+}
+
+/**
+ * @param {string[]} args
+ * @param {{ root?: string, log?: (line: string) => void,
+ *   gh?: (...args: string[]) => string }} [options]
+ * @returns {number} The exit code.
+ */
+export function main(args, { root = process.cwd(), log = console.log, gh } = {}) {
+  const run = runIn(root);
+  const tools = {
+    git: (...rest) => run('git', ...rest),
+    gh: gh ?? ((...rest) => run('gh', ...rest)),
+    log,
+  };
+  try {
+    const command = { open, check }[args[0]];
+    if (!command || args.length !== 1) throw new Error('usage: release.mjs open | check');
+    return command(tools);
+  } catch (error) {
+    log(`refused: ${error.message}`);
+    return 1;
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  process.exitCode = main(process.argv.slice(2));
+}
