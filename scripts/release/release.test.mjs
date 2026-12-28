@@ -273,13 +273,15 @@ test('a closed release from before the last one is not opened again', (t) => {
 
 test('a merge of main into develop brings no results of a release', (t) => {
   const { checkout, commit, git, release, run } = repository(t);
-  const row = (time) => `test,last_run,x,ignored_until\na,2026-12-28T${time}Z,1,\nb,0,0,\n`;
+  const row = (time, until = '') =>
+    `test,last_run,x,ignored_until\na,2026-12-28T${time}Z,1,\nb,0,0,${until}\n`;
+  const until = '2027-01-10T00:00:00Z';
   commit('develop', { [RUNS]: row('09:00:00') });
   run('open');
   // A shared file changes on develop; after that the older release gets a newer result.
   commit('develop', { 'src/a.ts': '3' });
   const branch = checkout();
-  commit(branch, { [RUNS]: row('13:00:00') });
+  commit(branch, { [RUNS]: row('13:00:00', until) });
   // Also when it comes from the branch of a release that is not merged.
   git('checkout', '-q', '-b', 'taken', 'develop');
   git('checkout', '-q', branch, '--', RUNS);
@@ -289,18 +291,22 @@ test('a merge of main into develop brings no results of a release', (t) => {
 
   git('checkout', '-q', '-b', 'sync', 'develop');
   git('merge', '-q', '--no-edit', 'main');
-  assert.equal(git('show', `HEAD:${RUNS}`), row('13:00:00').trim());
+  assert.equal(git('show', `HEAD:${RUNS}`), row('13:00:00', until).trim());
   assert.deepEqual(run('results'), {
     code: 1,
     text:
-      'results of a release, keep the lists of develop:\n' + `- ${RUNS}: a,2026-12-28T13:00:00Z,1`,
+      'results of main or of a release, keep the rows of develop:\n' +
+      `- ${RUNS}: a,2026-12-28T13:00:00Z,1`,
   });
 
   git('checkout', '-q', 'origin/develop', '--', ...LISTS);
   commit('sync', {});
   assert.equal(run('results').code, 0);
-  // A result of its own is none of a release.
-  commit('sync', { [RUNS]: row('14:00:00') });
+  // A row without a result is none, also when the release ignored it as well.
+  commit('sync', { [RUNS]: row('09:00:00', until) });
+  assert.equal(run('results').code, 0);
+  // Neither is a result of its own.
+  commit('sync', { [RUNS]: row('14:00:00', until) });
   assert.equal(run('results').code, 0);
 });
 

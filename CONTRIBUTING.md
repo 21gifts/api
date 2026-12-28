@@ -559,7 +559,7 @@ wallet or a real payment.
 - It touches a run when it changes one of its tests, with the helpers of the test file it uses, or a
   file of its topic, and an endpoint when it changes its handler or a function the handler calls
   itself.
-- A shared file (`central` in `runs.json`, dependencies, test helpers) touches no row by itself. A
+- A shared file (`central` in `runs.json`, `public/`, dependencies, test helpers) touches no row by itself. A
   release needs the runs again that ran before the last change of a shared file reached the branch.
 - A touched run has to be green. A response time over the bound is entered as it is and named in
   the pull request.
@@ -630,7 +630,8 @@ for its merge: they change neither its code nor its results, and nobody holds th
   always judged as a release, so on any other branch it is red.
 - Merge it with a merge commit, never a squash: only so a rollback on `main` stays visible.
 - When `main` has changes that `develop` lacks, a rollback included, no release opens until `main` is
-  merged into `develop` with a pull request. That merge keeps the two lists of `develop`:
+  merged into `develop` with a pull request, also with a merge commit and never a squash. That merge
+  keeps the two lists of `develop`:
   `git checkout origin/develop -- docs/test-results.csv docs/response-times.csv`.
 
 ### Before every push (the same checks CI runs)

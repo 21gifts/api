@@ -429,6 +429,12 @@ test('a release finds the runs due that ran before a shared file changed', (t) =
   git('merge', '-q', '--no-edit', 'other');
   assert.equal(check('--due').text, 'a\nb');
 
+  // The api serves the files of public/ as well.
+  commit({ ...rows(2 * HOUR, 2 * HOUR) }, ago(2 * HOUR));
+  assert.equal(check().code, 0);
+  commit({ 'public/a.ico': 'x' }, ago(HOUR));
+  assert.equal(check('--due').text, 'a\nb');
+
   // A release opened from develop itself is judged by its rows alone.
   assert.equal(check('--rows').code, 0);
   assert.equal(check('--rows', '--due').text, '');

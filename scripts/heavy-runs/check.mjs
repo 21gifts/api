@@ -32,7 +32,7 @@ import { FILE, parseList, partsOf } from './list.mjs';
 
 /** What several runs share: a change of it is a note of the report. */
 const SHARED =
-  /^(src|e2e|integration|scripts\/heavy-runs)\/|^(playwright\.config\.ts|tsconfig\.json|package\.json|bun\.lock)$/;
+  /^(src|e2e|integration|public|scripts\/heavy-runs)\/|^(playwright\.config\.ts|tsconfig\.json|package\.json|bun\.lock)$/;
 
 const isNote = (file) => SHARED.test(file) && !/(^|\/)__tests__\/|\.test\.mjs$/.test(file);
 const timeOf = (row) => Date.parse(row?.split(',')[1] ?? '') || 0;

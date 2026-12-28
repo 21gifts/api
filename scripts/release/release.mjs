@@ -126,8 +126,8 @@ function check({ git, log }, head, branch) {
 const resultsAt = (git, commit, list) =>
   git('ls-tree', '--name-only', commit, '--', list)
     ? linesOf(git('show', `${commit}:${list}`))
-        .filter((row) => /,\d{4}-\d\d-\d\dT/.test(row))
         .map((row) => row.replace(/,[^,]*$/, ''))
+        .filter((row) => /,\d{4}-\d\d-\d\dT/.test(row))
     : [];
 
 function results({ git, log }, base) {
@@ -145,8 +145,8 @@ function results({ git, log }, base) {
   });
   log(
     taken.length
-      ? ['results of a release, keep the lists of develop:', ...taken].join('\n')
-      : 'no results of a release',
+      ? ['results of main or of a release, keep the rows of develop:', ...taken].join('\n')
+      : 'no results of main or of a release',
   );
   return taken.length ? 1 : 0;
 }
