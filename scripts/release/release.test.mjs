@@ -156,7 +156,7 @@ test('a release keeps its commit: newer code would be under old results', (t) =>
 });
 
 test('main merged into develop changes no open release and stops no next one', (t) => {
-  const { checkout, commit, git, release, run } = repository(t);
+  const { checkout, commit, git, pulls, release, run } = repository(t);
   run('open');
   release();
   commit('develop', { 'src/a.ts': '3' });
@@ -176,6 +176,24 @@ test('main merged into develop changes no open release and stops no next one', (
   assert.equal(opened.code, 0, opened.text);
   checkout();
   assert.equal(run('check').code, 0, run('check').text);
+
+  // The last release is taken back on main: the next one must not bring it again unnoticed.
+  git('checkout', '-q', 'main');
+  git('revert', '--no-edit', '-m', '1', 'HEAD');
+  git('push', '-q', 'origin', 'main');
+  checkout();
+  assert.match(run('check').text, /\n- main has changes that develop lacks: src\/a\.ts$/);
+  pulls.length = 0;
+  assert.equal(run('open').text, 'refused: main has changes that develop lacks: src/a.ts');
+});
+
+test('a file that main deleted does not come back unnoticed', (t) => {
+  const { git, run } = repository(t);
+  git('checkout', '-q', 'main');
+  git('rm', '-q', 'src/a.ts');
+  git('commit', '-q', '-m', 'x');
+  git('push', '-q', 'origin', 'main');
+  assert.equal(run('open').text, 'refused: main has changes that develop lacks: src/a.ts');
 });
 
 test('the next release has no conflict with the results of the last one', (t) => {

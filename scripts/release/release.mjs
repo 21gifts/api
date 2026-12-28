@@ -57,14 +57,22 @@ const changedBetween = (git, from, to) =>
   );
 
 /**
- * The files of main that no commit of the history of develop has. None when main
- * has the files of one commit both have: that is the last release, or main as it
- * was merged into develop.
+ * The files, without the lists, that a merge of main would change or stop at:
+ * main has something there that develop lacks, also when it was taken back.
  */
-const onlyOnMain = (git, source) =>
-  basesOf(git, source, MAIN)
-    .map((base) => changedBetween(git, base, MAIN))
-    .sort((one, other) => one.length - other.length)[0];
+function onlyOnMain(git, source) {
+  let merged;
+  try {
+    merged = git('merge-tree', '--write-tree', '--name-only', '--no-messages', source, MAIN);
+  } catch (error) {
+    // 1: with conflicts. The output is the same then.
+    if (error.status !== 1) throw error;
+    merged = error.stdout;
+  }
+  const [tree, ...conflicts] = linesOf(merged);
+  const files = [...changedBetween(git, source, tree), ...conflicts];
+  return [...new Set(files)].filter((file) => !LISTS.includes(file)).sort();
+}
 
 /**
  * Why a head is no release, or nothing.
