@@ -579,10 +579,13 @@ within the bound and at most 72 hours old.
   enter the logs again: `enter.mjs` refuses a run whose tests or topic changed meanwhile.
 - `auto-release-pr.yaml` opens the release when none is open and starts `ci.yaml` for it. The check
   `Database change notice` has no manual start: it runs when `develop` moves next. CI judges the
-  release again whenever `develop` moves. When the last run of the job is older than an hour, whoever releases
-  re-runs it right before the merge: that judges the age of the rows again. A manual start of
-  `ci.yaml` is always judged as a release. On any other branch than `develop` it is red, and so is a
-  pull request of any other branch into `main`.
+  release again whenever `develop` moves. When the last run of the job is older than an hour,
+  or `main` moved since, whoever releases re-runs it right before the merge: that judges the age of
+  the rows and the merge into `main` again. A manual start of `ci.yaml` is always judged as a release.
+  On any other branch than `develop` it is red, and so is a pull request of any other branch into
+  `main`.
+- Merge a release with a merge commit, never a squash: only so a later rollback on `main` stays
+  visible to CI.
 - When `main` has a change that `develop` lacks, a rollback included, CI refuses the release: the
   merge would not give the files that were judged. Merge `main` into `develop` first, with a pull
   request and a merge commit, and keep the two lists of `develop`.
