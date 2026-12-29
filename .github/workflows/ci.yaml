@@ -78,6 +78,14 @@ jobs:
       - name: Build
         run: bun run build
 
+      # Only develop is released: a pull request of another branch into main, or a manual start on
+      # one, never gets a green check here.
+      - name: Only develop is released
+        if: env.IS_RELEASE == 'true' && ((github.head_ref || github.ref_name) != 'develop' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
+        run: |
+          echo "refused: a release into main comes from develop of this repository"
+          exit 1
+
       # The head itself, not its merge commit: its history shows which result was entered after
       # which change. A release into main has no change of its own.
       - name: Fetch the history of the pull request

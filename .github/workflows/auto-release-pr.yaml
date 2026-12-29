@@ -5,8 +5,8 @@ on:
     branches: [develop, staging]
   workflow_dispatch:
 
-# actions: starts the checks of a release into main, because GitHub starts none for a pull
-# request that a workflow opens.
+# actions: starts the checks of a release into main, because GitHub runs none by itself for a
+# pull request that a workflow opens.
 permissions:
   actions: write
   contents: read

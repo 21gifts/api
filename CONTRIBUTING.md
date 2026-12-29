@@ -577,10 +577,12 @@ within the bound and at most 72 hours old.
   changes nothing but the lists. It stays valid while `develop` moves on.
 - When such a pull request has a conflict in `docs/test-results.csv`, take the list of `develop` and
   enter the logs again: `enter.mjs` refuses a run whose tests or topic changed meanwhile.
-- `auto-release-pr.yaml` opens the release when none is open and starts its checks. CI judges it again
-  whenever `develop` moves. When the last run of the job is older than an hour, whoever releases
+- `auto-release-pr.yaml` opens the release when none is open and starts `ci.yaml` for it. The check
+  `Database change notice` has no manual start: it runs when `develop` moves next. CI judges the
+  release again whenever `develop` moves. When the last run of the job is older than an hour, whoever releases
   re-runs it right before the merge: that judges the age of the rows again. A manual start of
-  `ci.yaml` is always judged as a release.
+  `ci.yaml` is always judged as a release. On any other branch than `develop` it is red, and so is a
+  pull request of any other branch into `main`.
 
 **`ignored_until`**, the last column of both lists, takes a row out of this until a time at most 30
 days ahead. The row keeps its value and every report names it. Ignore a row only for a red result, a
@@ -753,7 +755,7 @@ More will be added as concrete subsystems that need runtime configuration
 | `ci.yaml`               | PR (including drafts), not `ready_for_review`; `workflow_dispatch`                | Lint (`bun run lint` on Bun) + script tests + typecheck + handbook + e2e-check + test (100% coverage) + build + results of the touched heavy test runs and response times (into `main`: of all of them); **10 minutes** for Lint, **15** for the rest |
 | `db-change-notice.yaml` | PR into `develop`, `staging`, or `main` (opened, edited, synchronize, reopened)   | Require the visible `⚠️ 🗄️ Attention: database change` line for schema or database-access changes; rules from the base commit; runs no PR code. A same-repository release `staging` → `develop` or `develop` → `main` skips                           |
 | `loan-e2e.yml`          | `workflow_dispatch` only                                                          | Checks out this repo and `21gifts/app` (default ref `staging`) and runs the live loan through the app screens. Not a pull-request job. Six-hour cap. Pays real Spark invoices.                                                                        |
-| `auto-release-pr.yaml`  | push to `develop` or `staging`                                                    | Open a missing release only (`staging → develop`, and `develop → main` with its checks). Leave an open release unchanged. Skip `staging → develop` when that diff has no file changes.                                                                |
+| `auto-release-pr.yaml`  | push to `develop` or `staging`; `workflow_dispatch`                               | Open a missing release only (`staging → develop`, and `develop → main` with its checks). Leave an open release unchanged. Skip `staging → develop` when that diff has no file changes.                                                                |
 | `a38-guard.yml`         | `pull_request_target`; PR comments; `workflow_run`; schedule; `workflow_dispatch` | `dfx pr guard` verifies the A38 report, releases held fork runs of `ci.yaml` and `db-change-notice.yaml`, and sets ready; never checks out the PR code                                                                                                |
 
 No workflow of this repository builds or deploys an image, and none is pushed to
