@@ -583,6 +583,9 @@ within the bound and at most 72 hours old.
   re-runs it right before the merge: that judges the age of the rows again. A manual start of
   `ci.yaml` is always judged as a release. On any other branch than `develop` it is red, and so is a
   pull request of any other branch into `main`.
+- When `main` has a change that `develop` lacks, a rollback included, CI refuses the release: the
+  merge would not give the files that were judged. Merge `main` into `develop` first, with a pull
+  request and a merge commit, and keep the two lists of `develop`.
 
 **`ignored_until`**, the last column of both lists, takes a row out of this until a time at most 30
 days ahead. The row keeps its value and every report names it. Ignore a row only for a red result, a

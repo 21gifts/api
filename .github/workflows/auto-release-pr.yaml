@@ -50,8 +50,9 @@ jobs:
               echo "skip ${head}: ${base} is not on origin"
               return 0
             fi
+            # A branch of the same name in a fork is no release.
             local pr_count
-            pr_count="$(gh pr list --base "${base}" --head "${head}" --state open --json number --jq 'length')"
+            pr_count="$(gh pr list --base "${base}" --head "${head}" --state open --json isCrossRepository --jq 'map(select(.isCrossRepository | not)) | length')"
             if [ "${pr_count}" -gt 0 ]; then
               echo "release pull request for ${head} into ${base} is already open"
               return 0

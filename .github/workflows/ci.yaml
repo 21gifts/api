@@ -79,31 +79,41 @@ jobs:
         run: bun run build
 
       # Only develop is released: a pull request of another branch into main, or a manual start on
-      # one, never gets a green check here.
+      # one, never gets a green check here. The shell compares, because GitHub ignores upper case.
       - name: Only develop is released
-        if: env.IS_RELEASE == 'true' && ((github.head_ref || github.ref_name) != 'develop' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
+        if: env.IS_RELEASE == 'true'
+        env:
+          SOURCE: ${{ github.event_name == 'pull_request' && format('{0}:refs/heads/{1}', github.event.pull_request.head.repo.full_name, github.head_ref) || format('{0}:{1}', github.repository, github.ref) }}
         run: |
-          echo "refused: a release into main comes from develop of this repository"
-          exit 1
+          echo "${SOURCE}"
+          test "${SOURCE}" = "${GITHUB_REPOSITORY}:refs/heads/develop"
 
       # The head itself, not its merge commit: its history shows which result was entered after
       # which change. A release into main has no change of its own.
       - name: Fetch the history of the pull request
         id: history
-        if: env.IS_RELEASE != 'true'
         env:
-          BASE_REF: ${{ github.base_ref }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ env.IS_RELEASE == 'true' && 'main' || github.base_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           git fetch --quiet --no-tags --unshallow origin "${HEAD_SHA}" "+refs/heads/${BASE_REF}:refs/remotes/origin/base"
           git checkout --quiet --detach "${HEAD_SHA}"
 
+      # Main may have something develop lacks, a rollback for example: then the merge would bring
+      # other files to production than those judged here. A conflict is refused as well.
+      - name: The merge into main gives the files of develop
+        if: env.IS_RELEASE == 'true'
+        run: |
+          merged="$(git merge-tree --write-tree --no-messages origin/base HEAD)"
+          git diff --stat HEAD "${merged}"
+          test "${merged}" = "$(git rev-parse 'HEAD^{tree}')"
+
       - name: Results of the touched heavy test runs
-        if: steps.history.outcome == 'success'
+        if: env.IS_RELEASE != 'true'
         run: node scripts/heavy-runs/check.mjs --base origin/base
 
       - name: Response times of the touched endpoints
-        if: ${{ !cancelled() && steps.history.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.history.outcome == 'success' && env.IS_RELEASE != 'true' }}
         run: node scripts/response-times/check.mjs --base origin/base
 
       # A release needs every row of both lists: green, within the bound, at most 72 hours old or
