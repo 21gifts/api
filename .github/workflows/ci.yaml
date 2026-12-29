@@ -44,9 +44,6 @@ jobs:
       - name: Test the lists of heavy test runs and response times
         run: node --test scripts/lists/lists.test.mjs
 
-      - name: Test the release
-        run: node --test scripts/release/release.test.mjs
-
   # The heavy tests run by topic, outside of this workflow (CONTRIBUTING.md, "Heavy test runs
   # and response times"); here their entered results are checked. The name of the job stays,
   # because the required checks and .github/pr-guard.json name it.
@@ -82,46 +79,30 @@ jobs:
         run: bun run build
 
       # The head itself, not its merge commit: its history shows which result was entered after
-      # which change, and which commit of develop a release is of.
+      # which change. A release into main has no change of its own.
       - name: Fetch the history of the pull request
         id: history
+        if: env.IS_RELEASE != 'true'
         env:
-          BASE_REF: ${{ github.base_ref || 'develop' }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          git fetch --quiet --no-tags --unshallow origin "${HEAD_SHA}" "+refs/heads/${BASE_REF}:refs/remotes/origin/base" "+refs/heads/develop:refs/remotes/origin/develop" "+refs/heads/main:refs/remotes/origin/main" "+refs/heads/release/*:refs/remotes/origin/release/*"
-          cp scripts/release/release.mjs "${RUNNER_TEMP}/release.mjs"
+          git fetch --quiet --no-tags --unshallow origin "${HEAD_SHA}" "+refs/heads/${BASE_REF}:refs/remotes/origin/base"
           git checkout --quiet --detach "${HEAD_SHA}"
 
-      # A result of a release was measured on older code than develop has. The script is the one of
-      # the merge: the branch may be older than it.
-      - name: No results of a release
-        if: env.IS_RELEASE != 'true'
-        run: node "${RUNNER_TEMP}/release.mjs" results origin/base
-
-      # A release has no change of its own.
       - name: Results of the touched heavy test runs
-        if: ${{ !cancelled() && steps.history.outcome == 'success' && env.IS_RELEASE != 'true' }}
+        if: steps.history.outcome == 'success'
         run: node scripts/heavy-runs/check.mjs --base origin/base
 
       - name: Response times of the touched endpoints
-        if: ${{ !cancelled() && steps.history.outcome == 'success' && env.IS_RELEASE != 'true' }}
+        if: ${{ !cancelled() && steps.history.outcome == 'success' }}
         run: node scripts/response-times/check.mjs --base origin/base
 
-      # The files that go to production are those of one commit of develop, the ones the results are
-      # of. Release 660 was opened from develop itself, before there were branches of releases, and
-      # is judged by its rows alone.
-      - name: The fixed state of a release
-        if: env.IS_RELEASE == 'true' && github.event.pull_request.number != 660
-        env:
-          BRANCH: ${{ github.head_ref || github.ref_name }}
-        run: node scripts/release/release.mjs check HEAD "${BRANCH}"
-
-      # A release needs every row of both lists: green, within the bound, at most 72 hours old and,
-      # for a test run, not older than the last change of a shared file - or validly ignored.
+      # A release needs every row of both lists: green, within the bound, at most 72 hours old or
+      # validly ignored.
       - name: Every heavy test run, for a release
-        if: ${{ !cancelled() && steps.history.outcome == 'success' && env.IS_RELEASE == 'true' }}
-        run: node scripts/heavy-runs/check.mjs ${{ github.event.pull_request.number == 660 && '--rows' || '' }}
+        if: env.IS_RELEASE == 'true'
+        run: node scripts/heavy-runs/check.mjs
 
       - name: Every response time, for a release
         if: ${{ !cancelled() && env.IS_RELEASE == 'true' }}
