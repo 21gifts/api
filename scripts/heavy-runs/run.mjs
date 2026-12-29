@@ -14,7 +14,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { ROOT, codeOf, contentOf, readRuns } from './definition.mjs';
+import { ROOT, contentOf, readRuns } from './definition.mjs';
 import { REPORT } from './enter.mjs';
 import { cleanUp, prepare, runCommand } from './prepare.mjs';
 
@@ -59,13 +59,12 @@ async function start(run, runs, log) {
   for (const signal of SIGNALS) process.on(signal, abort);
   try {
     const content = contentOf(run.name, runs);
-    const code = codeOf();
     const { dir, env } = await prepare(kind, undo, { log, stop: stop.signal });
     const started = new Date();
     let isGreen = true;
     for (const command of commandsOf(kind, runs.testsOf.get(run.name), dir)) {
-      const { code: exit } = await runCommand(command, { cwd: ROOT, env, stop: stop.signal });
-      isGreen &&= exit === 0;
+      const { code } = await runCommand(command, { cwd: ROOT, env, stop: stop.signal });
+      isGreen &&= code === 0;
     }
     stop.signal.throwIfAborted();
     return {
@@ -75,7 +74,6 @@ async function start(run, runs, log) {
       cpu_cores: os.availableParallelism(),
       result: isGreen ? 'pass' : 'fail',
       content,
-      code,
     };
   } catch (error) {
     throw stop.signal.aborted ? stop.signal.reason : error;

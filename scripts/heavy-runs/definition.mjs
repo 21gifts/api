@@ -243,31 +243,6 @@ export function readRuns(root = ROOT) {
   return { definition, runOfTest, runsOfFile, isSplit, isHeavy, testsOf, problems };
 }
 
-/** The two lists of results: entering one changes no code. */
-const LIST = /^docs\/(test-results|response-times)\.csv$/;
-
-/**
- * One value for everything a run is built from and tests, whatever its topic:
- * a result of a release belongs to exactly this code.
- * @param {string} [root]
- * @returns {string}
- */
-export function codeOf(root = ROOT) {
-  const settings = fs
-    .readdirSync(root, { withFileTypes: true })
-    .filter((entry) => entry.isFile() && /\.(json|lock|[cm]?[jt]s)$/.test(entry.name))
-    .map((entry) => entry.name)
-    .sort();
-  const folders = ['docs', 'e2e', 'integration', 'public', 'scripts', 'src'];
-  const files = [...settings, ...folders.flatMap((folder) => filesBelow(folder, root))];
-  const code = crypto.createHash('sha256');
-  for (const file of files.filter((name) => !LIST.test(name))) {
-    const text = fs.readFileSync(path.join(root, file));
-    code.update(`${file}\0${crypto.createHash('sha256').update(text).digest('hex')}\0`);
-  }
-  return code.digest('hex');
-}
-
 /**
  * One value for the tests of a run and the code of its topic: a report belongs
  * to exactly that content.
