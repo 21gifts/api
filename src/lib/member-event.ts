@@ -20,6 +20,7 @@ export const MEMBER_EVENT_NAMES: ReadonlySet<string> = new Set([
   'logout',
   'signup_completed',
   'wallet_open_failed',
+  'wallet_opened',
   'wallet_tour_shown',
   'wallet_tour_step',
   'wallet_tour_done',
