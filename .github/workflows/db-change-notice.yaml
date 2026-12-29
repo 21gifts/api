@@ -49,33 +49,8 @@ jobs:
             scripts
             src
 
-      # A release brings only pull requests that passed this check on develop. Whether the head is
-      # one is judged by the script of develop, never by that of the pull request.
-      - name: Checkout develop
-        if: github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          ref: develop
-          fetch-depth: 0
-          path: notice-develop
-
-      - name: Judge the release
-        id: release
-        if: github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository
-        working-directory: notice-develop
-        env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          BRANCH: ${{ github.head_ref }}
-        run: |
-          if node scripts/release/release.mjs check "${HEAD_SHA}" "${BRANCH}"; then
-            echo "passed=true" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Evaluate database change notice
         uses: actions/github-script@v7
-        env:
-          IS_RELEASE: ${{ steps.release.outputs.passed }}
         with:
           script: |
             // auto-release-pr.yaml opens the release pull request staging -> develop. It only bundles pull
@@ -86,9 +61,8 @@ jobs:
               core.info('Release pull request staging -> develop: its pull requests passed this check on staging.');
               return;
             }
-            const isRelease = release.head.ref === 'develop' || process.env.IS_RELEASE === 'true';
-            if (sameRepository && isRelease && release.base.ref === 'main') {
-              core.info('Release pull request into main: its pull requests passed this check on develop.');
+            if (sameRepository && release.head.ref === 'develop' && release.base.ref === 'main') {
+              core.info('Release pull request develop -> main: its pull requests passed this check on develop.');
               return;
             }
             const { existsSync, readFileSync } = require('node:fs');

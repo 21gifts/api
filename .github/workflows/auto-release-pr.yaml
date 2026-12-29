@@ -5,11 +5,11 @@ on:
     branches: [develop, staging]
   workflow_dispatch:
 
-# contents: the branch of a release. actions: its checks, which GitHub does not start for a pull
-# request that this workflow opens.
+# actions: starts the checks of a release into main, because GitHub runs none by itself for a
+# pull request that a workflow opens.
 permissions:
   actions: write
-  contents: write
+  contents: read
   pull-requests: write
 
 concurrency:
@@ -50,8 +50,9 @@ jobs:
               echo "skip ${head}: ${base} is not on origin"
               return 0
             fi
+            # A branch of the same name in a fork is no release.
             local pr_count
-            pr_count="$(gh pr list --base "${base}" --head "${head}" --state open --json number --jq 'length')"
+            pr_count="$(gh pr list --base "${base}" --head "${head}" --state open --json isCrossRepository --jq 'map(select(.isCrossRepository | not)) | length')"
             if [ "${pr_count}" -gt 0 ]; then
               echo "release pull request for ${head} into ${base} is already open"
               return 0
@@ -75,6 +76,10 @@ jobs:
               "- [ ] Verify CI passes" \
               "- [ ] Merge when ready for ${ready_for}" \
               > "/tmp/pr-body-${head}.md"
+            # First the checks: when this fails, the next start tries both again.
+            if [ "${base}" = "main" ]; then
+              gh workflow run ci.yaml --ref "${head}"
+            fi
             gh pr create \
               --base "${base}" \
               --head "${head}" \
@@ -84,12 +89,5 @@ jobs:
           # Hard requirement: staging is experimental testing. Release it
           # into develop, and release develop into main. Never open a
           # release from staging directly into main.
+          open_release develop main production false
           open_release staging develop develop true
-
-      # A release into main is a fixed commit of develop, so a merge into develop changes neither
-      # the release nor its results.
-      - name: Open a missing release into main
-        if: ${{ !cancelled() }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node scripts/release/release.mjs open

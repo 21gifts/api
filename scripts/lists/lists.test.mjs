@@ -11,8 +11,8 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { endpointFiles } from '../check-handbook.mjs';
 import * as runCheck from '../heavy-runs/check.mjs';
-import { ROOT, codeOf, contentOf, readRuns, unitsOf } from '../heavy-runs/definition.mjs';
-import { enter, main as enterMain, ignore, reportsOf, sync } from '../heavy-runs/enter.mjs';
+import { ROOT, readRuns, unitsOf } from '../heavy-runs/definition.mjs';
+import { enter, ignore, reportsOf, sync } from '../heavy-runs/enter.mjs';
 import { HEADER, NEVER, parseList } from '../heavy-runs/list.mjs';
 import { commandsOf } from '../heavy-runs/run.mjs';
 import * as timeCheck from '../response-times/check.mjs';
@@ -85,42 +85,10 @@ test('a result comes only from the report of a run of this content', () => {
   assert.throws(() => enter(text, [report({ last_run: ago(-1000) })], options), /future/);
   assert.throws(() => enter(text, [report({ result: 'ok' })], options), /not the report/);
   assert.throws(() => enter(text, [report({ test: 'c' })], options), /not the report/);
-  // For a release the whole code has to be that of the run.
-  const release = { ...options, code: 'r' };
-  assert.throws(() => enter(text, [report()], release), /other code than this release/);
-  assert.throws(() => enter(text, [report({ code: 's' })], release), /other code/);
-  assert.match(enter(text, [report({ code: 'r' })], release), /^a,.*,pass,$/m);
   assert.throws(() => ignore(text, { names: ['c'], until: '' }, names), /no such run/);
   assert.equal(sync(red, ['b', 'c', 'a']).split('\n')[2], `c,${NEVER},`);
   assert.throws(() => parseList(list(`a,${NEVER},`), names), /no row for b/);
   assert.throws(() => parseList(list(`b,${NEVER},`, `a,${NEVER},`), names), /order/);
-});
-
-test('the code of a release is all of it but the lists', (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'code-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const codeWith = (file, text) => {
-    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
-    fs.writeFileSync(path.join(root, file), text);
-    return codeOf(root);
-  };
-  let last = codeWith('src/a.ts', '1');
-  for (const file of ['docs/test-results.csv', 'docs/response-times.csv', 'run.log', 'dist/a.js']) {
-    assert.equal(codeWith(file, 'x'), last, file);
-  }
-  const other = [
-    'src/a.ts',
-    'e2e/a.ts',
-    'integration/a.ts',
-    'public/a.ico',
-    'docs/a.md',
-    'scripts/a.mjs',
-  ];
-  for (const file of [...other, 'bun.lock', 'playwright.config.ts', 'package.json']) {
-    const code = codeWith(file, '2');
-    assert.notEqual(code, last, file);
-    last = code;
-  }
 });
 
 test('a release takes a green row of up to 72 hours and nothing else', () => {
@@ -248,8 +216,7 @@ function repository(t) {
   const env = { ...process.env, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' };
   const user = ['-c', 'user.name=test', '-c', 'user.email=test@example.com'];
   const git = (...args) => execFileSync('git', [...user, ...args], { cwd: root, env });
-  const commit = (files, date = ago(100 * HOUR)) => {
-    env.GIT_COMMITTER_DATE = date;
+  const commit = (files) => {
     for (const [file, text] of Object.entries(files)) {
       fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
       fs.writeFileSync(path.join(root, file), text);
@@ -277,7 +244,7 @@ function repository(t) {
     'src/routes/b.ts': route('b'),
   });
   git('checkout', '-q', '-b', 'feature');
-  return { commit, git, root, runs: judgeWith(runCheck), times: judgeWith(timeCheck) };
+  return { commit, git, runs: judgeWith(runCheck), times: judgeWith(timeCheck) };
 }
 
 test('a change must renew exactly the runs it touches, after its last change', (t) => {
@@ -372,23 +339,6 @@ test('what a merge brings from the base is no change and no result of the branch
   assert.equal(check('--base', 'develop', '--due').text, 'a');
 });
 
-test('on the branch of a release a result of other code is refused by itself', (t) => {
-  const { commit, git, root } = repository(t);
-  const log = path.join(root, 'run.log');
-  const content = contentOf('a', readRuns(root), root);
-  const enterWith = (code) => {
-    fs.writeFileSync(log, `heavy-run-report ${JSON.stringify(report({ content, code }))}\n`);
-    enterMain([log], { root, log: () => {}, now: NOW });
-  };
-  const before = codeOf(root);
-  commit({ 'src/server.ts': '//' });
-  git('checkout', '-q', '-b', 'release/x');
-  assert.throws(() => enterWith(before), /other code than this release/);
-  enterWith(codeOf(root));
-  git('checkout', '-q', '-f', 'feature');
-  enterWith(before);
-});
-
 test('the release judges every run and every endpoint', (t) => {
   const { commit, runs: check, times: checkTimes } = repository(t);
   assert.match(check().text, /- a: older than 72 h\n- b: never run/);
@@ -396,48 +346,6 @@ test('the release judges every run and every endpoint', (t) => {
   commit({ 'src/routes/c.ts': route('c') });
   assert.match(checkTimes().text, /- GET \/c: without a row/);
   assert.equal(check().code, 2);
-});
-
-test('a release finds the runs due that ran before a shared file changed', (t) => {
-  const { commit, git, runs: check } = repository(t);
-  const rows = (a, b) => ({
-    'docs/test-results.csv': list(`a,${ago(a)},9.0,1,pass,`, `b,${ago(b)},9.0,1,pass,`),
-  });
-  commit(rows(9 * HOUR, 9 * HOUR), ago(8 * HOUR));
-  assert.equal(check().code, 0);
-  // Neither a file of a topic nor a test nor a check is shared.
-  commit(
-    {
-      'src/lib/a.ts': functionOf('a', 'x + 1'),
-      'e2e/x.spec.ts': specOf(2, 2),
-      'scripts/heavy-runs/check.mjs': '//',
-    },
-    ago(7 * HOUR),
-  );
-  assert.equal(check().code, 0);
-  // Also in the commit that enters a row: the change may be newer than the run.
-  commit({ ...rows(7 * HOUR, 9 * HOUR), 'src/server.ts': '//' }, ago(6 * HOUR));
-  assert.match(check().text, /^2 of 2 [^]*- a: ran before src\/server\.ts changed \(/);
-  commit(rows(5 * HOUR, 5 * HOUR), ago(4 * HOUR));
-  assert.equal(check().code, 0);
-
-  // What a merge brings counts from the merge.
-  git('checkout', '-q', '-b', 'other');
-  commit({ 'package.json': '{}' }, ago(6 * HOUR));
-  git('checkout', '-q', 'feature');
-  commit({ 'README.md': 'x' }, ago(3 * HOUR));
-  git('merge', '-q', '--no-edit', 'other');
-  assert.equal(check('--due').text, 'a\nb');
-
-  // The api serves the files of public/ as well.
-  commit({ ...rows(2 * HOUR, 2 * HOUR) }, ago(2 * HOUR));
-  assert.equal(check().code, 0);
-  commit({ 'public/a.ico': 'x' }, ago(HOUR));
-  assert.equal(check('--due').text, 'a\nb');
-
-  // A release opened from develop itself is judged by its rows alone.
-  assert.equal(check('--rows').code, 0);
-  assert.equal(check('--rows', '--due').text, '');
 });
 
 test('a change touches an endpoint through its handler and what that calls itself', (t) => {
