@@ -10382,9 +10382,7 @@ signature, where `SparkInvoiceFields` is written in the order
 payment hash has one Spark invoice; handing an open one out again restarts
 its 60-minute watch.
 
-**Confirmation.** A worker runs every 2 s (one tick at a time); finding a
-payment by this timer is a defect against the
-[hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based). It lists the
+**Confirmation.** A worker runs every 2 s (one tick at a time). It lists the
 open Spark invoices issued in the last 60 minutes and asks the Spark
 coordinator in batches of up to 100
 (`POST <SPARK_OPERATOR_URL>/spark.SparkService/query_spark_invoices`, gRPC-web,
@@ -10458,6 +10456,9 @@ payments or the LNURL server not configured) still deletes the member
 invoices the worker would delete: once at boot and then every hour,
 without asking the coordinator, so rows stored while the feature was on do
 not stay. A failed delete logs `spark.member_invoice.prune_failed`.
+
+**Defect.** Finding a paid Spark invoice by the timer of this worker breaks the
+[hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
 
 ## Not implemented (v1, decided in CONCEPT — no HTTP paths)
 
