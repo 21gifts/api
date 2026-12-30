@@ -129,6 +129,7 @@ import { deriveViewerIdentityPublicKey } from '@buildonspark/spark-sdk';
 import { generateMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
 import type { ForumPhoto, MessageRow } from '@/lib/message';
+import { memberEventRoutes } from '@/routes/member-events';
 import { messagesRoutes } from '@/routes/messages';
 
 const databaseUrl = process.env['DATABASE_URL'];
@@ -6104,6 +6105,98 @@ describe('PostgresMemberEventStore', () => {
         [accountId],
       );
       expect(inserts).toHaveLength(2);
+    } finally {
+      await closeIfPossible(sql);
+    }
+  });
+
+  test('POST /me/events stores a resent event once and logs it once', async () => {
+    const { client, sql } = createBunSqlClient(databaseUrl);
+    try {
+      await migrateAuthSchema(client);
+      await migrateMemberEventSchema(client);
+      await migrateDbChangeSchema(client);
+
+      const auth = new PostgresAuthStore(client);
+      const hex64 = (): string =>
+        `${crypto.randomUUID().replaceAll('-', '')}${crypto.randomUUID().replaceAll('-', '')}`;
+      const signedIn = async (): Promise<{ accountId: string; token: string }> => {
+        const accountId = crypto.randomUUID();
+        const token = hex64();
+        await auth.createAccount({
+          id: accountId,
+          linkingKey: null,
+          role: 'basis',
+          name: null,
+          username: `resend_${Date.now()}_${Math.random().toString(16).slice(2, 10)}`,
+          location: null,
+          forumLawsDismissed: false,
+          viewKey: hex64(),
+          createdAt: Date.now(),
+          rulesAgreedAt: null,
+          walletRequired: true,
+        });
+        await auth.createSession({ token, accountId, createdAt: Date.now() });
+        return { accountId, token };
+      };
+      const member = await signedIn();
+      const other = await signedIn();
+
+      const store = new PostgresMemberEventStore(client);
+      const app = new Hono().route('/', memberEventRoutes({ authStore: auth, store, now: Date.now }));
+      const send = async (token: string, events: unknown[]): Promise<unknown> => {
+        const res = await app.request('/me/events', {
+          method: 'POST',
+          headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ events }),
+        });
+        expect(res.status).toBe(200);
+        return res.json();
+      };
+
+      const atMs = Date.now() - 60_000;
+      const at = new Date(atMs).toISOString();
+      const view = { name: 'screen_view', at, path: '/home', props: { count: 1, term: 'cake' } };
+      const login = { name: 'login', at, path: '/home', props: {} };
+      const batch = [view, login];
+      expect(await send(member.token, batch)).toEqual({ accepted: 2, dropped: 0 });
+      const stored = await store.listForAccount(member.accountId, 50);
+      expect(stored).toHaveLength(2);
+
+      // The whole batch again, then the same props in another key order.
+      expect(await send(member.token, batch)).toEqual({ accepted: 2, dropped: 0 });
+      await send(member.token, [{ ...view, props: { term: 'cake', count: 1 } }]);
+      expect(await store.listForAccount(member.accountId, 50)).toEqual(stored);
+
+      // A resend with new events, each differing in one field and sent twice in the batch.
+      const fresh = [
+        { ...view, name: 'search' },
+        { ...view, at: new Date(atMs + 1).toISOString() },
+        { ...view, path: '/other' },
+        { ...view, props: { count: 2, term: 'cake' } },
+      ];
+      expect(await send(member.token, [...batch, ...fresh, ...fresh])).toEqual({
+        accepted: 10,
+        dropped: 0,
+      });
+      const listed = await store.listForAccount(member.accountId, 50);
+      expect(listed).toHaveLength(6);
+      const storedIds = new Set(stored.map((row) => row.id));
+      expect(listed.filter((row) => storedIds.has(row.id))).toHaveLength(2);
+
+      // Another account keeps its own row of the same event.
+      await send(other.token, [view]);
+      expect(await store.listForAccount(other.accountId, 50)).toHaveLength(1);
+      expect(await store.listForAccount(member.accountId, 50)).toHaveLength(6);
+
+      const inserts = await client.query<{ op: string }>(
+        `SELECT op
+         FROM db_change
+         WHERE table_name = 'member_event'
+           AND (after ->> 'account_id' = $1)`,
+        [member.accountId],
+      );
+      expect(inserts.map((row) => row.op)).toEqual(Array.from({ length: 6 }, () => 'INSERT'));
     } finally {
       await closeIfPossible(sql);
     }

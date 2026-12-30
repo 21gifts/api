@@ -8,6 +8,7 @@ import {
   type MemberEventStore,
 } from '@/lib/member-event-store';
 import { MEMBER_EVENT_BATCH_MAX, MEMBER_EVENT_PROPS_MAX } from '@/lib/member-event';
+import { UUID_PATTERN } from '@/lib/uuid';
 import {
   MEMBER_EVENTS_BODY_LIMIT_BYTES,
   MEMBER_EVENTS_PER_MINUTE,
@@ -283,6 +284,108 @@ describe('POST /me/events', () => {
     expect(await res.json()).toEqual({ accepted: 1, dropped: 0 });
     const rows = await store.listForAccount('acc', 10);
     expect(rows.map((row) => row.name)).toEqual(['recovery_done']);
+  });
+
+  it('stores a resent batch once and answers it like the first one', async () => {
+    const { app, store } = mount({ authStore: await seededAuth() });
+    const batch = {
+      events: [
+        validEvent({ name: 'screen_view', path: '/home', props: { count: 1 } }),
+        validEvent({ name: 'search', path: '/home', props: { term: 'cake' } }),
+        validEvent({ name: 'not_an_event' }),
+      ],
+    };
+    const first = await post(app, batch);
+    const receivedAt = clock;
+    clock += 10_000;
+    const resent = await post(app, batch);
+    for (const res of [first, resent]) {
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ accepted: 2, dropped: 1 });
+    }
+    const rows = await store.listForAccount('acc', 10);
+    expect(rows.map((row) => row.name).sort()).toEqual(['screen_view', 'search']);
+    expect(rows.every((row) => UUID_PATTERN.test(row.id))).toBe(true);
+    // The first stored row stays as it is, with its receive time.
+    expect(rows.every((row) => row.receivedAt.getTime() === receivedAt)).toBe(true);
+  });
+
+  it('stores only the new events of a resend that overlaps with new ones', async () => {
+    const { app, store } = mount({ authStore: await seededAuth() });
+    const stored = validEvent({ name: 'screen_view', path: '/home' });
+    await post(app, { events: [stored] });
+    const res = await post(app, {
+      events: [stored, validEvent({ name: 'shop_opened', path: '/home' })],
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ accepted: 2, dropped: 0 });
+    const rows = await store.listForAccount('acc', 10);
+    expect(rows.map((row) => row.name).sort()).toEqual(['screen_view', 'shop_opened']);
+  });
+
+  it('stores the same event twice inside one batch once', async () => {
+    const { app, store } = mount({ authStore: await seededAuth() });
+    const res = await post(app, { events: [validEvent(), validEvent()] });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ accepted: 2, dropped: 0 });
+    expect(await store.listForAccount('acc', 10)).toHaveLength(1);
+  });
+
+  it('takes props in another key order and the same instant in another form as the same event', async () => {
+    const { app, store } = mount({ authStore: await seededAuth() });
+    const at = atIso();
+    await post(app, { events: [validEvent({ at, props: { a: 1, b: 'x', c: null } })] });
+    await post(app, { events: [validEvent({ at, props: { c: null, b: 'x', a: 1 } })] });
+    await post(app, {
+      events: [validEvent({ at: Date.parse(at), props: { b: 'x', a: 1, c: null } })],
+    });
+    expect(await store.listForAccount('acc', 10)).toHaveLength(1);
+  });
+
+  it('keeps events that differ in name, time, path, or props', async () => {
+    const { app, store } = mount({ authStore: await seededAuth() });
+    const base = { name: 'login', at: atIso(), path: '/home', props: { count: 1 } };
+    const events = [
+      base,
+      { ...base, name: 'logout' },
+      { ...base, at: new Date(Date.parse(base.at) + 1).toISOString() },
+      { ...base, path: '/other' },
+      { ...base, path: null },
+      { ...base, props: {} },
+      { ...base, props: { count: 2 } },
+      { ...base, props: { count: '1' } },
+      { ...base, props: { count: null } },
+      { ...base, props: { amount: 1 } },
+      { ...base, props: { count: 1, amount: 1 } },
+    ];
+    const res = await post(app, { events });
+    expect(await res.json()).toEqual({ accepted: events.length, dropped: 0 });
+    expect(await store.listForAccount('acc', 50)).toHaveLength(events.length);
+  });
+
+  it('keeps the same event of two accounts', async () => {
+    const authStore = await seededAuth();
+    await authStore.createAccount({
+      id: 'acc-2',
+      linkingKey: `03${'b'.repeat(64)}`,
+      role: 'basis',
+      name: 'Bob',
+      forumLawsDismissed: false,
+      location: null,
+      viewKey: 'b'.repeat(64),
+      createdAt: 1_000_000,
+      rulesAgreedAt: null,
+    });
+    await authStore.createSession({ token: 'tok-2', accountId: 'acc-2', createdAt: now() });
+    const { app, store } = mount({ authStore });
+    const batch = { events: [validEvent({ path: '/home' })] };
+    await post(app, batch);
+    await post(app, batch, { authorization: 'Bearer tok-2' });
+    const [own] = await store.listForAccount('acc', 10);
+    const [other] = await store.listForAccount('acc-2', 10);
+    expect(own?.accountId).toBe('acc');
+    expect(other?.accountId).toBe('acc-2');
+    expect(own?.id).not.toBe(other?.id);
   });
 
   it('strips secret keys and secret-shaped values and never logs them', async () => {

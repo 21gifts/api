@@ -126,6 +126,19 @@ describe('InMemoryMemberEventStore', () => {
     expect(again[0]?.path).toBe('/home');
   });
 
+  it('keeps the first row of an id, also inside one appendMany', async () => {
+    const store = new InMemoryMemberEventStore();
+    await store.appendMany([
+      row({ id: 'a', path: '/first' }),
+      row({ id: 'a', path: '/same-batch' }),
+      row({ id: 'b' }),
+    ]);
+    await store.appendMany([row({ id: 'a', path: '/later' }), row({ id: 'c' })]);
+    const listed = await store.listForAccount('acc', 10);
+    expect(listed.map((item) => item.id)).toEqual(['c', 'b', 'a']);
+    expect(listed[2]?.path).toBe('/first');
+  });
+
   it('lists newest at first for one account and breaks ties with id descending', async () => {
     const store = new InMemoryMemberEventStore();
     await store.appendMany([
@@ -166,7 +179,7 @@ describe('PostgresMemberEventStore', () => {
     await new PostgresMemberEventStore(sql).appendMany([event]);
     expect(sql.executes).toEqual([
       {
-        text: 'INSERT INTO member_event (id, account_id, name, at, path, props, received_at) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7)',
+        text: 'INSERT INTO member_event (id, account_id, name, at, path, props, received_at) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7) ON CONFLICT (id) DO NOTHING',
         params: ['id-1', 'acc-1', 'screen_view', T2, '/home', JSON.stringify({ n: 1 }), RECEIVED],
       },
     ]);
@@ -180,7 +193,7 @@ describe('PostgresMemberEventStore', () => {
     ]);
     expect(sql.executes).toHaveLength(1);
     expect(sql.executes[0]?.text).toBe(
-      'INSERT INTO member_event (id, account_id, name, at, path, props, received_at) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7), ($8,$9,$10,$11,$12,$13::jsonb,$14)',
+      'INSERT INTO member_event (id, account_id, name, at, path, props, received_at) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7), ($8,$9,$10,$11,$12,$13::jsonb,$14) ON CONFLICT (id) DO NOTHING',
     );
     expect(sql.executes[0]?.params).toEqual([
       'a',

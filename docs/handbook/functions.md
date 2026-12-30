@@ -4875,23 +4875,23 @@ A missing pin and an empty label tell the caller the same thing. The create and 
 
 ## Function: InMemoryMemberEventStore
 
-- **Purpose:** Process-local `MemberEventStore` for boots without `DATABASE_URL` and for tests. `appendMany` keeps defensive copies of each row; `listForAccount` returns one account's rows newest `at` first (ties by `id` descending), capped at `limit`, as copies.
+- **Purpose:** Process-local `MemberEventStore` for boots without `DATABASE_URL` and for tests. `appendMany` keeps defensive copies of each row and skips a row whose id is already stored, also inside one call; `listForAccount` returns one account's rows newest `at` first (ties by `id` descending), capped at `limit`, as copies.
 - **Inputs:** No constructor arguments. `appendMany` takes `MemberEvent` rows; `listForAccount` takes an account id and a limit.
 - **Returns / side effects:** Promises of void and of row copies. Rows live for the process lifetime. Only allow-listed fields are stored; no secret material.
 - **Used by:** `createApp` default; route and store tests.
 
 ## Function: PostgresMemberEventStore
 
-- **Purpose:** Postgres `member_event` store. `appendMany` writes all rows in one multi-row `INSERT` (props as `jsonb`); an empty array runs nothing. `listForAccount` reads one account newest-first with `LIMIT`, maps `Date` or string timestamps, and keeps only scalar or `null` prop values (unparseable props become `{}`).
+- **Purpose:** Postgres `member_event` store. `appendMany` writes all rows in one multi-row `INSERT … ON CONFLICT (id) DO NOTHING` (props as `jsonb`), so a row whose id is already stored is skipped, also inside one call; an empty array runs nothing. `listForAccount` reads one account newest-first with `LIMIT`, maps `Date` or string timestamps, and keeps only scalar or `null` prop values (unparseable props become `{}`).
 - **Inputs:** Constructor takes a migrated `SqlClient`.
-- **Returns / side effects:** Query failures propagate (the route answers 503). Every insert is logged by `trg_db_change`. Needs `DATABASE_URL`; not reached on the default boot.
+- **Returns / side effects:** Query failures propagate (the route answers 503). Every inserted row is logged by `trg_db_change`; a skipped row writes nothing. Needs `DATABASE_URL`; not reached on the default boot.
 - **Used by:** `openBootStores` → `createApp` → `memberEventRoutes`.
 
 ## Function: memberEventRoutes
 
-- **Purpose:** Hono group mounted at `/` that serves `POST /me/events`. Order: bearer session (401), per-account rate limit with `IpRateLimiter` keyed by the account id, `MEMBER_EVENTS_PER_MINUTE` (30) per 60 seconds (429), body cap `MEMBER_EVENTS_BODY_LIMIT_BYTES` (64 KiB) via `readCappedText` (413), JSON and `parseMemberEventBatch` (400), then one `appendMany` with a fresh id, the account id, and the receive time per event.
+- **Purpose:** Hono group mounted at `/` that serves `POST /me/events`. Order: bearer session (401), per-account rate limit with `IpRateLimiter` keyed by the account id, `MEMBER_EVENTS_PER_MINUTE` (30) per 60 seconds (429), body cap `MEMBER_EVENTS_BODY_LIMIT_BYTES` (64 KiB) via `readCappedText` (413), JSON and `parseMemberEventBatch` (400), then one `appendMany` with a derived id, the account id, and the receive time per event. The id is `deterministicUuidFromHex` of the SHA-256 of the account id and the validated event (`name`, `at` in milliseconds, `path`, `props` with sorted keys), so an event the app sends again after a lost answer is stored once.
 - **Inputs:** `authStore`, `store` (`MemberEventStore`), `now`, optional `limiter`.
-- **Returns / side effects:** 200 `{ accepted, dropped }`. A store failure logs `member_event.write.failed` with `accountId` only and answers 503 `{ error: 'Log is unavailable' }`. Never logs the body, props, or path.
+- **Returns / side effects:** 200 `{ accepted, dropped }`, where `accepted` counts the valid events of the request, also those already stored. A store failure logs `member_event.write.failed` with `accountId` only and answers 503 `{ error: 'Log is unavailable' }`. Never logs the body, props, or path.
 - **Used by:** `createApp`.
 
 ## Function: decodeSparkAddress
@@ -5139,6 +5139,13 @@ Extra fields in a request entry are ignored. Duplicate ids are compared after tr
 - **Inputs:** A candidate id, for example a path or query parameter.
 - **Returns / side effects:** The lowercase id when it has the UUID shape, otherwise `null`. No I/O.
 - **Used by:** `GET /lnurlp/wait/:payment`, `POST /debug/shop-proofs/:id/retry`, `handleShopProof` (the `quote` value), `retryStuckProof`, and `fondRoutes` `POST /payouts/:id/invoice`; `UUID_PATTERN` by `PostgresPosStore` and `PostgresShopPaymentStore`.
+
+## Function: deterministicUuidFromHex
+
+- **Purpose:** Format a SHA-256 hex digest as a version-5-style UUID (`src/lib/uuid.ts`), so a row that is written again for the same source gets the same id. The first 32 digits are used, with the version digit set to `5` and the variant bits to the RFC 4122 variant.
+- **Inputs:** A 64-character SHA-256 hex digest. The caller hashes its own source with a prefix that names the kind of row.
+- **Returns / side effects:** The lowercase UUID, the same one for the same digest. No I/O.
+- **Used by:** `memberEventRoutes` (`member_event.id`) and the gift settlement of `src/routes/invoices.ts` (gift-reply and Moderators-group message ids).
 
 ## Function: shopPairOrder
 
