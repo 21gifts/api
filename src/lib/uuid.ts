@@ -21,8 +21,8 @@ export function normalizeUuid(value: string): string | null {
 /**
  * Format a SHA-256 hex digest as a version-5-style UUID.
  *
- * @param hex - 64-character SHA-256 hex digest.
- * @returns UUID string.
+ * @param hex - 64-character lowercase SHA-256 hex digest.
+ * @returns Lowercase UUID string.
  */
 export function deterministicUuidFromHex(hex: string): string {
   const variant = ((parseInt(hex.slice(16, 18), 16) & 0x3f) | 0x80).toString(16).padStart(2, '0');

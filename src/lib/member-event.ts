@@ -1,6 +1,8 @@
+import { createHash } from 'node:crypto';
 import { parseClientInstant } from '@/lib/client-instant';
 import { containsEncodedSecret } from '@/lib/encoded-secret';
 import { isSecretFieldName } from '@/lib/secret-shape';
+import { deterministicUuidFromHex } from '@/lib/uuid';
 
 /** Allow-listed first-party interaction event names. */
 export const MEMBER_EVENT_NAMES: ReadonlySet<string> = new Set([
@@ -53,7 +55,24 @@ export interface ParsedMemberEvent {
   props: Record<string, MemberEventPropValue>;
 }
 
-const PROP_KEY_RE = /^[A-Za-z][A-Za-z0-9_]{0,39}$/;
+/**
+ * Row id of an event, derived from the account and the validated event, so an
+ * event the app sends again after a lost answer gets the id it already has.
+ *
+ * @param accountId - Owning account id.
+ * @param event - Validated event; the order of its props does not matter.
+ * @returns UUID derived from SHA-256 of the member-event prefix, the account id, and the event.
+ */
+export function memberEventId(accountId: string, event: ParsedMemberEvent): string {
+  const props = Object.keys(event.props)
+    .sort()
+    .map((key) => [key, event.props[key]]);
+  const source = JSON.stringify([accountId, event.name, event.at.getTime(), event.path, props]);
+  const hex = createHash('sha256').update(`21gifts-member-event:${source}`).digest('hex');
+  return deterministicUuidFromHex(hex);
+}
+
+const PROP_KEY_RE =/^[A-Za-z][A-Za-z0-9_]{0,39}$/;
 const PROP_STRING_MAX = 200;
 const PATH_MAX = 256;
 

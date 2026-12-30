@@ -5,16 +5,14 @@
  * Mounted at `/` so discovery sees the full public path `/me/events`.
  */
 
-import { createHash } from 'node:crypto';
 import { Hono } from 'hono';
 import { resolveSession } from '@/lib/auth/service';
 import type { Account, AuthStore } from '@/lib/auth/store';
 import { readCappedText } from '@/lib/capped-body';
 import { IpRateLimiter } from '@/lib/ip-rate-limit';
 import { logEvent } from '@/lib/log';
-import { parseMemberEventBatch, type ParsedMemberEvent } from '@/lib/member-event';
+import { memberEventId, parseMemberEventBatch } from '@/lib/member-event';
 import type { MemberEvent, MemberEventStore } from '@/lib/member-event-store';
-import { deterministicUuidFromHex } from '@/lib/uuid';
 import { bearerToken } from '@/routes/me';
 
 /** Largest accepted `POST /me/events` body, in bytes. */
@@ -48,23 +46,6 @@ async function authedAccount(
     return null;
   }
   return resolveSession(deps.authStore, deps.now(), token);
-}
-
-/**
- * Row id of an event, derived from the account and the validated event, so an
- * event the app sends again after a lost answer gets the id it already has.
- *
- * @param accountId - Owning account id.
- * @param event - Validated event; the order of its props does not matter.
- * @returns UUID derived from SHA-256 of the member-event prefix, the account id, and the event.
- */
-function memberEventId(accountId: string, event: ParsedMemberEvent): string {
-  const props = Object.keys(event.props)
-    .sort()
-    .map((key) => [key, event.props[key]]);
-  const source = JSON.stringify([accountId, event.name, event.at.getTime(), event.path, props]);
-  const hex = createHash('sha256').update(`21gifts-member-event:${source}`).digest('hex');
-  return deterministicUuidFromHex(hex);
 }
 
 /**
@@ -114,7 +95,7 @@ export function memberEventRoutes(deps: MemberEventRouteDeps): Hono {
       logEvent('member_event.write.failed', { accountId: account.id });
       return c.json({ error: 'Log is unavailable' }, 503);
     }
-    // Valid events, also those already stored: a resend gets the answer the app missed.
+    // Valid events, also those already stored: a resend that validates alike gets the same counts.
     return c.json({ accepted: rows.length, dropped: parsed.dropped }, 200);
   });
 }

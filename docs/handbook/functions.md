@@ -4866,6 +4866,13 @@ A missing pin and an empty label tell the caller the same thing. The create and 
 - **Returns / side effects:** `{ ok: false }` for a refused batch, otherwise `{ ok: true, events, dropped }` where `dropped` counts entries that failed a rule. Unknown keys are ignored and never copied. Pure.
 - **Used by:** `memberEventRoutes`.
 
+## Function: memberEventId
+
+- **Purpose:** Row id of a member event (`src/lib/member-event.ts`): `deterministicUuidFromHex` of the SHA-256 of the account id and the validated event (`name`, `at` in milliseconds, `path`, `props` with sorted keys). The same event of the same account always gets the same id, so the stores can skip an event that is already stored. Rows stored before ids were derived have random ids, so such an event gets one more row when it is sent again.
+- **Inputs:** The account id and one event from `parseMemberEventBatch`; the order of its props does not matter.
+- **Returns / side effects:** The lowercase UUID. No I/O.
+- **Used by:** `memberEventRoutes` (`member_event.id`).
+
 ## Function: migrateMemberEventSchema
 
 - **Purpose:** Apply `MEMBER_EVENT_SCHEMA_SQL` in order: `member_event (id, account_id → account, name, at, path, props jsonb, received_at)` and the index `member_event_account_at_idx (account_id, at DESC, id DESC)`. Idempotent; the same text is in `docs/schema/member_event.sql`.
@@ -4889,7 +4896,7 @@ A missing pin and an empty label tell the caller the same thing. The create and 
 
 ## Function: memberEventRoutes
 
-- **Purpose:** Hono group mounted at `/` that serves `POST /me/events`. Order: bearer session (401), per-account rate limit with `IpRateLimiter` keyed by the account id, `MEMBER_EVENTS_PER_MINUTE` (30) per 60 seconds (429), body cap `MEMBER_EVENTS_BODY_LIMIT_BYTES` (64 KiB) via `readCappedText` (413), JSON and `parseMemberEventBatch` (400), then one `appendMany` with a derived id, the account id, and the receive time per event. The id is `deterministicUuidFromHex` of the SHA-256 of the account id and the validated event (`name`, `at` in milliseconds, `path`, `props` with sorted keys), so an event the app sends again after a lost answer is stored once.
+- **Purpose:** Hono group mounted at `/` that serves `POST /me/events`. Order: bearer session (401), per-account rate limit with `IpRateLimiter` keyed by the account id, `MEMBER_EVENTS_PER_MINUTE` (30) per 60 seconds (429), body cap `MEMBER_EVENTS_BODY_LIMIT_BYTES` (64 KiB) via `readCappedText` (413), JSON and `parseMemberEventBatch` (400), then one `appendMany` with a derived id, the account id, and the receive time per event. The id comes from `memberEventId`, so an event the app sends again after a lost answer is stored once.
 - **Inputs:** `authStore`, `store` (`MemberEventStore`), `now`, optional `limiter`.
 - **Returns / side effects:** 200 `{ accepted, dropped }`, where `accepted` counts the valid events of the request, also those already stored. A store failure logs `member_event.write.failed` with `accountId` only and answers 503 `{ error: 'Log is unavailable' }`. Never logs the body, props, or path.
 - **Used by:** `createApp`.
@@ -5143,9 +5150,9 @@ Extra fields in a request entry are ignored. Duplicate ids are compared after tr
 ## Function: deterministicUuidFromHex
 
 - **Purpose:** Format a SHA-256 hex digest as a version-5-style UUID (`src/lib/uuid.ts`), so a row that is written again for the same source gets the same id. The first 32 digits are used, with the version digit set to `5` and the variant bits to the RFC 4122 variant.
-- **Inputs:** A 64-character SHA-256 hex digest. The caller hashes its own source with a prefix that names the kind of row.
+- **Inputs:** A 64-character lowercase SHA-256 hex digest. The caller hashes its own source with a prefix that names the kind of row.
 - **Returns / side effects:** The lowercase UUID, the same one for the same digest. No I/O.
-- **Used by:** `memberEventRoutes` (`member_event.id`) and the gift settlement of `src/routes/invoices.ts` (gift-reply and Moderators-group message ids).
+- **Used by:** `memberEventId` (`member_event.id`) and the gift settlement of `src/routes/invoices.ts` (gift-reply and Moderators-group message ids).
 
 ## Function: shopPairOrder
 

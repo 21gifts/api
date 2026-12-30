@@ -3,7 +3,7 @@ import type { MemberEventPropValue } from '@/lib/member-event';
 
 /** Persisted member interaction-log row. */
 export interface MemberEvent {
-  /** Unique row id; the same event has the same id. */
+  /** Unique row id; the same event has the same id, except in rows stored before ids were derived. */
   id: string;
   /** Owning account id. */
   accountId: string;

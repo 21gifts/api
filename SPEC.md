@@ -5117,7 +5117,8 @@ record of the value-movement facts those two sources observe or report.
   per account. Account merge refuses without writes while both sides have a live
   lease; otherwise it keeps the later expiry when both sides have a row. Issue
   failure or an expired proof deletes the matching lease.
-- `member_event`: one row per distinct event; a resent event adds none
+- `member_event`: one row per distinct event; a resent event adds none, unless
+  its first row was stored before ids were derived from the event
   (`POST /me/events`). `id` (derived from the event), `account_id`, `name` (one
   of `MEMBER_EVENT_NAMES`), `at` (client time), `path` (no query or fragment),
   `props` (flat JSON object of scalars), `received_at` (server time of the
@@ -6886,13 +6887,16 @@ milliseconds, `path`, and `props` in any key order), and a row whose id is
 already stored is skipped, also when the event is twice in one batch. The
 first stored row stays as it is, with its receive time. Events that differ in
 any of these fields are all stored. Rows stored before this rule have random
-ids; duplicates among them stay.
+ids; duplicates among them stay, and such an event gets one more row when it
+is sent again.
 
 **Storage.** `member_event` (`docs/schema/member_event.sql`), migrated at boot when `DATABASE_URL` is set and covered by `db_change`; in memory otherwise.
 
 **Response** `200` `{ "accepted": 3, "dropped": 1 }`. `accepted` counts the
 valid events of the request, also those that were already stored, so it is not
-the number of new rows; a resent batch gets the same answer as the first one.
+the number of new rows. A resent batch gets the same counts when validation
+gives the same result; an `at` just beyond the future limit can be dropped
+first and accepted later.
 
 Errors: `401` `{ "error": "Unauthorized" }`; `429` `{ "error": "Too many requests" }`
 after 30 batches from one account in 60 seconds; `413`
