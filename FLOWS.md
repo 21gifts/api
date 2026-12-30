@@ -256,7 +256,7 @@ its own in-app wallet:
 1. `GET /fond/payouts` — the Fond member lists the open payouts
 2. `POST /fond/payouts/:id/invoice` — this api fetches the BOLT11 from the recipient via LNURL-pay
 3. The Fond member's wallet pays the invoice (not this api)
-4. The Fond paid worker sees the payment and settles the payout: the api records the gift for `GET /gifts/stats` and `GET /gifts?day=`. After recording the gift, when the payout has `messageId` the api inserts a gift-reply authored by the configured Fond account (`FOND_USERNAME`) under a top-level post first, then `addSats`. This path does not notify (no in-app rows, no Web Push). When `messageId` is already a reply, it hides a deterministic marker and `addSats`s that reply (no nested gift-reply). When the payout has `groupMessageId`, the api also inserts a conversation message from the Fond account in the closed Moderators group (text + paid sats, the Fond account's display name or else its username) after the triggering group message, at payment time; a missing or mismatched group reference is ignored. Both are written only when that account passes `canSignFondPayouts`; an unknown or failing Fond account skips both attachments and logs their failure events instead of posting as `21.gifts`. Recorded description is `21gifts moderator` when `groupMessageId` is stored, else `21gifts welcome` when the comment is exactly `Welcome`, else `21gifts daily`.
+4. The Fond paid worker sees the payment and settles the payout: the api records the gift for `GET /gifts/stats` and `GET /gifts?day=`. After recording the gift, when the payout has `messageId` the api inserts a gift-reply authored by the configured Fond account (`FOND_USERNAME`) under a top-level post first, then `addSats`. This path does not notify (no in-app rows, no Web Push). When `messageId` is already a reply, it hides a deterministic marker and `addSats`s that reply (no nested gift-reply). When the payout has `groupMessageId`, the api also inserts a conversation message from the Fond account in the closed Moderators group (text + paid sats, the Fond account's display name or else its username) after the triggering group message, at payment time; a missing or mismatched group reference is ignored. Both are written only when that account passes `canSignFondPayouts`; an unknown or failing Fond account skips both attachments and logs their failure events instead of posting as `21.gifts`. Recorded description is `21gifts moderator` when `groupMessageId` is stored, else `21gifts welcome` when the comment is exactly `Welcome`, else `21gifts daily`. The worker finds the payment by timer, a defect against the [hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
 
 Without `PAYOUT_SIGNER` no payout is queued and the `/fond` routes answer 404.
 
@@ -298,7 +298,9 @@ under its username at or after its wallet verification, is not pinged again; bec
 exactly `verified` while non-platform and saving About me while welcome-eligible also welcome-ping; while an operator has turned
 the welcome sweep on (`PUT /debug/welcome-sweep`; it starts off on every boot, so the run at
 boot pings nobody), a 15-minute timer welcome-pings every exactly `verified` non-platform account that already has a
-photo or video post;
+photo or video post (the sweep does not yet meet point 6 of the
+[hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based):
+it does not log an account it finds as a defect of the event path);
 replies, every role other than exactly `verified`, and the platform account do
 not welcome-ping); replies and media replay do not ping; unset/blank env skips
 the ping and still returns 200;
@@ -372,7 +374,11 @@ has no `since`. Before entitlement, a kind:1 reply from an unknown pubkey is
 silently skipped. Membership, or zapper entitlement plus not-blocked status, is
 decided before the event signature check and before event-specific store reads.
 On the first ingest pass after that pubkey's first verified zap, the same older
-event is queried again. A per-store in-flight event-id guard prevents overlapping
+event is queried again. The api queries the relays by timer, for zap receipts,
+replies, and direct messages alike, instead of keeping a subscription open; that
+is a defect against the
+[hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
+A per-store in-flight event-id guard prevents overlapping
 ticks from storing it concurrently. Only signed kind:0 profiles up to 64 KiB
 can supply its name. Control characters, explicit bidirectional controls, names
 without a letter or digit, names mixing more than one of the Latin, Cyrillic
@@ -414,7 +420,9 @@ member→platform via `POST /contact`. Inbox threads have per-viewer unread
 via `GET /conversations` (per-row `unread` / `unreadMessageCount`; envelope
 `unreadCount` is the number of unread threads) and
 `POST /conversations/:id/read`. NIP-17 gift wraps and legacy kind:4
-inbound (relay query from three days back). A sender that is not a 21.gifts
+inbound (relay query from three days back, repeated by timer, a defect against the
+[hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)).
+A sender that is not a 21.gifts
 account reaches the inbox only as a known contact (an entitled external
 zapper, or a Damus thread in which the member already wrote), when not
 blocked, and within a per-pubkey and global limit; anything else stays on

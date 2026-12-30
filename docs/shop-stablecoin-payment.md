@@ -378,7 +378,9 @@ one.
 When the request carries `timeout`, the api follows the standard's
 waiting rule, which DFX implements. `timeout` is a whole number of
 seconds. Values above 10 count as 10, and an empty or unparseable value
-counts as 0. The api checks every `WAIT_SATS_POLL_MS` (250 ms) until it finds an open amount or a pending charge that has no shop payment or an `open` one, or the time is up. With an open amount it answers
+counts as 0. The api checks every `WAIT_SATS_POLL_MS` (250 ms) until it finds an open amount or a pending charge that has no shop payment or an `open` one, or the time is up. This re-read loop is a defect against the
+[hard rule](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
+With an open amount it answers
 the pay request below. A pending charge with no shop payment or an `open` one answers exactly
 as a fetch without `timeout` does, including starting or joining the
 creation procedure. A pending charge whose shop payment is `accepted`,
@@ -1257,7 +1259,8 @@ last `paymentStatus` the page saw, it waits while the stored
 `paymentStatus` still equals that value, as `GET /messages/:id?sinceSats=`
 waits while the sats have not passed the client's value: up to `WAIT_SATS_TIMEOUT_MS` (25 s) and checking every
 `WAIT_SATS_POLL_MS` (250 ms), both in `src/lib/message.ts`. Then it
-answers with the state on hand.
+answers with the state on hand. Both re-read loops are defects against the
+[hard rule](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
 
 | `paymentStatus`              | `status` (DFX `PaymentLinkPaymentStatus`)                                                      |
 | ---------------------------- | ---------------------------------------------------------------------------------------------- |
@@ -1776,7 +1779,9 @@ page.
   "paid", or "ended" (`ended`). On `accepted` and on `ended` it hides
   the invoice and the Wallet of Satoshi button at once, so the invoice is
   not paid a second time by Lightning, and it keeps polling, because a transfer made in time can still move the
-  payment to `accepted` or `paid` until `status` is final.
+  payment to `accepted` or `paid` until `status` is final. That the page
+  learns of a new status by polling is a defect against the
+  [hard rule](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
 - The app adds a proxy route for `POST /pay/[username]/payment`, like the
   existing `POST /pay/[username]/invoice` route. `/lnurlp/*` reaches the
   api without an app route.

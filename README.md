@@ -40,7 +40,7 @@ The api is the "thick server" in a thin-client / thick-server architecture.
 It handles everything that doesn't have to run client-side:
 
 - **NOSTR fan-out** — accepts signed events from clients, verifies signatures, publishes to the shared `nostr.space` relay
-- **NOSTR aggregation** — subscribes to the relay, indexes events, exposes paginated reads
+- **NOSTR aggregation** — indexes relay events and exposes paginated reads. It has to keep a subscription to the relay open; today it queries the relay by timer, a defect against the [hard rule](./CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)
 - **LN-Address resolution + caching** — LUD-16 endpoints health-checked and normalized
 - **Discovery** — recent campaigns, ordering, future categories / search
 - **Anti-abuse** — rate-limiting, spam scoring, malformed-event rejection

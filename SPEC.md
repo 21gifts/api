@@ -337,7 +337,7 @@ Public base URLs used in examples:
 | GET    | `/conversations`                                     | Bearer                                                            | List visible private threads (per-row `unreadMessageCount`; envelope `unreadCount` is thread count)                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | GET    | `/conversations/moderator-group`                     | Bearer (director+)                                                | Open/ensure closed moderator-group tool (group members: at least director, not the platform account)                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | POST   | `/conversations`                                     | Bearer                                                            | Open thread from a forum note (`forumMessageId`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| GET    | `/conversations/:id`                                 | Bearer                                                            | Oldest-first messages (`?sinceMessageId=` long-polls until that id exists)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| GET    | `/conversations/:id`                                 | Bearer                                                            | Oldest-first messages (`?sinceMessageId=` long-polls until that id exists; a defect, see its section)                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | GET    | `/conversations/:id/messages/:messageId/photo`       | Bearer                                                            | Private photo 0 bytes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | GET    | `/conversations/:id/messages/:messageId/photo/:file` | Bearer                                                            | Private extra stills 1–9 (`{1-9}.{jpg, jpeg, png, webp}`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | POST   | `/conversations/:id`                                 | Bearer                                                            | Send `{ text?, photo?, photos? }` (stills on every kind; photo rows skip Nostr)                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
@@ -740,7 +740,9 @@ count as 10, and anything else counts as 0. Until the time is up the api
 re-reads every `WAIT_SATS_POLL_MS` (250 ms) until it finds an open amount
 or a pending charge whose shop payment is missing or `open`. At most 50
 requests per process wait at the same time; a further request checks once
-and answers at once. With an open amount or such a charge the answer is as
+and answers at once. This re-read loop is a defect against the
+[hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
+With an open amount or such a charge the answer is as
 without `timeout`. With neither (a pending charge whose shop payment is
 `accepted`, `paid`, or `ended` counts as nothing waiting) →
 **Response** `404`:
@@ -2084,6 +2086,9 @@ carries `paidAt` (ISO-8601, or `null` until paid). The api marks a charge
 confirmed (see [Point-of-sale paid detection](#point-of-sale-paid-detection)).
 `charge` is the pending charge, or else the newest row when it was paid less
 than 60 s ago, so the till can show the confirmation after a late poll.
+That the till learns of a paid charge by polling this route, which only
+reads stored state, is a defect against the
+[hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
 `history` includes paid rows. A paid charge no longer pins the LNURL-pay
 bounds.
 
@@ -5036,7 +5041,10 @@ movement the operator poll observes and `wallet_token_transaction` is the
 server-verified token ledger of explicit non-secret facts the poll observes.
 Each observed current-state change is stored; polling cannot observe a status
 transition that begins and ends between polls, while append-only `db_change`
-keeps every change that was observed. Spark transfer responses have no fee field and no Lightning/on-chain
+keeps every change that was observed. The poll as the way these events reach
+the api is a defect against the
+[hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
+Spark transfer responses have no fee field and no Lightning/on-chain
 destination. The supplementary `wallet_payment` report adds app-side fee,
 destination, invoice, memo, and method details. The viewer ledgers and
 `wallet_payment` together, not either source alone, are the complete non-secret
@@ -6789,7 +6797,9 @@ for the next pass. Only a key that is a listed current or previous wallet is
 read. At most one extra read runs per wallet; a notice while it runs queues
 one more read after it, and further notices add nothing. At most four extra
 reads run at once; a notice beyond that is dropped and the wallet is read on
-the next pass. The read is the same sync as a pass and logs the same events;
+the next pass. That a dropped notice waits for the pass is a defect against the
+[hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
+The read is the same sync as a pass and logs the same events;
 it never changes the webhook's answer, authentication, or push. The SQL boot
 starts the worker before it builds the app and serves, so every notice can ask
 for the read. The notice is not a source of payment data: paid status and
@@ -6831,7 +6841,10 @@ concurrently. Failed deliveries enter a separate catch-up backoff and
 never delay wallet observation, its balance snapshot, or full-sync watermark;
 failed and skipped deliveries release the claim (skips retry without error
 backoff). Only an accepted account/day remains remembered in the process.
-Spend still pays at most once daily.
+Spend still pays at most once daily. This catch-up finds the qualifying
+payment on the timed pass and does not log the find as a defect of the event
+path; that is a defect against the
+[hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
 
 **Response** `200` `{ "acknowledgedIds": ["sdk-payment-id"] }` — every stored
 payment id, once each (a later duplicate in the same report wins).
@@ -6953,7 +6966,10 @@ accounts without a live subscription are not queued (`noSubscription`), and a
 dry run counts only live subscriptions. After every session has ended, a
 broadcast reaches no one until members sign in again. Each recipient gets one `push_outbox` row whose
 `message_id` is the broadcast id; the push worker delivers it with the same
-batch, lease, and retry rules as every other notification. The payload is
+batch, lease, and retry rules as every other notification. The worker looks
+into the outbox by timer, every 2 s, which is a defect against the
+[hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
+The payload is
 `{ "type": "zap", "title", "body", "url": link, "tag": "broadcast:<id>" }`.
 
 SSH key login not loaded → **503** `{ "error": "Debug is not configured" }`.
@@ -7091,7 +7107,9 @@ the platform or the configured Fond account, a `welcome` gift paid to its
 legacy external address, or a `21gifts welcome` gift under its username at or
 after its wallet verification). Reads only:
 pings nobody and stores nothing. Logs `debug.welcome_sweep.listed` with the
-count.
+count. The sweep does not yet meet point 6 of the
+[hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based);
+see `PUT /debug/welcome-sweep`.
 
 **Response** `200`:
 
@@ -7122,7 +7140,10 @@ ping, so turning it off stops a running sweep before its next ping. One
 account whose check fails is skipped; the sweep goes on with the next.
 Single-account welcome pings (a new post, an
 About-me save, a verification) are not affected. Logs
-`debug.welcome_sweep.set`.
+`debug.welcome_sweep.set`. The sweep is a periodic catch-up next to those
+direct pings and does not yet meet point 6 of the
+[hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based):
+it does not log an account it finds as a defect of the event path.
 
 SSH key login not loaded → **503** `{ "error": "Debug is not configured" }`.
 Missing or non-matching bearer → **401** `{ "error": "Unauthorized" }`.
@@ -7526,7 +7547,10 @@ failure or an amount mismatch → **502**
 the Spark coordinator for Spark invoices and the LNURL server's LUD-21
 `/verify` otherwise, then settles each row once and marks it `paid`
 (`fond.payout.paid`); a failure returns it to `invoiced`
-(`fond.proof.failed`). Settlement inserts one outbound `gift` row (amount
+(`fond.proof.failed`). The worker finds the payment by timer, every 2 s,
+which is a defect against the
+[hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
+Settlement inserts one outbound `gift` row (amount
 `floor(msat / 1000)` sats, the decided kind, the stored USD, the Fond
 username as paying wallet; insert errors log `gifts.record_failed`). With a
 top-level `messageId` it inserts a gift-reply (text = comment) and adds the
@@ -8229,6 +8253,9 @@ or video (About me or a living-room post), so the gift still goes out when the p
 verification happened in either order. A process starts with the sweep off,
 so its run at boot pings nobody (`spend.ping.skipped` / `sweep_off`).
 `GET /debug/welcome-sweep` lists the accounts it would ping without pinging.
+The sweep does not yet meet point 6 of the
+[hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based):
+it does not log an account it finds as a defect of the event path.
 The welcome gift is once per account, not once per address: an account that
 already has a reply with the text `Welcome` under one of its notes authored
 by the platform account or the configured Fond account (live or hidden), a recorded `welcome` gift paid to its legacy external
@@ -9997,8 +10024,11 @@ payer without an in-app wallet still pays over Lightning.
 The counterpart's address is the receiving address
 (see [Receiving address](#receiving-address)).
 
-`messageId` is the predetermined conversation message id. Poll
-`GET /conversations/:id?sinceMessageId=` until it appears.
+`messageId` is the predetermined conversation message id. Today the client
+long-polls `GET /conversations/:id?sinceMessageId=` until it appears. That is
+a defect against the
+[hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based),
+not the intended way to wait.
 
 **400** `{ "error": "The author's wallet cannot receive this Bitcoin payment", "code": "cannot_receive" }`
 for Damus threads, no counterpart, no counterpart receiving address or profile
