@@ -10,6 +10,12 @@ exact decimal string. A missing string stays null. A daily close, a later spot,
 or a round trip through sats does not fill or replace it. This file does not
 describe a backfill or a read that fills a committed figure that way.
 
+The [hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)
+is binding for every event: it reaches the user in under one second and
+event-based. This file describes what the code does today. Where it describes a
+timer, a poll, or a long-poll that carries an event to the system or the user,
+that path is a defect to be repaired, not the intended design.
+
 **2026-11-13 decision:** Not-yet-invoiced fiat loan-share units are priced in
 sats from the current stored `FxSpotQuote`, read once per request. Gift rows and
 daily-rate proportions are not a repayment pricing source. An open invoice and
@@ -1907,7 +1913,9 @@ when `status` is not `Pending`, the answer is immediate. With
 `?since=<paymentStatus>`, the request waits while the stored status still
 equals `since` and `status` is `Pending`, re-reading every
 `WAIT_SATS_POLL_MS` (250 ms) for up to `WAIT_SATS_TIMEOUT_MS` (25 s), both
-from `src/lib/message.ts`, then answers with the state on hand.
+from `src/lib/message.ts`, then answers with the state on hand. This re-read
+loop is a defect against the
+[hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
 
 ### Point-of-sale paid detection
 
@@ -1915,7 +1923,9 @@ No HTTP route. A background worker (`startPosPaidWorker`, every 2 s like
 the Spark invoice worker) runs when `LNURL_SERVER_URL` and
 `PUBLIC_BASE_URL` resolve. It watches charges that are `pending`, or
 `expired` less than ten minutes ago; it stops watching a charge once it is
-paid or cancelled.
+paid or cancelled. This worker and the shop payment tick below find payments by
+timer and are defects against the
+[hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
 
 - **Spark:** with free in-app payments on, the Spark invoice stored for a
   charge (`POST /pay/:username/invoice`) is queried through
@@ -6713,7 +6723,10 @@ A database-free boot creates an ephemeral viewer.
 The viewer is read-only and cannot move funds; Spark private mode remains on.
 
 With a database, `wallet-transfer-worker` starts immediately and self-schedules
-every 60 seconds without overlapping ticks. It reads every verified current
+every 60 seconds without overlapping ticks. This pass as the way a wallet event
+reaches the api is a defect against the
+[hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
+It reads every verified current
 wallet and every `previous_wallet`, four wallets at a time, with a 15-second
 SDK-call timeout and per-wallet exponential backoff. A current account key is
 an owner only when `spark_pubkey_verified_at` is non-null; otherwise resolution
@@ -7702,6 +7715,11 @@ and it makes no relay query when no target remains. Receipts are published
 only to the relays a zap request names, so this read set is exactly the
 kind:9734 `relays` tag every zap request the api builds carries (at least the
 space relay); inbound kind:1 replies and direct messages are read there too.
+
+Both lanes query the relays by timer (the hot lane every 2 s, the ingest lane
+30 s after its last pass ended) instead of keeping a subscription open; that is
+a defect against the
+[hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
 
 The nostr worker's ingest lane, each pass, queries that receipt-read set for
 kind:9735
@@ -9313,6 +9331,8 @@ immediate GET. Invalid `sinceSats` (`-1`, `1.5`, `abc`, empty, `+1`,
 whitespace) → **400** after the UUID check (non-UUID `:id` stays **404**
 even when `sinceSats` is present). Soft-hidden / missing during the wait
 (including the first read) → **404**. Store throw on any read → **503**.
+The wait re-reads the store every 250 ms; this loop is a defect against the
+[hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
 
 Non-UUID `:id`, missing row, soft-hidden row, or a live null-account reply
 whose pubkey is missing or not a recorded zapper →
@@ -9827,7 +9847,9 @@ Optional query `sinceMessageId` (UUID): long-polls until that message id is in
 the thread (pay-sheet confirmation). Timeout still **200** with the current
 messages (the id may be absent). Invalid value → **400**
 `{ "error": "Expected sinceMessageId to be a UUID" }`. Missing/forbidden
-thread → **404** immediately.
+thread → **404** immediately. The wait re-reads the store every 250 ms; this
+loop is a defect against the
+[hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
 
 Success → **Response** `200`:
 
@@ -10360,7 +10382,9 @@ signature, where `SparkInvoiceFields` is written in the order
 payment hash has one Spark invoice; handing an open one out again restarts
 its 60-minute watch.
 
-**Confirmation.** A worker runs every 2 s (one tick at a time). It lists the
+**Confirmation.** A worker runs every 2 s (one tick at a time); finding a
+payment by this timer is a defect against the
+[hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based). It lists the
 open Spark invoices issued in the last 60 minutes and asks the Spark
 coordinator in batches of up to 100
 (`POST <SPARK_OPERATOR_URL>/spark.SparkService/query_spark_invoices`, gRPC-web,

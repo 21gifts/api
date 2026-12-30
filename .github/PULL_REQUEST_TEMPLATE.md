@@ -7,6 +7,7 @@
 ## Changes
 
 -
+- Events: <!-- How each event this change touches reaches the user in under one second (source event, api, open connection), or "concerns no event". Rule: CONTRIBUTING.md, "Hard rule: every event reaches the user in under one second, event-based". -->
 
 ## Test plan
 

@@ -1429,10 +1429,18 @@ absolute time in milliseconds.
   other HTTP error change nothing. An unknown status is logged once per
   order.
 
-The api registers no webhook and does not call
+The api registers no webhook today, although Orchestra documents webhooks
+(`docs.flashnet.xyz`, Webhook events, read on 2026-12-30). Following an
+order by timer instead is a defect against the
+[hard rule](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based),
+not the intended design. The api does not call
 `/v1/orchestration/estimate`.
 
 ## Watcher
+
+This section describes the code of today. Every duty below that finds a
+payment, a proof, or an order status by its cadence is a defect against the
+[hard rule](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
 
 `startPosPaidWorker` starts a second tick for these duties, every 2 s
 and without overlap, separate from the charge watch's tick, so that a

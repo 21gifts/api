@@ -1079,6 +1079,7 @@
 - **Inputs:** `PushWorkerDeps` and optional `intervalMs` (default `PUSH_WORKER_INTERVAL_MS` = 2s).
 - **Returns / side effects:** `{ stop }` clears both intervals. A tick still running skips the next interval. A rejected tick logs `push.tick.failed` with `errorLogFields` only (a tick queries by session token, and an unhandled rejection would reach the process handler, which prints the raw error and exits); the next tick still runs. A rejected sweep logs `push.sweep.failed` with `errorLogFields` only (name and driver code, never the message, which can embed bound values such as a session token), and the next sweep runs on schedule.
 - **Used by:** `src/index.ts` on every boot. Without VAPID the ticks send nothing, but the sweep still runs.
+- **Defect:** Sending a queued push only on the next 2 s tick breaks the [hard rule](../../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based). The hourly sweep carries no event.
 
 ## Function: accountHasLiveSubscription
 
@@ -2876,6 +2877,7 @@ Reads the country of a map pin from its coordinates with the offline boundary da
 - **Inputs:** `SparkWorkerDeps` and an optional interval in milliseconds.
 - **Returns / side effects:** `{ stop }`, which clears the interval. A rejecting tick logs `spark.worker.tick.failed` with the error fields.
 - **Used by:** The entry point when `resolveLnurlServerConfig` and `resolveFreePaymentsConfig` both resolve (`LNURL_SERVER_URL`, `PUBLIC_BASE_URL`, `LNURL_ZAP_NSEC_HEX`, and a usable or unset `SPARK_OPERATOR_URL`).
+- **Defect:** Finding a payment by this timer breaks the [hard rule](../../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
 
 ## Function: startMemberSparkInvoicePrune
 
@@ -2897,6 +2899,7 @@ Reads the country of a map pin from its coordinates with the offline boundary da
 - **Inputs:** `PosPaidWorkerDeps` and an optional interval in milliseconds.
 - **Returns / side effects:** `{ stop }`, which clears the interval and stops the shop payment tick. With `deps.shop`, also starts `startShopPaymentWorker`, a separate tick, so a slow shop call never delays a till confirmation. A rejecting tick logs `pos.worker.tick.failed` with the error fields.
 - **Used by:** The entry point when `resolveLnurlServerConfig` resolves; `operatorUrl` is passed only when `resolveFreePaymentsConfig` resolves too, so Spark invoices are polled only when they are issued.
+- **Defect:** Finding a payment by this timer breaks the [hard rule](../../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
 
 ## Function: verifyLightningPayment
 
@@ -2918,6 +2921,7 @@ Reads the country of a map pin from its coordinates with the offline boundary da
 - **Inputs:** `FondPaidWorkerDeps` and an optional interval in milliseconds.
 - **Returns / side effects:** `{ stop }`, which clears the interval. A rejecting tick logs `fond.paid.tick.failed` with the error fields and the worker keeps running.
 - **Used by:** The api entry point (`src/index.ts`) for the Fond paid worker, next to `startPosPaidWorker`, inside the existing `lnurlServer` block, only when `PAYOUT_SIGNER=fond`; `operatorUrl` is passed when `resolveFreePaymentsConfig` resolves, so Spark invoices are polled only when free in-app payments are on.
+- **Defect:** Finding a paid payout by this timer breaks the [hard rule](../../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
 
 ## Function: ingestZapReceipt
 
@@ -3825,6 +3829,7 @@ Reads the country of a map pin from its coordinates with the offline boundary da
 - **Inputs:** deps; optional `intervalMs` (fast lane); optional `ingestIntervalMs` (pause after an ingest pass settles).
 - **Returns / side effects:** `{ stop }`; schedules both lanes; may log `nostr.worker.tick.failed` / `nostr.worker.ingest.failed`.
 - **Used by:** Process entry `src/index.ts` when KEK + message store present (passes `WORKER_INTERVAL_MS` as `intervalMs`; ingest default applies).
+- **Defect:** Reading receipts, replies, and direct messages from the relays by these timers, instead of over an open subscription, breaks the [hard rule](../../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
 
 ## Function: forgetNostrAnnouncements
 
@@ -5674,6 +5679,7 @@ A duty whose Orchestra call the budget refused leaves its row for the next tick.
 - **Inputs:** `ShopPayments` and an optional interval in milliseconds.
 - **Returns / side effects:** `{ stop }`, which clears the interval. A tick does not start while the previous one is still running. Ticks are numbered from 1 in the order they start, so duty 3 and duty 8 alternate. A rejecting tick logs `shop.worker.tick.failed` with the error fields (`errorLogFields`).
 - **Used by:** `startPosPaidWorker` when it is given a `ShopPayments` service.
+- **Defect:** Finding payments, proofs, and order states by this timer breaks the [hard rule](../../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
 
 The two containers of a deploy each run their own ticks. Their per-process Orchestra budgets together stay below Orchestra's limits.
 
@@ -6056,3 +6062,4 @@ The two containers of a deploy each run their own ticks. Their per-process Orche
 - **Returns / side effects:** A `{ stop, readNow }` handle (`WalletTransferWorkerHandle`). `stop` prevents future schedules and extra reads and clears the pending timer. Individual wallet failures do not stop other wallets or later passes.
 - **Read now:** `readNow(walletPubkey)` reads every listed current or previous wallet with that key (lower-cased; not a 33-byte compressed key is dropped) once, with the same sync and the same `wallet_transfer.synced` / `wallet_transfer.failed` events as a pass (a failed wallet list logs `accountId: 'all'`). At most one extra read runs per wallet: a request while it runs queues exactly one more read after it, and further requests add nothing. At most four extra reads run at once; a request beyond that, for an unknown key, or after `stop` is dropped, and the wallet is read on the next pass. It never throws and never rejects. `POST /webhooks/lnurl` calls it for a signed paid notice.
 - **Used by:** The database boot path in `src/index.ts`.
+- **Defect:** The 60-second pass as the way a wallet event reaches the api breaks the [hard rule](../../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).

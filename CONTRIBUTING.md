@@ -4,6 +4,41 @@
 
 [docs/fiat-amounts.md](docs/fiat-amounts.md) is binding for every amount. A committed amount keeps the fiat figures fixed when it was created. A typed amount stays that exact decimal string. It is never derived again from sats, from a later spot, or from a daily close. A missing string stays null. A till charge stores the decimal string the operator typed and returns that same string to the shop and to the payer. Typing 12.00 returns 12.00 to both, never 12.01 or 11.99.
 
+## Hard rule: every event reaches the user in under one second, event-based
+
+This rule is binding for every change in this repository. It has no silent exceptions.
+
+1. **Instant experience.** Whatever happens that concerns what the user sees (a transaction, a new status of a
+   transaction, a balance, a message, an approval) is visible in the open app in less than 1 second after our systems
+   can know of it.
+2. **Event-based from end to end.** The source reports the event (subscription, stream, webhook, database
+   notification), the service passes it on at once, and the app receives it over an open connection (for example
+   server-sent events or a WebSocket) and shows it.
+3. **Forbidden.** A cron job, a timer or a polling loop is never the way a real event, such as a new transaction or a
+   status change, reaches the system or the user. A comparison once a minute is never good enough, and neither is a
+   shorter interval chosen in place of an available event.
+4. **Reload is a real comparison.** The user can ask for the current state at any time. Reload triggers a real
+   comparison with the source at once, not only a read of what was stored last, and shows that it is running until the
+   result is there.
+5. **Reconnect and catch up.** A lost connection reconnects by itself and catches up on what was missed at once.
+6. **A periodic comparison is only a safety net.** It may exist only in addition, to find events that were lost. It
+   never replaces the event path, a user never depends on it, and every event it finds is logged as a defect of the
+   event path.
+7. **A source without events is no silent exception.** When a source demonstrably offers no events, the pull request
+   names the source, the evidence and the fastest possible way, and the owner decides before the merge.
+8. **Existing violations are defects.** Existing code that breaks this rule is a defect to be repaired, not a
+   precedent. A new or changed path that breaks it is a blocking defect in every review.
+
+**What this means in this repository.** This api is the service between the sources and the app. It subscribes to its
+sources (for example the signed payment notices of the LNURL server, the NOSTR relays, the Spark operators and the
+provider of the shop payment), passes every event on as soon as it arrives, and offers the app the open connection that
+carries it. The app opens this event stream only through this api, never to a relay, a provider or any other service
+behind it; the self-custodial wallet in the app keeps the connections of its own SDK. All other rules stay in force: an
+endpoint that opens the stream or starts a comparison answers within the bound for
+[response times](#heavy-test-runs-and-response-times), and a wallet event reaches only those who may read that wallet
+([Wallet data](#wallet-data-hard-requirement)). Where a document of this repository describes a timer or a polling loop
+that carries an event, it describes a defect under point 8, never the intended design.
+
 ## Quick start
 
 ```bash
@@ -479,7 +514,10 @@ The wallet rule in detail:
   claim to capture it. `wallet_transfer` stores each status the poll observes;
   append-only `db_change` keeps every observed status change. No observed
   wallet event may be filtered, sampled, aggregated away, or kept only in the
-  browser.
+  browser. The operator poll as the way a wallet event reaches this api is a
+  defect against the
+  [hard rule](#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based);
+  the duty to store every observed event stays.
   The server-verified ledger is split deliberately: `wallet_transfer` stores
   every operator-observed Bitcoin value movement and
   `wallet_token_transaction` stores every complete operator-observed token

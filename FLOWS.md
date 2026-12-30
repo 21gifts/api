@@ -330,7 +330,10 @@ note’s event id, even after the note ages out of `listLatest`. A comment `inRe
 a reply on that live top-level parent; a missing, hidden, or nested parent
 falls back to a top-level post with the remaining body. An empty comment does
 not create a blank living-room post. Extra gifts on someone else’s note still
-pay that author. Do not invent `/events` or `/comments` paths.
+pay that author. Do not invent `/events` or `/comments` paths. The event stream to
+the app that the
+[hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)
+requires is not meant by this: its path is named here once `SPEC.md` has it.
 
 **External zap → gift reply.** A kind:9735 first credits the addressed member
 note under the existing receipt and payment-hash checks. If its embedded
@@ -430,7 +433,9 @@ when a matching zap receipt is ingested: the api appends a conversation
 message (`text` + `sats`, or empty `text` with `sats` only) and does **not**
 credit the counterpart's profile note or insert a forum gift-reply.
 `GET /conversations/:id?sinceMessageId=` long-polls until that predetermined
-row exists. Damus threads cannot be invoiced.
+row exists; this long-poll is a defect against the
+[hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
+Damus threads cannot be invoiced.
 
 ---
 
@@ -446,7 +451,10 @@ Conversation append failure logs `conversations.contact_sync.failed` and
 still 200. No platform account → 503 `Platform account is not configured`
 (no writes). Operators still read
 the legacy mailbox via `GET /debug/contacts` (an operator key token must not read
-member PNs). No public list, no email delivery. Do not invent `/events`.
+member PNs). No public list, no email delivery. Do not invent `/events` for this
+mailbox; the event stream of the
+[hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)
+is not meant by this.
 
 ---
 
@@ -486,7 +494,9 @@ child note; `zap` only the parent note). `moderator_appointed` stays. Post, repl
 `/messages?c=` (bell subscribers only); badge `unreadCount` is
 notification unread plus listed inbox unread.
 
-The worker sends when VAPID is configured. On outbox retry it does not re-send
+The worker sends when VAPID is configured. It looks into the outbox every 2 s, which is a
+defect against the
+[hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based). On outbox retry it does not re-send
 an endpoint that already succeeded for that outbox row. Open focused tabs skip
 a second banner (service worker). Owners set one of four levels via POST /me/notification-level (`all` default = current behaviour; `mentions` = a reply or zap on the recipient's own note, or an @username mark (`forum_mention`) for that recipient (a staff or platform actor does not satisfy mentions); `active` = everything `mentions` keeps, plus events whose related top-level post has sats>0, zaps also when amountSats>0; `none` = none of that living-room stream, including the dedicated @username channel). Filter applies to in-app writes, Web Push, and `GET /notifications` (list + unreadCount). Each listed notification carries `personal`: true when level `mentions` would keep it, so the list can show personal rows apart from the rest at any level. A marked account is not also sent the post or reply notification for that same note. Level none receives neither the stream nor the mention channel. The list shows the mention only when that `forum_mention` is inside the same newest 1000 rows; a generic row whose matching mention is outside that scan stays.
 

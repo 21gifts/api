@@ -4,6 +4,18 @@ This file and `CONTRIBUTING.md` are binding for every change and for every revie
 
 The sentence in the review prompt that names these files is a reminder. It is not proof that a review ran. Sentences after it do not remove the task.
 
+## Events reach the user in under one second
+
+Blocking check for every diff, from the [hard rule in CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based):
+
+- Does this diff add or change a path by which an event that the user sees (a transaction, a status, a balance, a message, an approval) reaches the system or the user, and is that path a cron job, a timer or a polling loop instead of an event? If yes: blocking defect. A short interval, a long-poll that re-reads the store, and an existing path of the same kind are no excuse.
+- Does the path pass the event on at once, reconnect by itself, and catch up on what was missed? If not: blocking defect.
+- Does a reload only read what was stored last, instead of starting a real comparison with the source? If yes: blocking defect.
+- Is a periodic comparison more than an additional safety net, or does it not log what it finds as a defect of the event path? If yes: blocking defect.
+- Does the pull request say that a source offers no events? Then it names the source, the evidence and the fastest possible way, and the owner's decision is there before the merge. Without them: blocking defect.
+
+A violation in code that the diff does not touch is not a finding against this pull request. It is a known kind of defect and is named as other work.
+
 ## Use what already exists
 
 This rule covers a new endpoint, a user-interface control, a visible error text, a clock or time window, and a permission check. It does not cover a helper the caller does not see.

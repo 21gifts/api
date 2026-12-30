@@ -10,6 +10,12 @@ This repository is the **canonical home** for project-level documentation
 in [`SPEC.md`](./SPEC.md). The frontend lives at
 [`21gifts/app`](https://github.com/21gifts/app).
 
+> **Hard rule: every event reaches the user in under one second, event-based.**
+> A transaction, a status change, a balance, a message or an approval is visible in the open app in less than
+> 1 second, carried by the event itself and never by a cron job, a timer or a polling loop.
+> The binding text is in
+> [`CONTRIBUTING.md`](./CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
+
 21.gifts stands on three convictions: giving is a duty of every
 Christian; the best gift travels from one person to another with no
 middleman; Bitcoin is the most effective money available today. The
