@@ -202,6 +202,7 @@ export function parseQuerySparkInvoicesResponse(
  * @param operatorUrl - Coordinator base URL.
  * @param fetchImpl - Injected `fetch`.
  * @param invoices - Invoice strings (at most {@link SPARK_QUERY_LIMIT}).
+ * @param timeoutMs - Abort after this many milliseconds (default {@link SPARK_OPERATOR_TIMEOUT_MS}).
  * @returns Invoice states, or `unreachable` (fetch or body read failed),
  *   `http` (status other than 200), `grpc`, or `malformed`.
  */
@@ -209,6 +210,7 @@ export async function querySparkInvoices(
   operatorUrl: string,
   fetchImpl: FetchFn,
   invoices: readonly string[],
+  timeoutMs: number = SPARK_OPERATOR_TIMEOUT_MS,
 ): Promise<QuerySparkInvoicesResult> {
   let response: Response;
   let body: Uint8Array;
@@ -221,7 +223,7 @@ export async function querySparkInvoices(
       headers: { 'content-type': 'application/grpc-web+proto', 'x-grpc-web': '1' },
       body: encodeQuerySparkInvoicesRequest(invoices),
       redirect: 'error',
-      signal: AbortSignal.timeout(SPARK_OPERATOR_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     body = new Uint8Array(await response.arrayBuffer());
   } catch {

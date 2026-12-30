@@ -54,7 +54,13 @@ import { InMemoryPushStore } from '@/lib/push-store';
 import { InMemoryFiatStore } from '@/lib/usd-fiat-store';
 import type { LnurlServerConfig } from '@/lib/config';
 import { buildZapReceipt, zapReceiptSecretKey } from '@/lib/nostr/zap-receipt';
-import { storeRecoveryShare } from '@/__tests__/helpers/recovery';
+import {
+  PINNED,
+  RECOVERY_USERNAME,
+  replacePinnedWallet,
+  seedPinnedAccount,
+  storeRecoveryShare,
+} from '@/__tests__/helpers/recovery';
 import { LNURL_SERVER } from '@/__tests__/helpers/wallet-lnurl';
 
 vi.mock('@/lib/bolt11', () => ({
@@ -15978,8 +15984,12 @@ describe('wallet-backed receipt ingest', () => {
     expect(await auth.markSparkPubkeyVerified(id, OWNER, username, 2)).toBe(true);
   }
 
-  /** Signed receipt for `bolt11` from the member's derived receipt key. */
-  function signedReceipt(bolt11: string, createdAt: number): NostrEventFrame {
+  /** Signed receipt for `bolt11` from the receipt key derived for `receiverPubkey`. */
+  function signedReceipt(
+    bolt11: string,
+    createdAt: number,
+    receiverPubkey: string = OWNER,
+  ): NostrEventFrame {
     const payer = generateSecretKey();
     const zapRequest = finalizeEvent(
       {
@@ -15995,7 +16005,7 @@ describe('wallet-backed receipt ingest', () => {
       payer,
     );
     const built = buildZapReceipt({
-      secretKey: zapReceiptSecretKey(NSEC, OWNER),
+      secretKey: zapReceiptSecretKey(NSEC, receiverPubkey),
       bolt11,
       zapRequestJson: JSON.stringify(zapRequest),
     });
@@ -16244,6 +16254,276 @@ describe('wallet-backed receipt ingest', () => {
     expect(await store.listRepayments(messageId)).toEqual([
       { dayIndex: 0, recipientAccountId: giver, dueSats: 21, paidAt: new Date(5) },
     ]);
+  });
+
+  describe('a receipt the Spark invoice worker built after a wallet replacement', () => {
+    const PAYMENT_HASH = 'd1'.repeat(32);
+    const FOREIGN_KEY = `02${'9'.repeat(64)}`;
+    const BILLED_AT = 10_000;
+    const REPLACED_AT = 20_000;
+    const NOW = 50_000;
+
+    /** A repayment bill of `issuedAt` for the pinned giver, whose wallet was replaced at `REPLACED_AT`. */
+    async function repaymentSetup(issuedAt: number) {
+      const store = new InMemoryMessageStore();
+      const auth = new InMemoryAuthStore();
+      const messageId = await seedStore({ store, auth, accountId: 'acc-replaced-repay' });
+      await seedPinnedAccount(auth);
+      await replacePinnedWallet(auth, REPLACED_AT);
+      await store.recordInvoiceAttempt({
+        id: 'inv-replaced-repay',
+        createdAt: new Date(issuedAt),
+        messageId,
+        payerAccountId: 'acc-replaced-repay',
+        authorAccountId: PINNED.accountId,
+        amountSats: 21,
+        lightningAddress: `${RECOVERY_USERNAME}@gifts.test`,
+        zapRequest: null,
+        result: 'ok',
+        httpStatus: 200,
+        pr: 'lnbc-replaced-repay',
+        paymentHash: PAYMENT_HASH,
+        description: repaymentDescription(0, PINNED.accountId),
+        descriptionHash: null,
+        isNip57Invoice: true,
+        lnurlResponse: null,
+      });
+      mockedDecode.mockReturnValue({ paymentHash: PAYMENT_HASH, amountMsat: 21_000 });
+      const args = {
+        store,
+        auth,
+        querier: new RecordingQuerier(),
+        urls: URLS,
+        timeoutMs: 50,
+        now: () => NOW,
+        fetchImpl: walletFetch([]),
+        lnurlServer: LNURL,
+      };
+      return { store, auth, messageId, args };
+    }
+
+    it('credits a repayment whose bill was issued before the replacement, once, at the time it was paid', async () => {
+      const { store, messageId, args } = await repaymentSetup(BILLED_AT);
+      const receipt = signedReceipt('lnbc-replaced-repay', 100, PINNED.oldSparkPubkey);
+      const workerReceipt = {
+        paymentHash: PAYMENT_HASH,
+        receiverPubkey: PINNED.oldSparkPubkey,
+        paidAt: new Date(30_000),
+      };
+      expect(await ingestZapReceipt(receipt, args, workerReceipt)).toBe(true);
+      expect(await ingestZapReceipt(receipt, args, workerReceipt)).toBe(true);
+      expect(await store.listRepayments(messageId)).toEqual([
+        {
+          dayIndex: 0,
+          recipientAccountId: PINNED.accountId,
+          dueSats: 21,
+          paidAt: new Date(30_000),
+        },
+      ]);
+      expect(await store.zapPaymentReceiptId(PAYMENT_HASH)).toBe(receipt.id);
+    });
+
+    it('stores the current time for an unknown payment time and never a later one', async () => {
+      for (const paidAt of [null, new Date(NOW + 1)]) {
+        const { store, messageId, args } = await repaymentSetup(BILLED_AT);
+        expect(
+          await ingestZapReceipt(
+            signedReceipt('lnbc-replaced-repay', 100, PINNED.oldSparkPubkey),
+            args,
+            { paymentHash: PAYMENT_HASH, receiverPubkey: PINNED.oldSparkPubkey, paidAt },
+          ),
+        ).toBe(true);
+        expect((await store.listRepayments(messageId))[0]?.paidAt).toEqual(new Date(NOW));
+      }
+    });
+
+    it('credits a receipt for the current wallet without asking the LNURL server', async () => {
+      const { store, messageId, args } = await repaymentSetup(BILLED_AT);
+      expect(
+        await ingestZapReceipt(
+          signedReceipt('lnbc-replaced-repay', 100, PINNED.newSparkPubkey),
+          { ...args, fetchImpl: failFetch() },
+          { paymentHash: PAYMENT_HASH, receiverPubkey: PINNED.newSparkPubkey, paidAt: null },
+        ),
+      ).toBe(true);
+      expect(await store.listRepayments(messageId)).toHaveLength(1);
+    });
+
+    it('refuses a bill issued after the replacement, a foreign key, another payment, and a relay receipt', async () => {
+      const own = {
+        paymentHash: PAYMENT_HASH,
+        receiverPubkey: PINNED.oldSparkPubkey,
+        paidAt: null,
+      };
+      const cases = [
+        { issuedAt: REPLACED_AT + 1, key: PINNED.oldSparkPubkey, workerReceipt: own },
+        {
+          issuedAt: BILLED_AT,
+          key: FOREIGN_KEY,
+          workerReceipt: { ...own, receiverPubkey: FOREIGN_KEY },
+        },
+        {
+          issuedAt: BILLED_AT,
+          key: PINNED.oldSparkPubkey,
+          workerReceipt: { ...own, paymentHash: 'd2'.repeat(32) },
+        },
+        { issuedAt: BILLED_AT, key: PINNED.oldSparkPubkey, workerReceipt: undefined },
+      ];
+      for (const { issuedAt, key, workerReceipt } of cases) {
+        const { store, messageId, args } = await repaymentSetup(issuedAt);
+        const receipt = signedReceipt('lnbc-replaced-repay', 100, key);
+        expect(await ingestZapReceipt(receipt, args, workerReceipt)).toBe(false);
+        expect(await store.listRepayments(messageId)).toEqual([]);
+        expect(await store.zapPaymentReceiptId(PAYMENT_HASH)).toBeUndefined();
+        expect((await store.listZapIngests(10))[0]).toMatchObject({
+          outcome: 'rejected',
+          reason: 'pubkey',
+        });
+      }
+    });
+
+    it('credits a forum gift and refuses the same receipt from a relay', async () => {
+      const store = new InMemoryMessageStore();
+      const auth = new InMemoryAuthStore();
+      await seedPinnedAccount(auth);
+      await replacePinnedWallet(auth, REPLACED_AT);
+      const messageId = await seedStore({
+        store,
+        auth,
+        accountId: PINNED.accountId,
+        createAccount: false,
+      });
+      await store.recordInvoiceAttempt({
+        id: 'inv-replaced-gift',
+        createdAt: new Date(BILLED_AT),
+        messageId,
+        payerAccountId: 'acc-replaced-payer',
+        authorAccountId: PINNED.accountId,
+        amountSats: 21,
+        lightningAddress: `${RECOVERY_USERNAME}@gifts.test`,
+        zapRequest: null,
+        result: 'ok',
+        httpStatus: 200,
+        pr: 'lnbc-replaced-gift',
+        paymentHash: PAYMENT_HASH,
+        description: null,
+        descriptionHash: null,
+        isNip57Invoice: true,
+        lnurlResponse: null,
+      });
+      mockedDecode.mockReturnValue({ paymentHash: PAYMENT_HASH, amountMsat: 21_000 });
+      const args = {
+        store,
+        auth,
+        querier: new RecordingQuerier(),
+        urls: URLS,
+        timeoutMs: 50,
+        now: () => NOW,
+        fetchImpl: walletFetch([]),
+        lnurlServer: LNURL,
+      };
+      const receipt = signedReceipt('lnbc-replaced-gift', 100, PINNED.oldSparkPubkey);
+      expect(await ingestZapReceipt(receipt, args)).toBe(false);
+      expect((await store.getById(messageId))?.sats).toBe(0);
+      const workerReceipt = {
+        paymentHash: PAYMENT_HASH,
+        receiverPubkey: PINNED.oldSparkPubkey,
+        paidAt: null,
+      };
+      expect(await ingestZapReceipt(receipt, args, workerReceipt)).toBe(true);
+      expect(await ingestZapReceipt(receipt, args, workerReceipt)).toBe(true);
+      expect((await store.getById(messageId))?.sats).toBe(21);
+    });
+
+    it('refuses a forum gift for the replaced wallet when no bill is stored', async () => {
+      const store = new InMemoryMessageStore();
+      const auth = new InMemoryAuthStore();
+      await seedPinnedAccount(auth);
+      await replacePinnedWallet(auth, REPLACED_AT);
+      const messageId = await seedStore({
+        store,
+        auth,
+        accountId: PINNED.accountId,
+        createAccount: false,
+      });
+      mockedDecode.mockReturnValue({ paymentHash: PAYMENT_HASH, amountMsat: 21_000 });
+      expect(
+        await ingestZapReceipt(
+          signedReceipt('lnbc-replaced-gift', 100, PINNED.oldSparkPubkey),
+          {
+            store,
+            auth,
+            querier: new RecordingQuerier(),
+            urls: URLS,
+            timeoutMs: 50,
+            now: () => NOW,
+            fetchImpl: walletFetch([]),
+            lnurlServer: LNURL,
+          },
+          { paymentHash: PAYMENT_HASH, receiverPubkey: PINNED.oldSparkPubkey, paidAt: null },
+        ),
+      ).toBe(false);
+      expect((await store.getById(messageId))?.sats).toBe(0);
+    });
+
+    it('credits a conversation gift and refuses the same receipt from a relay', async () => {
+      const store = new InMemoryMessageStore();
+      const auth = new InMemoryAuthStore();
+      await seedPinnedAccount(auth);
+      await replacePinnedWallet(auth, REPLACED_AT);
+      const conversations = new InMemoryConversationStore();
+      const thread = await conversations.openMemberMember(
+        'acc-replaced-payer',
+        PINNED.accountId,
+        new Date(1),
+      );
+      const giftId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+      await store.recordInvoiceAttempt({
+        id: 'inv-replaced-pn',
+        createdAt: new Date(BILLED_AT),
+        messageId: 'm-replaced-pn-profile',
+        payerAccountId: 'acc-replaced-payer',
+        authorAccountId: PINNED.accountId,
+        amountSats: 21,
+        lightningAddress: `${RECOVERY_USERNAME}@gifts.test`,
+        zapRequest: { tags: [['e', NOTE_EVENT_ID]], content: 'thanks' },
+        result: 'ok',
+        httpStatus: 200,
+        pr: 'lnbc-replaced-pn',
+        paymentHash: PAYMENT_HASH,
+        description: null,
+        descriptionHash: null,
+        isNip57Invoice: true,
+        lnurlResponse: null,
+        conversationId: thread.id,
+        conversationMessageId: giftId,
+      });
+      mockedDecode.mockReturnValue({ paymentHash: PAYMENT_HASH, amountMsat: 21_000 });
+      const args = {
+        store,
+        auth,
+        querier: new RecordingQuerier(),
+        urls: URLS,
+        timeoutMs: 50,
+        now: () => NOW,
+        fetchImpl: walletFetch([]),
+        conversations,
+        lnurlServer: LNURL,
+      };
+      const receipt = signedReceipt('lnbc-replaced-pn', 100, PINNED.oldSparkPubkey);
+      expect(await ingestZapReceipt(receipt, args)).toBe(false);
+      expect(await conversations.listMessages(thread.id, 10)).toEqual([]);
+      expect(
+        await ingestZapReceipt(receipt, args, {
+          paymentHash: PAYMENT_HASH,
+          receiverPubkey: PINNED.oldSparkPubkey,
+          paidAt: null,
+        }),
+      ).toBe(true);
+      expect((await conversations.listMessages(thread.id, 10)).map((row) => row.id)).toEqual([
+        giftId,
+      ]);
+    });
   });
 });
 

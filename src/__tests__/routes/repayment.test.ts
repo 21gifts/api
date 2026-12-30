@@ -20,7 +20,14 @@ import {
   repaymentPartDescription,
 } from '@/lib/credit-repayment';
 import { bolt11ExpiresAtMs } from '@/lib/bolt11';
+import type { FetchFn } from '@/lib/lnurlp';
+import { RecordingPublisher } from '@/lib/nostr/publish';
+import { RecordingQuerier } from '@/lib/nostr/query';
+import { ingestZapReceipt } from '@/lib/nostr/zap-index';
+import { concatBytes, decodeProto, protoBytesField, protoVarintField } from '@/lib/protobuf';
+import { runSparkInvoiceTick } from '@/lib/spark-worker';
 import { createApp } from '@/server';
+import { PINNED, replacePinnedWallet } from '@/__tests__/helpers/recovery';
 import {
   BOLT11,
   LNURL_SERVER,
@@ -1136,6 +1143,11 @@ describe('repayment from the in-app wallet', () => {
     /** Let this many LNURL lookups for `refuseUsername` succeed first. */
     refuseUsernameAfter?: number;
     sparkInvoices?: boolean;
+    /** Spark invoice store the test reads itself; overrides `sparkInvoices`. */
+    sparkStore?: InMemorySparkInvoiceStore;
+    sparkOperatorUrl?: string;
+    /** Replaces the default LNURL server fake. */
+    fetchImpl?: FetchFn;
   }): Promise<{
     app: Hono;
     messages: InMemoryMessageStore;
@@ -1260,20 +1272,25 @@ describe('repayment from the in-app wallet', () => {
           now,
           nostrKek: kek,
           fxSpot: { latest: latestSpot },
-          fetchImpl: anyWalletFetch({
-            seen: fetched,
-            ...(options?.allowsNostr === undefined ? {} : { allowsNostr: options.allowsNostr }),
-            ...(options?.refuseUsername === undefined
-              ? {}
-              : {
-                  refuseUsername: options.refuseUsername,
-                  refuseUsernameAfter: options.refuseUsernameAfter ?? 0,
-                }),
-          }),
+          fetchImpl:
+            options?.fetchImpl ??
+            anyWalletFetch({
+              seen: fetched,
+              ...(options?.allowsNostr === undefined ? {} : { allowsNostr: options.allowsNostr }),
+              ...(options?.refuseUsername === undefined
+                ? {}
+                : {
+                    refuseUsername: options.refuseUsername,
+                    refuseUsernameAfter: options.refuseUsernameAfter ?? 0,
+                  }),
+            }),
           lnurlServer: LNURL_SERVER,
-          ...(options?.sparkInvoices === true
-            ? { sparkInvoices: new InMemorySparkInvoiceStore() }
+          ...(options?.sparkInvoices === true || options?.sparkStore !== undefined
+            ? { sparkInvoices: options.sparkStore ?? new InMemorySparkInvoiceStore() }
             : {}),
+          ...(options?.sparkOperatorUrl === undefined
+            ? {}
+            : { sparkOperatorUrl: options.sparkOperatorUrl }),
           postLimiter: new PostRateLimiter(),
           invoiceLimiter: new InvoiceRateLimiter(),
           repaymentLimiter:
@@ -5497,6 +5514,328 @@ describe('repayment from the in-app wallet', () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({
       lenderWaiting: { shares: 2, loans: 1, sats: null },
+    });
+  });
+
+  describe('after the giver replaced the wallet', () => {
+    const OPERATOR_URL = 'https://operator.test';
+    const OPEN_PAYMENT = { error: 'A payment for this share is still open' };
+    const DUE = `/messages/${CREDIT}/repayment/due`;
+    const SINGLE = `/messages/${CREDIT}/repayment`;
+
+    interface Bill {
+      dayIndex: number;
+      pr: string;
+      amountSats: number;
+      sparkInvoice: string | null;
+    }
+
+    /** Fake LNURL server and Spark coordinator; every invoice it makes is a new one. */
+    interface Network {
+      minted: number;
+      /** Payment hashes the LNURL server was asked about. */
+      verified: string[];
+      settled: Set<string>;
+      lnurlDown: boolean;
+      /** Coordinator status per Spark invoice; 0 (not found) when absent. */
+      sparkStatus: Map<string, number>;
+      operatorDown: boolean;
+      fetchImpl: FetchFn;
+    }
+
+    const billHash = (n: number): string => n.toString(16).padStart(64, '0');
+    const billPr = (n: number, sats: number): string => `lnbcbill${n}x${sats * 1000}`;
+
+    function network(): Network {
+      const wallet = anyWalletFetch();
+      const grpcFrame = (flags: number, payload: Uint8Array): Uint8Array => {
+        const header = new Uint8Array(5);
+        header[0] = flags;
+        new DataView(header.buffer).setUint32(1, payload.byteLength);
+        return concatBytes(header, payload);
+      };
+      const state: Network = {
+        minted: 0,
+        verified: [],
+        settled: new Set(),
+        lnurlDown: false,
+        sparkStatus: new Map(),
+        operatorDown: false,
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          if (url.startsWith(OPERATOR_URL)) {
+            if (state.operatorDown) {
+              return new Response('', { status: 503 });
+            }
+            const entries = decodeProto((init?.body as Uint8Array).subarray(5))
+              .filter((field) => field.field === 3)
+              .map((field) => new TextDecoder().decode(field.value as Uint8Array))
+              .map((invoice) =>
+                protoBytesField(
+                  2,
+                  concatBytes(
+                    protoBytesField(1, invoice),
+                    protoVarintField(2, state.sparkStatus.get(invoice) ?? 0),
+                  ),
+                ),
+              );
+            return new Response(
+              concatBytes(
+                grpcFrame(0, concatBytes(...entries)),
+                grpcFrame(0x80, new TextEncoder().encode('grpc-status: 0')),
+              ),
+            );
+          }
+          const verify = /\/verify\/([0-9a-f]{64})$/.exec(url)?.[1];
+          if (verify !== undefined) {
+            state.verified.push(verify);
+            return state.lnurlDown
+              ? new Response('', { status: 503 })
+              : Response.json({ status: 'OK', settled: state.settled.has(verify) });
+          }
+          if (url.includes('/invoice?')) {
+            state.minted += 1;
+            const msat = Number(new URL(url).searchParams.get('amount'));
+            return Response.json({ pr: billPr(state.minted, msat / 1000) });
+          }
+          return wallet(input);
+        },
+      };
+      return state;
+    }
+
+    /** Let the bills of {@link network} decode to their own payment hash and amount. */
+    async function withBills(run: () => Promise<void>): Promise<void> {
+      const bolt11 = await import('@/lib/bolt11');
+      const core = (pr: string): { paymentHash: string; amountMsat: number } | null => {
+        const match = /^lnbcbill(\d+)x(\d+)$/.exec(pr);
+        return match === null
+          ? null
+          : { paymentHash: billHash(Number(match[1])), amountMsat: Number(match[2]) };
+      };
+      const spies = [
+        vi.spyOn(bolt11, 'inspectBolt11').mockImplementation((pr) => {
+          const decoded = core(pr);
+          return decoded === null
+            ? null
+            : { ...decoded, description: null, descriptionHash: null, expirySeconds: null };
+        }),
+        vi.spyOn(bolt11, 'decodeBolt11').mockImplementation(core),
+      ];
+      try {
+        await withNip57(run);
+      } finally {
+        spies.forEach((spy) => spy.mockRestore());
+      }
+    }
+
+    /** A loan of one wallet-backed giver whose due shares were billed before the replacement. */
+    async function billedThenReplaced(
+      options: Parameters<typeof loanSetup>[0] & { spark?: boolean; operator?: boolean } = {},
+    ) {
+      const { spark = true, operator = true, ...loan } = options;
+      const net = network();
+      const sparkStore = new InMemorySparkInvoiceStore();
+      const setup = await loanSetup({
+        givers: [{ id: WALLET_GIVER, sats: 300, wallet: true, sparkPubkey: PINNED.oldSparkPubkey }],
+        fetchImpl: net.fetchImpl,
+        ...(spark ? { sparkStore } : {}),
+        ...(operator ? { sparkOperatorUrl: OPERATOR_URL } : {}),
+        ...loan,
+      });
+      const old = await due(setup.app);
+      setup.clock.now += 60_000;
+      await replacePinnedWallet(setup.auth, setup.clock.now, {
+        accountId: WALLET_GIVER,
+        username: 'giver0',
+      });
+      setup.clock.now += 60_000;
+      return { ...setup, net, sparkStore, old };
+    }
+
+    async function due(app: Hono): Promise<Bill[]> {
+      const res = await post(app, DUE);
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { bills: Bill[] }).bills;
+    }
+
+    function payAmount(app: Hono, amount: string): Promise<Response> {
+      return Promise.resolve(
+        app.request(SINGLE, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${AUTHOR}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ amount }),
+        }),
+      );
+    }
+
+    it('bills the current wallet once the old bills are known to be unpaid', async () => {
+      await withBills(async () => {
+        const { app, net, sparkStore, old } = await billedThenReplaced();
+        expect(old.map((bill) => bill.pr)).toEqual([billPr(1, 150), billPr(2, 150)]);
+
+        const fresh = await due(app);
+        expect(fresh.map((bill) => [bill.dayIndex, bill.pr])).toEqual([
+          [0, billPr(3, 150)],
+          [1, billPr(4, 150)],
+        ]);
+        expect(net.verified.sort()).toEqual([billHash(1), billHash(2)]);
+        const rows = await sparkStore.listByPaymentHashes([1, 2, 3, 4].map(billHash));
+        expect(rows.map((row) => row.receiverPubkey)).toEqual([
+          PINNED.oldSparkPubkey,
+          PINNED.oldSparkPubkey,
+          PINNED.newSparkPubkey,
+          PINNED.newSparkPubkey,
+        ]);
+
+        // Every way to pay hands the new bills out again and mints no third one.
+        expect(await due(app)).toEqual(fresh);
+        expect(await (await post(app, SINGLE)).json()).toMatchObject({ pr: billPr(3, 150) });
+        expect(await (await payAmount(app, '150')).json()).toMatchObject({
+          bills: [{ dayIndex: 0, pr: billPr(3, 150) }],
+        });
+        expect(net.minted).toBe(4);
+      });
+    });
+
+    it('holds a paid old bill back until the worker credited it once, and keeps the later day payable', async () => {
+      await withBills(async () => {
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        const { app, auth, messages, clock, net, sparkStore, old } = await billedThenReplaced();
+        const paid = old[0]?.sparkInvoice as string;
+        net.sparkStatus.set(paid, 2);
+        clock.now += 3 * 60 * 60_000;
+
+        // Neither pay route bills the paid share a second time.
+        expect(await (await post(app, SINGLE)).json()).toEqual(OPEN_PAYMENT);
+        const amount = await payAmount(app, '200');
+        expect(amount.status).toBe(409);
+        expect(await amount.json()).toEqual(OPEN_PAYMENT);
+        expect(net.minted).toBe(2);
+        expect((await due(app)).map((bill) => [bill.dayIndex, bill.pr])).toEqual([
+          [1, billPr(3, 150)],
+        ]);
+
+        // The old row is watched again, so the worker credits the payment.
+        const tick = (): Promise<void> =>
+          runSparkInvoiceTick({
+            store: sparkStore,
+            config: { zapNsec: new Uint8Array(32).fill(0x11), operatorUrl: OPERATOR_URL },
+            fetchImpl: net.fetchImpl,
+            publisher: new RecordingPublisher(),
+            ingest: (event, workerReceipt) =>
+              ingestZapReceipt(
+                event,
+                {
+                  store: messages,
+                  auth,
+                  querier: new RecordingQuerier(),
+                  urls: [],
+                  timeoutMs: 50,
+                  now: () => clock.now,
+                  fetchImpl: net.fetchImpl,
+                  lnurlServer: LNURL_SERVER,
+                },
+                workerReceipt,
+              ),
+            claims: messages,
+            notifyPayment: async () => 'queued',
+            now: () => clock.now,
+          });
+        await tick();
+        await tick();
+        expect(
+          (await messages.listRepayments(CREDIT)).map((row) => [row.dayIndex, row.dueSats]),
+        ).toEqual([[0, 150]]);
+        expect((await sparkStore.listByPaymentHashes([billHash(1)]))[0]?.status).toBe('settled');
+
+        expect((await due(app)).map((bill) => bill.pr)).toEqual([billPr(3, 150)]);
+        expect(await (await post(app, SINGLE)).json()).toMatchObject({ pr: billPr(3, 150) });
+        expect(net.minted).toBe(3);
+        vi.restoreAllMocks();
+      });
+    });
+
+    it('bills no share again while its old bill may be paid', async () => {
+      await withBills(async () => {
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        const cases: [string, number, (net: Network, invoice: string) => void, boolean?][] = [
+          ['finalized', 409, (net, invoice) => net.sparkStatus.set(invoice, 2)],
+          ['pending', 409, (net, invoice) => net.sparkStatus.set(invoice, 1)],
+          ['mismatched', 409, (net, invoice) => net.sparkStatus.set(invoice, 5)],
+          ['returned', 200, (net, invoice) => net.sparkStatus.set(invoice, 4)],
+          ['coordinator down', 409, (net) => (net.operatorDown = true)],
+          ['no coordinator', 409, () => undefined, false],
+          ['paid over Lightning', 409, (net) => net.settled.add(billHash(1))],
+          ['LNURL server down', 409, (net) => (net.lnurlDown = true)],
+        ];
+        for (const [name, status, arrange, operator] of cases) {
+          const { app, net, old } = await billedThenReplaced({
+            now: SUNDAY,
+            operator: operator ?? true,
+          });
+          expect(old, name).toHaveLength(1);
+          arrange(net, old[0]?.sparkInvoice as string);
+          const res = await post(app, DUE);
+          expect(res.status, name).toBe(status);
+          if (status === 409) {
+            expect(await res.json(), name).toEqual(OPEN_PAYMENT);
+          }
+          expect(net.minted, name).toBe(status === 409 ? 1 : 2);
+        }
+        expect(
+          warn.mock.calls.some((call) =>
+            String(call[0]).includes('repayment.replaced_wallet_bill.open'),
+          ),
+        ).toBe(true);
+        warn.mockRestore();
+      });
+    });
+
+    it('stops asking an LNURL server that does not answer and still bills later days', async () => {
+      await withBills(async () => {
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        const { app, net, old } = await billedThenReplaced({
+          termDays: 65,
+          fundedAt: new Date(Date.UTC(2026, 10, 2, 12)),
+          givers: [
+            { id: WALLET_GIVER, sats: 65, wallet: true, sparkPubkey: PINNED.oldSparkPubkey },
+          ],
+        });
+        expect(old).toHaveLength(REPAYMENT_BILLS_MAX);
+        net.lnurlDown = true;
+        expect((await due(app)).map((bill) => bill.dayIndex)).toEqual([60, 61, 62, 63, 64]);
+        expect(net.verified).toHaveLength(10);
+        warn.mockRestore();
+      });
+    });
+
+    it('uses the replacement time for a bill without a Spark invoice', async () => {
+      await withBills(async () => {
+        const { app, net, old } = await billedThenReplaced({ spark: false, now: SUNDAY });
+        expect(old.map((bill) => bill.sparkInvoice)).toEqual([null]);
+        const fresh = await due(app);
+        expect(fresh.map((bill) => bill.pr)).toEqual([billPr(2, 150)]);
+        // Issued after the replacement, so it is handed out again.
+        expect(await due(app)).toEqual(fresh);
+        expect(net.minted).toBe(2);
+      });
+    });
+
+    it('waits for a bill without a payment hash until it expired', async () => {
+      await withBills(async () => {
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        const { app, messages, clock, net } = await billedThenReplaced({ now: SUNDAY });
+        await messages.recordInvoiceAttempt({
+          ...openPartAttempt(150, 1n, 1n, new Date(SUNDAY)),
+          description: repaymentDescription(0, WALLET_GIVER),
+        });
+        expect((await post(app, DUE)).status).toBe(409);
+        expect(net.minted).toBe(1);
+        clock.now = SUNDAY + 60 * 60_000;
+        expect((await due(app)).map((bill) => bill.pr)).toEqual([billPr(2, 150)]);
+        warn.mockRestore();
+      });
     });
   });
 });

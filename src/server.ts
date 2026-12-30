@@ -606,10 +606,9 @@ export function createApp(deps: AppDeps = {}): Hono {
   }
   const lnurlServer = resolveLnurlServerConfig(env);
   const receivingDeps = lnurlServer === null ? {} : { lnurlServer };
+  const freePayments = lnurlServer === null ? null : resolveFreePaymentsConfig(env);
   const sparkInvoices =
-    lnurlServer !== null && resolveFreePaymentsConfig(env) !== null
-      ? (deps.sparkInvoiceStore ?? new InMemorySparkInvoiceStore())
-      : undefined;
+    freePayments === null ? undefined : (deps.sparkInvoiceStore ?? new InMemorySparkInvoiceStore());
   const sparkDeps = sparkInvoices === undefined ? {} : { sparkInvoices };
   const translationStore = deps.translationStore ?? new InMemoryTranslationStore();
   if (messageStore instanceof InMemoryMessageStore) {
@@ -838,6 +837,7 @@ export function createApp(deps: AppDeps = {}): Hono {
       now,
       fxSpot: fxSpotStore,
       ...receivingDeps,
+      ...sparkDeps,
     }),
   );
   app.route('/healthz', healthRoute(walletFeatures(env, webAuthnRpId, allowedOrigins)));
@@ -1157,6 +1157,7 @@ export function createApp(deps: AppDeps = {}): Hono {
       fetchImpl,
       ...receivingDeps,
       ...sparkDeps,
+      ...(freePayments === null ? {} : { sparkOperatorUrl: freePayments.operatorUrl }),
       pushStore,
       notificationStore,
       conversationStore,

@@ -2495,6 +2495,129 @@ describe('PostgresSparkInvoiceStore', () => {
   });
 });
 
+describe('PostgresSparkInvoiceStore sent invoices', () => {
+  test('finds old open rows whose invoice a stored transfer of the payer names', async () => {
+    const { client, sql } = createBunSqlClient(databaseUrl);
+    const payerId = crypto.randomUUID();
+    const otherId = crypto.randomUUID();
+    const hex64 = (): string =>
+      `${crypto.randomUUID().replaceAll('-', '')}${crypto.randomUUID().replaceAll('-', '')}`;
+    const hashes = { pending: hex64(), completed: hex64(), returned: hex64(), foreign: hex64() };
+    const invoiceOf = (paymentHash: string): string => `spark1sent${paymentHash}`;
+    try {
+      await migrateAuthSchema(client);
+      await migrateMessageSchema(client);
+      await migrateWalletSchema(client);
+      await migrateSparkInvoiceSchema(client);
+      await migrateDbChangeSchema(client);
+      const auth = new PostgresAuthStore(client);
+      for (const id of [payerId, otherId]) {
+        await auth.createAccount({
+          id,
+          linkingKey: null,
+          role: 'verified',
+          name: null,
+          username: `sent_${id.slice(0, 8)}`,
+          location: null,
+          forumLawsDismissed: false,
+          viewKey: hex64(),
+          createdAt: Date.now(),
+          rulesAgreedAt: null,
+          walletRequired: true,
+        });
+      }
+      const store = new PostgresSparkInvoiceStore(client);
+      const transfers = new PostgresWalletTransferStore(client);
+      const messages = new PostgresMessageStore(client);
+      // Before every other row of this database, so the first page holds these four.
+      const issuedAt = new Date('2001-01-01T00:00:00.000Z');
+      const sentAt = new Date('2001-01-01T00:10:00.000Z');
+      for (const [index, [name, paymentHash]] of Object.entries(hashes).entries()) {
+        await messages.recordInvoiceAttempt({
+          id: crypto.randomUUID(),
+          createdAt: issuedAt,
+          messageId: crypto.randomUUID(),
+          payerAccountId: payerId,
+          authorAccountId: otherId,
+          amountSats: 21,
+          lightningAddress: null,
+          zapRequest: null,
+          result: 'ok',
+          httpStatus: 200,
+          pr: `lnbc-sent-${paymentHash}`,
+          paymentHash,
+          description: null,
+          descriptionHash: null,
+          isNip57Invoice: true,
+          lnurlResponse: null,
+        });
+        await store.issue({
+          paymentHash,
+          invoice: invoiceOf(paymentHash),
+          receiverPubkey: `02${'a'.repeat(64)}`,
+          amountSats: 21,
+          bolt11: `lnbc-sent-${paymentHash}`,
+          zapRequest: '{"kind":9734}',
+          createdAt: new Date(issuedAt.getTime() + index),
+        });
+        await transfers.upsertTransfer({
+          accountId: name === 'foreign' ? otherId : payerId,
+          walletPubkey: `03${'b'.repeat(64)}`,
+          transferId: `sent-${paymentHash}`,
+          direction: 'out',
+          type: 'transfer',
+          status: name === 'foreign' ? 'completed' : (name as 'pending' | 'completed' | 'returned'),
+          amountSats: 21,
+          counterpartyPubkey: `02${'a'.repeat(64)}`,
+          counterpartyPubkeys: [`02${'a'.repeat(64)}`],
+          sparkInvoice: invoiceOf(paymentHash),
+          transferCreatedAt: sentAt,
+          transferUpdatedAt: null,
+          seenAt: sentAt,
+        });
+      }
+
+      const first = await store.listSentBefore(new Date(issuedAt.getTime() + 60_000), null, 3);
+      expect(first.rows.map((row) => row.paymentHash)).toEqual([hashes.pending, hashes.completed]);
+      expect(first.next).toEqual({
+        createdAt: new Date(issuedAt.getTime() + 2),
+        paymentHash: hashes.returned,
+      });
+      const second = await store.listSentBefore(
+        new Date(issuedAt.getTime() + 60_000),
+        first.next,
+        3,
+      );
+      expect(second).toEqual({ rows: [], next: null });
+
+      expect(await store.sentAt(hashes.pending)).toEqual(sentAt);
+      expect(await store.sentAt(hashes.returned)).toBeNull();
+      expect(await store.sentAt(hashes.foreign)).toBeNull();
+      expect(
+        (await store.listByPaymentHashes([hashes.pending, hashes.foreign, hex64()]))
+          .map((row) => row.paymentHash)
+          .sort(),
+      ).toEqual([hashes.pending, hashes.foreign].sort());
+
+      // A settled row leaves the pass.
+      expect(await store.markSettled(hashes.pending, null, 'cd'.repeat(32))).toBe(true);
+      const again = await store.listSentBefore(new Date(issuedAt.getTime() + 60_000), null, 100);
+      expect(again.rows.map((row) => row.paymentHash)).toEqual([hashes.completed]);
+    } finally {
+      const all = Object.values(hashes);
+      for (const paymentHash of all) {
+        await client.execute('DELETE FROM spark_invoice WHERE payment_hash = $1', [paymentHash]);
+        await client.execute('DELETE FROM message_invoice WHERE payment_hash = $1', [paymentHash]);
+      }
+      for (const id of [payerId, otherId]) {
+        await client.execute('DELETE FROM wallet_transfer WHERE account_id = $1', [id]);
+        await client.execute('DELETE FROM account WHERE id = $1', [id]);
+      }
+      await closeIfPossible(sql);
+    }
+  });
+});
+
 describe('PostgresSparkInvoiceStore member invoices', () => {
   test('store, cap per account, list open, notify once, prune, and db_change', async () => {
     const { client, sql } = createBunSqlClient(databaseUrl);
@@ -4183,6 +4306,21 @@ describe('PostgresWalletTransferStore UTC shop window', () => {
         counterpartyPubkey: shopKey,
         counterpartyPubkeys: [shopKey, secondShopKey],
       });
+      await expect(store.shopPaymentSats(buyerId, '2026-11-11', '2026-11-12')).resolves.toBe(68);
+
+      // Sent but not claimed by the shop yet: reported apart, never counted as completed.
+      await store.upsertTransfer({
+        ...transfer('utc-d-pending', '2026-11-12T13:00:00.000Z'),
+        status: 'pending',
+        amountSats: 9,
+      });
+      await store.upsertTransfer({
+        ...transfer('utc-d-minus-2-pending', '2026-11-10T23:30:00.000Z'),
+        status: 'pending',
+      });
+      await expect(store.shopPaymentPendingSats(buyerId, '2026-11-11', '2026-11-12')).resolves.toBe(
+        9,
+      );
       await expect(store.shopPaymentSats(buyerId, '2026-11-11', '2026-11-12')).resolves.toBe(68);
 
       const missingTimeTransferId = crypto.randomUUID();

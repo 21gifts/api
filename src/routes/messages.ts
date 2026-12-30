@@ -472,6 +472,8 @@ export interface MessagesRouteDeps {
   lnurlServer?: LnurlServerConfig;
   /** Issued Spark invoices; omitted when free in-app payments are off. */
   sparkInvoices?: SparkInvoiceStore;
+  /** Spark coordinator base URL for the repayment routes; omitted when free in-app payments are off. */
+  sparkOperatorUrl?: string;
   /** Top-level note limiter (tests inject). */
   postLimiter?: PostRateLimiter;
   /** Reply limiter, a budget separate from top-level notes (tests inject). */

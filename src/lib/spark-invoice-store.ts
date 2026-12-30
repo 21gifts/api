@@ -11,6 +11,7 @@
  */
 
 import type { SqlClient } from '@/lib/auth/sql';
+import { postgresTextArrayLiteral } from '@/lib/postgres-text-array';
 
 /** One issued Spark invoice. */
 export interface SparkInvoiceRow {
@@ -38,6 +39,22 @@ export interface SparkInvoiceRow {
 
 /** Fields the caller sets when issuing; the store sets status `open` and nulls. */
 export type SparkInvoiceIssue = Omit<SparkInvoiceRow, 'status' | 'transferId' | 'receiptEventId'>;
+
+/** Position of one `spark_invoice` row in the order `created_at`, `payment_hash`. */
+export interface SparkInvoiceCursor {
+  /** `created_at` of the row. */
+  createdAt: Date;
+  /** `payment_hash` of the row. */
+  paymentHash: string;
+}
+
+/** One page of {@link SparkInvoiceStore.listSentBefore}. */
+export interface SentSparkInvoicePage {
+  /** Open rows of the page whose Spark invoice a stored transfer of the payer names. */
+  rows: SparkInvoiceRow[];
+  /** Last open row the page read, or `null` when no open row is left after the page. */
+  next: SparkInvoiceCursor | null;
+}
 
 /** Open member Spark invoices kept per receiving account; older ones are dropped. */
 export const MEMBER_SPARK_INVOICE_CAP = 20;
@@ -112,6 +129,38 @@ export interface SparkInvoiceStore {
    * @returns Open rows, oldest first.
    */
   listOpen(since: Date): Promise<SparkInvoiceRow[]>;
+  /**
+   * The rows of the given payment hashes, open and settled, in no fixed order.
+   *
+   * @param paymentHashes - Payment hashes of zap invoices.
+   * @returns One row per hash that has a Spark invoice.
+   */
+  listByPaymentHashes(paymentHashes: readonly string[]): Promise<SparkInvoiceRow[]>;
+  /**
+   * Read the next `limit` open rows issued before `before`, oldest first, and
+   * return those the payer has sent a Spark transfer for: an outgoing
+   * `wallet_transfer` row of the invoice's payer account that names the
+   * `spark1…` string and is `completed` or `pending` (a transfer stays
+   * `pending` until the receiver claims it). It is only a reason to ask the
+   * coordinator again; `finalized` stays the proof of payment.
+   *
+   * @param before - Rows issued at or after this time are left out.
+   * @param after - Position of the last row already read, or `null` to start at the oldest.
+   * @param limit - Most open rows one call reads.
+   * @returns The sent rows and the position to continue from.
+   */
+  listSentBefore(
+    before: Date,
+    after: SparkInvoiceCursor | null,
+    limit: number,
+  ): Promise<SentSparkInvoicePage>;
+  /**
+   * When the payer's stored outgoing Spark transfer for one row was created.
+   *
+   * @param paymentHash - Payment hash of the zap invoice.
+   * @returns The earliest creation time, or `null` when no such transfer is stored.
+   */
+  sentAt(paymentHash: string): Promise<Date | null>;
   /**
    * Mark an open row settled with its transfer id and receipt id.
    *
@@ -276,10 +325,38 @@ function byCreatedAt(a: MemberSparkInvoiceRow, b: MemberSparkInvoiceRow): number
   return a.createdAt.getTime() - b.createdAt.getTime() || a.invoice.localeCompare(b.invoice);
 }
 
+/** Order of `created_at`, `payment_hash`. */
+function comparePosition(a: SparkInvoiceCursor, b: SparkInvoiceCursor): number {
+  return (
+    a.createdAt.getTime() - b.createdAt.getTime() || a.paymentHash.localeCompare(b.paymentHash)
+  );
+}
+
+/** Position to continue from after a page of `limit` rows; `null` when the page was not full. */
+function nextPosition(
+  page: readonly SparkInvoiceCursor[],
+  limit: number,
+): SparkInvoiceCursor | null {
+  const last = page.at(-1);
+  return last === undefined || page.length < limit
+    ? null
+    : { createdAt: last.createdAt, paymentHash: last.paymentHash };
+}
+
 /** Process-local {@link SparkInvoiceStore}; starts empty. */
 export class InMemorySparkInvoiceStore implements SparkInvoiceStore {
   readonly #rows = new Map<string, SparkInvoiceRow>();
   readonly #members = new Map<string, MemberSparkInvoiceRow>();
+  readonly #sent: ReadonlyMap<string, Date | null>;
+
+  /**
+   * @param sent - Creation time (or `null` when unknown) of the payer's
+   *   outgoing Spark transfer by `spark1…` invoice string. Postgres reads it
+   *   from `wallet_transfer`; the process-local store has none by default.
+   */
+  constructor(sent: ReadonlyMap<string, Date | null> = new Map()) {
+    this.#sent = sent;
+  }
 
   /**
    * Store a new invoice, or return the existing one for that payment hash and
@@ -314,6 +391,57 @@ export class InMemorySparkInvoiceStore implements SparkInvoiceStore {
       .filter((row) => row.status === 'open' && row.createdAt.getTime() >= since.getTime())
       .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
       .map(copyRow);
+  }
+
+  /**
+   * The rows of the given payment hashes, open and settled.
+   *
+   * @param paymentHashes - Payment hashes of zap invoices.
+   * @returns Copies of the matching rows.
+   */
+  async listByPaymentHashes(paymentHashes: readonly string[]): Promise<SparkInvoiceRow[]> {
+    const wanted = new Set(paymentHashes);
+    return [...this.#rows.values()].filter((row) => wanted.has(row.paymentHash)).map(copyRow);
+  }
+
+  /**
+   * The next `limit` open rows issued before `before`, reduced to those with a
+   * sent transfer.
+   *
+   * @param before - Rows issued at or after this time are left out.
+   * @param after - Position of the last row already read, or `null`.
+   * @param limit - Most open rows one call reads.
+   * @returns Copies of the sent rows and the position to continue from.
+   */
+  async listSentBefore(
+    before: Date,
+    after: SparkInvoiceCursor | null,
+    limit: number,
+  ): Promise<SentSparkInvoicePage> {
+    const page = [...this.#rows.values()]
+      .filter(
+        (row) =>
+          row.status === 'open' &&
+          row.createdAt.getTime() < before.getTime() &&
+          (after === null || comparePosition(row, after) > 0),
+      )
+      .sort(comparePosition)
+      .slice(0, limit)
+      .map(copyRow);
+    return {
+      rows: page.filter((row) => this.#sent.has(row.invoice)),
+      next: nextPosition(page, limit),
+    };
+  }
+
+  /**
+   * Creation time of the sent transfer of one row.
+   *
+   * @param paymentHash - Payment hash of the zap invoice.
+   * @returns The time, or `null` when no transfer or no time is known.
+   */
+  async sentAt(paymentHash: string): Promise<Date | null> {
+    return this.#sent.get(this.#rows.get(paymentHash)?.invoice ?? '') ?? null;
   }
 
   /**
@@ -609,6 +737,104 @@ ORDER BY created_at ASC, payment_hash ASC`,
       [since.toISOString()],
     );
     return rows.map(mapRow);
+  }
+
+  /**
+   * Rows whose `payment_hash` (primary key) is in the bound array.
+   *
+   * @param paymentHashes - Payment hashes of zap invoices; an empty list reads nothing.
+   * @returns The matching rows.
+   * @throws Propagates SQL failures.
+   */
+  async listByPaymentHashes(paymentHashes: readonly string[]): Promise<SparkInvoiceRow[]> {
+    if (paymentHashes.length === 0) {
+      return [];
+    }
+    const rows = await this.#sql.query<SparkInvoiceSqlRow>(
+      `SELECT payment_hash, invoice, receiver_pubkey, amount_sats, bolt11, zap_request,
+       created_at, status, transfer_id, receipt_event_id
+FROM spark_invoice
+WHERE payment_hash = ANY($1::text[])`,
+      [postgresTextArrayLiteral(paymentHashes)],
+    );
+    return rows.map(mapRow);
+  }
+
+  /**
+   * One statement: a page of at most `limit` open rows from
+   * `spark_invoice_open_created_idx`, and per row whether an outgoing
+   * `completed` or `pending` `wallet_transfer` of the payer account of its
+   * `message_invoice` (`message_invoice_ok_payment_hash_idx`) names the
+   * invoice; the transfers are read by the `account_id` prefix of an index.
+   *
+   * @param before - Rows with `created_at` at or after this time are left out.
+   * @param after - Position of the last row already read, or `null`.
+   * @param limit - Most open rows one call reads.
+   * @returns The sent rows and the position to continue from.
+   * @throws Propagates SQL failures.
+   */
+  async listSentBefore(
+    before: Date,
+    after: SparkInvoiceCursor | null,
+    limit: number,
+  ): Promise<SentSparkInvoicePage> {
+    const rows = await this.#sql.query<SparkInvoiceSqlRow & { sent: boolean }>(
+      `WITH page AS (
+  SELECT payment_hash, invoice, receiver_pubkey, amount_sats, bolt11, zap_request,
+         created_at, status, transfer_id, receipt_event_id
+  FROM spark_invoice
+  WHERE status = 'open' AND created_at < $1
+  AND (created_at, payment_hash) > ($2::timestamptz, $3::text)
+  ORDER BY created_at ASC, payment_hash ASC
+  LIMIT $4
+)
+SELECT page.*, EXISTS (
+  SELECT 1
+  FROM message_invoice
+  JOIN wallet_transfer ON wallet_transfer.account_id = message_invoice.payer_account_id
+  WHERE message_invoice.payment_hash = page.payment_hash AND message_invoice.result = 'ok'
+  AND wallet_transfer.direction = 'out' AND wallet_transfer.status IN ('pending', 'completed')
+  AND wallet_transfer.spark_invoice = page.invoice
+) AS sent
+FROM page
+ORDER BY page.created_at ASC, page.payment_hash ASC`,
+      [
+        before.toISOString(),
+        (after?.createdAt ?? new Date(0)).toISOString(),
+        after?.paymentHash ?? '',
+        limit,
+      ],
+    );
+    return {
+      rows: rows.filter((row) => row.sent).map(mapRow),
+      next: nextPosition(rows.map(mapRow), limit),
+    };
+  }
+
+  /**
+   * Earliest `transfer_created_at` of the outgoing `completed` or `pending`
+   * `wallet_transfer` rows of the payer account that name the row's invoice:
+   * `spark_invoice` by primary key, `message_invoice` by
+   * `message_invoice_ok_payment_hash_idx`, the transfers by the `account_id`
+   * prefix of an index.
+   *
+   * @param paymentHash - Payment hash of the zap invoice.
+   * @returns The time, or `null` when no such transfer or no time is stored.
+   * @throws Propagates SQL failures.
+   */
+  async sentAt(paymentHash: string): Promise<Date | null> {
+    const rows = await this.#sql.query<{ sent_at: Date | string | null }>(
+      `SELECT MIN(wallet_transfer.transfer_created_at) AS sent_at
+FROM spark_invoice
+JOIN message_invoice ON message_invoice.payment_hash = spark_invoice.payment_hash
+JOIN wallet_transfer ON wallet_transfer.account_id = message_invoice.payer_account_id
+WHERE spark_invoice.payment_hash = $1 AND message_invoice.result = 'ok'
+AND wallet_transfer.direction = 'out' AND wallet_transfer.status IN ('pending', 'completed')
+AND wallet_transfer.spark_invoice = spark_invoice.invoice`,
+      [paymentHash],
+    );
+    const sentAt = rows[0]?.sent_at ?? null;
+    return sentAt === null ? null : toDate(sentAt);
   }
 
   /**
