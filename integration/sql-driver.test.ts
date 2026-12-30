@@ -6143,7 +6143,10 @@ describe('PostgresMemberEventStore', () => {
       const other = await signedIn();
 
       const store = new PostgresMemberEventStore(client);
-      const app = new Hono().route('/', memberEventRoutes({ authStore: auth, store, now: Date.now }));
+      const app = new Hono().route(
+        '/',
+        memberEventRoutes({ authStore: auth, store, now: Date.now }),
+      );
       const send = async (token: string, events: unknown[]): Promise<unknown> => {
         const res = await app.request('/me/events', {
           method: 'POST',
