@@ -1303,12 +1303,15 @@ const INVOICE_LESS_PAYER_LOCK_ATTEMPTS = 3;
  *   replies), and by a hot pass for its note. Once the note falls out of
  *   those, nothing reads it again and it is never stored.
  * - A Spark receipt (`spark-worker.ts`) exists only inside the Spark invoice
- *   worker. The worker ingests it again on each tick while its invoice is
- *   within `SPARK_INVOICE_WINDOW_MS` (1 hour) of issue, and publishes it only
- *   after it was credited. A Spark receipt still refused when that window ends
- *   is never ingested again, on any path: its sats reached the author, but the
- *   note gets no receipt, no sats, and the payer no repayment claim. A credit
- *   that is funded or closed within that hour still stores it as above.
+ *   worker, which publishes it only after it was credited. The worker ingests
+ *   it again with growing delays while its invoice is within
+ *   `SPARK_INVOICE_WINDOW_MS` (1 hour) of issue, and after that in the recovery
+ *   pass while the invoice is at most `SPARK_RECOVERY_MAX_AGE_MS` (90 days) old
+ *   and a stored outgoing transfer of the payer names it. After
+ *   `SPARK_RECEIPT_MAX_REFUSALS` refusals the process stops until it restarts.
+ *   A credit that is funded or closed in that time still stores it as above.
+ *   While it stays refused its sats reached the author, but the note gets no
+ *   receipt, no sats, and the payer no repayment claim.
  */
 async function indexZapReceiptSettlement(
   args: Parameters<typeof indexZapReceipt>[0] & {
@@ -1996,6 +1999,29 @@ export async function ingestZapReceipt(
 }
 
 /**
+ * The stored invoice attempt of a payment hash, read again once when the read
+ * throws.
+ *
+ * @param store - Invoice attempts.
+ * @param paymentHash - Payment hash of the receipt's BOLT11.
+ * @returns The attempt, or `undefined` when none is stored or both reads threw.
+ */
+async function okInvoiceWithRetry(
+  store: MessageStore,
+  paymentHash: string,
+): Promise<MessageInvoiceAttempt | undefined> {
+  try {
+    return await store.findOkInvoiceByPaymentHash(paymentHash);
+  } catch {
+    try {
+      return await store.findOkInvoiceByPaymentHash(paymentHash);
+    } catch {
+      return undefined;
+    }
+  }
+}
+
+/**
  * Validate and index one candidate receipt event.
  *
  * Returns after id validation when this process already persisted a terminal
@@ -2410,14 +2436,18 @@ async function ingestOneReceipt(
     return;
   }
   const author = await args.auth.getAccount(row.accountId);
-  const workerOwned =
-    workerReceipt !== undefined &&
-    (await workerReceiptOwned(
-      args.auth,
-      workerReceipt,
-      await args.store.findOkInvoiceByPaymentHash(decoded.paymentHash),
-      row.accountId,
-    ));
+  // A receipt of the Spark invoice worker needs its invoice before the provider
+  // check. When both reads throw, the unchanged provider check decides.
+  const workerInvoice =
+    workerReceipt === undefined
+      ? undefined
+      : await okInvoiceWithRetry(args.store, decoded.paymentHash);
+  const workerOwned = await workerReceiptOwned(
+    args.auth,
+    workerReceipt,
+    workerInvoice,
+    row.accountId,
+  );
   const address =
     author === undefined ? undefined : receivingAddress(author, args.lnurlServer)?.address;
   if (address === undefined) {
@@ -2481,18 +2511,9 @@ async function ingestOneReceipt(
     return;
   }
   // A thrown lookup must not reject a receipt that already passed validation.
-  // Retry once. The later payer lookup can still recover the effective invoice;
-  // gift-reply also looks it up again.
-  let invoice: MessageInvoiceAttempt | undefined;
-  try {
-    invoice = await args.store.findOkInvoiceByPaymentHash(decoded.paymentHash);
-  } catch {
-    try {
-      invoice = await args.store.findOkInvoiceByPaymentHash(decoded.paymentHash);
-    } catch {
-      invoice = undefined;
-    }
-  }
+  // The later payer lookup can still recover the effective invoice; gift-reply
+  // also looks it up again.
+  const invoice = workerInvoice ?? (await okInvoiceWithRetry(args.store, decoded.paymentHash));
   let payerResolution: Awaited<ReturnType<typeof resolveZapPayer>>;
   if ((await args.store.getZapReceiptGift(event.id)) === undefined) {
     try {

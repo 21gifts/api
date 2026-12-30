@@ -137,19 +137,22 @@ export interface SparkInvoiceStore {
    */
   listByPaymentHashes(paymentHashes: readonly string[]): Promise<SparkInvoiceRow[]>;
   /**
-   * Read the next `limit` open rows issued before `before`, oldest first, and
-   * return those the payer has sent a Spark transfer for: an outgoing
-   * `wallet_transfer` row of the invoice's payer account that names the
-   * `spark1…` string and is `completed` or `pending` (a transfer stays
-   * `pending` until the receiver claims it). It is only a reason to ask the
-   * coordinator again; `finalized` stays the proof of payment.
+   * Read the next `limit` open rows issued at or after `since` and before
+   * `before`, oldest first, and return those the payer has sent a Spark
+   * transfer for: an outgoing `wallet_transfer` row of the invoice's payer
+   * account that names the `spark1…` string (compared trimmed and in lower
+   * case) and is `completed` or `pending` (a transfer stays `pending` until the
+   * receiver claims it). It is only a reason to ask the coordinator again;
+   * `finalized` stays the proof of payment.
    *
+   * @param since - Start of the pass; older rows are never read.
    * @param before - Rows issued at or after this time are left out.
-   * @param after - Position of the last row already read, or `null` to start at the oldest.
+   * @param after - Position of the last row already read, or `null` to start at `since`.
    * @param limit - Most open rows one call reads.
    * @returns The sent rows and the position to continue from.
    */
   listSentBefore(
+    since: Date,
     before: Date,
     after: SparkInvoiceCursor | null,
     limit: number,
@@ -343,6 +346,11 @@ function nextPosition(
     : { createdAt: last.createdAt, paymentHash: last.paymentHash };
 }
 
+/** A `spark1…` string as the stores compare it: trimmed, in lower case (`lower(btrim(…))`). */
+function normalizedInvoice(invoice: string): string {
+  return invoice.trim().toLowerCase();
+}
+
 /** Process-local {@link SparkInvoiceStore}; starts empty. */
 export class InMemorySparkInvoiceStore implements SparkInvoiceStore {
   readonly #rows = new Map<string, SparkInvoiceRow>();
@@ -355,7 +363,7 @@ export class InMemorySparkInvoiceStore implements SparkInvoiceStore {
    *   from `wallet_transfer`; the process-local store has none by default.
    */
   constructor(sent: ReadonlyMap<string, Date | null> = new Map()) {
-    this.#sent = sent;
+    this.#sent = new Map([...sent].map(([invoice, at]) => [normalizedInvoice(invoice), at]));
   }
 
   /**
@@ -405,31 +413,34 @@ export class InMemorySparkInvoiceStore implements SparkInvoiceStore {
   }
 
   /**
-   * The next `limit` open rows issued before `before`, reduced to those with a
-   * sent transfer.
+   * The next `limit` open rows issued at or after `since` and before `before`,
+   * reduced to those with a sent transfer.
    *
+   * @param since - Start of the pass.
    * @param before - Rows issued at or after this time are left out.
    * @param after - Position of the last row already read, or `null`.
    * @param limit - Most open rows one call reads.
    * @returns Copies of the sent rows and the position to continue from.
    */
   async listSentBefore(
+    since: Date,
     before: Date,
     after: SparkInvoiceCursor | null,
     limit: number,
   ): Promise<SentSparkInvoicePage> {
+    const start = after ?? { createdAt: since, paymentHash: '' };
     const page = [...this.#rows.values()]
       .filter(
         (row) =>
           row.status === 'open' &&
           row.createdAt.getTime() < before.getTime() &&
-          (after === null || comparePosition(row, after) > 0),
+          comparePosition(row, start) > 0,
       )
       .sort(comparePosition)
       .slice(0, limit)
       .map(copyRow);
     return {
-      rows: page.filter((row) => this.#sent.has(row.invoice)),
+      rows: page.filter((row) => this.#sent.has(normalizedInvoice(row.invoice))),
       next: nextPosition(page, limit),
     };
   }
@@ -441,7 +452,7 @@ export class InMemorySparkInvoiceStore implements SparkInvoiceStore {
    * @returns The time, or `null` when no transfer or no time is known.
    */
   async sentAt(paymentHash: string): Promise<Date | null> {
-    return this.#sent.get(this.#rows.get(paymentHash)?.invoice ?? '') ?? null;
+    return this.#sent.get(normalizedInvoice(this.#rows.get(paymentHash)?.invoice ?? '')) ?? null;
   }
 
   /**
@@ -762,11 +773,14 @@ WHERE payment_hash = ANY($1::text[])`,
 
   /**
    * One statement: a page of at most `limit` open rows from
-   * `spark_invoice_open_created_idx`, and per row whether an outgoing
-   * `completed` or `pending` `wallet_transfer` of the payer account of its
-   * `message_invoice` (`message_invoice_ok_payment_hash_idx`) names the
-   * invoice; the transfers are read by the `account_id` prefix of an index.
+   * `spark_invoice_open_created_idx`, between `since` (or `after`) and
+   * `before`, and per row whether an outgoing `completed` or `pending`
+   * `wallet_transfer` of the payer account of its `message_invoice`
+   * (`message_invoice_ok_payment_hash_idx`) names the invoice; the transfers
+   * are read by the `account_id` prefix of an index. Both invoice strings are
+   * compared as `lower(btrim(…))`, like the till receipts of `wallet_transfer`.
    *
+   * @param since - Start of the pass: without `after`, rows with `created_at` before it are left out.
    * @param before - Rows with `created_at` at or after this time are left out.
    * @param after - Position of the last row already read, or `null`.
    * @param limit - Most open rows one call reads.
@@ -774,6 +788,7 @@ WHERE payment_hash = ANY($1::text[])`,
    * @throws Propagates SQL failures.
    */
   async listSentBefore(
+    since: Date,
     before: Date,
     after: SparkInvoiceCursor | null,
     limit: number,
@@ -794,13 +809,13 @@ SELECT page.*, EXISTS (
   JOIN wallet_transfer ON wallet_transfer.account_id = message_invoice.payer_account_id
   WHERE message_invoice.payment_hash = page.payment_hash AND message_invoice.result = 'ok'
   AND wallet_transfer.direction = 'out' AND wallet_transfer.status IN ('pending', 'completed')
-  AND wallet_transfer.spark_invoice = page.invoice
+  AND lower(btrim(wallet_transfer.spark_invoice)) = lower(btrim(page.invoice))
 ) AS sent
 FROM page
 ORDER BY page.created_at ASC, page.payment_hash ASC`,
       [
         before.toISOString(),
-        (after?.createdAt ?? new Date(0)).toISOString(),
+        (after?.createdAt ?? since).toISOString(),
         after?.paymentHash ?? '',
         limit,
       ],
@@ -830,7 +845,7 @@ JOIN message_invoice ON message_invoice.payment_hash = spark_invoice.payment_has
 JOIN wallet_transfer ON wallet_transfer.account_id = message_invoice.payer_account_id
 WHERE spark_invoice.payment_hash = $1 AND message_invoice.result = 'ok'
 AND wallet_transfer.direction = 'out' AND wallet_transfer.status IN ('pending', 'completed')
-AND wallet_transfer.spark_invoice = spark_invoice.invoice`,
+AND lower(btrim(wallet_transfer.spark_invoice)) = lower(btrim(spark_invoice.invoice))`,
       [paymentHash],
     );
     const sentAt = rows[0]?.sent_at ?? null;

@@ -7760,8 +7760,8 @@ ingest is not guaranteed:
 - A Spark receipt is built and ingested only by the Spark invoice worker. The
   worker ingests it again with growing delays (2 s, doubling up to 5 minutes)
   while its invoice is within `SPARK_INVOICE_WINDOW_MS` (1 hour) of issue, and
-  after that hour only when the recovery pass finds a stored outgoing Spark
-  transfer of the payer that names the invoice. After 24 refusals the process
+  after that hour, up to 90 days after issue, only when the recovery pass finds
+  a stored outgoing Spark transfer of the payer that names the invoice. After 24 refusals the process
   stops trying it until it restarts. It publishes the receipt to relays only
   after it was credited. While a Spark receipt stays rejected its sats reached
   the author, but the note gets no receipt and no sats, and the payer no
@@ -8654,17 +8654,31 @@ current `account.spark_pubkey`, or, without a `spark_invoice` row, one for an
 address of the LNURL server whose `message_invoice.created_at` is at or before
 a `previous_wallet.replaced_at` of the giver. A new invoice for the current
 wallet is minted only once the old one is known to be unpaid, open or expired:
-the LNURL server answers that its Lightning invoice has not settled and, when
-it has a Spark invoice, the Spark coordinator reports that one `not_found` or
-`returned`. Any other status and any failed or missing answer (each request
-ends after 3 s) count as possibly paid, and the share answers the **409**
-below, mints nothing, and logs `repayment.replaced_wallet_bill.open`. When the
+the LNURL server answers `/verify/<payment_hash>` with **200** and a JSON body
+that holds `settled: false` and no `status: "ERROR"` and, when it has a Spark
+invoice, the Spark coordinator reports that one `not_found` or `returned`. Any
+other answer counts as possibly paid: a body without a boolean `settled`, an
+error body, the **404** `{ "status": "ERROR", "reason": "Not found" }` the
+LNURL server sends for a payment hash it does not know, any other coordinator
+status, and a failed or missing answer (each request ends after 3 s). The share
+then answers the **409** below, mints nothing, and logs
+`repayment.replaced_wallet_bill.open`. When the
 coordinator reports `finalized`, the api also sets
 `spark_invoice.created_at` of that open row to now, so the Spark invoice
 worker watches it again and credits the payment (see
 [Free in-app payments](#free-in-app-payments)); after that the share counts as
 paid. An old invoice stored without a payment hash cannot be asked about and
 counts as unpaid once it has expired.
+
+Limit: expiry alone does not free a share. The LNURL server and the
+coordinator are asked about an expired old invoice like about an open one, and
+once both answer as above the share is billed for the current wallet. The share
+keeps answering **409** while that is not known, however old the invoice is:
+when it was paid over Lightning to the replaced wallet (the receipt from the
+relay is signed for the old wallet and stays refused), when the coordinator
+reports `mismatched` or an unknown status, or when the LNURL server no longer
+knows the payment hash. An operator who has established that the invoice was
+paid settles it with `POST /debug/invoices/settle`, which credits the share.
 
 Missing or invalid Bearer → **401** `{ "error": "Unauthorized" }`, including when `:id` is not a UUID.
 Unknown id, a non-UUID after a valid session, a note that is not a live repayable ask, a credit that is not funded yet, or a caller who is not the author → **404** `{ "error": "Not found" }`. GET of that same unfunded credit stays **200**.
@@ -10430,13 +10444,17 @@ before the bill was issued and a key of any other account stay refused.
 request cannot become a receipt (`spark.receipt.invalid`), is tried again after
 2 s, then after a delay that doubles up to 5 minutes. After 24 refusals the
 process logs `spark.receipt.given_up { paymentHash, refusals }` once and does
-not try that row again until it restarts.
+not try that row again until it restarts. The counts live in the process; at
+the end of each recovery pass the counts of rows that neither the 60-minute
+read nor that pass returned are dropped.
 
 **Recovery.** Every 10 s the worker also reads one page of at most 100 open
-rows older than the 60 minutes, oldest first; after the last page it pauses 5
-minutes and starts again. Only rows whose Spark invoice an outgoing
-`wallet_transfer` row of the bill's payer names (`pending` or `completed`: a
-transfer stays `pending` until the receiver claims it) are asked about, and
+rows older than the 60 minutes and at most 90 days old
+(`SPARK_RECOVERY_MAX_AGE_MS`, by `spark_invoice.created_at`), oldest first;
+after the last page it pauses 5 minutes and starts again. Only rows whose Spark
+invoice an outgoing `wallet_transfer` row of the bill's payer names (`pending`
+or `completed`: a transfer stays `pending` until the receiver claims it; both
+invoice strings are compared trimmed and in lower case) are asked about, and
 only `FINALIZED` settles one, through the same steps as above. A settled row
 is no longer open and its payment hash is claimed once, so running the pass
 again credits nothing twice. A failure logs `spark.recovery.failed` and does

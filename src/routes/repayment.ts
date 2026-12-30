@@ -28,6 +28,7 @@ import { fiatToSats, type GoalFiatCode } from '@/lib/goal-rate';
 import { logEvent } from '@/lib/log';
 import type { FetchFn } from '@/lib/lnurlp';
 import { requestZapInvoice } from '@/lib/lnurl-pay';
+import { callLnurlServer } from '@/lib/lnurl-server';
 import type { MessageRow } from '@/lib/message';
 import type { MessageInvoiceAttempt, MessageStore } from '@/lib/message-store';
 import { ensureAccountNostrKey } from '@/lib/nostr/keys';
@@ -37,7 +38,6 @@ import { signEventForAccount } from '@/lib/nostr/sign';
 import { buildZapRequest, serializeZapRequest } from '@/lib/nostr/zap-request';
 import type { VerifiedEvent } from 'nostr-tools/pure';
 import { normalizeSignedEvent } from '@/lib/nostr/publish';
-import { verifyLightningPayment } from '@/lib/pos-paid-worker';
 import { CANNOT_RECEIVE, lnurlServerFetch, receivingAddress } from '@/lib/receiving-address';
 import { issueSparkInvoice } from '@/lib/spark-invoice';
 import type { SparkInvoiceStore } from '@/lib/spark-invoice-store';
@@ -191,6 +191,38 @@ const REPLACED_BILL_TIMEOUT_MS = 3_000;
 /** Old bills the LNURL server is asked about at the same time. */
 const REPLACED_BILL_VERIFY_BATCH = 10;
 
+/** Account rows of givers already read in one request, over all its credits. */
+interface GiverReads {
+  /** Account id → its account, or undefined when there is none. */
+  accounts: Map<string, Account | undefined>;
+  /** Account id → newest `previous_wallet.replaced_at` (epoch ms), 0 without one. */
+  lastReplacedAt: Map<string, number>;
+}
+
+/** Nothing read yet. */
+function newGiverReads(): GiverReads {
+  return { accounts: new Map(), lastReplacedAt: new Map() };
+}
+
+/**
+ * The account of one giver, read at most once per {@link GiverReads}.
+ *
+ * @param deps - Auth store.
+ * @param reads - What the request has read already.
+ * @param accountId - Giver account id.
+ * @returns The account, or undefined when there is none.
+ */
+async function readGiver(
+  deps: RepaymentDeps,
+  reads: GiverReads,
+  accountId: string,
+): Promise<Account | undefined> {
+  if (!reads.accounts.has(accountId)) {
+    reads.accounts.set(accountId, await deps.authStore.getAccount(accountId));
+  }
+  return reads.accounts.get(accountId);
+}
+
 /**
  * The repayment bills that pay a wallet their giver has replaced since.
  *
@@ -199,15 +231,20 @@ const REPLACED_BILL_VERIFY_BATCH = 10;
  * current key. A bill of the LNURL server without a Spark invoice belongs to
  * a replaced wallet when a `previous_wallet` row of the giver was replaced at
  * or after the bill was issued. A bill of any other address is left to the
- * address check of the pay routes.
+ * address check of the pay routes, and a bill of an account without a share
+ * in the schedule is no bill of a share.
  *
  * @param deps - Auth store, and the optional LNURL server and Spark invoice store.
  * @param attempts - Invoice attempts of one credit.
+ * @param giverIds - Accounts with a share in the schedule.
+ * @param reads - Giver accounts the request has read already.
  * @returns The guard of the request, with nothing asked yet.
  */
 async function replacedBillGuard(
   deps: RepaymentDeps,
   attempts: readonly MessageInvoiceAttempt[],
+  giverIds: { has(accountId: string): boolean },
+  reads: GiverReads,
 ): Promise<ReplacedBillGuard> {
   const attemptIds = new Set<string>();
   const guard: ReplacedBillGuard = { attemptIds, unpaid: new Map() };
@@ -215,7 +252,7 @@ async function replacedBillGuard(
     (attempt) =>
       attempt.result === 'ok' &&
       attempt.pr !== null &&
-      parseRepaymentDescription(attempt.description) !== null,
+      giverIds.has(parseRepaymentDescription(attempt.description)?.recipientAccountId ?? ''),
   );
   if (deps.lnurlServer === undefined || bills.length === 0) {
     return guard;
@@ -230,16 +267,12 @@ async function replacedBillGuard(
   const billedKeys = new Map<string | null, string>(
     sparkRows.map((row) => [row.paymentHash, row.receiverPubkey]),
   );
-  const currentKeys = new Map<string, string | null | undefined>();
-  const lastReplacedAt = new Map<string, number>();
+  const { lastReplacedAt } = reads;
   for (const bill of bills) {
     const giverId = bill.authorAccountId;
     const billedKey = billedKeys.get(bill.paymentHash);
     if (billedKey !== undefined) {
-      if (!currentKeys.has(giverId)) {
-        currentKeys.set(giverId, (await deps.authStore.getAccount(giverId))?.sparkPubkey);
-      }
-      if (currentKeys.get(giverId) !== billedKey) {
+      if ((await readGiver(deps, reads, giverId))?.sparkPubkey !== billedKey) {
         attemptIds.add(bill.id);
       }
       continue;
@@ -258,14 +291,57 @@ async function replacedBillGuard(
   return guard;
 }
 
+/** What the LNURL server says about an old bill; `failed` is no answer at all. */
+type OldBillAnswer = 'unpaid' | 'unclear' | 'failed';
+
+/**
+ * Ask the LNURL server about one old bill (LUD-21 `/verify`), read strictly:
+ * a new bill follows only from an explicit "not settled".
+ *
+ * `verifyLightningPayment` reads every 200 JSON body without `settled: true`
+ * as open, which is safe for a watch that asks again but not here.
+ *
+ * @param lnurlServer - LNURL server configuration.
+ * @param fetchImpl - Fetch for the LNURL server.
+ * @param paymentHash - BOLT11 payment hash of the bill.
+ * @returns `unpaid` for a 200 JSON object with `settled: false` that is no
+ *   `ERROR`; `failed` when the server did not answer or answered 5xx;
+ *   `unclear` for everything else, also the 404 of a hash it does not know.
+ */
+async function askOldBill(
+  lnurlServer: LnurlServerConfig,
+  fetchImpl: FetchFn,
+  paymentHash: string,
+): Promise<OldBillAnswer> {
+  const result = await callLnurlServer(lnurlServer, fetchImpl, {
+    method: 'GET',
+    segments: ['verify', paymentHash],
+    timeoutMs: REPLACED_BILL_TIMEOUT_MS,
+  });
+  if (!result.ok || result.status >= 500) {
+    return 'failed';
+  }
+  if (result.status !== 200) {
+    return 'unclear';
+  }
+  try {
+    const body = JSON.parse(result.body) as { status?: unknown; settled?: unknown } | null;
+    return body?.settled === false && body.status !== 'ERROR' ? 'unpaid' : 'unclear';
+  } catch {
+    return 'unclear';
+  }
+}
+
 /**
  * Ask whether bills for a replaced wallet were paid, each payment hash once
  * per request.
  *
- * A bill is known to be unpaid only when the LNURL server answers that its
- * Lightning invoice has not settled and, when it has a Spark invoice, the
- * Spark coordinator reports that invoice `not_found` or `returned`. No
- * answer, `pending`, `finalized`, and every other status mean it may be paid.
+ * A bill is known to be unpaid only when the LNURL server answers explicitly
+ * that its Lightning invoice has not settled ({@link askOldBill}) and, when it
+ * has a Spark invoice, the Spark coordinator reports that invoice `not_found`
+ * or `returned`. No answer, an answer that does not say so, `pending`,
+ * `finalized`, and every other status mean it may be paid. Expiry changes
+ * nothing about that: an expired bill is asked about like an open one.
  * A `finalized` Spark invoice of an open `spark_invoice` row is put back into
  * the watch window of the Spark invoice worker (`created_at` moves to now), which
  * credits it. After a batch without any answer the LNURL server is not
@@ -288,21 +364,14 @@ async function checkReplacedBills(
   let answering = true;
   for (let i = 0; i < hashes.length; i += REPLACED_BILL_VERIFY_BATCH) {
     const batch = hashes.slice(i, i + REPLACED_BILL_VERIFY_BATCH);
-    const outcomes: Awaited<ReturnType<typeof verifyLightningPayment>>[] = answering
+    const answers: OldBillAnswer[] = answering
       ? await Promise.all(
-          batch.map((hash) =>
-            verifyLightningPayment(
-              // Only bills of a configured LNURL server are in the guard.
-              deps.lnurlServer as LnurlServerConfig,
-              fetchImpl,
-              hash,
-              REPLACED_BILL_TIMEOUT_MS,
-            ),
-          ),
+          // Only bills of a configured LNURL server are in the guard.
+          batch.map((hash) => askOldBill(deps.lnurlServer as LnurlServerConfig, fetchImpl, hash)),
         )
       : [];
-    answering = outcomes.some((outcome) => outcome !== 'failed');
-    batch.forEach((hash, index) => guard.unpaid.set(hash, outcomes[index] === 'open'));
+    answering = answers.some((answer) => answer !== 'failed');
+    batch.forEach((hash, index) => guard.unpaid.set(hash, answers[index] === 'unpaid'));
   }
   const store = deps.sparkInvoices;
   const operatorUrl = deps.sparkOperatorUrl;
@@ -394,16 +463,18 @@ function isClaimOnlyRepaymentAttempt(
  *
  * @param deps - Auth store and the optional LNURL server.
  * @param accountIds - Accounts to check; repeats are read once.
+ * @param reads - Giver accounts the request has read already.
  * @returns Account id → `sparkPubkeyVerifiedAt`, or null when it cannot receive.
  */
 async function receiverMap(
   deps: RepaymentDeps,
   accountIds: readonly string[],
+  reads: GiverReads,
 ): Promise<Map<string, number | null>> {
   const result = new Map<string, number | null>();
   for (const id of accountIds) {
     if (!result.has(id)) {
-      const account = await deps.authStore.getAccount(id);
+      const account = await readGiver(deps, reads, id);
       result.set(
         id,
         account === undefined || receivingAddress(account, deps.lnurlServer) === null
@@ -428,6 +499,7 @@ async function receiverMap(
  * @param row - Funded credit note.
  * @param nowMs - Clock.
  * @param snapshot - Optional already-read debt and settlement rows.
+ * @param reads - Giver accounts the request has read already (default: none).
  * @returns The plan, or `unavailable` when the debt cannot be computed.
  */
 function duePlan(
@@ -435,18 +507,21 @@ function duePlan(
   row: MessageRow,
   nowMs: number,
   snapshot: DuePlanSnapshot,
+  reads?: GiverReads,
 ): Promise<DuePlan>;
 function duePlan(
   deps: RepaymentDeps,
   row: MessageRow,
   nowMs: number,
   snapshot?: undefined,
+  reads?: GiverReads,
 ): Promise<DuePlan | 'unavailable'>;
 async function duePlan(
   deps: RepaymentDeps,
   row: MessageRow,
   nowMs: number,
   snapshot?: DuePlanSnapshot,
+  reads: GiverReads = newGiverReads(),
 ): Promise<DuePlan | 'unavailable'> {
   const termDays = row.goalTermDays as number;
   const fundedAt = row.goalFundedAt as Date;
@@ -459,7 +534,12 @@ async function duePlan(
   }
   const schedule = repaymentSchedule(termDays, owed);
   const invoiceAttempts = await deps.store.listInvoiceAttemptsForMessage(row.id);
-  const guard = await replacedBillGuard(deps, invoiceAttempts);
+  const receivers = await receiverMap(
+    deps,
+    schedule.map((slice) => slice.accountId),
+    reads,
+  );
+  const guard = await replacedBillGuard(deps, invoiceAttempts, receivers, reads);
   const sharesWithParts = new Set(
     parts.map((part) => `${part.dayIndex}:${part.recipientAccountId}`),
   );
@@ -477,10 +557,6 @@ async function duePlan(
     list.push({ partIndex: part.partIndex, units: part.units });
     partsByShare.set(key, list);
   }
-  const receivers = await receiverMap(
-    deps,
-    schedule.map((slice) => slice.accountId),
-  );
   const startMs = repaymentStartMs(fundedAt.getTime());
   const shares: ShareState[] = [];
   for (const slice of schedule) {
@@ -697,8 +773,9 @@ export async function repaymentStatus(routeDeps: RepaymentDeps, c: Context): Pro
   const partKeys = new Set(parts.map((part) => `${part.dayIndex}:${part.recipientAccountId}`));
   const lines = creditLedgerLines(row, nowMs, owed, paid, parts);
   const names = new Map<string, { name: string; username: string | null; canReceive: boolean }>();
+  const reads = newGiverReads();
   for (const payer of payers) {
-    names.set(payer.accountId, await publicGiver(deps, payer.accountId));
+    names.set(payer.accountId, await publicGiver(deps, payer.accountId, reads));
   }
   const owedById = new Map(owed.map((payer) => [payer.accountId, payer.units]));
   const fiat = isFiatCredit(row);
@@ -719,7 +796,7 @@ export async function repaymentStatus(routeDeps: RepaymentDeps, c: Context): Pro
   let price: Awaited<ReturnType<typeof sharePricer>> | null = null;
   let dueShares = new Map<string, ShareState>();
   if (fundedAt !== null) {
-    const plan = await duePlan(deps, row, nowMs, { owed, paid, parts });
+    const plan = await duePlan(deps, row, nowMs, { owed, paid, parts }, reads);
     dueShares = new Map(
       plan.due.map((share) => [`${share.dayIndex}:${share.accountId}`, share] as const),
     );
@@ -809,8 +886,9 @@ export async function repaymentStatus(routeDeps: RepaymentDeps, c: Context): Pro
 async function publicGiver(
   deps: RepaymentDeps,
   accountId: string,
+  reads: GiverReads = newGiverReads(),
 ): Promise<{ name: string; username: string | null; canReceive: boolean }> {
-  const account = await deps.authStore.getAccount(accountId);
+  const account = await readGiver(deps, reads, accountId);
   if (account === undefined) {
     return { name: '', username: null, canReceive: false };
   }
@@ -2191,12 +2269,14 @@ async function invoicePartsPricer(
  * @param deps - Store, auth, spot store, and the optional LNURL server.
  * @param row - Live repayable ask of the caller.
  * @param nowMs - Clock.
+ * @param reads - Giver accounts the request has read already.
  * @returns The row, null, or `unavailable` when the debt cannot be computed.
  */
 async function loanRow(
   deps: MyLoansRouteDeps,
   row: MessageRow,
   nowMs: number,
+  reads: GiverReads,
 ): Promise<Record<string, unknown> | null | 'unavailable'> {
   const fiat = isFiatCredit(row);
   const cents = (units: bigint): string | null => (fiat ? formatCents(units) : null);
@@ -2243,6 +2323,7 @@ async function loanRow(
     const receivers = await receiverMap(
       deps,
       named.map((payer) => payer.accountId),
+      reads,
     );
     const payable = named.filter((payer) => receivers.get(payer.accountId) !== null);
     // The rate is read only when there is a debt to price. An unavailable
@@ -2286,7 +2367,7 @@ async function loanRow(
       next: null,
     };
   }
-  const plan = await duePlan(deps, row, nowMs);
+  const plan = await duePlan(deps, row, nowMs, undefined, reads);
   if (plan === 'unavailable') {
     return 'unavailable';
   }
@@ -2358,6 +2439,7 @@ async function loanRow(
  * @param deps - Store, auth, spot store, and the optional LNURL server.
  * @param account - The caller.
  * @param nowMs - Clock.
+ * @param reads - Giver accounts the request has read already.
  * @returns Share and loan counts and their sats (null when a fiat share has no
  *   rate), or `unavailable` when a loan's debt cannot be computed.
  */
@@ -2365,6 +2447,7 @@ async function lenderWaiting(
   deps: MyLoansRouteDeps,
   account: Account,
   nowMs: number,
+  reads: GiverReads,
 ): Promise<{ shares: number; loans: number; sats: number | null } | 'unavailable'> {
   if (receivingAddress(account, deps.lnurlServer) !== null) {
     return { shares: 0, loans: 0, sats: 0 };
@@ -2392,7 +2475,7 @@ async function lenderWaiting(
     if (!payers.some((payer) => payer.accountId === account.id)) {
       continue;
     }
-    const plan = await duePlan(deps, row, nowMs);
+    const plan = await duePlan(deps, row, nowMs, undefined, reads);
     if (plan === 'unavailable') {
       return 'unavailable';
     }
@@ -2471,6 +2554,8 @@ export function myLoansRoutes(deps: MyLoansRouteDeps): Hono {
     }
     const nowMs = deps.now();
     const oneRate = withOneRate(deps);
+    // One read per giver, however many loans of the response name them.
+    const reads = newGiverReads();
     try {
       const authored = await deps.store.listAuthoredMessages(account.id);
       const loans: Record<string, unknown>[] = [];
@@ -2483,7 +2568,7 @@ export function myLoansRoutes(deps: MyLoansRouteDeps): Hono {
         ) {
           continue;
         }
-        const loan = await loanRow(oneRate, row, nowMs);
+        const loan = await loanRow(oneRate, row, nowMs, reads);
         if (loan === 'unavailable') {
           return c.json({ error: 'Ask amount is unavailable' }, 503);
         }
@@ -2491,7 +2576,7 @@ export function myLoansRoutes(deps: MyLoansRouteDeps): Hono {
           loans.push(loan);
         }
       }
-      const waiting = await lenderWaiting(oneRate, account, nowMs);
+      const waiting = await lenderWaiting(oneRate, account, nowMs, reads);
       if (waiting === 'unavailable') {
         return c.json({ error: 'Ask amount is unavailable' }, 503);
       }

@@ -2570,27 +2570,33 @@ describe('PostgresSparkInvoiceStore sent invoices', () => {
           amountSats: 21,
           counterpartyPubkey: `02${'a'.repeat(64)}`,
           counterpartyPubkeys: [`02${'a'.repeat(64)}`],
-          sparkInvoice: invoiceOf(paymentHash),
+          // One transfer names its invoice in another case and with spaces around it.
+          sparkInvoice:
+            name === 'completed'
+              ? ` ${invoiceOf(paymentHash).toUpperCase()} `
+              : invoiceOf(paymentHash),
           transferCreatedAt: sentAt,
           transferUpdatedAt: null,
           seenAt: sentAt,
         });
       }
 
-      const first = await store.listSentBefore(new Date(issuedAt.getTime() + 60_000), null, 3);
+      const before = new Date(issuedAt.getTime() + 60_000);
+      const first = await store.listSentBefore(issuedAt, before, null, 3);
       expect(first.rows.map((row) => row.paymentHash)).toEqual([hashes.pending, hashes.completed]);
       expect(first.next).toEqual({
         createdAt: new Date(issuedAt.getTime() + 2),
         paymentHash: hashes.returned,
       });
-      const second = await store.listSentBefore(
-        new Date(issuedAt.getTime() + 60_000),
-        first.next,
-        3,
-      );
+      const second = await store.listSentBefore(issuedAt, before, first.next, 3);
       expect(second).toEqual({ rows: [], next: null });
+      // Rows issued before the lower bound are not read.
+      expect(
+        await store.listSentBefore(new Date(issuedAt.getTime() + 10), before, null, 3),
+      ).toEqual({ rows: [], next: null });
 
       expect(await store.sentAt(hashes.pending)).toEqual(sentAt);
+      expect(await store.sentAt(hashes.completed)).toEqual(sentAt);
       expect(await store.sentAt(hashes.returned)).toBeNull();
       expect(await store.sentAt(hashes.foreign)).toBeNull();
       expect(
@@ -2601,7 +2607,7 @@ describe('PostgresSparkInvoiceStore sent invoices', () => {
 
       // A settled row leaves the pass.
       expect(await store.markSettled(hashes.pending, null, 'cd'.repeat(32))).toBe(true);
-      const again = await store.listSentBefore(new Date(issuedAt.getTime() + 60_000), null, 100);
+      const again = await store.listSentBefore(issuedAt, before, null, 100);
       expect(again.rows.map((row) => row.paymentHash)).toEqual([hashes.completed]);
     } finally {
       const all = Object.values(hashes);

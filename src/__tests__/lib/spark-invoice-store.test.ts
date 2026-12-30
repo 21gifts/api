@@ -126,7 +126,8 @@ describe('InMemorySparkInvoiceStore', () => {
     const sentTime = new Date(T0 - 5);
     const store = new InMemorySparkInvoiceStore(
       new Map([
-        ['ib', sentTime],
+        // Stored by the wallet app in another case and with spaces.
+        [' IB ', sentTime],
         ['ic', null],
         ['settled', sentTime],
         ['fresh', sentTime],
@@ -140,13 +141,17 @@ describe('InMemorySparkInvoiceStore', () => {
     await store.markSettled('s', null, 'e');
     await store.issue(issue({ paymentHash: 'f', invoice: 'fresh', createdAt: new Date(T0) }));
 
-    const first = await store.listSentBefore(new Date(T0), null, 2);
+    const since = new Date(T0 - 20);
+    const first = await store.listSentBefore(since, new Date(T0), null, 2);
     expect(first.rows.map((r) => r.paymentHash)).toEqual(['b']);
     expect(first.next).toEqual({ createdAt: at, paymentHash: 'b' });
-    const second = await store.listSentBefore(new Date(T0), first.next, 2);
+    const second = await store.listSentBefore(since, new Date(T0), first.next, 2);
     expect(second.rows.map((r) => r.paymentHash)).toEqual(['c']);
     expect(second.next).toBeNull();
-    expect(await store.listSentBefore(new Date(0), null, 2)).toEqual({ rows: [], next: null });
+    const empty = { rows: [], next: null };
+    expect(await store.listSentBefore(new Date(0), new Date(0), null, 2)).toEqual(empty);
+    // Every open row but the fresh one was issued before this lower bound.
+    expect(await store.listSentBefore(new Date(T0 - 9), new Date(T0), null, 2)).toEqual(empty);
 
     expect(await store.sentAt('b')).toEqual(sentTime);
     expect(await store.sentAt('c')).toBeNull();
@@ -456,22 +461,26 @@ describe('PostgresSparkInvoiceStore', () => {
       { ...sqlRow('h1', T0 - 20), sent: true },
       { ...sqlRow('h2', T0 - 10), sent: false },
     ];
-    const page = await store.listSentBefore(new Date(T0), null, 2);
+    const since = new Date(T0 - 30);
+    const page = await store.listSentBefore(since, new Date(T0), null, 2);
     expect(page.rows.map((r) => r.paymentHash)).toEqual(['h1']);
     expect(page.next).toEqual({ createdAt: new Date(T0 - 10), paymentHash: 'h2' });
     expect(sql.queries[0]?.text).toContain("WHERE status = 'open' AND created_at < $1");
     expect(sql.queries[0]?.text).toContain(
       "wallet_transfer.direction = 'out' AND wallet_transfer.status IN ('pending', 'completed')",
     );
+    expect(sql.queries[0]?.text).toContain(
+      'lower(btrim(wallet_transfer.spark_invoice)) = lower(btrim(page.invoice))',
+    );
     expect(sql.queries[0]?.params).toEqual([
       new Date(T0).toISOString(),
-      new Date(0).toISOString(),
+      since.toISOString(),
       '',
       2,
     ]);
 
     sql.rows = [];
-    expect(await store.listSentBefore(new Date(T0), page.next, 2)).toEqual({
+    expect(await store.listSentBefore(since, new Date(T0), page.next, 2)).toEqual({
       rows: [],
       next: null,
     });
@@ -488,6 +497,9 @@ describe('PostgresSparkInvoiceStore', () => {
     const store = new PostgresSparkInvoiceStore(sql);
     expect(await store.sentAt('h1')).toBeNull();
     expect(sql.queries[0]?.text).toContain('MIN(wallet_transfer.transfer_created_at)');
+    expect(sql.queries[0]?.text).toContain(
+      'lower(btrim(wallet_transfer.spark_invoice)) = lower(btrim(spark_invoice.invoice))',
+    );
     expect(sql.queries[0]?.params).toEqual(['h1']);
     sql.rows = [{ sent_at: null }];
     expect(await store.sentAt('h1')).toBeNull();

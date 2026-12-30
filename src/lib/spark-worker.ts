@@ -11,7 +11,8 @@
  *
  * A row that left that window while it was paid but never credited is found
  * again by a bounded pass over the older open rows
- * ({@link SPARK_RECOVERY_PAGE} rows per {@link SPARK_RECOVERY_INTERVAL_MS}):
+ * ({@link SPARK_RECOVERY_PAGE} rows per {@link SPARK_RECOVERY_INTERVAL_MS},
+ * issued within the last {@link SPARK_RECOVERY_MAX_AGE_MS}):
  * when a stored outgoing transfer of the payer names the invoice, the worker
  * asks the coordinator about it once more, and `FINALIZED` stays the only
  * proof of payment. A receipt the ingest keeps refusing is tried again with
@@ -54,6 +55,13 @@ export const SPARK_INVOICE_WINDOW_MS = 60 * 60_000;
 
 /** Open rows older than the window that one recovery page reads. */
 export const SPARK_RECOVERY_PAGE = 100;
+
+/**
+ * Age up to which the recovery pass reads open rows (90 days). It is far above
+ * the lifetime of any bill and of any stuck payment seen so far, and it keeps
+ * one pass from growing with the table for ever.
+ */
+export const SPARK_RECOVERY_MAX_AGE_MS = 90 * 24 * 60 * 60_000;
 
 /** Pause between two recovery pages of one pass. */
 export const SPARK_RECOVERY_INTERVAL_MS = 10_000;
@@ -103,15 +111,20 @@ export interface SparkWorkerDeps {
 
 /** What the worker remembers between ticks; it lives as long as the process. */
 export interface SparkWorkerState {
-  /** Refused receipts by payment hash: how often, and when to try again (epoch ms). */
-  refusals: Map<string, { count: number; retryAt: number }>;
-  /** Position of the recovery pass and when its next page is due (epoch ms). */
-  recovery: { after: SparkInvoiceCursor | null; dueAt: number };
+  /**
+   * Refused receipts by payment hash: how often, when to try again (epoch ms),
+   * and the number of the recovery pass in which the row was last read. An
+   * entry whose row neither the window nor a whole recovery pass read is
+   * dropped at the end of that pass.
+   */
+  refusals: Map<string, { count: number; retryAt: number; pass: number }>;
+  /** Number and position of the recovery pass, and when its next page is due (epoch ms). */
+  recovery: { pass: number; after: SparkInvoiceCursor | null; dueAt: number };
 }
 
 /** State of a worker that has not run a tick. */
 function newSparkWorkerState(): SparkWorkerState {
-  return { refusals: new Map(), recovery: { after: null, dueAt: 0 } };
+  return { refusals: new Map(), recovery: { pass: 0, after: null, dueAt: 0 } };
 }
 
 /**
@@ -133,19 +146,52 @@ function noteRefusal(deps: SparkWorkerDeps, state: SparkWorkerState, paymentHash
   state.refusals.set(paymentHash, {
     count,
     retryAt: givenUp ? Number.POSITIVE_INFINITY : deps.now() + delay,
+    pass: state.recovery.pass,
   });
   if (givenUp) {
     logEvent('spark.receipt.given_up', { paymentHash, refusals: count });
   }
 }
 
-/** The rows whose last refusal, if any, is far enough back to try them again at `now`. */
+/**
+ * The rows whose last refusal, if any, is far enough back to try them again.
+ * Notes on each refusal entry that its row was read in the current recovery
+ * pass, so {@link endRecoveryPass} keeps it.
+ *
+ * @param state - Worker state.
+ * @param rows - Rows just read, from the window or a recovery page.
+ * @param now - Clock of the tick in epoch milliseconds.
+ * @returns The rows to ask the coordinator about.
+ */
 function dueRows(
   state: SparkWorkerState,
   rows: readonly SparkInvoiceRow[],
   now: number,
 ): SparkInvoiceRow[] {
-  return rows.filter((row) => (state.refusals.get(row.paymentHash)?.retryAt ?? 0) <= now);
+  return rows.filter((row) => {
+    const refusal = state.refusals.get(row.paymentHash);
+    if (refusal === undefined) {
+      return true;
+    }
+    refusal.pass = state.recovery.pass;
+    return refusal.retryAt <= now;
+  });
+}
+
+/**
+ * Close a recovery pass that read its last page: drop the refusals of rows
+ * neither the window nor this pass read (settled elsewhere, too old, or without
+ * a stored transfer), so the map holds only rows the worker still reads.
+ *
+ * @param state - Worker state.
+ */
+function endRecoveryPass(state: SparkWorkerState): void {
+  for (const [paymentHash, refusal] of state.refusals) {
+    if (refusal.pass !== state.recovery.pass) {
+      state.refusals.delete(paymentHash);
+    }
+  }
+  state.recovery.pass += 1;
 }
 
 /**
@@ -334,7 +380,8 @@ async function pollFinalized<Row extends { invoice: string }>(
  * Read one page of the open rows that left the window and settle the paid ones.
  *
  * Runs at most once per {@link SPARK_RECOVERY_INTERVAL_MS} and reads at most
- * {@link SPARK_RECOVERY_PAGE} open rows (`listSentBefore`). Only rows whose
+ * {@link SPARK_RECOVERY_PAGE} open rows (`listSentBefore`) issued within the
+ * last {@link SPARK_RECOVERY_MAX_AGE_MS}. Only rows whose
  * invoice a stored outgoing transfer of the payer names are asked about, and
  * only `finalized` settles one, through the same {@link settleRow} as in the
  * window: the payment hash is claimed once and a settled row is no longer
@@ -359,17 +406,18 @@ async function recoverSentRows(
   state.recovery.dueAt = now + SPARK_RECOVERY_INTERVAL_MS;
   try {
     const page = await deps.store.listSentBefore(
+      new Date(now - SPARK_RECOVERY_MAX_AGE_MS),
       new Date(now - SPARK_INVOICE_WINDOW_MS),
       state.recovery.after,
       SPARK_RECOVERY_PAGE,
     );
+    const due = dueRows(state, page.rows, now);
     state.recovery.after = page.next;
     if (page.next === null) {
       state.recovery.dueAt = now + SPARK_RECOVERY_PAUSE_MS;
+      endRecoveryPass(state);
     }
-    await pollFinalized(deps, dueRows(state, page.rows, now), (row, transferId) =>
-      settleRow(deps, state, row, transferId),
-    );
+    await pollFinalized(deps, due, (row, transferId) => settleRow(deps, state, row, transferId));
   } catch (error) {
     logEvent('spark.recovery.failed', errorLogFields(error));
   }

@@ -16263,6 +16263,68 @@ describe('wallet-backed receipt ingest', () => {
     const REPLACED_AT = 20_000;
     const NOW = 50_000;
 
+    /**
+     * The same rows behind a new store instance. Ingest decisions are remembered
+     * per instance, so this one starts without any, like a restarted process.
+     */
+    function afterRestart(store: InMemoryMessageStore): MessageStore {
+      return new Proxy(store, {
+        get: (target, property) => {
+          const value: unknown = Reflect.get(target, property, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+    }
+
+    /** A forum gift to the pinned account, billed before its wallet was replaced at `REPLACED_AT`. */
+    async function giftSetup() {
+      const store = new InMemoryMessageStore();
+      const auth = new InMemoryAuthStore();
+      await seedPinnedAccount(auth);
+      await replacePinnedWallet(auth, REPLACED_AT);
+      const messageId = await seedStore({
+        store,
+        auth,
+        accountId: PINNED.accountId,
+        createAccount: false,
+      });
+      await store.recordInvoiceAttempt({
+        id: 'inv-replaced-gift',
+        createdAt: new Date(BILLED_AT),
+        messageId,
+        payerAccountId: 'acc-replaced-payer',
+        authorAccountId: PINNED.accountId,
+        amountSats: 21,
+        lightningAddress: `${RECOVERY_USERNAME}@gifts.test`,
+        zapRequest: null,
+        result: 'ok',
+        httpStatus: 200,
+        pr: 'lnbc-replaced-gift',
+        paymentHash: PAYMENT_HASH,
+        description: null,
+        descriptionHash: null,
+        isNip57Invoice: true,
+        lnurlResponse: null,
+      });
+      mockedDecode.mockReturnValue({ paymentHash: PAYMENT_HASH, amountMsat: 21_000 });
+      const args = {
+        store,
+        auth,
+        querier: new RecordingQuerier(),
+        urls: URLS,
+        timeoutMs: 50,
+        now: () => NOW,
+        fetchImpl: walletFetch([]),
+        lnurlServer: LNURL,
+      };
+      const workerReceipt = {
+        paymentHash: PAYMENT_HASH,
+        receiverPubkey: PINNED.oldSparkPubkey,
+        paidAt: null,
+      };
+      return { store, messageId, args, workerReceipt };
+    }
+
     /** A repayment bill of `issuedAt` for the pinned giver, whose wallet was replaced at `REPLACED_AT`. */
     async function repaymentSetup(issuedAt: number) {
       const store = new InMemoryMessageStore();
@@ -16321,6 +16383,50 @@ describe('wallet-backed receipt ingest', () => {
         },
       ]);
       expect(await store.zapPaymentReceiptId(PAYMENT_HASH)).toBe(receipt.id);
+    });
+
+    it('credits a repayment once through the payment hash claim after a restart', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const { store, messageId, args } = await repaymentSetup(BILLED_AT);
+      const settle = vi.spyOn(store, 'settleRepaymentPaymentLocked');
+      const receipt = signedReceipt('lnbc-replaced-repay', 100, PINNED.oldSparkPubkey);
+      const receiptJson = JSON.stringify(receipt);
+      const workerReceipt = {
+        paymentHash: PAYMENT_HASH,
+        receiverPubkey: PINNED.oldSparkPubkey,
+        paidAt: new Date(30_000),
+      };
+      expect(await ingestZapReceipt(receipt, args, workerReceipt)).toBe(true);
+      const credited = await store.listRepayments(messageId);
+      expect(credited).toHaveLength(1);
+
+      // The process ended before the row was marked settled: the worker builds the same event again.
+      expect(
+        await ingestZapReceipt(
+          JSON.parse(receiptJson) as NostrEventFrame,
+          { ...args, store: afterRestart(store) },
+          { ...workerReceipt, paidAt: null },
+        ),
+      ).toBe(true);
+      // The claim itself was asked both times, not the remembered decision.
+      expect(settle).toHaveBeenCalledTimes(2);
+      expect(await store.listRepayments(messageId)).toEqual(credited);
+
+      // Another receipt for the same payment hash is refused by the claim.
+      expect(
+        await ingestZapReceipt(
+          signedReceipt('lnbc-replaced-repay', 100, PINNED.oldSparkPubkey),
+          { ...args, store: afterRestart(store) },
+          workerReceipt,
+        ),
+      ).toBe(false);
+      expect(settle).toHaveBeenCalledTimes(3);
+      expect(loggedEvents(warn)).toContainEqual(
+        expect.objectContaining({ event: 'nostr.zap.rejected', reason: 'settled' }),
+      );
+      expect(await store.listRepayments(messageId)).toEqual(credited);
+      expect(await store.zapPaymentReceiptId(PAYMENT_HASH)).toBe(receipt.id);
+      warn.mockRestore();
     });
 
     it('stores the current time for an unknown payment time and never a later one', async () => {
@@ -16383,56 +16489,85 @@ describe('wallet-backed receipt ingest', () => {
     });
 
     it('credits a forum gift and refuses the same receipt from a relay', async () => {
-      const store = new InMemoryMessageStore();
-      const auth = new InMemoryAuthStore();
-      await seedPinnedAccount(auth);
-      await replacePinnedWallet(auth, REPLACED_AT);
-      const messageId = await seedStore({
-        store,
-        auth,
-        accountId: PINNED.accountId,
-        createAccount: false,
-      });
-      await store.recordInvoiceAttempt({
-        id: 'inv-replaced-gift',
-        createdAt: new Date(BILLED_AT),
-        messageId,
-        payerAccountId: 'acc-replaced-payer',
-        authorAccountId: PINNED.accountId,
-        amountSats: 21,
-        lightningAddress: `${RECOVERY_USERNAME}@gifts.test`,
-        zapRequest: null,
-        result: 'ok',
-        httpStatus: 200,
-        pr: 'lnbc-replaced-gift',
-        paymentHash: PAYMENT_HASH,
-        description: null,
-        descriptionHash: null,
-        isNip57Invoice: true,
-        lnurlResponse: null,
-      });
-      mockedDecode.mockReturnValue({ paymentHash: PAYMENT_HASH, amountMsat: 21_000 });
-      const args = {
-        store,
-        auth,
-        querier: new RecordingQuerier(),
-        urls: URLS,
-        timeoutMs: 50,
-        now: () => NOW,
-        fetchImpl: walletFetch([]),
-        lnurlServer: LNURL,
-      };
+      const { store, messageId, args, workerReceipt } = await giftSetup();
       const receipt = signedReceipt('lnbc-replaced-gift', 100, PINNED.oldSparkPubkey);
       expect(await ingestZapReceipt(receipt, args)).toBe(false);
       expect((await store.getById(messageId))?.sats).toBe(0);
-      const workerReceipt = {
-        paymentHash: PAYMENT_HASH,
-        receiverPubkey: PINNED.oldSparkPubkey,
-        paidAt: null,
-      };
       expect(await ingestZapReceipt(receipt, args, workerReceipt)).toBe(true);
       expect(await ingestZapReceipt(receipt, args, workerReceipt)).toBe(true);
       expect((await store.getById(messageId))?.sats).toBe(21);
+    });
+
+    it('credits a forum gift once through the payment hash claim after a restart', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const { store, messageId, args, workerReceipt } = await giftSetup();
+      const claim = vi.spyOn(store, 'claimZapPayment');
+      const record = vi.spyOn(store, 'recordZapReceipt');
+      const receipt = signedReceipt('lnbc-replaced-gift', 100, PINNED.oldSparkPubkey);
+      const receiptJson = JSON.stringify(receipt);
+      expect(await ingestZapReceipt(receipt, args, workerReceipt)).toBe(true);
+
+      expect(
+        await ingestZapReceipt(
+          JSON.parse(receiptJson) as NostrEventFrame,
+          { ...args, store: afterRestart(store) },
+          workerReceipt,
+        ),
+      ).toBe(true);
+      // Both guards were asked again: the claim holds this receipt, the receipt row exists.
+      expect(claim).toHaveBeenCalledTimes(2);
+      expect(record).toHaveBeenCalledTimes(2);
+      expect((await store.listZapIngests(10)).map((row) => row.reason)).toContain('duplicate');
+      expect((await store.getById(messageId))?.sats).toBe(21);
+
+      expect(
+        await ingestZapReceipt(
+          signedReceipt('lnbc-replaced-gift', 100, PINNED.oldSparkPubkey),
+          { ...args, store: afterRestart(store) },
+          workerReceipt,
+        ),
+      ).toBe(false);
+      expect(claim).toHaveBeenCalledTimes(3);
+      expect(record).toHaveBeenCalledTimes(2);
+      expect(loggedEvents(warn)).toContainEqual(
+        expect.objectContaining({ event: 'nostr.zap.rejected', reason: 'settled' }),
+      );
+      expect((await store.getById(messageId))?.sats).toBe(21);
+      expect(await store.zapPaymentReceiptId(PAYMENT_HASH)).toBe(receipt.id);
+      warn.mockRestore();
+    });
+
+    it('reads the invoice of a forum gift again when the read before the provider check throws', async () => {
+      // Reads 1 and 2 look for a conversation gift and a repayment.
+      for (const { throwing, credited } of [
+        { throwing: [3], credited: true },
+        { throwing: [3, 4], credited: false },
+      ]) {
+        const { store, messageId, args, workerReceipt } = await giftSetup();
+        const read = store.findOkInvoiceByPaymentHash.bind(store);
+        let reads = 0;
+        vi.spyOn(store, 'findOkInvoiceByPaymentHash').mockImplementation(async (paymentHash) => {
+          reads += 1;
+          if (throwing.includes(reads)) {
+            throw new Error('lookup boom');
+          }
+          return read(paymentHash);
+        });
+        expect(
+          await ingestZapReceipt(
+            signedReceipt('lnbc-replaced-gift', 100, PINNED.oldSparkPubkey),
+            args,
+            workerReceipt,
+          ),
+        ).toBe(credited);
+        expect((await store.getById(messageId))?.sats).toBe(credited ? 21 : 0);
+        // Without the invoice the unchanged provider check decides, not an `error`.
+        expect((await store.listZapIngests(10))[0]).toMatchObject(
+          credited
+            ? { outcome: 'indexed', reason: null }
+            : { outcome: 'rejected', reason: 'pubkey' },
+        );
+      }
     });
 
     it('refuses a forum gift for the replaced wallet when no bill is stored', async () => {
