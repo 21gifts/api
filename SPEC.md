@@ -8672,7 +8672,10 @@ one, `not_found` or `returned`, and the LNURL server answers
 paid: a body without a boolean `settled`, an error body, the **404**
 `{ "status": "ERROR", "reason": "Not found" }` the LNURL server sends for a
 payment hash it does not know, any other coordinator status, and a failed or
-missing answer. The share then stays held with the same **409** and
+missing answer. An old invoice with a `spark_invoice` row also counts as
+possibly paid while free in-app payments are off: the row is still read, but
+there is no coordinator to ask, and the LNURL server cannot tell a payment
+through Spark. The share then stays held with the same **409** and
 `repayment.replaced_wallet_bill.open` is logged. When the coordinator reports
 `finalized`, the api also sets `spark_invoice.created_at` of that open row to
 now, so the Spark invoice worker watches it again and credits the payment (see
@@ -8692,7 +8695,12 @@ of the payer that names the invoice). When the row cannot be stored, the share
 stays held for this request and `message.invoice.record_failed` is logged.
 
 The questions are asked before the per-message lock is taken; under the lock
-only stored rows count. One request asks about at most **60** old invoices, in
+only stored rows count. The answers are inserted under that lock after the
+stored rows are read again, so requests that ask at the same time store one row
+per invoice. Whether an invoice pays a replaced wallet is decided again under
+the lock from the giver's current wallet, right before an invoice is handed out
+or minted, so a wallet replaced while the request plans holds the share as
+well. One request asks about at most **60** old invoices, in
 plan order and only those of shares it can bill, and spends at most **6 s** on
 all questions together: one coordinator query, then the LNURL server 10 at a
 time and not again after 10 without any answer, each question aborted after
@@ -10426,7 +10434,11 @@ URL; any other `SPARK_OPERATOR_URL` turns the feature off
 every `sparkInvoice` is `null` and no worker runs, and a heart
 (`POST /messages/:id/invoice` with `heart: true`) is refused with **503**
 `{ "error": "HEART_UNAVAILABLE" }` instead of falling back to Lightning (see
-[Hearts](#hearts)).
+[Hearts](#hearts)). `spark_invoice` rows stored while the feature was on stay
+as they are: the repayment routes still read them, so a bill that may have been
+paid through Spark is not billed again, and a payment of one is credited only
+after the feature is on again, within the bounds under **Recovery** or when a
+repayment request finds it `finalized`.
 
 **Spark invoice.** For a wallet-backed recipient, when `pr` is for exactly the
 invoiced amount, the three invoice routes store and return a Spark invoice next

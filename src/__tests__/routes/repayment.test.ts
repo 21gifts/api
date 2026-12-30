@@ -1263,6 +1263,9 @@ describe('repayment from the in-app wallet', () => {
     const latestSpot =
       options?.rates ??
       (options?.rate === true ? async () => spot({ USD: '100000.00' }) : async () => null);
+    const sparkStore =
+      options?.sparkStore ??
+      (options?.sparkInvoices === true ? new InMemorySparkInvoiceStore() : undefined);
     const app = new Hono()
       .route(
         '/messages',
@@ -1285,9 +1288,9 @@ describe('repayment from the in-app wallet', () => {
                   }),
             }),
           lnurlServer: LNURL_SERVER,
-          ...(options?.sparkInvoices === true || options?.sparkStore !== undefined
-            ? { sparkInvoices: options.sparkStore ?? new InMemorySparkInvoiceStore() }
-            : {}),
+          ...(sparkStore === undefined
+            ? {}
+            : { sparkInvoices: sparkStore, storedSparkInvoices: sparkStore }),
           ...(options?.sparkOperatorUrl === undefined
             ? {}
             : { sparkOperatorUrl: options.sparkOperatorUrl }),
@@ -1305,7 +1308,7 @@ describe('repayment from the in-app wallet', () => {
           now,
           fxSpot: { latest: latestSpot },
           lnurlServer: LNURL_SERVER,
-          ...(options?.sparkStore === undefined ? {} : { sparkInvoices: options.sparkStore }),
+          ...(sparkStore === undefined ? {} : { storedSparkInvoices: sparkStore }),
         }),
       );
     return { app, messages, auth, clock, fetched };
@@ -5787,6 +5790,141 @@ describe('repayment from the in-app wallet', () => {
         expect(
           (await messages.listRepayments(CREDIT)).map((paid) => [paid.dayIndex, paid.dueSats]),
         ).toEqual([[0, 150]]);
+      });
+    });
+
+    it('holds a share paid through Spark while free in-app payments are off', async () => {
+      await withBills(async () => {
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        const setup = await billedThenReplaced({ now: SUNDAY });
+        const { auth, messages, clock, net, sparkStore, old } = setup;
+        net.sparkStatus.set(old[0]?.sparkInvoice as string, 2);
+        /** The api started again on the same data with another configuration. */
+        const restarted = (env: Record<string, string>): Hono =>
+          createApp({
+            env: {
+              LNURL_SERVER_URL: LNURL_SERVER.baseUrl,
+              PUBLIC_BASE_URL: LNURL_SERVER.publicBaseUrl,
+              ...env,
+            },
+            authStore: auth,
+            messageStore: messages,
+            nostrKek: parseNostrKek('11'.repeat(32)),
+            now: () => clock.now,
+            fetchImpl: net.fetchImpl,
+            sparkInvoiceStore: sparkStore,
+            operatorSigners: null,
+          });
+
+        // The LNURL server would answer `settled: false`; that says nothing about Spark.
+        const off = restarted({});
+        for (const res of [
+          await post(off, SINGLE),
+          await post(off, DUE),
+          await payAmount(off, '150'),
+        ]) {
+          expect(res.status).toBe(409);
+          expect(await res.json()).toEqual(OPEN_PAYMENT);
+        }
+        expect(await storedUnpaid(messages)).toEqual([]);
+        expect([net.minted, net.operatorCalls]).toEqual([1, 0]);
+
+        // On again, the coordinator is asked and the worker credits the payment.
+        const on = restarted({
+          LNURL_ZAP_NSEC_HEX: '11'.repeat(32),
+          SPARK_OPERATOR_URL: OPERATOR_URL,
+        });
+        expect((await post(on, DUE)).status).toBe(409);
+        expect(await storedUnpaid(messages)).toEqual([]);
+        expect([net.minted, net.operatorCalls]).toEqual([1, 1]);
+        await tick(setup);
+        expect(
+          (await messages.listRepayments(CREDIT)).map((paid) => [paid.dayIndex, paid.dueSats]),
+        ).toEqual([[0, 150]]);
+        warn.mockRestore();
+      });
+    });
+
+    /** Let the giver replace the wallet after the next plan has read it. */
+    function replaceAfterPlanRead({
+      auth,
+      messages,
+      clock,
+    }: Pick<Billed, 'auth' | 'messages' | 'clock'>): void {
+      const claimOnly = messages.isClaimOnlyRepaymentInvoice.bind(messages);
+      vi.spyOn(messages, 'isClaimOnlyRepaymentInvoice').mockImplementationOnce(async (...args) => {
+        await replacePinnedWallet(auth, clock.now, {
+          accountId: WALLET_GIVER,
+          username: 'giver0',
+        });
+        return claimOnly(...args);
+      });
+    }
+
+    it('does not hand out an open bill whose wallet was replaced after planning', async () => {
+      await withBills(async () => {
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        const requests: [string, (app: Hono) => Promise<Response>][] = [
+          ['single', (app) => post(app, SINGLE)],
+          ['due', (app) => post(app, DUE)],
+          ['amount', (app) => payAmount(app, '150')],
+        ];
+        for (const spark of [true, false]) {
+          for (const [route, request] of requests) {
+            const name = `${route}, spark ${spark}`;
+            const net = network();
+            const setup = await loanSetup({
+              now: SUNDAY,
+              givers: [
+                { id: WALLET_GIVER, sats: 300, wallet: true, sparkPubkey: PINNED.oldSparkPubkey },
+              ],
+              fetchImpl: net.fetchImpl,
+              sparkInvoices: spark,
+            });
+            expect(await due(setup.app), name).toHaveLength(1);
+            setup.clock.now += 60_000;
+            replaceAfterPlanRead(setup);
+            const res = await request(setup.app);
+            expect(res.status, name).toBe(409);
+            expect(await res.json(), name).toEqual(OPEN_PAYMENT);
+            expect(net.minted, name).toBe(1);
+          }
+        }
+        warn.mockRestore();
+      });
+    });
+
+    it('keeps later days payable when a part bill was replaced after planning', async () => {
+      await withBills(async () => {
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        const net = network();
+        const setup = await loanSetup({
+          givers: [
+            { id: WALLET_GIVER, sats: 300, wallet: true, sparkPubkey: PINNED.oldSparkPubkey },
+          ],
+          fetchImpl: net.fetchImpl,
+          sparkInvoices: true,
+        });
+        expect((await payAmount(setup.app, '100')).status).toBe(200);
+        setup.clock.now += 60_000;
+        replaceAfterPlanRead(setup);
+        expect((await due(setup.app)).map((bill) => [bill.dayIndex, bill.pr])).toEqual([
+          [1, billPr(2, 150)],
+        ]);
+        expect(net.minted).toBe(2);
+        warn.mockRestore();
+      });
+    });
+
+    it('stores one answer per old bill when two requests ask at the same time', async () => {
+      await withBills(async () => {
+        const { app, messages, net } = await billedThenReplaced({ now: SUNDAY });
+        const [first, second] = await Promise.all([due(app), due(app)]);
+        expect(net.operatorCalls).toBe(2);
+        expect(await storedUnpaid(messages)).toEqual([billHash(1)]);
+        expect(first.map((bill) => bill.pr)).toEqual([billPr(2, 150)]);
+        expect(second).toEqual(first);
+        expect(net.minted).toBe(2);
       });
     });
 
