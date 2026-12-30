@@ -288,7 +288,7 @@ async function checkReplacedBills(
   let answering = true;
   for (let i = 0; i < hashes.length; i += REPLACED_BILL_VERIFY_BATCH) {
     const batch = hashes.slice(i, i + REPLACED_BILL_VERIFY_BATCH);
-    const outcomes = answering
+    const outcomes: Awaited<ReturnType<typeof verifyLightningPayment>>[] = answering
       ? await Promise.all(
           batch.map((hash) =>
             verifyLightningPayment(

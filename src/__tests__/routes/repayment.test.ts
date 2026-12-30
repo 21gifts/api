@@ -5828,6 +5828,8 @@ describe('repayment from the in-app wallet', () => {
         const { app, messages, clock, net } = await billedThenReplaced({ now: SUNDAY });
         await messages.recordInvoiceAttempt({
           ...openPartAttempt(150, 1n, 1n, new Date(SUNDAY)),
+          // Does not decode, so it has no payment hash and expires after one hour.
+          pr: 'lnbcundecodable',
           description: repaymentDescription(0, WALLET_GIVER),
         });
         expect((await post(app, DUE)).status).toBe(409);
