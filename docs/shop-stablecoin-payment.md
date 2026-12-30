@@ -58,7 +58,8 @@ These Orchestra facts shape the design:
   attempt after such an answer needs a new key. A timeout or a 5xx is
   retried with the same key.
 - Order lookups are limited to 120 requests per minute per IP, and one
-  order should be polled no faster than every 3 s.
+  order should be polled no faster than every 3 s. Following an order by
+  polling is itself a defect, see [Watcher](#watcher).
 
 ### Refund address
 

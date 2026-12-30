@@ -10,9 +10,9 @@ This repository is the **canonical home** for project-level documentation
 in [`SPEC.md`](./SPEC.md). The frontend lives at
 [`21gifts/app`](https://github.com/21gifts/app).
 
-> **Hard rule: every event reaches the user in under one second, event-based.**
-> A transaction, a status change, a balance, a message or an approval must be visible in the open app in less than
-> 1 second, carried by the event itself and never by a cron job, a timer or a polling loop.
+> **Hard rule: news is pushed to the user within one second.**
+> Whatever changes what a member sees, such as a payment, its status or a message, has to appear in the open app
+> within a second, because the event itself is pushed there. Asking again at intervals does not meet this rule.
 > The api does not meet this yet; what is missing is a defect. The binding text is in
 > [`CONTRIBUTING.md`](./CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
 

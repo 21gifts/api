@@ -8,11 +8,11 @@ The sentence in the review prompt that names these files is a reminder. It is no
 
 Blocking check for every diff, from the [hard rule in CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based):
 
-- Does this diff add or change a path by which an event that the user sees (a transaction, a status, a balance, a message, an approval) reaches the system or the user, and is that path a cron job, a timer or a polling loop instead of an event? If yes: blocking defect. A short interval, a long-poll that re-reads the store, and an existing path of the same kind are no excuse.
-- Does the path pass the event on at once, reconnect by itself, and catch up on what was missed? If not: blocking defect.
-- Does a reload only read what was stored last, instead of starting a real comparison with the source? If yes: blocking defect.
-- Is a periodic comparison more than an additional safety net, or does it not log what it finds as a defect of the event path? If yes: blocking defect.
-- Does the pull request say that a source offers no events? Then it names the source, the evidence and the fastest possible way, and the owner's decision is there before the merge. Without them: blocking defect.
+- Does this diff add or change how something the user sees (points 1 and 2) gets into the api or to the app, and does it ask at intervals there instead of being pushed (point 3)? If yes: blocking defect. A short interval, a long-poll that re-reads the store, and older code that works the same way are no excuse.
+- Is the event forwarded immediately, and does the connection restore itself and deliver what the app missed (point 5)? If not: blocking defect.
+- Does a reload answer from the store alone, without a fresh comparison with the source (point 4)? If yes: blocking defect.
+- Does anything rely on a periodic comparison, or does that comparison find a lost event without logging a defect of the event path (point 6)? If yes: blocking defect.
+- Does the pull request claim that a source has no events? Then it has to contain everything point 7 asks for, and the owner has to have decided before the merge. If anything is missing: blocking defect.
 
 A violation in code that the diff does not touch is not a finding against this pull request. It is a known kind of defect and is named as other work.
 
