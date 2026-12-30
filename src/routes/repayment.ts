@@ -1989,12 +1989,17 @@ async function repaymentAmountLocked(
   const shares = new Map(
     plan.shares.map((share) => [`${share.dayIndex}:${share.accountId}`, share]),
   );
-  // An old bill for a replaced wallet that is open or may be paid refuses the
-  // request before anything is minted.
-  const replacedBills = plan.allocation.parts.flatMap(
-    (part) => (shares.get(`${part.dayIndex}:${part.accountId}`) as ShareState).replacedBills,
-  );
-  if (replacedBillsHold(plan.guard, replacedBills, opened.nowMs)) {
+  // An old bill for a replaced wallet that is open or may be paid refuses an
+  // allocation before any of its bills is minted.
+  const reachesHeldShare = (candidate: typeof plan.allocation): boolean =>
+    replacedBillsHold(
+      plan.guard,
+      candidate.parts.flatMap(
+        (part) => (shares.get(`${part.dayIndex}:${part.accountId}`) as ShareState).replacedBills,
+      ),
+      opened.nowMs,
+    );
+  if (reachesHeldShare(plan.allocation)) {
     return c.json({ error: OPEN_PAYMENT_BODY }, 409);
   }
   const allocationShares = (): Parameters<typeof allocateRepayment>[1] =>
@@ -2132,6 +2137,9 @@ async function repaymentAmountLocked(
           ) {
             allocation = { ...replacement, parts: [] };
             continue allocationLoop;
+          }
+          if (reachesHeldShare(replacement)) {
+            return c.json({ error: OPEN_PAYMENT_BODY }, 409);
           }
           allocation = replacement;
           continue allocationLoop;

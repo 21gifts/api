@@ -5545,6 +5545,8 @@ describe('repayment from the in-app wallet', () => {
       operatorDown: boolean;
       /** Questions to the coordinator. */
       operatorCalls: number;
+      /** Username whose wallet refuses zaps. */
+      refused: string | null;
       fetchImpl: FetchFn;
     }
 
@@ -5568,6 +5570,7 @@ describe('repayment from the in-app wallet', () => {
         sparkStatus: new Map(),
         operatorDown: false,
         operatorCalls: 0,
+        refused: null,
         fetchImpl: async (input, init) => {
           const url = String(input);
           if (url.startsWith(OPERATOR_URL)) {
@@ -5608,6 +5611,9 @@ describe('repayment from the in-app wallet', () => {
             state.minted += 1;
             const msat = Number(new URL(url).searchParams.get('amount'));
             return Response.json({ pr: billPr(state.minted, msat / 1000) });
+          }
+          if (state.refused !== null && url.endsWith(`/lnurlp/${state.refused}`)) {
+            return anyWalletFetch({ allowsNostr: false })(input);
           }
           return wallet(input);
         },
@@ -5861,6 +5867,38 @@ describe('repayment from the in-app wallet', () => {
         }
         expect(await due(more.app)).toHaveLength(REPAYMENT_BILLS_MAX);
         expect(more.net.verified).toHaveLength(60);
+      });
+    });
+
+    it('mints nothing when the reallocation after a refusal reaches a held share', async () => {
+      await withBills(async () => {
+        const THIRD = '77777777-7777-4777-8777-777777777777';
+        // Plan order is by size: giver1, giver2, and last giver0 with the old wallet.
+        const { app, net, old } = await billedThenReplaced({
+          now: SUNDAY,
+          termDays: 1,
+          givers: [
+            { id: WALLET_GIVER, sats: 300, wallet: true, sparkPubkey: PINNED.oldSparkPubkey },
+            { id: NO_WALLET, sats: 400, wallet: true },
+            { id: THIRD, sats: 350, wallet: true },
+          ],
+        });
+        expect(old.map((bill) => bill.amountSats)).toEqual([400, 350, 300]);
+        net.sparkStatus.set(old[2]?.sparkInvoice as string, 1);
+        net.refused = 'giver1';
+
+        // 400 fits giver1 alone; the reallocation needs giver2 and the held giver0.
+        const held = await payAmount(app, '400');
+        expect(held.status).toBe(409);
+        expect(await held.json()).toEqual(OPEN_PAYMENT);
+        expect(net.minted).toBe(3);
+
+        // An amount whose reallocation ends at giver2 is billed.
+        const paid = await payAmount(app, '350');
+        expect(paid.status).toBe(200);
+        expect(await paid.json()).toMatchObject({
+          bills: [{ recipientAccountId: THIRD, amountSats: 350, pr: billPr(4, 350) }],
+        });
       });
     });
 
