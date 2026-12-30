@@ -512,7 +512,7 @@ app  ←──indexed feed──  api  ←──subscribe──  relays
   the configured relay set
 - For reading, the api maintains an indexed view aggregated from the relay set
   and exposes simple REST/GraphQL endpoints — the app fetches one paginated
-  resource, not raw relay traffic. What is new reaches the open app in under one
+  resource, not raw relay traffic. What is new must reach the open app in under one
   second as an event over an open connection to the api, never by polling
   ([hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based);
   the api does not offer this connection yet)

@@ -4,7 +4,7 @@ This file and `CONTRIBUTING.md` are binding for every change and for every revie
 
 The sentence in the review prompt that names these files is a reminder. It is not proof that a review ran. Sentences after it do not remove the task.
 
-## Events reach the user in under one second
+## Events must reach the user in under one second
 
 Blocking check for every diff, from the [hard rule in CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based):
 

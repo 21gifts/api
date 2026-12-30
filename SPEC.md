@@ -11,7 +11,7 @@ or a round trip through sats does not fill or replace it. This file does not
 describe a backfill or a read that fills a committed figure that way.
 
 The [hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)
-is binding for every event: it reaches the user in under one second and
+is binding for every event: it must reach the user in under one second and
 event-based. This file describes what the code does today. Where it describes a
 timer, a poll, or a long-poll that carries an event to the system or the user,
 that path is a defect to be repaired, not the intended design.

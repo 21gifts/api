@@ -29,15 +29,21 @@ This rule is binding for every change in this repository. It has no silent excep
 8. **Existing violations are defects.** Existing code that breaks this rule is a defect to be repaired, not a
    precedent. A new or changed path that breaks it is a blocking defect in every review.
 
-**What this means in this repository.** This api is the service between the sources and the app. It subscribes to its
-sources (for example the signed payment notices of the LNURL server, the NOSTR relays, the Spark operators and the
-provider of the shop payment), passes every event on as soon as it arrives, and offers the app the open connection that
-carries it. The app opens this event stream only through this api, never to a relay, a provider or any other service
-behind it; the self-custodial wallet in the app keeps the connections of its own SDK. All other rules stay in force: an
-endpoint that opens the stream or starts a comparison answers within the bound for
-[response times](#heavy-test-runs-and-response-times), and a wallet event reaches only those who may read that wallet
-([Wallet data](#wallet-data-hard-requirement)). Where a document of this repository describes a timer or a polling loop
-that carries an event, it describes a defect under point 8, never the intended design.
+**What this means in this repository.** This api is the service between the sources (for example the LNURL server, the
+NOSTR relays, the Spark operators and the provider of the shop payment) and the app. It has to receive every event from
+its source as an event, by the means that source offers; where a source demonstrably offers none, point 7 applies. It
+must pass every event on as soon as it arrives, and it has to offer the app the open connection that carries it. The app
+must open this event stream only to this api, never to a relay, a provider or any other service behind it; the
+self-custodial wallet in the app may keep the connections of its own SDK.
+
+**Today the api does not meet this.** Timers and polling passes do most of this work: only the signed payment notices of
+the LNURL server arrive as events, and even they do not reach every path that needs them. The api offers the app no
+event stream yet. Both are defects under point 8. Where a document of this repository describes a timer or a polling
+loop that carries an event, it describes such a defect, never the intended design.
+
+All other rules stay in force: an endpoint that opens the stream or starts a comparison must answer within the bound for
+[response times](#heavy-test-runs-and-response-times), and a wallet event may reach only those who may read that wallet
+([Wallet data](#wallet-data-hard-requirement)).
 
 ## Quick start
 
