@@ -58,7 +58,8 @@ These Orchestra facts shape the design:
   attempt after such an answer needs a new key. A timeout or a 5xx is
   retried with the same key.
 - Order lookups are limited to 120 requests per minute per IP, and one
-  order should be polled no faster than every 3 s.
+  order should be polled no faster than every 3 s. Following an order by
+  polling is itself a defect, see [Watcher](#watcher).
 
 ### Refund address
 
@@ -378,7 +379,9 @@ one.
 When the request carries `timeout`, the api follows the standard's
 waiting rule, which DFX implements. `timeout` is a whole number of
 seconds. Values above 10 count as 10, and an empty or unparseable value
-counts as 0. The api checks every `WAIT_SATS_POLL_MS` (250 ms) until it finds an open amount or a pending charge that has no shop payment or an `open` one, or the time is up. With an open amount it answers
+counts as 0. The api checks every `WAIT_SATS_POLL_MS` (250 ms) until it finds an open amount or a pending charge that has no shop payment or an `open` one, or the time is up. This re-read loop is a defect against the
+[hard rule](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
+With an open amount it answers
 the pay request below. A pending charge with no shop payment or an `open` one answers exactly
 as a fetch without `timeout` does, including starting or joining the
 creation procedure. A pending charge whose shop payment is `accepted`,
@@ -1257,7 +1260,8 @@ last `paymentStatus` the page saw, it waits while the stored
 `paymentStatus` still equals that value, as `GET /messages/:id?sinceSats=`
 waits while the sats have not passed the client's value: up to `WAIT_SATS_TIMEOUT_MS` (25 s) and checking every
 `WAIT_SATS_POLL_MS` (250 ms), both in `src/lib/message.ts`. Then it
-answers with the state on hand.
+answers with the state on hand. Both re-read loops are defects against the
+[hard rule](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
 
 | `paymentStatus`              | `status` (DFX `PaymentLinkPaymentStatus`)                                                      |
 | ---------------------------- | ---------------------------------------------------------------------------------------------- |
@@ -1429,10 +1433,18 @@ absolute time in milliseconds.
   other HTTP error change nothing. An unknown status is logged once per
   order.
 
-The api registers no webhook and does not call
+The api registers no webhook today, although Orchestra documents webhooks
+(`docs.flashnet.xyz`, Webhook events, read on 2026-12-30). Following an
+order by timer instead is a defect against the
+[hard rule](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based),
+not the intended design. The api does not call
 `/v1/orchestration/estimate`.
 
 ## Watcher
+
+This section describes the code of today. Every duty below that finds a
+payment, a proof, or an order status by its cadence is a defect against the
+[hard rule](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
 
 `startPosPaidWorker` starts a second tick for these duties, every 2 s
 and without overlap, separate from the charge watch's tick, so that a
@@ -1768,7 +1780,9 @@ page.
   "paid", or "ended" (`ended`). On `accepted` and on `ended` it hides
   the invoice and the Wallet of Satoshi button at once, so the invoice is
   not paid a second time by Lightning, and it keeps polling, because a transfer made in time can still move the
-  payment to `accepted` or `paid` until `status` is final.
+  payment to `accepted` or `paid` until `status` is final. That the page
+  learns of a new status by polling is a defect against the
+  [hard rule](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
 - The app adds a proxy route for `POST /pay/[username]/payment`, like the
   existing `POST /pay/[username]/invoice` route. `/lnurlp/*` reaches the
   api without an app route.

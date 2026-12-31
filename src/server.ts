@@ -488,10 +488,12 @@ export interface AppDeps {
   bannerStore?: BannerStore;
   /**
    * Issued Spark invoices (default: empty {@link InMemorySparkInvoiceStore}).
-   * Used only when free in-app payments are on: `LNURL_SERVER_URL` and
-   * `PUBLIC_BASE_URL` resolve through {@link resolveLnurlServerConfig} and
-   * `LNURL_ZAP_NSEC_HEX` through {@link resolveFreePaymentsConfig}. The
-   * same instance is passed to the Spark invoice worker.
+   * New ones are issued only when free in-app payments are on:
+   * `LNURL_SERVER_URL` and `PUBLIC_BASE_URL` resolve through
+   * {@link resolveLnurlServerConfig} and `LNURL_ZAP_NSEC_HEX` through
+   * {@link resolveFreePaymentsConfig}. The repayment routes look up the stored
+   * ones also when they are off. The same instance is passed to the Spark
+   * invoice worker.
    */
   sparkInvoiceStore?: SparkInvoiceStore;
 }
@@ -534,7 +536,8 @@ function debugList(store: object, limit: number): Promise<unknown[]> {
  *   `LNURL_SERVER_URL` and `PUBLIC_BASE_URL` resolve through
  *   {@link resolveLnurlServerConfig}; otherwise they are not mounted; `webhookRoutes`
  *   is mounted at `/webhooks` only when `LNURL_WEBHOOK_SECRET` is set),
- *   sparkInvoiceStore (used only when free in-app payments are on; default
+ *   sparkInvoiceStore (issues only when free in-app payments are on; the
+ *   repayment routes always look up its stored rows; default
  *   {@link InMemorySparkInvoiceStore}), WebAuthn RP,
  *   log reference key, spend ping, daily roster store (optional; default a fresh
  *   {@link InMemoryDailyRosterStore}, shared by funding routes and the default
@@ -606,10 +609,10 @@ export function createApp(deps: AppDeps = {}): Hono {
   }
   const lnurlServer = resolveLnurlServerConfig(env);
   const receivingDeps = lnurlServer === null ? {} : { lnurlServer };
-  const sparkInvoices =
-    lnurlServer !== null && resolveFreePaymentsConfig(env) !== null
-      ? (deps.sparkInvoiceStore ?? new InMemorySparkInvoiceStore())
-      : undefined;
+  const freePayments = lnurlServer === null ? null : resolveFreePaymentsConfig(env);
+  // The repayment routes look up stored rows even while no new ones are issued.
+  const storedSparkInvoices = deps.sparkInvoiceStore ?? new InMemorySparkInvoiceStore();
+  const sparkInvoices = freePayments === null ? undefined : storedSparkInvoices;
   const sparkDeps = sparkInvoices === undefined ? {} : { sparkInvoices };
   const translationStore = deps.translationStore ?? new InMemoryTranslationStore();
   if (messageStore instanceof InMemoryMessageStore) {
@@ -838,6 +841,7 @@ export function createApp(deps: AppDeps = {}): Hono {
       now,
       fxSpot: fxSpotStore,
       ...receivingDeps,
+      storedSparkInvoices,
     }),
   );
   app.route('/healthz', healthRoute(walletFeatures(env, webAuthnRpId, allowedOrigins)));
@@ -1157,6 +1161,8 @@ export function createApp(deps: AppDeps = {}): Hono {
       fetchImpl,
       ...receivingDeps,
       ...sparkDeps,
+      storedSparkInvoices,
+      ...(freePayments === null ? {} : { sparkOperatorUrl: freePayments.operatorUrl }),
       pushStore,
       notificationStore,
       conversationStore,

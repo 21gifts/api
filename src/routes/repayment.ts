@@ -28,6 +28,7 @@ import { fiatToSats, type GoalFiatCode } from '@/lib/goal-rate';
 import { logEvent } from '@/lib/log';
 import type { FetchFn } from '@/lib/lnurlp';
 import { requestZapInvoice } from '@/lib/lnurl-pay';
+import { callLnurlServer } from '@/lib/lnurl-server';
 import type { MessageRow } from '@/lib/message';
 import type { MessageInvoiceAttempt, MessageStore } from '@/lib/message-store';
 import { ensureAccountNostrKey } from '@/lib/nostr/keys';
@@ -40,6 +41,7 @@ import { normalizeSignedEvent } from '@/lib/nostr/publish';
 import { CANNOT_RECEIVE, lnurlServerFetch, receivingAddress } from '@/lib/receiving-address';
 import { issueSparkInvoice } from '@/lib/spark-invoice';
 import type { SparkInvoiceStore } from '@/lib/spark-invoice-store';
+import { querySparkInvoices, type SparkInvoiceStatus } from '@/lib/spark-operator';
 import { isSundayRestHeader } from '@/lib/sunday-rest';
 import { bearerToken } from '@/routes/me';
 
@@ -55,8 +57,20 @@ export interface RepaymentDeps {
   fxSpot?: { latest(): Promise<FxSpotQuote | null> };
   /** LNURL server; omitted when off. A giver with a verified wallet is repaid on it. */
   lnurlServer?: LnurlServerConfig;
-  /** Issued Spark invoices; omitted when free in-app payments are off. */
+  /** Store for new Spark invoices; omitted when free in-app payments are off. */
   sparkInvoices?: SparkInvoiceStore;
+  /**
+   * Lookup of the Spark invoices stored for earlier bills. `createApp` passes
+   * it also while free in-app payments are off, because a bill issued while
+   * they were on can have been paid through Spark.
+   */
+  storedSparkInvoices?: Pick<SparkInvoiceStore, 'listByPaymentHashes' | 'issue'>;
+  /**
+   * Spark coordinator base URL that tells whether an old Spark invoice was
+   * paid; omitted when free in-app payments are off, and an expired bill for a
+   * replaced wallet that has a stored Spark invoice then holds its share.
+   */
+  sparkOperatorUrl?: string;
   /**
    * Test-only override of the process-wide invoice limiter. Omitted → the
    * module limiter (1/s, 20/h).
@@ -144,6 +158,10 @@ interface ShareState {
   /** A legacy, oversized, or claim-only bill conflicts with the current remainder. */
   legacyOpen: boolean;
   nextPartIndex: number;
+  /** Uncredited bills, open or expired, that pay a wallet the giver has replaced. */
+  replacedBills: MessageInvoiceAttempt[];
+  /** One of `replacedBills` is still payable, so no bill can be made yet. */
+  replacedBillOpen: boolean;
   canReceive: boolean;
   /** The giver cannot receive, or had no verified wallet yet on the share's day: never behind. */
   excused: boolean;
@@ -161,6 +179,389 @@ interface DuePlan {
   shares: ShareState[];
   /** Due, unpaid shares: oldest day first, then schedule order. */
   due: ShareState[];
+  guard: ReplacedBillGuard;
+}
+
+/** What one request knows about bills that pay a wallet their giver has replaced. */
+interface ReplacedBillGuard {
+  /** Ids of those invoice attempts. */
+  attemptIds: ReadonlySet<string>;
+  /** Payment hashes stored as unpaid after expiry ({@link confirmReplacedBills}). */
+  unpaid: ReadonlySet<string | null>;
+}
+
+/**
+ * Time after the expiry of an old bill in which it still counts as open. A
+ * bill is stored with the time its request began, a little before the invoice
+ * was made, and a Lightning payment sent just before expiry can settle after it.
+ */
+const REPLACED_BILL_EXPIRY_MARGIN_MS = 10 * 60_000;
+
+/** Most old bills one pay request asks about; shares beyond it stay held for this request. */
+const REPLACED_BILLS_ASKED_MAX = 60;
+
+/** Most time one pay request spends on questions about old bills, all of them together. */
+const REPLACED_BILLS_DEADLINE_MS = 6_000;
+
+/** Abort one question about an old bill after this many milliseconds. */
+const REPLACED_BILL_TIMEOUT_MS = 3_000;
+
+/** Old bills the LNURL server is asked about at the same time. */
+const REPLACED_BILL_VERIFY_BATCH = 10;
+
+/** Account rows of givers already read in one request, over all its credits. */
+interface GiverReads {
+  /** Account id → its account, or undefined when there is none. */
+  accounts: Map<string, Account | undefined>;
+  /** Account id → newest `previous_wallet.replaced_at` (epoch ms), 0 without one. */
+  lastReplacedAt: Map<string, number>;
+}
+
+/** Nothing read yet. */
+function newGiverReads(): GiverReads {
+  return { accounts: new Map(), lastReplacedAt: new Map() };
+}
+
+/**
+ * The account of one giver, read at most once per {@link GiverReads}.
+ *
+ * @param deps - Auth store.
+ * @param reads - What the request has read already.
+ * @param accountId - Giver account id.
+ * @returns The account, or undefined when there is none.
+ */
+async function readGiver(
+  deps: RepaymentDeps,
+  reads: GiverReads,
+  accountId: string,
+): Promise<Account | undefined> {
+  if (!reads.accounts.has(accountId)) {
+    reads.accounts.set(accountId, await deps.authStore.getAccount(accountId));
+  }
+  return reads.accounts.get(accountId);
+}
+
+/**
+ * The repayment bills that pay a wallet their giver has replaced since.
+ *
+ * A bill with a Spark invoice names the wallet key itself
+ * (`spark_invoice.receiver_pubkey`), so it is compared with the giver's
+ * current key. A bill of the LNURL server without a Spark invoice belongs to
+ * a replaced wallet when a `previous_wallet` row of the giver was replaced at
+ * or after the bill was issued. A bill of any other address is left to the
+ * address check of the pay routes, and a bill of an account without a share
+ * in the schedule is no bill of a share.
+ *
+ * @param deps - Auth store, and the optional LNURL server and stored Spark invoices.
+ * @param attempts - Invoice attempts of one credit.
+ * @param giverIds - Accounts with a share in the schedule.
+ * @param reads - Giver accounts the request has read already.
+ * @returns The replaced bills, and which of them are stored as unpaid.
+ */
+async function replacedBillGuard(
+  deps: RepaymentDeps,
+  attempts: readonly MessageInvoiceAttempt[],
+  giverIds: { has(accountId: string): boolean },
+  reads: GiverReads,
+): Promise<ReplacedBillGuard> {
+  const attemptIds = new Set<string>();
+  const unpaid = new Set(
+    attempts
+      .filter((attempt) => attempt.result === 'replaced_bill_unpaid')
+      .map((attempt) => attempt.paymentHash),
+  );
+  const guard: ReplacedBillGuard = { attemptIds, unpaid };
+  const bills = attempts.filter(
+    (attempt) =>
+      attempt.result === 'ok' &&
+      attempt.pr !== null &&
+      giverIds.has(parseRepaymentDescription(attempt.description)?.recipientAccountId ?? ''),
+  );
+  if (deps.lnurlServer === undefined || bills.length === 0) {
+    return guard;
+  }
+  const ownAddress = `@${deps.lnurlServer.host}`;
+  const sparkRows =
+    deps.storedSparkInvoices === undefined
+      ? []
+      : await deps.storedSparkInvoices.listByPaymentHashes(
+          bills.flatMap((bill) => (bill.paymentHash === null ? [] : [bill.paymentHash])),
+        );
+  const billedKeys = new Map<string | null, string>(
+    sparkRows.map((row) => [row.paymentHash, row.receiverPubkey]),
+  );
+  const { lastReplacedAt } = reads;
+  for (const bill of bills) {
+    const giverId = bill.authorAccountId;
+    const billedKey = billedKeys.get(bill.paymentHash);
+    if (billedKey !== undefined) {
+      if ((await readGiver(deps, reads, giverId))?.sparkPubkey !== billedKey) {
+        attemptIds.add(bill.id);
+      }
+      continue;
+    }
+    if (bill.lightningAddress?.toLowerCase().endsWith(ownAddress) !== true) {
+      continue;
+    }
+    if (!lastReplacedAt.has(giverId)) {
+      const wallets = await deps.authStore.listPreviousWallets(giverId);
+      lastReplacedAt.set(giverId, Math.max(0, ...wallets.map((wallet) => wallet.replacedAt)));
+    }
+    if ((lastReplacedAt.get(giverId) as number) >= bill.createdAt.getTime()) {
+      attemptIds.add(bill.id);
+    }
+  }
+  return guard;
+}
+
+/** What the LNURL server says about an old bill; `failed` is no answer at all. */
+type OldBillAnswer = 'unpaid' | 'unclear' | 'failed';
+
+/**
+ * Ask the LNURL server about one old bill (LUD-21 `/verify`), read strictly:
+ * a new bill follows only from an explicit "not settled".
+ *
+ * `verifyLightningPayment` reads every 200 JSON body without `settled: true`
+ * as open, which is safe for a watch that asks again but not here.
+ *
+ * @param lnurlServer - LNURL server configuration.
+ * @param fetchImpl - Fetch for the LNURL server.
+ * @param paymentHash - BOLT11 payment hash of the bill.
+ * @param timeoutMs - Abort after this many milliseconds.
+ * @returns `unpaid` for a 200 JSON object with `settled: false` that is no
+ *   `ERROR`; `failed` when the server did not answer or answered 5xx;
+ *   `unclear` for everything else, also the 404 of a hash it does not know.
+ */
+async function askOldBill(
+  lnurlServer: LnurlServerConfig,
+  fetchImpl: FetchFn,
+  paymentHash: string,
+  timeoutMs: number,
+): Promise<OldBillAnswer> {
+  const result = await callLnurlServer(lnurlServer, fetchImpl, {
+    method: 'GET',
+    segments: ['verify', paymentHash],
+    timeoutMs,
+  });
+  if (!result.ok || result.status >= 500) {
+    return 'failed';
+  }
+  if (result.status !== 200) {
+    return 'unclear';
+  }
+  try {
+    const body = JSON.parse(result.body) as { status?: unknown; settled?: unknown } | null;
+    return body?.settled === false && body.status !== 'ERROR' ? 'unpaid' : 'unclear';
+  } catch {
+    return 'unclear';
+  }
+}
+
+/**
+ * Whether a bill for a replaced wallet is still payable: until its BOLT11
+ * expiry and {@link REPLACED_BILL_EXPIRY_MARGIN_MS} have passed.
+ *
+ * @param bill - Successful invoice attempt.
+ * @param nowMs - Clock.
+ * @returns `false` once the margin after expiry has passed.
+ */
+function replacedBillOpen(bill: MessageInvoiceAttempt, nowMs: number): boolean {
+  return invoiceStillOpen(
+    bill.pr as string,
+    bill.createdAt.getTime() + REPLACED_BILL_EXPIRY_MARGIN_MS,
+    nowMs,
+  );
+}
+
+/**
+ * Ask which expired bills for a replaced wallet are known to be unpaid.
+ *
+ * A bill is known to be unpaid only when the Spark coordinator reports its
+ * Spark invoice, if it has one, `not_found` or `returned` and the LNURL server
+ * answers explicitly that its Lightning invoice has not settled
+ * ({@link askOldBill}). No answer, an answer that does not say so, `pending`,
+ * `finalized`, and every other status mean it may be paid, and so does a stored
+ * Spark invoice that cannot be asked about because no coordinator URL is
+ * configured.
+ * A `finalized` Spark invoice of an open `spark_invoice` row is put back into
+ * the watch window of the Spark invoice worker (`created_at` moves to now),
+ * which credits it. All questions together end within
+ * {@link REPLACED_BILLS_DEADLINE_MS}, and after a batch without any answer the
+ * LNURL server is not asked again.
+ *
+ * @param deps - LNURL server, stored Spark invoices, coordinator URL, and clock.
+ * @param fetchImpl - Fetch for the LNURL server and the coordinator.
+ * @param hashes - Payment hashes of the bills, at most {@link REPLACED_BILLS_ASKED_MAX}.
+ * @returns The hashes known to be unpaid.
+ */
+async function askReplacedBills(
+  deps: RepaymentDeps,
+  fetchImpl: FetchFn,
+  hashes: readonly string[],
+): Promise<Set<string>> {
+  const endMs = deps.now() + REPLACED_BILLS_DEADLINE_MS;
+  const store = deps.storedSparkInvoices;
+  const operatorUrl = deps.sparkOperatorUrl;
+  const rows = store === undefined ? [] : await store.listByPaymentHashes(hashes);
+  // At most REPLACED_BILLS_ASKED_MAX rows, which one coordinator query takes.
+  const result =
+    operatorUrl === undefined || rows.length === 0
+      ? null
+      : await querySparkInvoices(
+          operatorUrl,
+          fetchImpl,
+          rows.map((row) => row.invoice),
+          REPLACED_BILL_TIMEOUT_MS,
+        );
+  const statuses = new Map<string, SparkInvoiceStatus>(
+    result?.ok === true ? result.invoices.map((state) => [state.invoice, state.status]) : [],
+  );
+  const maybePaid = new Set<string>();
+  for (const row of rows) {
+    const status = statuses.get(row.invoice);
+    if (status !== 'not_found' && status !== 'returned') {
+      maybePaid.add(row.paymentHash);
+    }
+    if (status === 'finalized') {
+      await store?.issue({ ...row, createdAt: new Date(deps.now()) });
+    }
+  }
+  const unpaid = new Set<string>();
+  const left = hashes.filter((hash) => !maybePaid.has(hash));
+  for (let i = 0; i < left.length; i += REPLACED_BILL_VERIFY_BATCH) {
+    const timeoutMs = Math.min(REPLACED_BILL_TIMEOUT_MS, endMs - deps.now());
+    if (timeoutMs <= 0) {
+      break;
+    }
+    const batch = left.slice(i, i + REPLACED_BILL_VERIFY_BATCH);
+    const answers = await Promise.all(
+      // Only bills of a configured LNURL server are in the guard.
+      batch.map((hash) =>
+        askOldBill(deps.lnurlServer as LnurlServerConfig, fetchImpl, hash, timeoutMs),
+      ),
+    );
+    batch.forEach((hash, index) => {
+      if (answers[index] === 'unpaid') {
+        unpaid.add(hash);
+      }
+    });
+    if (answers.every((answer) => answer === 'failed')) {
+      break;
+    }
+  }
+  return unpaid;
+}
+
+/**
+ * Before the message lock: ask about the expired bills for a replaced wallet
+ * that stand in the way of a pay request, and store every one that is known to
+ * be unpaid, so no request asks about it again.
+ *
+ * What is stored is one `message_invoice` row per bill with
+ * `result = 'replaced_bill_unpaid'`, the bill's payment hash and description,
+ * and no `pr`. The bill's own `ok` row and its open `spark_invoice` row stay as
+ * they are, so the Spark invoice worker can still credit a late payment of it.
+ * The locked part of the request reads the stored rows and asks nobody. Asking
+ * without the lock is safe, because only bills past their expiry are asked
+ * about; a bill that became a replaced one meanwhile has no such row and holds
+ * its share. The rows are inserted under the message lock after the stored ones
+ * are read again, so requests that asked at the same time store one row per
+ * bill.
+ *
+ * @param deps - Same as the pay routes.
+ * @param row - Credit note the caller may repay.
+ * @param sharesOf - The unpaid shares the request can bill, from the current plan.
+ * @returns Resolves when the answers are stored. A failed insert is logged and
+ *   leaves the shares held for this request.
+ */
+async function confirmReplacedBills(
+  deps: RepaymentDeps,
+  row: MessageRow,
+  sharesOf: (plan: DuePlan) => readonly ShareState[],
+): Promise<void> {
+  if (!(row.goalFundedAt instanceof Date)) {
+    return;
+  }
+  const fetchImpl: FetchFn = deps.fetchImpl ?? fetch;
+  const nowMs = deps.now();
+  const attempts = await deps.store.listInvoiceAttemptsForMessage(row.id);
+  const known = await replacedBillGuard(
+    deps,
+    attempts,
+    { has: (accountId) => accountId !== '' },
+    newGiverReads(),
+  );
+  const askable = (bill: MessageInvoiceAttempt): boolean =>
+    bill.paymentHash !== null &&
+    !known.unpaid.has(bill.paymentHash) &&
+    !replacedBillOpen(bill, nowMs);
+  // The plan costs more reads, so it is made only when there is a bill to ask about.
+  if (!attempts.some((attempt) => known.attemptIds.has(attempt.id) && askable(attempt))) {
+    return;
+  }
+  const plan = await duePlan(deps, row, nowMs);
+  if (plan === 'unavailable') {
+    return;
+  }
+  const bills = new Map(
+    sharesOf(plan)
+      .flatMap((share) => share.replacedBills)
+      .filter(askable)
+      .slice(0, REPLACED_BILLS_ASKED_MAX)
+      .map((bill) => [bill.paymentHash as string, bill]),
+  );
+  const unpaid = await askReplacedBills(deps, fetchImpl, [...bills.keys()]);
+  if (unpaid.size === 0) {
+    return;
+  }
+  try {
+    await deps.store.withMessageLock(row.id, async (locked) => {
+      const stored = new Set(
+        (await locked.listInvoiceAttemptsForMessage(row.id))
+          .filter((attempt) => attempt.result === 'replaced_bill_unpaid')
+          .map((attempt) => attempt.paymentHash),
+      );
+      for (const [hash, bill] of bills) {
+        if (unpaid.has(hash) && !stored.has(hash)) {
+          await locked.recordInvoiceAttempt({
+            ...bill,
+            id: crypto.randomUUID(),
+            createdAt: new Date(deps.now()),
+            result: 'replaced_bill_unpaid',
+            pr: null,
+            zapRequest: null,
+            descriptionHash: null,
+            isNip57Invoice: false,
+            lnurlResponse: null,
+          });
+        }
+      }
+    });
+  } catch {
+    logEvent('message.invoice.record_failed');
+  }
+}
+
+/**
+ * Whether bills for a replaced wallet hold their share: one is still payable,
+ * or it expired and is not stored as unpaid. A bill whose payment hash is
+ * unknown cannot be asked about; it holds its share only until it expired.
+ *
+ * @param guard - Guard of the request.
+ * @param bills - The replaced bills of one or more shares.
+ * @param nowMs - Clock.
+ * @returns `true` when no new bill may be made.
+ */
+function replacedBillsHold(
+  guard: ReplacedBillGuard,
+  bills: readonly MessageInvoiceAttempt[],
+  nowMs: number,
+): boolean {
+  return bills.some(
+    (bill) =>
+      replacedBillOpen(bill, nowMs) ||
+      (bill.paymentHash !== null && !guard.unpaid.has(bill.paymentHash)),
+  );
 }
 
 /** Already-read settlement data used to build one consistent due plan. */
@@ -203,16 +604,18 @@ function isClaimOnlyRepaymentAttempt(
  *
  * @param deps - Auth store and the optional LNURL server.
  * @param accountIds - Accounts to check; repeats are read once.
+ * @param reads - Giver accounts the request has read already.
  * @returns Account id → `sparkPubkeyVerifiedAt`, or null when it cannot receive.
  */
 async function receiverMap(
   deps: RepaymentDeps,
   accountIds: readonly string[],
+  reads: GiverReads,
 ): Promise<Map<string, number | null>> {
   const result = new Map<string, number | null>();
   for (const id of accountIds) {
     if (!result.has(id)) {
-      const account = await deps.authStore.getAccount(id);
+      const account = await readGiver(deps, reads, id);
       result.set(
         id,
         account === undefined || receivingAddress(account, deps.lnurlServer) === null
@@ -229,12 +632,16 @@ async function receiverMap(
  *
  * Open bills never reserve a share twice: they are read from successful
  * invoice attempts by description and kept while still payable. A claimed
- * invoice without its exact settlement row stays reserved after expiry.
+ * invoice without its exact settlement row stays reserved after expiry. A
+ * bill for a wallet the giver has replaced is no open bill: the share is
+ * billed for the current wallet once the old bill expired and is known to be
+ * unpaid.
  *
- * @param deps - Store, auth, and the optional LNURL server.
+ * @param deps - Store, auth, and the optional LNURL server and stored Spark invoices.
  * @param row - Funded credit note.
  * @param nowMs - Clock.
  * @param snapshot - Optional already-read debt and settlement rows.
+ * @param reads - Giver accounts the request has read already (default: none).
  * @returns The plan, or `unavailable` when the debt cannot be computed.
  */
 function duePlan(
@@ -242,18 +649,21 @@ function duePlan(
   row: MessageRow,
   nowMs: number,
   snapshot: DuePlanSnapshot,
+  reads?: GiverReads,
 ): Promise<DuePlan>;
 function duePlan(
   deps: RepaymentDeps,
   row: MessageRow,
   nowMs: number,
   snapshot?: undefined,
+  reads?: GiverReads,
 ): Promise<DuePlan | 'unavailable'>;
 async function duePlan(
   deps: RepaymentDeps,
   row: MessageRow,
   nowMs: number,
   snapshot?: DuePlanSnapshot,
+  reads: GiverReads = newGiverReads(),
 ): Promise<DuePlan | 'unavailable'> {
   const termDays = row.goalTermDays as number;
   const fundedAt = row.goalFundedAt as Date;
@@ -266,6 +676,12 @@ async function duePlan(
   }
   const schedule = repaymentSchedule(termDays, owed);
   const invoiceAttempts = await deps.store.listInvoiceAttemptsForMessage(row.id);
+  const receivers = await receiverMap(
+    deps,
+    schedule.map((slice) => slice.accountId),
+    reads,
+  );
+  const guard = await replacedBillGuard(deps, invoiceAttempts, receivers, reads);
   const sharesWithParts = new Set(
     parts.map((part) => `${part.dayIndex}:${part.recipientAccountId}`),
   );
@@ -283,10 +699,6 @@ async function duePlan(
     list.push({ partIndex: part.partIndex, units: part.units });
     partsByShare.set(key, list);
   }
-  const receivers = await receiverMap(
-    deps,
-    schedule.map((slice) => slice.accountId),
-  );
   const startMs = repaymentStartMs(fundedAt.getTime());
   const shares: ShareState[] = [];
   for (const slice of schedule) {
@@ -296,6 +708,7 @@ async function duePlan(
     const settledUnits = sharePaid ? slice.units : (paidByShare.get(key) ?? 0n);
     const paidParts = partsByShare.get(key) ?? [];
     const openParts: OpenSharePart[] = [];
+    const replacedBills: MessageInvoiceAttempt[] = [];
     let legacyOpen = false;
     let reserved = settledUnits;
     for (const attempt of invoiceAttempts) {
@@ -317,6 +730,10 @@ async function duePlan(
         attempt.paymentHash !== null &&
         (await deps.store.zapPaymentReceiptId(attempt.paymentHash)) !== undefined;
       if (claimed && !claimOnly) {
+        continue;
+      }
+      if (!claimOnly && guard.attemptIds.has(attempt.id)) {
+        replacedBills.push(attempt);
         continue;
       }
       if (!claimOnly && !invoiceStillOpen(attempt.pr, attempt.createdAt.getTime(), nowMs)) {
@@ -373,6 +790,8 @@ async function duePlan(
         parts,
         invoiceAttempts,
       ),
+      replacedBills,
+      replacedBillOpen: replacedBills.some((bill) => replacedBillOpen(bill, nowMs)),
       canReceive: since !== null,
       excused: since === null || slice.dayIndex < Math.floor((since - startMs) / 86_400_000),
     });
@@ -385,7 +804,7 @@ async function duePlan(
   ) {
     daysPaid += 1;
   }
-  return { daysDue, daysPaid, schedule, paid, parts, shares, due };
+  return { daysDue, daysPaid, schedule, paid, parts, shares, due, guard };
 }
 
 /**
@@ -497,8 +916,9 @@ export async function repaymentStatus(routeDeps: RepaymentDeps, c: Context): Pro
   const partKeys = new Set(parts.map((part) => `${part.dayIndex}:${part.recipientAccountId}`));
   const lines = creditLedgerLines(row, nowMs, owed, paid, parts);
   const names = new Map<string, { name: string; username: string | null; canReceive: boolean }>();
+  const reads = newGiverReads();
   for (const payer of payers) {
-    names.set(payer.accountId, await publicGiver(deps, payer.accountId));
+    names.set(payer.accountId, await publicGiver(deps, payer.accountId, reads));
   }
   const owedById = new Map(owed.map((payer) => [payer.accountId, payer.units]));
   const fiat = isFiatCredit(row);
@@ -519,7 +939,7 @@ export async function repaymentStatus(routeDeps: RepaymentDeps, c: Context): Pro
   let price: Awaited<ReturnType<typeof sharePricer>> | null = null;
   let dueShares = new Map<string, ShareState>();
   if (fundedAt !== null) {
-    const plan = await duePlan(deps, row, nowMs, { owed, paid, parts });
+    const plan = await duePlan(deps, row, nowMs, { owed, paid, parts }, reads);
     dueShares = new Map(
       plan.due.map((share) => [`${share.dayIndex}:${share.accountId}`, share] as const),
     );
@@ -609,8 +1029,9 @@ export async function repaymentStatus(routeDeps: RepaymentDeps, c: Context): Pro
 async function publicGiver(
   deps: RepaymentDeps,
   accountId: string,
+  reads: GiverReads = newGiverReads(),
 ): Promise<{ name: string; username: string | null; canReceive: boolean }> {
-  const account = await deps.authStore.getAccount(accountId);
+  const account = await readGiver(deps, reads, accountId);
   if (account === undefined) {
     return { name: '', username: null, canReceive: false };
   }
@@ -672,9 +1093,17 @@ type RepaymentBill =
       ok: false;
       status: 400 | 409 | 429 | 503;
       body: { error: string; code?: typeof CANNOT_RECEIVE };
+      /** An old bill for a replaced wallet of the giver may be paid; only this share waits. */
+      replacedBillOpen?: true;
     };
 
-/** Mint or reuse a bill while the common message lock is held. */
+/**
+ * Mint or reuse a bill while the common message lock is held. A bill for a
+ * wallet the giver has replaced is never handed out again, and no bill is
+ * returned for its share while it holds the share ({@link replacedBillsHold}).
+ * Which bills those are is decided here from the recipient read under the lock,
+ * because the giver can have replaced the wallet since the plan was made.
+ */
 async function repaymentBillLocked(
   deps: RepaymentDeps,
   opened: { account: Account; row: MessageRow; nowMs: number },
@@ -722,11 +1151,22 @@ async function repaymentBillLocked(
       paidParts.length === 0,
   );
   const attempts = await deps.store.listInvoiceAttemptsForMessage(opened.row.id);
+  const reads = newGiverReads();
+  reads.accounts.set(recipient.id, recipient);
+  const guard = await replacedBillGuard(
+    deps,
+    attempts.filter(
+      (attempt) => parseRepaymentDescription(attempt.description)?.dayIndex === share.dayIndex,
+    ),
+    { has: (accountId) => accountId === share.accountId },
+    reads,
+  );
   const openAttempts: Array<{
     attempt: MessageInvoiceAttempt;
     part: ReturnType<typeof parseRepaymentPartDescription>;
     claimOnly: boolean;
   }> = [];
+  const replacedBills: MessageInvoiceAttempt[] = [];
   for (const attempt of attempts) {
     const parsed = parseRepaymentDescription(attempt.description);
     if (
@@ -746,6 +1186,10 @@ async function repaymentBillLocked(
     if (claimed && !claimOnly) {
       continue;
     }
+    if (!claimOnly && guard.attemptIds.has(attempt.id)) {
+      replacedBills.push(attempt);
+      continue;
+    }
     if (!claimOnly && !invoiceStillOpen(attempt.pr, attempt.createdAt.getTime(), opened.nowMs)) {
       continue;
     }
@@ -757,6 +1201,17 @@ async function repaymentBillLocked(
   }
   if (openAttempts.some((item) => item.claimOnly)) {
     return { ok: false, status: 409, body: { error: 'A payment for this share is still open' } };
+  }
+  // Before the part checks: a bill that became a replaced one after planning
+  // makes the planned part stale, and only its share waits.
+  if (replacedBillsHold(guard, replacedBills, opened.nowMs)) {
+    logEvent('repayment.replaced_wallet_bill.open', { messageId: opened.row.id });
+    return {
+      ok: false,
+      status: 409,
+      body: { error: 'A payment for this share is still open' },
+      replacedBillOpen: true,
+    };
   }
   const outstanding = openAttempts.find(
     (item) => item.attempt.description === description,
@@ -982,6 +1437,9 @@ export async function repaymentInvoice(routeDeps: RepaymentDeps, c: Context): Pr
     if (parsed === null) {
       return c.json({ error: INVALID_AMOUNT_BODY, code: 'invalid_amount' }, 400);
     }
+    await confirmReplacedBills(deps, opened.row, (plan) =>
+      plan.shares.filter((share) => share.canReceive && share.paidUnits < share.units),
+    );
     return deps.store.withMessageLock(opened.row.id, async (locked) => {
       const row = await lockedCredit(locked, opened, true);
       if (row === undefined) {
@@ -992,6 +1450,9 @@ export async function repaymentInvoice(routeDeps: RepaymentDeps, c: Context): Pr
       return repaymentAmountLocked({ ...deps, store: locked }, c, opened, parsed);
     });
   }
+  await confirmReplacedBills(deps, opened.row, (plan) =>
+    plan.due.filter((share) => share.canReceive).slice(0, 1),
+  );
   return deps.store.withMessageLock(opened.row.id, async (locked) => {
     const row = await lockedCredit(locked, opened);
     if (row === undefined) {
@@ -1054,7 +1515,9 @@ function billableSharePart(share: ShareState): {
  * {@link REPAYMENT_BILLS_MAX}), each made as `POST /messages/:id/repayment`
  * makes it, plus the due shares that wait for a giver who cannot receive.
  * A giver whose wallet refuses the zap is tried once per call; their other
- * shares wait too.
+ * shares wait too. A share whose old bill pays a wallet the giver has replaced
+ * and is open or may be paid is left out of both lists, so the later days stay payable;
+ * when that leaves no bill at all the answer is the 409 of an open payment.
  *
  * @param routeDeps - Same as {@link repaymentInvoice}.
  * @param c - Request.
@@ -1070,6 +1533,9 @@ export async function repaymentDueBills(routeDeps: RepaymentDeps, c: Context): P
   if (!payGate.ok) {
     return c.json({ error: MISSING_REQUIREMENTS_ERROR, missing: payGate.missing }, 409);
   }
+  await confirmReplacedBills(deps, opened.row, (plan) =>
+    plan.due.filter((share) => share.canReceive),
+  );
   return deps.store.withMessageLock(opened.row.id, async (locked) => {
     const row = await lockedCredit(locked, opened);
     if (row === undefined) {
@@ -1114,6 +1580,7 @@ async function repaymentDueBillsLocked(
   const refused = new Set<string>();
   const bills: Record<string, unknown>[] = [];
   const waiting: Record<string, unknown>[] = [];
+  let replacedBillOpen = false;
   for (const share of plan.due) {
     const payable = share.canReceive && !refused.has(share.accountId);
     // A payable share past the cap comes on the next call; skip it before any work.
@@ -1163,6 +1630,10 @@ async function repaymentDueBillsLocked(
       mayMint,
     );
     if (!bill.ok) {
+      if (bill.replacedBillOpen === true) {
+        replacedBillOpen = true;
+        continue;
+      }
       if (bill.body.code === CANNOT_RECEIVE) {
         refused.add(share.accountId);
         waiting.push(waitingLine);
@@ -1176,6 +1647,9 @@ async function repaymentDueBillsLocked(
       pr: bill.pr,
       sparkInvoice: bill.sparkInvoice,
     });
+  }
+  if (replacedBillOpen && bills.length === 0) {
+    return c.json({ error: OPEN_PAYMENT_BODY }, 409);
   }
   return c.json({ bills, waiting }, 200);
 }
@@ -1240,6 +1714,7 @@ interface PrepayPlan {
   stoppedAtBlockingShare: boolean;
   fiat: boolean;
   shares: ShareState[];
+  guard: ReplacedBillGuard;
 }
 
 /**
@@ -1287,6 +1762,7 @@ async function prepayPlan(
     stoppedAtBlockingShare: maximum.stoppedAtBlockingShare,
     fiat,
     shares: plan.shares,
+    guard: plan.guard,
   };
 }
 
@@ -1294,8 +1770,11 @@ async function prepayPlan(
  * Largest plan-order prefix an amount request can accept without 409.
  *
  * Unreceivable shares are skipped just as allocation skips them. A receivable
- * legacy/oversized/claim-only reservation is the first blocking share, so no
- * later remainder is advertised even when it could otherwise receive.
+ * share with a legacy/oversized/claim-only reservation, or with an old bill for
+ * a replaced wallet that is still payable, is the first blocking share, so no
+ * later remainder is advertised even when it could otherwise receive. An
+ * expired old bill does not block here: only a pay request asks whether it was
+ * paid.
  */
 function maximumAcceptedRepayment(
   shares: readonly ShareState[],
@@ -1304,7 +1783,11 @@ function maximumAcceptedRepayment(
   const prefix: ShareState[] = [];
   let stoppedAtBlockingShare = false;
   for (const share of shares) {
-    if (share.canReceive && share.paidUnits < share.units && share.legacyOpen) {
+    if (
+      share.canReceive &&
+      share.paidUnits < share.units &&
+      (share.legacyOpen || share.replacedBillOpen)
+    ) {
       stoppedAtBlockingShare = true;
       break;
     }
@@ -1535,6 +2018,19 @@ async function repaymentAmountLocked(
   const shares = new Map(
     plan.shares.map((share) => [`${share.dayIndex}:${share.accountId}`, share]),
   );
+  // An old bill for a replaced wallet that is open or may be paid refuses an
+  // allocation before any of its bills is minted.
+  const reachesHeldShare = (candidate: typeof plan.allocation): boolean =>
+    replacedBillsHold(
+      plan.guard,
+      candidate.parts.flatMap(
+        (part) => (shares.get(`${part.dayIndex}:${part.accountId}`) as ShareState).replacedBills,
+      ),
+      opened.nowMs,
+    );
+  if (reachesHeldShare(plan.allocation)) {
+    return c.json({ error: OPEN_PAYMENT_BODY }, 409);
+  }
   const allocationShares = (): Parameters<typeof allocateRepayment>[1] =>
     plan.shares.map((share) => ({
       dayIndex: share.dayIndex,
@@ -1669,6 +2165,9 @@ async function repaymentAmountLocked(
           ) {
             allocation = { ...replacement, parts: [] };
             continue allocationLoop;
+          }
+          if (reachesHeldShare(replacement)) {
+            return c.json({ error: OPEN_PAYMENT_BODY }, 409);
           }
           allocation = replacement;
           continue allocationLoop;
@@ -1859,7 +2358,7 @@ async function nextShare(
 /** What `GET /me/loans` needs. */
 export type MyLoansRouteDeps = Pick<
   RepaymentDeps,
-  'store' | 'authStore' | 'now' | 'fxSpot' | 'lnurlServer'
+  'store' | 'authStore' | 'now' | 'fxSpot' | 'lnurlServer' | 'storedSparkInvoices'
 >;
 
 /**
@@ -1931,12 +2430,14 @@ async function invoicePartsPricer(
  * @param deps - Store, auth, spot store, and the optional LNURL server.
  * @param row - Live repayable ask of the caller.
  * @param nowMs - Clock.
+ * @param reads - Giver accounts the request has read already.
  * @returns The row, null, or `unavailable` when the debt cannot be computed.
  */
 async function loanRow(
   deps: MyLoansRouteDeps,
   row: MessageRow,
   nowMs: number,
+  reads: GiverReads,
 ): Promise<Record<string, unknown> | null | 'unavailable'> {
   const fiat = isFiatCredit(row);
   const cents = (units: bigint): string | null => (fiat ? formatCents(units) : null);
@@ -1983,6 +2484,7 @@ async function loanRow(
     const receivers = await receiverMap(
       deps,
       named.map((payer) => payer.accountId),
+      reads,
     );
     const payable = named.filter((payer) => receivers.get(payer.accountId) !== null);
     // The rate is read only when there is a debt to price. An unavailable
@@ -2026,7 +2528,7 @@ async function loanRow(
       next: null,
     };
   }
-  const plan = await duePlan(deps, row, nowMs);
+  const plan = await duePlan(deps, row, nowMs, undefined, reads);
   if (plan === 'unavailable') {
     return 'unavailable';
   }
@@ -2098,6 +2600,7 @@ async function loanRow(
  * @param deps - Store, auth, spot store, and the optional LNURL server.
  * @param account - The caller.
  * @param nowMs - Clock.
+ * @param reads - Giver accounts the request has read already.
  * @returns Share and loan counts and their sats (null when a fiat share has no
  *   rate), or `unavailable` when a loan's debt cannot be computed.
  */
@@ -2105,6 +2608,7 @@ async function lenderWaiting(
   deps: MyLoansRouteDeps,
   account: Account,
   nowMs: number,
+  reads: GiverReads,
 ): Promise<{ shares: number; loans: number; sats: number | null } | 'unavailable'> {
   if (receivingAddress(account, deps.lnurlServer) !== null) {
     return { shares: 0, loans: 0, sats: 0 };
@@ -2132,7 +2636,7 @@ async function lenderWaiting(
     if (!payers.some((payer) => payer.accountId === account.id)) {
       continue;
     }
-    const plan = await duePlan(deps, row, nowMs);
+    const plan = await duePlan(deps, row, nowMs, undefined, reads);
     if (plan === 'unavailable') {
       return 'unavailable';
     }
@@ -2211,6 +2715,8 @@ export function myLoansRoutes(deps: MyLoansRouteDeps): Hono {
     }
     const nowMs = deps.now();
     const oneRate = withOneRate(deps);
+    // One read per giver, however many loans of the response name them.
+    const reads = newGiverReads();
     try {
       const authored = await deps.store.listAuthoredMessages(account.id);
       const loans: Record<string, unknown>[] = [];
@@ -2223,7 +2729,7 @@ export function myLoansRoutes(deps: MyLoansRouteDeps): Hono {
         ) {
           continue;
         }
-        const loan = await loanRow(oneRate, row, nowMs);
+        const loan = await loanRow(oneRate, row, nowMs, reads);
         if (loan === 'unavailable') {
           return c.json({ error: 'Ask amount is unavailable' }, 503);
         }
@@ -2231,7 +2737,7 @@ export function myLoansRoutes(deps: MyLoansRouteDeps): Hono {
           loans.push(loan);
         }
       }
-      const waiting = await lenderWaiting(oneRate, account, nowMs);
+      const waiting = await lenderWaiting(oneRate, account, nowMs, reads);
       if (waiting === 'unavailable') {
         return c.json({ error: 'Ask amount is unavailable' }, 503);
       }

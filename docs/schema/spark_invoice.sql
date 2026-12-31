@@ -1,7 +1,9 @@
 -- Spark invoices issued next to member-to-member zap invoices.
 -- One row per zap invoice payment hash. The Spark invoice worker polls open
 -- rows issued in the last 60 minutes and marks a row settled once the Spark
--- transfer is finalized and the zap receipt for `bolt11` was ingested.
+-- transfer is finalized and the zap receipt for `bolt11` was ingested. It also
+-- asks about older open rows whose invoice a stored outgoing wallet_transfer
+-- row of the payer names.
 
 CREATE TABLE IF NOT EXISTS spark_invoice (
   payment_hash text PRIMARY KEY,

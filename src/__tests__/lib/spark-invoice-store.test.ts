@@ -105,6 +105,59 @@ describe('InMemorySparkInvoiceStore', () => {
     expect(await store.markSettled('a'.repeat(64), 'ff', 'e1')).toBe(true);
     expect(await store.markSettled('a'.repeat(64), 'ee', 'e2')).toBe(false);
   });
+
+  it('reads rows by payment hash, open and settled, as copies', async () => {
+    const store = new InMemorySparkInvoiceStore();
+    await store.issue(issue({ paymentHash: 'a', invoice: 'ia' }));
+    await store.issue(issue({ paymentHash: 'b', invoice: 'ib' }));
+    await store.issue(issue({ paymentHash: 'c', invoice: 'ic' }));
+    await store.markSettled('b', null, 'e');
+    const rows = await store.listByPaymentHashes(['b', 'a', 'missing']);
+    expect(rows.map((r) => [r.paymentHash, r.status])).toEqual([
+      ['a', 'open'],
+      ['b', 'settled'],
+    ]);
+    rows[0]?.createdAt.setTime(0);
+    expect((await store.listByPaymentHashes(['a']))[0]?.createdAt.getTime()).toBe(T0);
+    expect(await store.listByPaymentHashes([])).toEqual([]);
+  });
+
+  it('pages through the older open rows and returns only those with a sent transfer', async () => {
+    const sentTime = new Date(T0 - 5);
+    const store = new InMemorySparkInvoiceStore(
+      new Map([
+        // Stored by the wallet app in another case and with spaces.
+        [' IB ', sentTime],
+        ['ic', null],
+        ['settled', sentTime],
+        ['fresh', sentTime],
+      ]),
+    );
+    const at = new Date(T0 - 10);
+    await store.issue(issue({ paymentHash: 'c', invoice: 'ic', createdAt: at }));
+    await store.issue(issue({ paymentHash: 'b', invoice: 'ib', createdAt: at }));
+    await store.issue(issue({ paymentHash: 'a', invoice: 'ia', createdAt: new Date(T0 - 20) }));
+    await store.issue(issue({ paymentHash: 's', invoice: 'settled', createdAt: at }));
+    await store.markSettled('s', null, 'e');
+    await store.issue(issue({ paymentHash: 'f', invoice: 'fresh', createdAt: new Date(T0) }));
+
+    const since = new Date(T0 - 20);
+    const first = await store.listSentBefore(since, new Date(T0), null, 2);
+    expect(first.rows.map((r) => r.paymentHash)).toEqual(['b']);
+    expect(first.next).toEqual({ createdAt: at, paymentHash: 'b' });
+    const second = await store.listSentBefore(since, new Date(T0), first.next, 2);
+    expect(second.rows.map((r) => r.paymentHash)).toEqual(['c']);
+    expect(second.next).toBeNull();
+    const empty = { rows: [], next: null };
+    expect(await store.listSentBefore(new Date(0), new Date(0), null, 2)).toEqual(empty);
+    // Every open row but the fresh one was issued before this lower bound.
+    expect(await store.listSentBefore(new Date(T0 - 9), new Date(T0), null, 2)).toEqual(empty);
+
+    expect(await store.sentAt('b')).toEqual(sentTime);
+    expect(await store.sentAt('c')).toBeNull();
+    expect(await store.sentAt('a')).toBeNull();
+    expect(await store.sentAt('missing')).toBeNull();
+  });
 });
 
 describe('InMemorySparkInvoiceStore member invoices', () => {
@@ -373,6 +426,85 @@ describe('PostgresSparkInvoiceStore', () => {
     expect(sql.queries[0]?.params).toEqual(['h', 'ff', 'e']);
     sql.rows = [];
     expect(await store.markSettled('h', null, 'e')).toBe(false);
+  });
+
+  const sqlRow = (paymentHash: string, createdAt: number) => ({
+    payment_hash: paymentHash,
+    invoice: `i-${paymentHash}`,
+    receiver_pubkey: 'p1',
+    amount_sats: '21',
+    bolt11: 'b1',
+    zap_request: 'z1',
+    created_at: new Date(createdAt),
+    status: 'open',
+    transfer_id: null,
+    receipt_event_id: null,
+  });
+
+  it('reads rows by payment hash through one bound array and runs nothing for an empty list', async () => {
+    const sql = new MockSql();
+    const store = new PostgresSparkInvoiceStore(sql);
+    expect(await store.listByPaymentHashes([])).toEqual([]);
+    expect(sql.queries).toEqual([]);
+    sql.rows = [sqlRow('h1', T0)];
+    expect(await store.listByPaymentHashes(['h1', 'h2'])).toMatchObject([
+      { paymentHash: 'h1', invoice: 'i-h1', amountSats: 21, createdAt: new Date(T0) },
+    ]);
+    expect(sql.queries[0]?.text).toContain('WHERE payment_hash = ANY($1::text[])');
+    expect(sql.queries[0]?.params).toEqual(['{"h1","h2"}']);
+  });
+
+  it('reads one page of older open rows and keeps those a stored transfer names', async () => {
+    const sql = new MockSql();
+    const store = new PostgresSparkInvoiceStore(sql);
+    sql.rows = [
+      { ...sqlRow('h1', T0 - 20), sent: true },
+      { ...sqlRow('h2', T0 - 10), sent: false },
+    ];
+    const since = new Date(T0 - 30);
+    const page = await store.listSentBefore(since, new Date(T0), null, 2);
+    expect(page.rows.map((r) => r.paymentHash)).toEqual(['h1']);
+    expect(page.next).toEqual({ createdAt: new Date(T0 - 10), paymentHash: 'h2' });
+    expect(sql.queries[0]?.text).toContain("WHERE status = 'open' AND created_at < $1");
+    expect(sql.queries[0]?.text).toContain(
+      "wallet_transfer.direction = 'out' AND wallet_transfer.status IN ('pending', 'completed')",
+    );
+    expect(sql.queries[0]?.text).toContain(
+      'lower(btrim(wallet_transfer.spark_invoice)) = lower(btrim(page.invoice))',
+    );
+    expect(sql.queries[0]?.params).toEqual([
+      new Date(T0).toISOString(),
+      since.toISOString(),
+      '',
+      2,
+    ]);
+
+    sql.rows = [];
+    expect(await store.listSentBefore(since, new Date(T0), page.next, 2)).toEqual({
+      rows: [],
+      next: null,
+    });
+    expect(sql.queries[1]?.params).toEqual([
+      new Date(T0).toISOString(),
+      new Date(T0 - 10).toISOString(),
+      'h2',
+      2,
+    ]);
+  });
+
+  it('reads the earliest creation time of the stored transfer', async () => {
+    const sql = new MockSql();
+    const store = new PostgresSparkInvoiceStore(sql);
+    expect(await store.sentAt('h1')).toBeNull();
+    expect(sql.queries[0]?.text).toContain('MIN(wallet_transfer.transfer_created_at)');
+    expect(sql.queries[0]?.text).toContain(
+      'lower(btrim(wallet_transfer.spark_invoice)) = lower(btrim(spark_invoice.invoice))',
+    );
+    expect(sql.queries[0]?.params).toEqual(['h1']);
+    sql.rows = [{ sent_at: null }];
+    expect(await store.sentAt('h1')).toBeNull();
+    sql.rows = [{ sent_at: new Date(T0).toISOString() }];
+    expect(await store.sentAt('h1')).toEqual(new Date(T0));
   });
 
   it('stores a member invoice and trims the account to the cap in one statement', async () => {

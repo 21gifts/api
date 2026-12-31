@@ -60,7 +60,7 @@ interface MountOpts {
   fundingStore?: FundingStore;
   recoveryShareRequiredFrom?: string | null;
   spendPing?: SpendPing;
-  walletTransfers?: Pick<WalletTransferStore, 'hasShopPayment' | 'shopPaymentSats'>;
+  walletTransfers?: ShopReads;
   fxSpotStore?: Pick<FxSpotStore, 'latest'>;
   walletViewerPublicKey?: string | null;
   giftStore?: GiftStore;
@@ -106,13 +106,20 @@ function dailySpot(): InMemoryFxSpotStore {
   });
 }
 
+type ShopReads = Pick<
+  WalletTransferStore,
+  'hasShopPayment' | 'shopPaymentSats' | 'shopPaymentPendingSats'
+>;
+
 function transferFake(
   sats: () => Promise<boolean> = async () => true,
-): Pick<WalletTransferStore, 'hasShopPayment' | 'shopPaymentSats'> {
+  pending: () => Promise<number> = async () => 0,
+): ShopReads {
   const read = async (): Promise<number> => ((await sats()) ? 500 : 0);
   return {
     hasShopPayment: async (_id, _from, _to, minSats = 1) => (await read()) >= minSats,
     shopPaymentSats: read,
+    shopPaymentPendingSats: pending,
   };
 }
 
@@ -301,6 +308,7 @@ describe('GET /me', () => {
       dailyPayoutStoppedNotice: false,
       shopPaymentDue: false,
       shopPaymentSats: null,
+      shopPaymentPendingSats: null,
       shopPaymentRequiredSats: null,
       payoutToday: { state: 'blocked', reason: 'admission' },
     });
@@ -325,12 +333,14 @@ describe('GET /me', () => {
       },
     ]);
     const shopPaymentSats = vi.fn(async () => 0);
+    const shopPaymentPendingSats = vi.fn(async () => 600);
     const res = await mount(store, {
       fundingStore,
       walletTransfers: {
         hasShopPayment: async (_id, _from, _to, minSats = 1) =>
           (await shopPaymentSats()) >= minSats,
         shopPaymentSats,
+        shopPaymentPendingSats,
       },
       walletViewerPublicKey: SPARK_PUBKEY,
     }).request('/me', { headers: AUTH });
@@ -340,14 +350,40 @@ describe('GET /me', () => {
       funding: {
         shopPaymentDue: boolean;
         shopPaymentSats: number | null;
+        shopPaymentPendingSats: number | null;
         shopPaymentRequiredSats: number | null;
+        payoutToday: unknown;
       };
     };
     expect(body.walletViewerPublicKey).toBe(SPARK_PUBKEY);
+    // The sent but uncompleted 600 sats are shown and do not meet the minimum.
     expect(body.funding.shopPaymentDue).toBe(true);
     expect(body.funding.shopPaymentSats).toBe(0);
+    expect(body.funding.shopPaymentPendingSats).toBe(600);
     expect(body.funding.shopPaymentRequiredSats).toBe(500);
     expect(shopPaymentSats).toHaveBeenCalledOnce();
+    expect(shopPaymentPendingSats).toHaveBeenCalledOnce();
+    const today = new Date(now()).toISOString().slice(0, 10);
+    const yesterday = new Date(now() - 86_400_000).toISOString().slice(0, 10);
+    expect(shopPaymentPendingSats).toHaveBeenCalledWith('acc', yesterday, today);
+  });
+
+  it('keeps the completed shop sum when only the pending sum cannot be read', async () => {
+    const store = await seededStore();
+    const existing = await store.getAccount('acc');
+    await store.updateAccount({ ...existing!, role: 'verified' });
+    const res = await mount(store, {
+      fundingStore: admitted(),
+      walletTransfers: transferFake(undefined, async () => {
+        throw new Error('transfers unavailable');
+      }),
+    }).request('/me', { headers: AUTH });
+    expect(((await res.json()) as { funding: unknown }).funding).toMatchObject({
+      shopPaymentDue: false,
+      shopPaymentSats: 500,
+      shopPaymentPendingSats: null,
+      shopPaymentRequiredSats: 500,
+    });
   });
 
   it('keeps shop payment due without a stored spot when the shop sum cannot be read', async () => {
@@ -363,12 +399,14 @@ describe('GET /me', () => {
         shopPaymentSats: async () => {
           throw new Error('transfers unavailable');
         },
+        shopPaymentPendingSats: async () => 600,
       },
       fxSpotStore: new InMemoryFxSpotStore(),
     }).request('/me', { headers: AUTH });
     expect(((await res.json()) as { funding: unknown }).funding).toMatchObject({
       shopPaymentDue: true,
       shopPaymentSats: null,
+      shopPaymentPendingSats: null,
       shopPaymentRequiredSats: null,
     });
   });
@@ -444,6 +482,7 @@ describe('GET /me', () => {
         shopPaymentSats: async () => {
           throw new Error('transfers unavailable');
         },
+        shopPaymentPendingSats: async () => 600,
       },
     }).request('/me', { headers: AUTH });
     const unavailableBody = (await unavailable.json()) as {
@@ -456,6 +495,7 @@ describe('GET /me', () => {
     expect(unavailableBody.funding).toMatchObject({
       shopPaymentDue: null,
       shopPaymentSats: null,
+      shopPaymentPendingSats: null,
       shopPaymentRequiredSats: 500,
     });
   });
@@ -665,6 +705,7 @@ describe('GET /me', () => {
       dailyPayoutStoppedNotice: false,
       shopPaymentDue: false,
       shopPaymentSats: null,
+      shopPaymentPendingSats: null,
       shopPaymentRequiredSats: null,
       payoutToday: { state: 'blocked', reason: 'admission' },
     });
@@ -3150,6 +3191,7 @@ describe('PUT /me/recovery-share', () => {
       const store = await memberStore();
       const ping = vi.fn(async () => undefined);
       const shopPaymentSats = vi.fn(async () => 500);
+      const shopPaymentPendingSats = vi.fn(async () => 0);
       const rosterGet = vi.fn(async () => ({ paymentsEnabled: true, recipients: [] }) as never);
       const spotLatest = vi.fn(async () => ({ rates: { USD: '100000' } }) as never);
       const res = await putShare(
@@ -3164,6 +3206,7 @@ describe('PUT /me/recovery-share', () => {
             hasShopPayment: async (_id, _from, _to, minSats = 1) =>
               (await shopPaymentSats()) >= minSats,
             shopPaymentSats,
+            shopPaymentPendingSats,
           },
           rosterStore: { get: rosterGet },
           fxSpotStore: { latest: spotLatest },
@@ -3173,6 +3216,7 @@ describe('PUT /me/recovery-share', () => {
       expect(res.status).toBe(200);
       expect(ping).toHaveBeenCalledOnce();
       expect(shopPaymentSats).toHaveBeenCalledOnce();
+      expect(shopPaymentPendingSats).toHaveBeenCalledOnce();
       expect(rosterGet).toHaveBeenCalledOnce();
       expect(spotLatest).toHaveBeenCalledOnce();
     });

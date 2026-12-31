@@ -114,7 +114,10 @@ export interface MeRouteDeps {
   /** Stored BTC-USD spot for the daily grant's 50 % shop-spend minimum. */
   fxSpotStore?: Pick<FxSpotStore, 'latest'>;
   /** Server-verified Spark transfers for funding eligibility and owner due status. */
-  walletTransfers?: Pick<WalletTransferStore, 'hasShopPayment' | 'shopPaymentSats'>;
+  walletTransfers?: Pick<
+    WalletTransferStore,
+    'hasShopPayment' | 'shopPaymentSats' | 'shopPaymentPendingSats'
+  >;
   /** Deployment viewer identity key that the owner wallet grants. */
   walletViewerPublicKey?: string | null;
   /** First UTC day the 21.gifts recovery share is required for a payout (`RECOVERY_SHARE_REQUIRED_FROM`). Omitted or `null` → not required yet. */
@@ -411,6 +414,7 @@ type MeOwnerResponse = Omit<OwnerAccountResponse, 'funding'> & {
     | (NonNullable<OwnerAccountResponse['funding']> & {
         shopPaymentDue: boolean | null;
         shopPaymentSats: number | null;
+        shopPaymentPendingSats: number | null;
         shopPaymentRequiredSats: number | null;
         payoutToday: FundingPayoutToday | null;
       })
@@ -473,7 +477,12 @@ async function ownerJson(
     },
   };
   const shopMemo = shop ?? memoizedShopRequest(deps, account.id, nowMs);
-  const { dailyShop, transfers: cachedWalletTransfers, readShopSats } = shopMemo;
+  const {
+    dailyShop,
+    transfers: cachedWalletTransfers,
+    readShopSats,
+    readShopPendingSats,
+  } = shopMemo;
   let shopMinimumPromise: Promise<number | null> | undefined;
   const readShopMinimum = (): Promise<number | null> => {
     shopMinimumPromise ??= (async () => {
@@ -511,8 +520,10 @@ async function ownerJson(
     (owner.funding?.status === 'trial' && owner.funding.trialUtcDate === utcDayKey(nowMs));
   let shopPaymentDue: boolean | null = ownerFundingReadFailed ? null : inProgram;
   // The owner's own shop spending and the daily minimum, so the grant page can
-  // show what is still missing; both stay null outside the program.
+  // show what is still missing; all stay null outside the program. Sent but not
+  // completed payments are shown apart: they never count toward the minimum.
   let shopPaymentSats: number | null = null;
+  let shopPaymentPendingSats: number | null = null;
   let shopPaymentRequiredSats: number | null = null;
   if (!ownerFundingReadFailed && inProgram) {
     // Read separately, so a missing minimum still fails closed as due when
@@ -526,8 +537,10 @@ async function ownerJson(
     }
     try {
       sats = await readShopSats();
+      shopPaymentPendingSats = await readShopPendingSats();
     } catch {
-      sats = undefined;
+      // A failed sum read leaves `sats` undefined and the pending sum null; a
+      // failed pending read leaves only the pending sum null.
     }
     shopPaymentRequiredSats = minimum ?? null;
     shopPaymentSats = sats ?? null;
@@ -549,6 +562,7 @@ async function ownerJson(
             ...owner.funding,
             shopPaymentDue,
             shopPaymentSats,
+            shopPaymentPendingSats,
             shopPaymentRequiredSats,
             payoutToday,
           },
@@ -563,16 +577,17 @@ interface DailyShopStores {
   fxSpot: Pick<FxSpotStore, 'latest'>;
 }
 
-/** One request's memoized shop sum, roster, and stored-spot reads. */
+/** One request's memoized shop sums, roster, and stored-spot reads. */
 interface ShopRequestMemo {
   dailyShop: DailyShopStores;
   transfers: Pick<WalletTransferStore, 'hasShopPayment'>;
   readShopSats: () => Promise<number>;
+  readShopPendingSats: () => Promise<number>;
 }
 
 /**
- * Build the shop reads for one `/me` request. The transfer sum, daily roster,
- * and stored spot are each read at most once, including across a recovery-share
+ * Build the shop reads for one `/me` request. The completed and the pending
+ * transfer sum, daily roster, and stored spot are each read at most once, including across a recovery-share
  * ping and the owner JSON that follows it.
  *
  * @param deps - `/me` collaborators with optional transfers, roster, and spot.
@@ -590,6 +605,15 @@ function memoizedShopRequest(deps: MeRouteDeps, accountId: string, nowMs: number
     shopSatsPromise ??= walletTransfers.shopPaymentSats(accountId, shopPaymentFrom, shopPaymentTo);
     return shopSatsPromise;
   };
+  let shopPendingPromise: Promise<number> | undefined;
+  const readShopPendingSats = (): Promise<number> => {
+    shopPendingPromise ??= walletTransfers.shopPaymentPendingSats(
+      accountId,
+      shopPaymentFrom,
+      shopPaymentTo,
+    );
+    return shopPendingPromise;
+  };
   return {
     dailyShop,
     transfers: {
@@ -597,6 +621,7 @@ function memoizedShopRequest(deps: MeRouteDeps, accountId: string, nowMs: number
         (await readShopSats()) >= minSats,
     },
     readShopSats,
+    readShopPendingSats,
   };
 }
 

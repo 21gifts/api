@@ -77,6 +77,7 @@ function fakeWalletTransferStore(shopPayment = true): WalletTransferStore {
     markFullSync: async () => undefined,
     hasShopPayment: async (_id, _from, _to, minSats = 1) => (shopPayment ? 500 : 0) >= minSats,
     shopPaymentSats: async () => (shopPayment ? 500 : 0),
+    shopPaymentPendingSats: async () => 0,
   };
 }
 
@@ -3511,6 +3512,7 @@ describe('issueGiftInvoice welcome exception and funding gate', () => {
       ...fakeWalletTransferStore(),
       hasShopPayment: async (_id, _from, _to, minSats = 1) => sats >= minSats,
       shopPaymentSats: async () => sats,
+      shopPaymentPendingSats: async () => 0,
     };
   }
 

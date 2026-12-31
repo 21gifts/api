@@ -1303,12 +1303,15 @@ const INVOICE_LESS_PAYER_LOCK_ATTEMPTS = 3;
  *   replies), and by a hot pass for its note. Once the note falls out of
  *   those, nothing reads it again and it is never stored.
  * - A Spark receipt (`spark-worker.ts`) exists only inside the Spark invoice
- *   worker. The worker ingests it again on each tick while its invoice is
- *   within `SPARK_INVOICE_WINDOW_MS` (1 hour) of issue, and publishes it only
- *   after it was credited. A Spark receipt still refused when that window ends
- *   is never ingested again, on any path: its sats reached the author, but the
- *   note gets no receipt, no sats, and the payer no repayment claim. A credit
- *   that is funded or closed within that hour still stores it as above.
+ *   worker, which publishes it only after it was credited. The worker ingests
+ *   it again with growing delays while its invoice is within
+ *   `SPARK_INVOICE_WINDOW_MS` (1 hour) of issue, and after that in the recovery
+ *   pass while the invoice is at most `SPARK_RECOVERY_MAX_AGE_MS` (90 days) old
+ *   and a stored outgoing transfer of the payer names it. After
+ *   `SPARK_RECEIPT_MAX_REFUSALS` refusals the process stops until it restarts.
+ *   A credit that is funded or closed in that time still stores it as above.
+ *   While it stays refused its sats reached the author, but the note gets no
+ *   receipt, no sats, and the payer no repayment claim.
  */
 async function indexZapReceiptSettlement(
   args: Parameters<typeof indexZapReceipt>[0] & {
@@ -1874,6 +1877,66 @@ async function queryAndIngestZapReceipts(
 }
 
 /**
+ * What the Spark invoice worker knows about a receipt it built itself from a
+ * stored `spark_invoice` row. Only that worker passes it to
+ * {@link ingestZapReceipt}; a receipt read from a relay never carries it, so
+ * the provider pubkey check of outside receipts stays as it is.
+ */
+export interface WorkerReceipt {
+  /** Payment hash of the `spark_invoice` row (64 lower-case hex). */
+  paymentHash: string;
+  /** Wallet identity key the paid Spark invoice named (`spark_invoice.receiver_pubkey`). */
+  receiverPubkey: string;
+  /** When the paying transfer was created, or `null` when it is not stored. */
+  paidAt: Date | null;
+}
+
+/**
+ * Whether a receipt was built by the Spark invoice worker for a wallet of the
+ * recipient account.
+ *
+ * The wallet key of the paid Spark invoice must be the account's current
+ * verified wallet, or a `previous_wallet` of the same account that was
+ * replaced at or after the invoice was first issued
+ * (`message_invoice.created_at`; `spark_invoice.created_at` moves forward when
+ * an open bill is handed out again). A key of no wallet of the account, a
+ * wallet replaced before the issue, another payment hash, and a receipt
+ * without worker facts are all `false`: the provider pubkey check decides then.
+ *
+ * @param auth - Accounts and their previous wallets.
+ * @param workerReceipt - Facts of the worker, or `undefined` for an outside receipt.
+ * @param invoice - Stored invoice attempt of the paid payment hash, if any.
+ * @param accountId - Recipient account the payment is credited to.
+ * @returns `true` when the provider pubkey check is answered by the stored wallet key.
+ */
+async function workerReceiptOwned(
+  auth: AuthStore,
+  workerReceipt: WorkerReceipt | undefined,
+  invoice: Pick<MessageInvoiceAttempt, 'paymentHash' | 'createdAt'> | undefined,
+  accountId: string,
+): Promise<boolean> {
+  if (
+    workerReceipt === undefined ||
+    invoice === undefined ||
+    invoice.paymentHash !== workerReceipt.paymentHash
+  ) {
+    return false;
+  }
+  const account = await auth.getAccount(accountId);
+  if (
+    account?.sparkPubkey === workerReceipt.receiverPubkey &&
+    typeof account.sparkPubkeyVerifiedAt === 'number'
+  ) {
+    return true;
+  }
+  const issuedAt = invoice.createdAt.getTime();
+  return (await auth.listPreviousWallets(accountId)).some(
+    (wallet) =>
+      wallet.sparkPubkey === workerReceipt.receiverPubkey && wallet.replacedAt >= issuedAt,
+  );
+}
+
+/**
  * Run the receipt ingest for one kind 9735 event, as the relay passes do.
  *
  * Same validation, crediting, and ingest rows as {@link indexOpenZapReceipts}
@@ -1883,8 +1946,17 @@ async function queryAndIngestZapReceipts(
  * rejecting. Used by the Spark invoice worker so a receipt it signs is
  * credited without waiting for a relay round trip.
  *
+ * With `workerReceipt` the provider pubkey lookup is skipped when the paid
+ * wallet key is the recipient's current verified wallet or a previous wallet
+ * replaced at or after the bill was issued, so a payment to a wallet replaced
+ * between bill and payment is still credited. Any other key takes the
+ * unchanged check. A repayment credited this way is stored with
+ * `workerReceipt.paidAt` (never later than now).
+ *
  * @param event - Candidate receipt.
  * @param args - The {@link indexOpenZapReceipts} collaborators (`eventIds` and `since` are ignored).
+ * @param workerReceipt - Facts of a receipt the Spark invoice worker built itself; omit it for
+ *   every receipt from a relay or another outside source.
  * @returns `true` when this receipt is credited: its latest ingest decision on
  *   this store is `indexed`, or `rejected`/`duplicate` (already recorded under
  *   the same receipt id). `false` for any other rejection, or when a step threw;
@@ -1895,10 +1967,11 @@ async function queryAndIngestZapReceipts(
 export async function ingestZapReceipt(
   event: NostrEventFrame,
   args: Parameters<typeof indexOpenZapReceipts>[0],
+  workerReceipt?: WorkerReceipt,
 ): Promise<boolean> {
   const verifyReceipt = args.verifyReceipt ?? defaultVerifyReceipt;
   try {
-    await ingestOneReceipt(event, { ...args, verifyReceipt });
+    await ingestOneReceipt(event, { ...args, verifyReceipt }, workerReceipt);
     const decision = decisionsFor(args.store).get(event.id);
     return (
       decision === decisionKey('indexed', null) || decision === decisionKey('rejected', 'duplicate')
@@ -1926,6 +1999,29 @@ export async function ingestZapReceipt(
 }
 
 /**
+ * The stored invoice attempt of a payment hash, read again once when the read
+ * throws.
+ *
+ * @param store - Invoice attempts.
+ * @param paymentHash - Payment hash of the receipt's BOLT11.
+ * @returns The attempt, or `undefined` when none is stored or both reads threw.
+ */
+async function okInvoiceWithRetry(
+  store: MessageStore,
+  paymentHash: string,
+): Promise<MessageInvoiceAttempt | undefined> {
+  try {
+    return await store.findOkInvoiceByPaymentHash(paymentHash);
+  } catch {
+    try {
+      return await store.findOkInvoiceByPaymentHash(paymentHash);
+    } catch {
+      return undefined;
+    }
+  }
+}
+
+/**
  * Validate and index one candidate receipt event.
  *
  * Returns after id validation when this process already persisted a terminal
@@ -1944,6 +2040,7 @@ export async function ingestZapReceipt(
  *
  * @param event - Queried frame.
  * @param args - Ingest collaborators.
+ * @param workerReceipt - Facts of the Spark invoice worker, or `undefined` for an outside receipt.
  */
 async function ingestOneReceipt(
   event: NostrEventFrame,
@@ -1972,6 +2069,7 @@ async function ingestOneReceipt(
     /** LNURL server; wallet-backed recipients resolve their receipt signer through it. */
     lnurlServer?: LnurlServerConfig;
   },
+  workerReceipt: WorkerReceipt | undefined,
 ): Promise<void> {
   if (event.kind !== 9735) {
     return;
@@ -2069,12 +2167,19 @@ async function ingestOneReceipt(
       );
       return;
     }
-    const providerPubkey = await resolveProviderPubkey({
-      address: address.trim().toLowerCase(),
-      fetchImpl: lnurlServerFetch(args.lnurlServer, args.fetchImpl, args.auth),
-      nowMs: args.now(),
-      lnurlServerHost: args.lnurlServer?.host,
-    });
+    const providerPubkey = (await workerReceiptOwned(
+      args.auth,
+      workerReceipt,
+      conversationInvoice,
+      conversationInvoice.authorAccountId,
+    ))
+      ? event.pubkey
+      : await resolveProviderPubkey({
+          address: address.trim().toLowerCase(),
+          fetchImpl: lnurlServerFetch(args.lnurlServer, args.fetchImpl, args.auth),
+          nowMs: args.now(),
+          lnurlServerHost: args.lnurlServer?.host,
+        });
     if (providerPubkey === null) {
       logEvent('nostr.zap.rejected', { reason: 'provider' });
       await persistZapIngest(
@@ -2298,7 +2403,18 @@ async function ingestOneReceipt(
     return;
   }
 
-  if (await settleRepaymentReceipt(args, row, event, receipt, noteEventId, decoded, amountSats)) {
+  if (
+    await settleRepaymentReceipt(
+      args,
+      row,
+      event,
+      receipt,
+      noteEventId,
+      decoded,
+      amountSats,
+      workerReceipt,
+    )
+  ) {
     return;
   }
 
@@ -2320,6 +2436,18 @@ async function ingestOneReceipt(
     return;
   }
   const author = await args.auth.getAccount(row.accountId);
+  // A receipt of the Spark invoice worker needs its invoice before the provider
+  // check. When both reads throw, the unchanged provider check decides.
+  const workerInvoice =
+    workerReceipt === undefined
+      ? undefined
+      : await okInvoiceWithRetry(args.store, decoded.paymentHash);
+  const workerOwned = await workerReceiptOwned(
+    args.auth,
+    workerReceipt,
+    workerInvoice,
+    row.accountId,
+  );
   const address =
     author === undefined ? undefined : receivingAddress(author, args.lnurlServer)?.address;
   if (address === undefined) {
@@ -2340,12 +2468,14 @@ async function ingestOneReceipt(
     return;
   }
 
-  const providerPubkey = await resolveProviderPubkey({
-    address: address.trim().toLowerCase(),
-    fetchImpl: lnurlServerFetch(args.lnurlServer, args.fetchImpl, args.auth),
-    nowMs: args.now(),
-    lnurlServerHost: args.lnurlServer?.host,
-  });
+  const providerPubkey = workerOwned
+    ? event.pubkey
+    : await resolveProviderPubkey({
+        address: address.trim().toLowerCase(),
+        fetchImpl: lnurlServerFetch(args.lnurlServer, args.fetchImpl, args.auth),
+        nowMs: args.now(),
+        lnurlServerHost: args.lnurlServer?.host,
+      });
   if (providerPubkey === null) {
     logEvent('nostr.zap.rejected', { reason: 'provider' });
     await persistZapIngest(
@@ -2381,18 +2511,9 @@ async function ingestOneReceipt(
     return;
   }
   // A thrown lookup must not reject a receipt that already passed validation.
-  // Retry once. The later payer lookup can still recover the effective invoice;
-  // gift-reply also looks it up again.
-  let invoice: MessageInvoiceAttempt | undefined;
-  try {
-    invoice = await args.store.findOkInvoiceByPaymentHash(decoded.paymentHash);
-  } catch {
-    try {
-      invoice = await args.store.findOkInvoiceByPaymentHash(decoded.paymentHash);
-    } catch {
-      invoice = undefined;
-    }
-  }
+  // The later payer lookup can still recover the effective invoice; gift-reply
+  // also looks it up again.
+  const invoice = workerInvoice ?? (await okInvoiceWithRetry(args.store, decoded.paymentHash));
   let payerResolution: Awaited<ReturnType<typeof resolveZapPayer>>;
   if ((await args.store.getZapReceiptGift(event.id)) === undefined) {
     try {
@@ -2547,6 +2668,9 @@ async function ingestOneReceipt(
  * A receipt that is not signed by the giver's provider is rejected and does
  * not claim the payment hash. A repay invoice for another note, or for a
  * different sat amount, is rejected the same way and does not credit the ask.
+ * A receipt the Spark invoice worker built for a wallet of the giver
+ * ({@link workerReceiptOwned}) needs no provider lookup, and its share is
+ * stored with the time of the paying transfer when that is known.
  * A same-receipt claim first verifies or repairs the settlement row, then
  * resumes the missing ingest without resolving the invoice's possibly
  * merged-away giver again.
@@ -2559,6 +2683,7 @@ async function ingestOneReceipt(
  * @param noteEventId - Note event id from the receipt, if any.
  * @param decoded - Bolt11 payment hash and amount.
  * @param amountSats - Whole sats from the bolt11.
+ * @param workerReceipt - Facts of the Spark invoice worker, or `undefined` for an outside receipt.
  * @returns Whether the receipt was handled as a repayment.
  */
 async function settleRepaymentReceipt(
@@ -2569,6 +2694,7 @@ async function settleRepaymentReceipt(
   noteEventId: string | null,
   decoded: { paymentHash: string },
   amountSats: number,
+  workerReceipt: WorkerReceipt | undefined,
 ): Promise<boolean> {
   let invoice: Awaited<ReturnType<typeof args.store.findOkInvoiceByPaymentHash>>;
   try {
@@ -2582,7 +2708,9 @@ async function settleRepaymentReceipt(
   }
   const result = await args.store.withMessageLock(row.id, async (lockedStore) => {
     const lockedInvoice = await lockedStore.findOkInvoiceByPaymentHash(decoded.paymentHash);
-    const paidAt = new Date(args.now());
+    const claimedAt = new Date(args.now());
+    const transferAt = workerReceipt?.paidAt ?? claimedAt;
+    const paidAt = transferAt.getTime() < claimedAt.getTime() ? transferAt : claimedAt;
     const lockedRepayment = lockedRepaymentSettlement(lockedInvoice, paidAt);
     if (lockedInvoice === undefined || lockedRepayment === null) {
       logEvent('nostr.zap.rejected', { reason: 'settled' });
@@ -2620,7 +2748,15 @@ async function settleRepaymentReceipt(
       return { kind: 'handled' } as const;
     }
     const existingClaimReceiptId = await lockedStore.zapPaymentReceiptId(decoded.paymentHash);
-    if (existingClaimReceiptId !== event.id) {
+    if (
+      existingClaimReceiptId !== event.id &&
+      !(await workerReceiptOwned(
+        args.auth,
+        workerReceipt,
+        lockedInvoice,
+        lockedInvoice.authorAccountId,
+      ))
+    ) {
       const giver = await args.auth.getAccount(lockedInvoice.authorAccountId);
       const address =
         giver === undefined
@@ -2657,7 +2793,7 @@ async function settleRepaymentReceipt(
       !(await lockedStore.settleRepaymentPaymentLocked(
         decoded.paymentHash,
         event.id,
-        paidAt,
+        claimedAt,
         lockedRepayment.settlement,
         lockedRepayment.part && !FIAT_GOAL_CURRENCIES.has(row.goalCurrency ?? ''),
       ))

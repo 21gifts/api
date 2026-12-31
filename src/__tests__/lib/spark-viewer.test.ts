@@ -485,6 +485,7 @@ describe('previousWalletSparkViewer', () => {
         fullSyncs.push(accountId);
       },
       shopPaymentSats: async () => 0,
+      shopPaymentPendingSats: async () => 0,
       hasShopPayment: async () => false,
     };
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
@@ -714,6 +715,7 @@ describe('previousWalletSparkViewer', () => {
         fullSyncs.push(accountId);
       },
       shopPaymentSats: async () => 0,
+      shopPaymentPendingSats: async () => 0,
       hasShopPayment: async () => false,
     };
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
@@ -1853,6 +1855,7 @@ describe('Spark viewer SDK value mapping', () => {
         fullSync.add(`${accountId}\u0000${walletPubkey}`);
       },
       shopPaymentSats: async () => 0,
+      shopPaymentPendingSats: async () => 0,
       hasShopPayment: async () => false,
     };
     const deps: WalletTransferWorkerDeps = {
