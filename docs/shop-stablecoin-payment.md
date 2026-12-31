@@ -37,7 +37,7 @@ met.
 | OpenCryptoPay compatible          | The OpenCryptoPay standard: the README of `openCryptoPay/landingPage` at `c840d64e`, which opencryptopay.io links as its documentation. LUD-01, LUD-06, and LUD-16 as well, because the standard is "LNURL backward compatible". |
 | Consistent with the DFX reference | DFX.swiss, whose API answers every example in that README. Where this document differs, [Deviations](#deviations) gives the reason.                                                                                              |
 | Tether Wallet for Android 1.11.0  | Build 134, read from its compiled OpenCryptoPay client (`services/opencryptopay/api`, `route`, and `pending-proof`) and its wallet worklet. [Tether Wallet 1.11.0](#tether-wallet-1110) lists what that build does.              |
-| OpenCryptoPay v2                  | The v2 draft, `spec/v2-draft.md` of `openCryptoPay/landingPage` at `1a68a36a6fd044cb40d441270b5d82b4248c1b29`, with its proposals as written, and its conformance set `spec/v2-conformance.json` 0.4.0. |
+| OpenCryptoPay v2                  | The v2 draft, `spec/v2-draft.md` of `openCryptoPay/landingPage` at `1a68a36a6fd044cb40d441270b5d82b4248c1b29`, with its proposals as written, and its conformance set `spec/v2-conformance.json` 0.4.0.                          |
 
 Orchestra facts come from its documentation (`docs.flashnet.xyz`: Quotes,
 Pricing, Order status, Errors, API overview, Rate limits), its OpenAPI
@@ -1593,19 +1593,19 @@ operator, and no price source. A test counts these calls. The database
 statements are a few reads by key, and the endpoint keeps the bound of its
 v1 case in `docs/response-times.csv`; the text asks for 100 ms.
 
-| Field or case                              | Rule here                                                                                                                                        |
-| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Field or case                              | Rule here                                                                                                                                                                                                                                              |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `quote`                                    | `<payment part>.<scan part>`. The payment part is chosen when the payment is inserted (`shop_payment.v2_quote_id`). Every answer makes up its own random scan part, so each has its own `id` and nothing is written. `expiration` is `window_ends_at`. |
-| `metadata`                                 | The string of the wallet's pay request at the mint, stored on the payment. The BOLT11 commits to it.                                             |
-| `requestedAmount`                          | BTC, as in v1.                                                                                                                                   |
-| Lightning                                  | Available with its amount, `minSendable`, and `maxSendable`.                                                                                     |
-| Spark                                      | Available with its amount when a stored transfer of the shop's current wallet proves that the viewer reads this wallet ([Spark](#spark)).        |
-| EVM methods                                | Listed without amounts. Available when stablecoins are configured, the username may have them, and `SHOP_EVM_RPC` has an endpoint for the chain. |
-| Not available                              | The method is listed with `available` false and no assets.                                                                                       |
-| Unknown username, or no verified wallet    | `UNKNOWN_LINK`.                                                                                                                                  |
-| Nothing open                               | `NO_PENDING_PAYMENT` with the fields of the link. A pending till charge without a payment starts or joins its creation in the background first.  |
-| Usernames `invoice`, `cb`, and a final `.` | `NO_PENDING_PAYMENT`. They keep LUD-06.                                                                                                          |
-| `timeout`                                  | Held up to 10 s, within the 50 waiting requests v1 has. A payment that opens wakes the request.                                                  |
+| `metadata`                                 | The string of the wallet's pay request at the mint, stored on the payment. The BOLT11 commits to it.                                                                                                                                                   |
+| `requestedAmount`                          | BTC, as in v1.                                                                                                                                                                                                                                         |
+| Lightning                                  | Available with its amount, `minSendable`, and `maxSendable`.                                                                                                                                                                                           |
+| Spark                                      | Available with its amount when a stored transfer of the shop's current wallet proves that the viewer reads this wallet ([Spark](#spark)).                                                                                                              |
+| EVM methods                                | Listed without amounts. Available when stablecoins are configured, the username may have them, and `SHOP_EVM_RPC` has an endpoint for the chain.                                                                                                       |
+| Not available                              | The method is listed with `available` false and no assets.                                                                                                                                                                                             |
+| Unknown username, or no verified wallet    | `UNKNOWN_LINK`.                                                                                                                                                                                                                                        |
+| Nothing open                               | `NO_PENDING_PAYMENT` with the fields of the link. A pending till charge without a payment starts or joins its creation in the background first.                                                                                                        |
+| Usernames `invoice`, `cb`, and a final `.` | `NO_PENDING_PAYMENT`. They keep LUD-06.                                                                                                                                                                                                                |
+| `timeout`                                  | Held up to 10 s, within the 50 waiting requests v1 has. A payment that opens wakes the request.                                                                                                                                                        |
 
 A payment that an earlier version of the api opened has no stored metadata,
 wallet, or payment part of a quote. The first v2 scan gives it one under its
@@ -1734,15 +1734,15 @@ any Spark details of this payment were valid (from their issue to before
 their `expiryDate`, without a tolerance), and no other quote or payment
 holds its ID.
 
-| What the read found                            | Answer                                       | `shop_spark_proof.status`                               |
-| ---------------------------------------------- | -------------------------------------------- | ------------------------------------------------------- |
-| No transfer with that ID, or the viewer failed | `PROOF_PENDING`                              | `reported`                                              |
-| Settling, and it obeys the rules               | `PROOF_PENDING`; other details are held back | `settling`                                              |
-| Settling, and it breaks a rule                 | `PROOF_PENDING`                              | `reported`                                              |
-| Final, and it obeys the rules                  | **200** with the transfer ID                 | `accepted`                                              |
-| Final, and it breaks a rule                    | `PROOF_REJECTED`                             | `rejected` with `amount`, `time`, `mismatch`, or `used` |
-| Expired or returned                            | `PROOF_REJECTED`                             | `rejected` with `returned`                              |
-| Final, it obeys the rules, and the payment was already paid | `PROOF_REJECTED`; the sats are a second receipt | `rejected` with `double` |
+| What the read found                                         | Answer                                          | `shop_spark_proof.status`                               |
+| ----------------------------------------------------------- | ----------------------------------------------- | ------------------------------------------------------- |
+| No transfer with that ID, or the viewer failed              | `PROOF_PENDING`                                 | `reported`                                              |
+| Settling, and it obeys the rules                            | `PROOF_PENDING`; other details are held back    | `settling`                                              |
+| Settling, and it breaks a rule                              | `PROOF_PENDING`                                 | `reported`                                              |
+| Final, and it obeys the rules                               | **200** with the transfer ID                    | `accepted`                                              |
+| Final, and it breaks a rule                                 | `PROOF_REJECTED`                                | `rejected` with `amount`, `time`, `mismatch`, or `used` |
+| Expired or returned                                         | `PROOF_REJECTED`                                | `rejected` with `returned`                              |
+| Final, it obeys the rules, and the payment was already paid | `PROOF_REJECTED`; the sats are a second receipt | `rejected` with `double`                                |
 
 A rejected quote takes no further transfer; one reported before the
 rejection is still decided. The same transfer may be reported under new
@@ -1786,25 +1786,25 @@ deposit by itself, so the api cannot always prevent a second receipt. It
 records each one once in `shop_second_receipt`, logs
 `shop.alert.second_payment`, and the payment stays paid exactly once.
 
-| Case                                                        | End                                                                                                                          |
-| ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| A Spark transfer sent in time and reported after the window | Accepted until 15 minutes after `expiryDate`; the payment moves from `ended` to `paid`.                                      |
-| A Spark transfer sent after `expiryDate`                    | `PROOF_REJECTED` (`time`). The sats stay in the shop's wallet, and its wallet view shows them.                               |
-| An EVM transfer after `expiryDate`                          | Orchestra decides: its order is accepted, or the proof is `late` and rejected with `shop.alert.late_deposit`.                |
-| A quote used after its proof window                         | `QUOTE_EXPIRED`, unless a result is recorded. Orchestra's own detection still stores an EVM order.                           |
-| A wrong Spark amount                                        | `PROOF_REJECTED` (`amount`); the sats stay in the shop's wallet.                                                             |
-| A wrong EVM amount                                          | `PROOF_PENDING` until Orchestra fills, refunds, or refuses it. It holds back no other details.                               |
-| Spark accepted while an EVM order is `accepted`             | The payment becomes `paid` by Spark. The order is followed on; when it pays the BOLT11, that is a second receipt.            |
+| Case                                                        | End                                                                                                                                       |
+| ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| A Spark transfer sent in time and reported after the window | Accepted until 15 minutes after `expiryDate`; the payment moves from `ended` to `paid`.                                                   |
+| A Spark transfer sent after `expiryDate`                    | `PROOF_REJECTED` (`time`). The sats stay in the shop's wallet, and its wallet view shows them.                                            |
+| An EVM transfer after `expiryDate`                          | Orchestra decides: its order is accepted, or the proof is `late` and rejected with `shop.alert.late_deposit`.                             |
+| A quote used after its proof window                         | `QUOTE_EXPIRED`, unless a result is recorded. Orchestra's own detection still stores an EVM order.                                        |
+| A wrong Spark amount                                        | `PROOF_REJECTED` (`amount`); the sats stay in the shop's wallet.                                                                          |
+| A wrong EVM amount                                          | `PROOF_PENDING` until Orchestra fills, refunds, or refuses it. It holds back no other details.                                            |
+| Spark accepted while an EVM order is `accepted`             | The payment becomes `paid` by Spark. The order is followed on; when it pays the BOLT11, that is a second receipt.                         |
 | An EVM deposit after Spark paid                             | `PROOF_REJECTED` once the transfer is seen. Its order is followed: completed is a second receipt, refunded goes to `SHOP_REFUND_ADDRESS`. |
-| Orchestra pays the BOLT11 after Spark paid                  | One second receipt of kind `lightning`.                                                                                      |
-| A direct Lightning payment after Spark paid                 | The same row; one BOLT11 settles once.                                                                                       |
-| A Spark transfer after Lightning paid                       | `PROOF_REJECTED` (`double`), and one second receipt of kind `spark`, for the shop to return.                                 |
-| Two Spark transfers under two sets of details               | The first pays; the second is `PROOF_REJECTED` (`double`) and a second receipt.                                              |
-| A signed `hex` transaction for a payment paid another way   | v2 `PROOF_REJECTED`, v1 **400** `Payment was not accepted`; it is never broadcast.                                           |
-| One Spark transfer reported for two quotes or payments      | The first accepted one holds it; the other is `PROOF_REJECTED` (`used`).                                                     |
-| A payment on a replaced, cancelled, or superseded payment   | It becomes `paid`, as in v1. A cancelled charge stays cancelled and logs `shop.alert.cancelled_settled`.                     |
-| A Spark transfer for a closed payment                       | **200**; the payment stays closed, the accepted proof is the record, and `shop.alert.late_deposit` is logged.                |
-| Orchestra refunds to `SHOP_REFUND_ADDRESS`                  | `PROOF_REJECTED`; an accepted payment ends with `orchestra_refunded`.                                                        |
+| Orchestra pays the BOLT11 after Spark paid                  | One second receipt of kind `lightning`.                                                                                                   |
+| A direct Lightning payment after Spark paid                 | The same row; one BOLT11 settles once.                                                                                                    |
+| A Spark transfer after Lightning paid                       | `PROOF_REJECTED` (`double`), and one second receipt of kind `spark`, for the shop to return.                                              |
+| Two Spark transfers under two sets of details               | The first pays; the second is `PROOF_REJECTED` (`double`) and a second receipt.                                                           |
+| A signed `hex` transaction for a payment paid another way   | v2 `PROOF_REJECTED`, v1 **400** `Payment was not accepted`; it is never broadcast.                                                        |
+| One Spark transfer reported for two quotes or payments      | The first accepted one holds it; the other is `PROOF_REJECTED` (`used`).                                                                  |
+| A payment on a replaced, cancelled, or superseded payment   | It becomes `paid`, as in v1. A cancelled charge stays cancelled and logs `shop.alert.cancelled_settled`.                                  |
+| A Spark transfer for a closed payment                       | **200**; the payment stays closed, the accepted proof is the record, and `shop.alert.late_deposit` is logged.                             |
+| Orchestra refunds to `SHOP_REFUND_ADDRESS`                  | `PROOF_REJECTED`; an accepted payment ends with `orchestra_refunded`.                                                                     |
 
 A signed `hex` transaction that was stored but whose send the node did not
 confirm is sent again by the watcher until its 24 h limit, also when the
