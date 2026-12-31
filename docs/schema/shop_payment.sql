@@ -190,3 +190,9 @@ CREATE TABLE IF NOT EXISTS shop_second_receipt (
   created_at   timestamptz NOT NULL,
   UNIQUE (payment_id, kind, ref)
 );
+
+-- The client that reported a Spark transfer (a keyed hash, for the limit per
+-- client), and the lookup of every report of one transfer.
+ALTER TABLE shop_spark_proof ADD COLUMN IF NOT EXISTS client_ref text;
+CREATE INDEX IF NOT EXISTS shop_spark_proof_transfer_lookup_idx
+  ON shop_spark_proof (transfer_id);

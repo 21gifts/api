@@ -96,6 +96,7 @@ function sparkProof(over: Partial<ShopSparkProof> = {}): ShopSparkProof {
     giveUpAt: new Date(T0 + 900_000),
     resolvedAt: null,
     createdAt: new Date(T0),
+    clientRef: null,
     ...over,
   };
 }

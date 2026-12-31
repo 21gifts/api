@@ -61,6 +61,17 @@ export interface ShopSpark {
     createdAfter: Date,
     deadlineMs: number,
   ): Promise<ShopSparkLookup>;
+  /**
+   * {@link find} for several transfers with one read of the wallet.
+   *
+   * @returns One lookup for every ID asked.
+   */
+  findAll(
+    walletPubkey: string,
+    transferIds: readonly string[],
+    createdAfter: Date,
+    deadlineMs: number,
+  ): Promise<ReadonlyMap<string, ShopSparkLookup>>;
 }
 
 /** Collaborators of {@link viewerShopSpark}. */
@@ -79,6 +90,10 @@ export interface ViewerShopSparkDeps {
 export const NO_SHOP_SPARK: ShopSpark = {
   readable: () => Promise.resolve(false),
   find: () => Promise.resolve({ kind: 'unavailable' }),
+  findAll: (_walletPubkey, transferIds) =>
+    Promise.resolve(
+      new Map<string, ShopSparkLookup>(transferIds.map((id) => [id, { kind: 'unavailable' }])),
+    ),
 };
 
 /**
@@ -113,17 +128,20 @@ export function viewerShopSpark(deps: ViewerShopSparkDeps): ShopSpark {
     }
     return reader.viewerFor({ sparkAddress, walletPubkey, current: true });
   };
+  /** Put what is found into `found` and return what the read says about every other ID. */
   const read = async (
     walletPubkey: string,
-    transferId: string,
+    transferIds: readonly string[],
     createdAfter: Date,
     deadlineMs: number,
+    found: Map<string, ShopSparkLookup>,
   ): Promise<ShopSparkLookup> => {
     const sparkAddress = encodeSparkAddress(walletPubkey);
     const viewer = await viewerOf(sparkAddress, walletPubkey);
     if (viewer === null) {
       return { kind: 'unavailable' };
     }
+    const wanted = new Set(transferIds);
     let offset = 0;
     for (let page = 0; page < MAX_PAGES && deps.now() < deadlineMs; page += 1) {
       const answer = await viewer.transfers({
@@ -132,52 +150,67 @@ export function viewerShopSpark(deps: ViewerShopSparkDeps): ShopSpark {
         offset,
         createdAfter,
       });
-      const raw = answer.transfers.find((row) => row.id.toLowerCase() === transferId);
-      if (raw !== undefined) {
+      for (const raw of answer.transfers) {
+        const transferId = raw.id.toLowerCase();
+        if (!wanted.delete(transferId)) {
+          continue;
+        }
         const row = normalizedTransfer(
           { accountId: '', sparkPubkey: walletPubkey, sparkAddress },
           raw,
           new Date(deps.now()),
         );
         // A row the api cannot read yet is not a decision against the payer.
-        return row === null
-          ? { kind: 'unavailable' }
-          : {
-              kind: 'found',
-              transfer: {
-                id: transferId,
-                incoming: row.direction === 'in' && row.type === 'transfer',
-                amountSats: row.amountSats,
-                createdAt: row.transferCreatedAt,
-                state: sparkTransferState(raw),
+        found.set(
+          transferId,
+          row === null
+            ? { kind: 'unavailable' }
+            : {
+                kind: 'found',
+                transfer: {
+                  id: transferId,
+                  incoming: row.direction === 'in' && row.type === 'transfer',
+                  amountSats: row.amountSats,
+                  createdAt: row.transferCreatedAt,
+                  state: sparkTransferState(raw),
+                },
               },
-            };
+        );
       }
-      if (answer.rawCount < PAGE_SIZE || answer.offset <= offset) {
+      if (wanted.size === 0 || answer.rawCount < PAGE_SIZE || answer.offset <= offset) {
         return { kind: 'not_found' };
       }
       offset = answer.offset;
     }
     return { kind: 'unavailable' };
   };
+  const findAll: ShopSpark['findAll'] = async (
+    walletPubkey,
+    transferIds,
+    createdAfter,
+    deadlineMs,
+  ) => {
+    const found = new Map<string, ShopSparkLookup>();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const others = await Promise.race([
+      read(walletPubkey, transferIds, createdAfter, deadlineMs, found).catch(
+        (): ShopSparkLookup => ({ kind: 'unavailable' }),
+      ),
+      new Promise<ShopSparkLookup>((resolve) => {
+        timer = setTimeout(
+          () => resolve({ kind: 'unavailable' }),
+          Math.max(0, deadlineMs - deps.now()),
+        );
+      }),
+    ]);
+    clearTimeout(timer);
+    return new Map(transferIds.map((id) => [id, found.get(id) ?? others]));
+  };
   return {
     readable: (accountId, walletPubkey) =>
       deps.transfers.hasStoredTransfer(accountId, walletPubkey),
-    find: async (walletPubkey, transferId, createdAfter, deadlineMs) => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const outcome = await Promise.race([
-        read(walletPubkey, transferId, createdAfter, deadlineMs).catch((): ShopSparkLookup => ({
-          kind: 'unavailable',
-        })),
-        new Promise<ShopSparkLookup>((resolve) => {
-          timer = setTimeout(
-            () => resolve({ kind: 'unavailable' }),
-            Math.max(0, deadlineMs - deps.now()),
-          );
-        }),
-      ]);
-      clearTimeout(timer);
-      return outcome;
-    },
+    find: async (walletPubkey, transferId, createdAfter, deadlineMs) =>
+      (await findAll(walletPubkey, [transferId], createdAfter, deadlineMs)).get(transferId)!,
+    findAll,
   };
 }

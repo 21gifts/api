@@ -1509,7 +1509,7 @@ also count against the budget in [Calls](#calls).
 | 8     | Order status       | 1, even ticks  | Proofs with an order whose `order_status` is not final                                                                                      | Status by `id` every 10 s for 10 min, then every 60 s, until a final status, an `unfulfilled` status with `supersededByOperationId` ([Calls](#calls)), or 24 h after the order was found. Only the 24 h end logs `shop.alert.order_stuck`.                                                                                                                                                                                                                                                                                       |
 
 After the eight duties a tick reports the missing notices named above and
-reads at most 4 undecided Spark proofs that are due
+reads the undecided Spark proofs that are due, of at most 4 payments
 ([Spark](#spark)). The offers of issued v2 details are followed by duties 3
 to 8 like every other offer; duty 3 matches an order to the offers of both
 versions.
@@ -1756,11 +1756,19 @@ holds its ID.
 | Expired or returned                                         | `PROOF_REJECTED`                                | `rejected` with `returned`                              |
 | Final, it obeys the rules, and the payment was already paid | `PROOF_REJECTED`; the sats are a second receipt | `rejected` with `double`                                |
 
-A rejected quote takes no further transfer; one reported before the
-rejection is still decided. The same transfer may be reported under new
-details, and every Spark details row of the payment then counts. At most 4
-transfers nobody has seen are stored per quote; a further one is still
-read, and a transfer that is seen is always stored.
+**Each transfer is judged by its own ID.** Two people can hold the same
+quote: every request of the simplified flow for one payment gets the same
+details. A rejection therefore binds only the transfer that broke the rule.
+It closes the details, so they are handed out to nobody again and the next
+callback issues new ones, but another transfer reported under the same quote
+is still read and decided on its own. The same transfer may be reported under
+new details, and every Spark details row of the payment then counts.
+
+A client may leave at most 20 transfers nobody has seen on one payment
+(`client_ref`, a hash of its rate limit key under the payment's
+`v2_quote_key`), so the invented IDs of one client take no place from the
+report of another one. A further one is still read, and a transfer that is
+seen is always stored, whoever reports it.
 
 **An accepted transfer pays the payment.** One transaction takes the locks
 of a settled BOLT11 (account, charge, payment), accepts the proof, moves the
@@ -1774,7 +1782,8 @@ at once. When the wallet transfer worker stores a transfer whose ID is
 undecided, it is decided then. A safety net reads an undecided transfer
 every 60 s until the end of its proof window, and one that was seen settling
 for 24 h more; when it decides one, it logs
-`shop.defect.spark_proof_missed`.
+`shop.defect.spark_proof_missed`. One read of the wallet decides every due
+report of a payment, so invented IDs do not delay a real one there either.
 
 ### v2 status
 
@@ -1847,6 +1856,14 @@ The draft leaves these points open. The api reads them as follows.
   v1 answered 400 there before. The body is v1's.
 - Creation times of Spark transfers are compared with the details' validity
   without a tolerance for clock differences, because the text names none.
+- After a rejection the text no longer lets the quote be used for a Spark
+  proof. The api closes the details, but still decides another transfer
+  reported under them. Otherwise one payer's wrong transfer would refuse the
+  correct one of another payer who holds the same quote, and a refusal is
+  allowed only for a transfer that breaks a rule itself.
+- A transfer another quote already holds is `PROOF_REJECTED`, also when that
+  quote belongs to the same payment. The text demands it; the status of the
+  payment still says that it is paid.
 - The text keeps v1 available for a notice period after v2. 21.gifts removes
   v1 once its own page reads v2; it is the only provider of its pay links.
 - A Spark transfer to another address is invisible to the viewer. It stays
@@ -2061,6 +2078,12 @@ CREATE TABLE IF NOT EXISTS shop_second_receipt (
   created_at   timestamptz NOT NULL,
   UNIQUE (payment_id, kind, ref)
 );
+
+-- The client that reported a Spark transfer (a keyed hash, for the limit per
+-- client), and the lookup of every report of one transfer.
+ALTER TABLE shop_spark_proof ADD COLUMN IF NOT EXISTS client_ref text;
+CREATE INDEX IF NOT EXISTS shop_spark_proof_transfer_lookup_idx
+  ON shop_spark_proof (transfer_id);
 ```
 
 A `detected` proof stores the order's `sourceTxHash` with `log_index`

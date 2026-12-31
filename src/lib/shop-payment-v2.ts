@@ -331,6 +331,22 @@ export class ShopPaymentsV2 {
   }
 
   /**
+   * What the limits per payment and client count a client by: its rate limit
+   * key as an HMAC under the payment's secret, so no address is stored.
+   *
+   * @param payment - The payment, with its scan quote key.
+   * @param clientKey - `clientRateLimitKey` of the request; all requests
+   *   without a key count as one client.
+   * @returns 32 hex digits.
+   */
+  clientRef(payment: ShopPayment, clientKey: string | null): string {
+    return createHmac('sha256', String(payment.v2QuoteKey))
+      .update(`client.${clientKey}`)
+      .digest('hex')
+      .slice(0, 32);
+  }
+
+  /**
    * `GET /.well-known/lnurlp/:username?version=2` after the username, wallet,
    * and rate limit checks: the pay request of the open payment, the details
    * of the simplified flow when `method` or `asset` is present, or

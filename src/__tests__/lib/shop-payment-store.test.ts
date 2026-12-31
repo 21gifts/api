@@ -184,6 +184,7 @@ function sparkProof(partial: Partial<ShopSparkProof> = {}): ShopSparkProof {
     giveUpAt: new Date(T0 + 900_000),
     resolvedAt: null,
     createdAt: new Date(T0),
+    clientRef: 'client-1',
     ...partial,
   };
 }
@@ -2120,6 +2121,7 @@ describe('PostgresShopPaymentStore', () => {
       give_up_at: ISO(900_000),
       resolved_at: null,
       created_at: ISO(0),
+      client_ref: 'client-1',
     };
     tx.respond = (text) => (text.includes('SAVEPOINT') ? [] : [row]);
     await store.transaction(async (t) => {
@@ -2137,7 +2139,7 @@ describe('PostgresShopPaymentStore', () => {
       };
       expect(await t.updateSparkProof(uid(0x801), { status: 'accepted' })).toBe('conflict');
     });
-    expect(tx.calls[0]?.text).toMatch(/\$10\)\nON CONFLICT DO NOTHING\nRETURNING id$/);
+    expect(tx.calls[0]?.text).toMatch(/\$11\)\nON CONFLICT DO NOTHING\nRETURNING id$/);
     expect(tx.calls[0]?.params).toEqual([
       uid(0x801),
       uid(1),
@@ -2149,6 +2151,7 @@ describe('PostgresShopPaymentStore', () => {
       ISO(900_000),
       null,
       ISO(0),
+      'client-1',
     ]);
     expect(tx.calls[1]?.text).toMatch(/WHERE payment_id = \$1 ORDER BY created_at, id$/);
     expect(tx.calls[2]?.text).toMatch(/WHERE transfer_id = \$1 ORDER BY created_at, id$/);

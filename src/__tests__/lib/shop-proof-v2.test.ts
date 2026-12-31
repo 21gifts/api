@@ -43,6 +43,7 @@ import {
   userOpReceiptJson,
 } from '@/__tests__/helpers/shop-proof-fixture';
 import {
+  OTHER_CLIENT,
   OTHER_SCAN_QUOTE,
   SCAN_QUOTE,
   TRANSFER,
@@ -51,6 +52,7 @@ import {
   hookTx,
   open,
   prove,
+  scan,
   sendEvm,
   sendSpark,
   stored,
@@ -112,6 +114,11 @@ function evm(quote: string, values: Record<string, string>): Record<string, stri
 /** A Spark proof request. */
 function spark(quote: string, tx: string = TRANSFER): Record<string, string> {
   return { quote, method: 'Spark', asset: 'BTC', tx };
+}
+
+/** A transfer ID nobody ever sent. */
+function invented(n: number): string {
+  return `01900000-0000-7000-8000-00000001${String(n).padStart(4, '0')}`;
 }
 
 /** Orchestra answers the next submit with an order. */
@@ -765,10 +772,10 @@ describe('Spark proof', () => {
     expect(await prove(h, spark(quote))).toMatchObject(REJECTED);
     expect(await sparkProofs(h)).toMatchObject([{ status: 'rejected', reason }]);
     expect(await stored(h)).toMatchObject({ status: 'open' });
-    // The quote takes no other transfer; the next callback issues a new one at once.
-    sendSpark(h, { id: TRANSFER_2 });
-    expect(await prove(h, spark(quote, TRANSFER_2))).toMatchObject(REJECTED);
+    // A repeat gets the recorded result; the next callback issues a new quote at once.
+    expect(await prove(h, spark(quote))).toMatchObject(REJECTED);
     expect(h.find).toHaveBeenCalledTimes(1);
+    sendSpark(h, { id: TRANSFER_2 });
     const next = await details(h, 'Spark', 'BTC');
     expect(next).not.toBe(quote);
     expect(await prove(h, spark(next, TRANSFER_2))).toEqual(accepted(TRANSFER_2));
@@ -869,8 +876,46 @@ describe('Spark proof', () => {
       prove(other.h, spark(other.quote)),
       prove(other.h, spark(other.quote, TRANSFER_2)),
     ]);
-    expect(answers).toMatchObject([REJECTED, REJECTED]);
-    expect(await stored(other.h)).toMatchObject({ status: 'open' });
+    expect(answers).toMatchObject([REJECTED, accepted(TRANSFER_2)]);
+    expect(await stored(other.h)).toMatchObject({ status: 'paid', paidBy: 'spark' });
+  });
+
+  it('accepts the payer although a stranger with the same quote sent a wrong transfer first', async () => {
+    const h = v2Harness();
+    await open(h);
+    // Every client of the simplified flow gets the same details of a payment.
+    const simplified = async (): Promise<string> =>
+      String((await scan(h, { method: 'Spark', asset: 'BTC' })).body['quote']);
+    const [payer, stranger] = [await simplified(), await simplified()];
+    expect(stranger).toBe(payer);
+    h.clock.now = T0 + 10_000;
+    sendSpark(h, { id: TRANSFER_2, amountSats: 1 });
+    expect(await prove(h, spark(stranger, TRANSFER_2), false, OTHER_CLIENT)).toMatchObject(
+      REJECTED,
+    );
+    // The payer's transfer is not visible yet: never a refusal.
+    expect(await prove(h, spark(payer))).toMatchObject(PENDING);
+    sendSpark(h);
+    expect(await prove(h, spark(payer))).toEqual(accepted(TRANSFER));
+    expect(await stored(h)).toMatchObject({ status: 'paid', paidBy: 'spark' });
+    // The wrong transfer keeps its own result.
+    expect(await prove(h, spark(stranger, TRANSFER_2), false, OTHER_CLIENT)).toMatchObject(
+      REJECTED,
+    );
+  });
+
+  it('keeps the first report of a payer although a stranger reported invented transfers', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    for (let n = 0; n < SHOP_V2_MAX_SPARK_REPORTS + 5; n += 1) {
+      expect(await prove(h, spark(quote, invented(n)), false, OTHER_CLIENT)).toMatchObject(PENDING);
+    }
+    expect(await sparkProofs(h)).toHaveLength(SHOP_V2_MAX_SPARK_REPORTS);
+    expect(await prove(h, spark(quote))).toMatchObject(PENDING);
+    expect(await sparkProofs(h)).toHaveLength(SHOP_V2_MAX_SPARK_REPORTS + 1);
+    sendSpark(h);
+    // The payer never asks again: the stored transfer decides the report.
+    await shopSparkTransferSeen(h.v2, TRANSFER);
+    expect(await stored(h)).toMatchObject({ status: 'paid', paidBy: 'spark' });
   });
 
   it('rejects a transfer another container accepted at the same time', async () => {
@@ -892,17 +937,22 @@ describe('Spark proof', () => {
     expect(await prove(h, spark(quote))).toMatchObject(PENDING);
   });
 
-  it('stores at most four unseen transfer IDs per quote and always a seen one', async () => {
+  it('stores at most twenty unseen transfer IDs per client and payment and always a seen one', async () => {
     const { h, quote } = await ready('Spark', 'BTC');
-    const id = (n: number): string => `01900000-0000-7000-8000-0000000001${n}0`;
+    const second = await moreDetails(h);
+    const last = invented(SHOP_V2_MAX_SPARK_REPORTS);
     for (let n = 0; n <= SHOP_V2_MAX_SPARK_REPORTS; n += 1) {
-      expect(await prove(h, spark(quote, id(n)))).toMatchObject(PENDING);
+      // Another quote of the payment does not give the client more room.
+      const named = n % 2 === 0 ? quote : second;
+      expect(await prove(h, spark(named, invented(n)), false, null)).toMatchObject(PENDING);
     }
-    expect(await sparkProofs(h)).toHaveLength(SHOP_V2_MAX_SPARK_REPORTS);
-    sendSpark(h, { id: id(SHOP_V2_MAX_SPARK_REPORTS) });
-    expect(await prove(h, spark(quote, id(SHOP_V2_MAX_SPARK_REPORTS)))).toEqual(
-      accepted(id(SHOP_V2_MAX_SPARK_REPORTS)),
-    );
+    const rows = await sparkProofs(h);
+    expect(rows).toHaveLength(SHOP_V2_MAX_SPARK_REPORTS);
+    // The client is stored as a keyed hash, one for all of its reports.
+    expect(new Set(rows.map((row) => row.clientRef)).size).toBe(1);
+    expect(rows[0]?.clientRef).toMatch(/^[0-9a-f]{32}$/);
+    sendSpark(h, { id: last });
+    expect(await prove(h, spark(quote, last), false, null)).toEqual(accepted(last));
   });
 
   it('accepts a report until 15 minutes after expiryDate', async () => {
@@ -1103,6 +1153,56 @@ describe('Spark transfers that arrive without a request', () => {
         status: 'accepted',
       }),
     );
+  });
+
+  it('finds a real transfer behind invented ones with one read of the wallet', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    for (let n = 0; n < 10; n += 1) {
+      await prove(h, spark(quote, invented(n)), false, OTHER_CLIENT);
+    }
+    h.clock.now += 1_000;
+    await prove(h, spark(quote));
+    sendSpark(h);
+    h.clock.now += SHOP_V2_SPARK_REREAD_MS;
+    await rereadShopSparkProofs(h.v2);
+    expect(h.findAll).toHaveBeenCalledTimes(1);
+    expect(h.findAll.mock.calls[0]?.[1]).toHaveLength(11);
+    expect(await stored(h)).toMatchObject({ status: 'paid', paidBy: 'spark' });
+  });
+
+  it('reads the wallets of at most four payments in one run and the rest in the next', async () => {
+    const h = v2Harness();
+    for (let n = 0; n < 5; n += 1) {
+      const paymentId = uid(0x900 + n);
+      await open(h, {
+        id: paymentId,
+        accountId: uid(0x910 + n),
+        paymentHash: n.toString(16).padStart(64, '0'),
+        v2QuoteKey: uid(0x920 + n),
+      });
+      const quoteId = await moreDetails(h, { id: uid(0x930 + n), paymentId });
+      await h.store.transaction((tx) =>
+        tx.insertSparkProof({
+          id: uid(0x940 + n),
+          paymentId,
+          quoteId,
+          transferId: invented(n),
+          status: 'reported',
+          reason: null,
+          nextTryAt: new Date(T0 + n),
+          giveUpAt: new Date(T0 + 900_000),
+          resolvedAt: null,
+          createdAt: new Date(T0),
+          clientRef: null,
+        }),
+      );
+    }
+    h.clock.now = T0 + 10_000;
+    await rereadShopSparkProofs(h.v2);
+    expect(h.findAll).toHaveBeenCalledTimes(4);
+    await rereadShopSparkProofs(h.v2);
+    expect(h.findAll).toHaveBeenCalledTimes(5);
+    expect(h.findAll.mock.calls[4]?.[1]).toEqual([invented(4)]);
   });
 
   it('stops reading an unseen transfer at the end of the proof window', async () => {

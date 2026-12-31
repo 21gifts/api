@@ -78,6 +78,9 @@ describe('NO_SHOP_SPARK', () => {
     expect(await NO_SHOP_SPARK.find(WALLET_PUBKEY, TRANSFER, AFTER, NOW)).toEqual({
       kind: 'unavailable',
     });
+    expect(await NO_SHOP_SPARK.findAll(WALLET_PUBKEY, [TRANSFER], AFTER, NOW)).toEqual(
+      new Map([[TRANSFER, { kind: 'unavailable' }]]),
+    );
   });
 });
 
@@ -157,6 +160,30 @@ describe('viewerShopSpark', () => {
     );
     expect(await find(transfers)).toMatchObject({ kind: 'found' });
     expect(transfers.mock.calls.map(([input]) => input.offset)).toEqual([0, 100]);
+  });
+
+  it('finds several transfers with one read and keeps them when a later page fails', async () => {
+    const all = (transfers: Transfers): Promise<ReadonlyMap<string, ShopSparkLookup>> =>
+      reader(transfers).findAll(
+        WALLET_PUBKEY,
+        [TRANSFER, 'other-1', 'unknown'],
+        AFTER,
+        NOW + 10_000,
+      );
+    const one = vi.fn(page(...others(2), transfer()));
+    const found = await all(one);
+    expect(one).toHaveBeenCalledTimes(1);
+    expect([...found].map(([id, lookup]) => [id, lookup.kind])).toEqual([
+      [TRANSFER, 'found'],
+      ['other-1', 'found'],
+      ['unknown', 'not_found'],
+    ]);
+    const broken = await all(async ({ offset }) => {
+      if (offset > 0) throw new Error('down');
+      return { transfers: [...others(99), transfer()], offset: 100, rawCount: 100 };
+    });
+    expect(broken.get(TRANSFER)).toMatchObject({ kind: 'found' });
+    expect(broken.get('unknown')).toEqual({ kind: 'unavailable' });
   });
 
   it('stops when the offset does not advance', async () => {

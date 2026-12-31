@@ -5777,9 +5777,9 @@ A change made by the other container of a deploy raises no signal here. The requ
 ## Function: handleShopProofV2
 
 - **Purpose:** Answer `GET /lnurlp/tx/:username` for a v2 quote within 15 s. An EVM proof goes through the same verification, storing, and submitting as v1; a Spark proof reads the shop wallet's transfers through the viewer.
-- **Inputs:** `ShopPaymentsV2`, the username's account, every query value, and whether the rate limiter refused the request.
+- **Inputs:** `ShopPaymentsV2`, the username's account, every query value, whether the rate limiter refused the request, and the client's rate limit key.
 - **Returns / side effects:** `null` for a v1 quote only (v1 answers it). 200 `{ version, txId }` when accepted; `PROOF_PENDING` while undecided; `PROOF_REJECTED` when refused, which also closes the details; `QUOTE_EXPIRED` for an unknown quote, for every proof after the 15 minute proof window, or for a `hex` first received after `expiryDate`; `INVALID_REQUEST` for a malformed request (`field` `quote`, `method`, `asset`, `proof` for none or several proof kinds, or the malformed kind); `RATE_LIMITED` over the limit without a recorded result. Inside the proof window a recorded result wins over the later rules. A `hex` is refused when another payment is being confirmed or completed, and that is checked again under the payment lock before it is stored and sent.
-- **Spark:** An accepted transfer (incoming, exact sats, created while Spark details of this payment were valid, final for the sender, used by no other quote) pays the payment and its till charge in one transaction under `lockPaymentAndCharge`. When the payment was already paid it is a double payment: `PROOF_REJECTED`, and the sats are one second receipt. An EVM transfer seen after Spark paid is `PROOF_REJECTED` too, unless its proof was accepted before.
+- **Spark:** An accepted transfer (incoming, exact sats, created while Spark details of this payment were valid, final for the sender, used by no other quote) pays the payment and its till charge in one transaction under `lockPaymentAndCharge`. When the payment was already paid it is a double payment: `PROOF_REJECTED`, and the sats are one second receipt. An EVM transfer seen after Spark paid is `PROOF_REJECTED` too, unless its proof was accepted before. Each transfer is judged by its own ID: a rejection closes the details, but refuses no other transfer reported under them. One client may leave at most 20 unseen transfer IDs on a payment (`SHOP_V2_MAX_SPARK_REPORTS`); a seen transfer is always stored.
 - **Used by:** `lnurlServerRoutes`.
 
 ## Function: shopSparkTransferSeen
@@ -5793,14 +5793,14 @@ A change made by the other container of a deploy raises no signal here. The requ
 
 - **Purpose:** Safety net of the Spark proofs: read reported transfers that are still undecided again, every 60 s until their proof window ends, and for 24 h more when the transfer was seen settling.
 - **Inputs:** `ShopPaymentsV2`.
-- **Returns / side effects:** Resolves when the due proofs, at most four per run, were read. A transfer decided here logs `shop.defect.spark_proof_missed`, because the wallet's repeat or the stored transfer should have brought it. Store failures propagate.
+- **Returns / side effects:** Resolves when the due proofs of at most four payments per run were read, all proofs of a payment with one read of its wallet. A transfer decided here logs `shop.defect.spark_proof_missed`, because the wallet's repeat or the stored transfer should have brought it. Store failures propagate.
 - **Used by:** `runShopPaymentTick`.
 
 ## Function: viewerShopSpark
 
 - **Purpose:** The Spark reads of the shop payment over the deployment viewer.
 - **Inputs:** The current viewer, optionally the reader that chooses a viewer per wallet while retired viewers exist, the wallet transfer store (`hasStoredTransfer`), and a clock.
-- **Returns / side effects:** `readable(accountId, walletPubkey)`: whether a stored transfer proves that the viewer reads this wallet, without an outside call. `find(walletPubkey, transferId, createdAfter, deadlineMs)`: `found` with direction, sats, creation time, and `settling`, `final`, or `returned`; `not_found`; or `unavailable` on a failure or timeout. At most five pages of 100 transfers.
+- **Returns / side effects:** `readable(accountId, walletPubkey)`: whether a stored transfer proves that the viewer reads this wallet, without an outside call. `find(walletPubkey, transferId, createdAfter, deadlineMs)`: `found` with direction, sats, creation time, and `settling`, `final`, or `returned`; `not_found`; or `unavailable` on a failure or timeout. `findAll` does the same for several transfer IDs with one read. At most five pages of 100 transfers.
 - **Used by:** `src/index.ts` when a Spark viewer is configured; otherwise `NO_SHOP_SPARK` never offers Spark.
 
 ## Function: runShopPaymentTick

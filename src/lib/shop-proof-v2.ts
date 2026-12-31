@@ -50,12 +50,14 @@ import { normalizeUuid } from '@/lib/uuid';
 export const SHOP_V2_PROOF_BUDGET_MS = 13_000;
 /** The quote of issued details stays valid at the proof URL this long after `expiryDate`. */
 export const SHOP_V2_PROOF_WINDOW_MS = 15 * 60_000;
-/** Unseen Spark transfer IDs stored per quote. */
-export const SHOP_V2_MAX_SPARK_REPORTS = 4;
+/** Transfer IDs nobody has seen that one client may leave on one payment. */
+export const SHOP_V2_MAX_SPARK_REPORTS = 20;
 /** Time between two safety-net reads of an undecided Spark transfer. */
 export const SHOP_V2_SPARK_REREAD_MS = 60_000;
-/** Spark transfers one safety-net run reads. */
+/** Payments one safety-net run reads; one read of the wallet serves all reports of a payment. */
 const SPARK_READS_PER_RUN = 4;
+/** Reports one safety-net run takes. */
+const SPARK_ROWS_PER_RUN = 100;
 /** Deadline of one safety-net read. */
 const SPARK_READ_TIMEOUT_MS = 5_000;
 /** A transfer that was seen and still settles is read for this long after the proof window. */
@@ -129,6 +131,7 @@ async function answer(v2: ShopPaymentsV2, quoteId: string, verdict: Verdict): Pr
  * @param query - All query values.
  * @param overLimit - `true` when the rate limiter refused the request; only a
  *   recorded result answers then.
+ * @param clientKey - `clientRateLimitKey` of the request.
  * @returns The v2 response, or `null` when v1 answers the request.
  */
 export async function handleShopProofV2(
@@ -136,6 +139,7 @@ export async function handleShopProofV2(
   account: Account,
   query: ShopV2Query,
   overLimit: boolean,
+  clientKey: string | null,
 ): Promise<Response | null> {
   const startMs = v2.shop.deps.now();
   const deadlineMs = startMs + SHOP_V2_PROOF_BUDGET_MS;
@@ -169,7 +173,7 @@ export async function handleShopProofV2(
     return refuse('INVALID_REQUEST', invalid);
   }
   return details.method === 'Spark'
-    ? sparkProof(v2, context, details, query['tx']![0]!, overLimit ? null : deadlineMs)
+    ? sparkProof(v2, context, details, query['tx']![0]!, overLimit ? null : deadlineMs, clientKey)
     : evmProof(v2, context, details, query, overLimit ? null : deadlineMs);
 }
 
@@ -433,12 +437,15 @@ function nextSparkRead(giveUpAt: Date, settling: boolean, nowMs: number): Date |
  * the account, charge, and payment locks, once: an accepted transfer pays the
  * payment and its till charge. When another payment already paid it, the
  * transfer is a double payment: rejected, and its sats are recorded as a
- * second receipt.
+ * second receipt. Two payers can hold the same details, so what one transfer
+ * did says nothing about another one of the same details.
  *
  * @param v2 - Service.
  * @param details - The details the wallet named.
  * @param transferId - Transfer ID, lowercase.
  * @param lookup - What the read found.
+ * @param clientRef - The client that reports it, or `null` for a row that is
+ *   stored already.
  * @returns The stored proof, or `null` when nothing was stored.
  * @throws When the payment kept moving between accounts; the wallet repeats.
  */
@@ -447,6 +454,7 @@ function applySparkLookup(
   details: ShopDetails,
   transferId: string,
   lookup: ShopSparkLookup,
+  clientRef: string | null,
 ): Promise<ShopSparkProof | null> {
   return v2.shop.store.transaction(async (tx) => {
     const locked = await lockPaymentAndCharge(tx, await tx.getPayment(details.paymentId));
@@ -455,23 +463,24 @@ function applySparkLookup(
     }
     const { payment, charge } = locked;
     const nowMs = v2.shop.deps.now();
-    const ofQuote = (await tx.sparkProofsOf(payment.id)).filter(
-      (row) => row.quoteId === details.id,
+    const reports = await tx.sparkProofsOf(payment.id);
+    const known = reports.find(
+      (row) => row.quoteId === details.id && row.transferId === transferId,
     );
-    const known = ofQuote.find((row) => row.transferId === transferId);
     if (known !== undefined && known.resolvedAt !== null) {
       return known;
-    }
-    // A rejected quote takes no further transfer; one reported before is still decided.
-    const refused = ofQuote.find((row) => row.status === 'rejected');
-    if (known === undefined && refused !== undefined) {
-      return refused;
     }
     const transfer =
       lookup.kind === 'found' && lookup.transfer.createdAt !== null
         ? { ...lookup.transfer, createdAt: lookup.transfer.createdAt }
         : null;
-    if (known === undefined && transfer === null && ofQuote.length >= SHOP_V2_MAX_SPARK_REPORTS) {
+    // The limit counts one client's own reports, so nobody takes another one's place.
+    if (
+      known === undefined &&
+      transfer === null &&
+      reports.filter((row) => row.status === 'reported' && row.clientRef === clientRef).length >=
+        SHOP_V2_MAX_SPARK_REPORTS
+    ) {
       return null;
     }
     const giveUpAt = new Date(details.expiresAt.getTime() + SHOP_V2_PROOF_WINDOW_MS);
@@ -486,6 +495,7 @@ function applySparkLookup(
       giveUpAt,
       resolvedAt: null,
       createdAt: new Date(nowMs),
+      clientRef,
     };
     if (known === undefined) {
       await tx.insertSparkProof(row);
@@ -591,36 +601,14 @@ async function receiveSpark(
 }
 
 /**
- * Read a transfer of the payment's wallet and apply what was found.
+ * From when on the transfers of a payment's wallet are read.
  *
- * @param v2 - Service.
- * @param payment - The payment.
- * @param details - The details the wallet named.
- * @param transferId - Transfer ID, lowercase.
- * @param deadlineMs - Deadline of the read.
- * @returns The stored proof, or `null` when nothing was stored.
+ * @param issued - Every details row of the payment, a Spark one among them.
+ * @returns The instant, one hour before the first Spark details.
  */
-async function readSpark(
-  v2: ShopPaymentsV2,
-  payment: ShopPayment,
-  details: ShopDetails,
-  transferId: string,
-  deadlineMs: number,
-): Promise<ShopSparkProof | null> {
-  const issued = (await v2.shop.store.transaction((tx) => tx.detailsOf(payment.id))).filter(
-    (row) => row.method === 'Spark',
-  );
-  const firstMs = Math.min(
-    details.createdAt.getTime(),
-    ...issued.map((row) => row.createdAt.getTime()),
-  );
-  const lookup = await v2.spark.find(
-    payment.walletPubkey!,
-    transferId,
-    new Date(firstMs - SPARK_LOOKBACK_MS),
-    deadlineMs,
-  );
-  return applySparkLookup(v2, details, transferId, lookup);
+function sparkReadStart(issued: readonly ShopDetails[]): Date {
+  const spark = issued.filter((row) => row.method === 'Spark');
+  return new Date(Math.min(...spark.map((row) => row.createdAt.getTime())) - SPARK_LOOKBACK_MS);
 }
 
 /**
@@ -632,6 +620,7 @@ async function readSpark(
  * @param details - The details.
  * @param rawTransferId - `tx`, a well-formed transfer ID.
  * @param deadlineMs - Request deadline, or `null` over the rate limit.
+ * @param clientKey - `clientRateLimitKey` of the request.
  * @returns The response.
  */
 async function sparkProof(
@@ -640,52 +629,73 @@ async function sparkProof(
   details: ShopDetails,
   rawTransferId: string,
   deadlineMs: number | null,
+  clientKey: string | null,
 ): Promise<Response> {
+  const { payment } = context;
   const transferId = normalizeUuid(rawTransferId)!;
-  const ofQuote = (
-    await v2.shop.store.transaction((tx) => tx.sparkProofsOf(context.payment.id))
-  ).filter((row) => row.quoteId === details.id);
-  const known = ofQuote.find((row) => row.transferId === transferId);
-  const decided = known ?? ofQuote.find((row) => row.status === 'rejected');
-  if (decided !== undefined && decided.resolvedAt !== null) {
-    return answer(v2, details.id, sparkVerdict(decided));
+  const { known, issued } = await v2.shop.store.transaction(async (tx) => ({
+    known: (await tx.sparkProofsOf(payment.id)).find(
+      (row) => row.quoteId === details.id && row.transferId === transferId,
+    ),
+    issued: await tx.detailsOf(payment.id),
+  }));
+  if (known !== undefined && known.resolvedAt !== null) {
+    return answer(v2, details.id, sparkVerdict(known));
   }
   if (deadlineMs === null) {
     return shopV2Error('RATE_LIMITED', { retryAfter: SHOP_V2_RETRY_SECONDS });
   }
+  const lookup = await v2.spark.find(
+    payment.walletPubkey!,
+    transferId,
+    sparkReadStart(issued),
+    deadlineMs,
+  );
+  const clientRef = v2.clientRef(payment, clientKey);
   return answer(
     v2,
     details.id,
-    sparkVerdict(await readSpark(v2, context.payment, details, transferId, deadlineMs)),
+    sparkVerdict(await applySparkLookup(v2, details, transferId, lookup, clientRef)),
   );
 }
 
 /**
- * Read one undecided Spark proof again.
+ * Read undecided Spark proofs again, all those of one payment with one read
+ * of its wallet.
  *
  * @param v2 - Service.
- * @param row - The proof.
- * @returns The proof afterwards.
+ * @param rows - The proofs.
+ * @param maxPayments - Payments read at most; the others stay due.
+ * @returns The proofs that were decided.
  */
 async function rereadSpark(
   v2: ShopPaymentsV2,
-  row: ShopSparkProof,
-): Promise<ShopSparkProof | null> {
-  const loaded = await v2.shop.store.transaction(async (tx) => ({
-    payment: await tx.getPayment(row.paymentId),
-    details: await tx.getDetails(row.quoteId),
-  }));
-  /* v8 ignore next 3 -- both are foreign keys of the proof */
-  if (loaded.payment === null || loaded.details === null) {
-    return null;
+  rows: readonly ShopSparkProof[],
+  maxPayments: number,
+): Promise<ShopSparkProof[]> {
+  const decided: ShopSparkProof[] = [];
+  for (const paymentId of [...new Set(rows.map((row) => row.paymentId))].slice(0, maxPayments)) {
+    const ofPayment = rows.filter((row) => row.paymentId === paymentId);
+    const { payment, issued } = await v2.shop.store.transaction(async (tx) => ({
+      payment: await tx.getPayment(paymentId),
+      issued: await tx.detailsOf(paymentId),
+    }));
+    const lookups = await v2.spark.findAll(
+      payment!.walletPubkey!,
+      [...new Set(ofPayment.map((row) => row.transferId))],
+      sparkReadStart(issued),
+      v2.shop.deps.now() + SPARK_READ_TIMEOUT_MS,
+    );
+    for (const row of ofPayment) {
+      const details = issued.find((candidate) => candidate.id === row.quoteId)!;
+      const lookup = lookups.get(row.transferId)!;
+      const after = await applySparkLookup(v2, details, row.transferId, lookup, row.clientRef);
+      if (after !== null && after.resolvedAt !== null) {
+        decided.push(after);
+      }
+    }
   }
-  return readSpark(
-    v2,
-    loaded.payment,
-    loaded.details,
-    row.transferId,
-    v2.shop.deps.now() + SPARK_READ_TIMEOUT_MS,
-  );
+  return decided;
 }
 
 /**
@@ -699,9 +709,8 @@ async function rereadSpark(
 export async function shopSparkTransferSeen(v2: ShopPaymentsV2, transferId: string): Promise<void> {
   const id = transferId.toLowerCase();
   const rows = await v2.shop.store.transaction((tx) => tx.sparkProofsFor(id));
-  for (const row of rows.filter((proof) => proof.resolvedAt === null)) {
-    await rereadSpark(v2, row);
-  }
+  const undecided = rows.filter((proof) => proof.resolvedAt === null);
+  await rereadSpark(v2, undecided, undecided.length);
 }
 
 /**
@@ -716,16 +725,13 @@ export async function shopSparkTransferSeen(v2: ShopPaymentsV2, transferId: stri
  */
 export async function rereadShopSparkProofs(v2: ShopPaymentsV2): Promise<void> {
   const due = await v2.shop.store.transaction((tx) =>
-    tx.dueSparkProofs(v2.shop.deps.now(), SPARK_READS_PER_RUN),
+    tx.dueSparkProofs(v2.shop.deps.now(), SPARK_ROWS_PER_RUN),
   );
-  for (const row of due) {
-    const after = await rereadSpark(v2, row);
-    if (after?.resolvedAt instanceof Date) {
-      logEvent('shop.defect.spark_proof_missed', {
-        paymentId: row.paymentId,
-        sparkProofId: row.id,
-        status: after.status,
-      });
-    }
+  for (const proof of await rereadSpark(v2, due, SPARK_READS_PER_RUN)) {
+    logEvent('shop.defect.spark_proof_missed', {
+      paymentId: proof.paymentId,
+      sparkProofId: proof.id,
+      status: proof.status,
+    });
   }
 }

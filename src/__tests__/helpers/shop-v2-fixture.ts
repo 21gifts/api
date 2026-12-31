@@ -7,7 +7,7 @@ import { SHOP_ASSETS, SHOP_METHODS } from '@/lib/shop-payment';
 import type { ShopPayment, ShopTx } from '@/lib/shop-payment-store';
 import { ShopPaymentsV2, type ShopV2Query } from '@/lib/shop-payment-v2';
 import { handleShopProofV2 } from '@/lib/shop-proof-v2';
-import type { ShopSparkLookup, ShopSparkTransfer } from '@/lib/shop-spark';
+import type { ShopSpark, ShopSparkLookup, ShopSparkTransfer } from '@/lib/shop-spark';
 import {
   ACCOUNT_ID,
   PAYMENT_ID,
@@ -73,7 +73,14 @@ export interface V2Harness extends Harness {
   transfers: Map<string, ShopSparkTransfer>;
   readable: Mock;
   find: Mock<(...args: unknown[]) => Promise<ShopSparkLookup>>;
+  /** One read for several transfers; it asks `find` for each. */
+  findAll: Mock<ShopSpark['findAll']>;
 }
+
+/** Rate limit key of the client the requests come from. */
+export const CLIENT = 'ip:192.0.2.1';
+/** Rate limit key of another client. */
+export const OTHER_CLIENT = 'ip:198.51.100.7';
 
 /** A v2 answer. */
 export interface V2Answer {
@@ -160,8 +167,15 @@ export function v2Harness(options: { config?: boolean; orchestra?: boolean } = {
     const transfer = transfers.get(String(args[1]));
     return transfer === undefined ? { kind: 'not_found' } : { kind: 'found', transfer };
   });
-  const v2 = new ShopPaymentsV2(h.shop, { readable, find });
-  return { ...h, v2, routes, quote, transfers, readable, find };
+  const findAll = vi.fn<ShopSpark['findAll']>(async (walletPubkey, ids, createdAfter, deadlineMs) => {
+    const found = new Map<string, ShopSparkLookup>();
+    for (const id of ids) {
+      found.set(id, await find(walletPubkey, id, createdAfter, deadlineMs));
+    }
+    return found;
+  });
+  const v2 = new ShopPaymentsV2(h.shop, { readable, find, findAll });
+  return { ...h, v2, routes, quote, transfers, readable, find, findAll };
 }
 
 /**
@@ -263,14 +277,16 @@ export async function callback(
  * @param h - Harness.
  * @param values - Query.
  * @param overLimit - Whether the rate limiter refused the request.
+ * @param client - Rate limit key of the client.
  * @returns The answer, or `null` when v1 answers it.
  */
 export async function prove(
   h: V2Harness,
   values: Record<string, string | string[]>,
   overLimit = false,
+  client: string | null = CLIENT,
 ): Promise<V2Answer | null> {
-  const response = await handleShopProofV2(h.v2, SHOP, query(values), overLimit);
+  const response = await handleShopProofV2(h.v2, SHOP, query(values), overLimit, client);
   return response === null ? null : read(response);
 }
 

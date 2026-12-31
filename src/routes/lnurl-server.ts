@@ -748,7 +748,13 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
             : shopV2Error('UNKNOWN_LINK');
         }
         // The version is the quote's: null leaves a v1 quote to v1.
-        const answer = await handleShopProofV2(v2, found.account, c.req.queries(), overLimit);
+        const answer = await handleShopProofV2(
+          v2,
+          found.account,
+          c.req.queries(),
+          overLimit,
+          clientKey,
+        );
         if (answer !== null) {
           return answer;
         }

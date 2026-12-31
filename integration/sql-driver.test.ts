@@ -65,7 +65,7 @@ import {
 } from '@/lib/shop-payment-store';
 import { ShopPaymentsV2 } from '@/lib/shop-payment-v2';
 import { handleShopProofV2 } from '@/lib/shop-proof-v2';
-import type { ShopSparkTransfer } from '@/lib/shop-spark';
+import type { ShopSparkLookup, ShopSparkTransfer } from '@/lib/shop-spark';
 import { encodeSparkAddress } from '@/lib/spark-address';
 import {
   MEMBER_SPARK_CLAIM_LEASE_MS,
@@ -10180,10 +10180,12 @@ describe('PostgresShopPaymentStore', () => {
       },
       now: () => Date.now(),
     });
+    const lookup = (): ShopSparkLookup =>
+      transfer === null ? { kind: 'not_found' } : { kind: 'found', transfer: { ...transfer } };
     return new ShopPaymentsV2(shop, {
       readable: async () => true,
-      find: async () =>
-        transfer === null ? { kind: 'not_found' } : { kind: 'found', transfer: { ...transfer } },
+      find: async () => lookup(),
+      findAll: async (_walletPubkey, ids) => new Map(ids.map((id) => [id, lookup()])),
     });
   }
 
@@ -10317,6 +10319,7 @@ describe('PostgresShopPaymentStore', () => {
           giveUpAt: new Date(now + 900_000),
           resolvedAt: null,
           createdAt: new Date(now),
+          clientRef: 'c'.repeat(32),
         };
         const foreign = {
           ...proof,
@@ -10502,6 +10505,7 @@ describe('PostgresShopPaymentStore', () => {
             side.account,
             sparkProofQuery(side.details, transferId),
             false,
+            null,
           ),
         ),
       );
@@ -10555,7 +10559,7 @@ describe('PostgresShopPaymentStore', () => {
       });
       const notified = v2Container(client, mergeDb, pos);
       const [answer, ...settled] = await Promise.all([
-        handleShopProofV2(container, account, sparkProofQuery(details, transferId), false),
+        handleShopProofV2(container, account, sparkProofQuery(details, transferId), false, null),
         notified.shop.settleNotice(payment.paymentHash),
         notified.shop.settleNotice(payment.paymentHash),
       ]);
@@ -10612,6 +10616,7 @@ describe('PostgresShopPaymentStore', () => {
           giveUpAt: new Date(now),
           resolvedAt: new Date(now),
           createdAt: new Date(now),
+          clientRef: null,
         });
         await tx.insertSecondReceipt({
           id: crypto.randomUUID(),

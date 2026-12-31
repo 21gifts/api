@@ -177,6 +177,11 @@ export interface ShopSparkProof {
   resolvedAt: Date | null;
   /** Creation instant. */
   createdAt: Date;
+  /**
+   * The client that reported it, as a keyed hash of its rate limit key, or
+   * `null` for a row an earlier version stored.
+   */
+  clientRef: string | null;
 }
 
 /** One row of `shop_second_receipt`: sats that reached the shop for a payment that did not need them. */
@@ -846,6 +851,9 @@ export const SHOP_PAYMENT_SCHEMA_SQL: readonly string[] = [
   created_at   timestamptz NOT NULL,
   UNIQUE (payment_id, kind, ref)
 )`,
+  `ALTER TABLE shop_spark_proof ADD COLUMN IF NOT EXISTS client_ref text`,
+  `CREATE INDEX IF NOT EXISTS shop_spark_proof_transfer_lookup_idx
+  ON shop_spark_proof (transfer_id)`,
 ];
 
 /**
@@ -1765,6 +1773,7 @@ interface SparkProofSqlRow {
   give_up_at: SqlTime;
   resolved_at: SqlTime | null;
   created_at: SqlTime;
+  client_ref: string | null;
 }
 
 /** Row shape selected from `shop_second_receipt`. */
@@ -1863,7 +1872,7 @@ const DETAILS_COLUMNS = 'id, payment_id, method, asset, expires_at, created_at, 
 /** Columns of `shop_spark_proof`. */
 const SPARK_PROOF_COLUMNS =
   'id, payment_id, quote_id, transfer_id, status, reason, next_try_at, give_up_at, ' +
-  'resolved_at, created_at';
+  'resolved_at, created_at, client_ref';
 /** Columns of `shop_second_receipt`. */
 const SECOND_RECEIPT_COLUMNS = 'id, payment_id, kind, ref, amount_sats, created_at';
 /** Columns of `shop_quote`. */
@@ -2060,6 +2069,7 @@ function mapSparkProof(row: SparkProofSqlRow): ShopSparkProof {
     giveUpAt: asDate(row.give_up_at),
     resolvedAt: asMaybeDate(row.resolved_at),
     createdAt: asDate(row.created_at),
+    clientRef: row.client_ref,
   };
 }
 
@@ -2932,6 +2942,7 @@ ORDER BY created_at, id`,
       row.giveUpAt,
       row.resolvedAt,
       row.createdAt,
+      row.clientRef,
     ];
     const rows = await this.#tx.query<{ id: string }>(
       `INSERT INTO shop_spark_proof (${SPARK_PROOF_COLUMNS})

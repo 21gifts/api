@@ -20,7 +20,7 @@ import { SHOP_ASSETS, SHOP_METHODS, ShopPayments } from '@/lib/shop-payment';
 import { InMemoryShopPaymentStore, type ShopAsset } from '@/lib/shop-payment-store';
 import { ShopPaymentsV2, shopNotFound } from '@/lib/shop-payment-v2';
 import { runShopPaymentTick } from '@/lib/shop-payment-worker';
-import type { ShopSparkTransfer } from '@/lib/shop-spark';
+import type { ShopSparkLookup, ShopSparkTransfer } from '@/lib/shop-spark';
 import { lnurlServerRoutes } from '@/routes/lnurl-server';
 import { wellKnownRoutes } from '@/routes/well-known';
 import {
@@ -299,12 +299,14 @@ export async function openWorld(pair: EvmPair, cancelIsFinal = false): Promise<C
     fetchImpl,
     now,
   });
+  const lookup = (id: string): ShopSparkLookup => {
+    const transfer = transfers.get(id);
+    return transfer === undefined ? { kind: 'not_found' } : { kind: 'found', transfer };
+  };
   const v2 = new ShopPaymentsV2(shop, {
     readable: async () => true,
-    find: async (...args: unknown[]) => {
-      const transfer = transfers.get(String(args[1]));
-      return transfer === undefined ? { kind: 'not_found' } : { kind: 'found', transfer };
-    },
+    find: async (_walletPubkey, id) => lookup(id),
+    findAll: async (_walletPubkey, ids) => new Map(ids.map((id) => [id, lookup(id)])),
   });
   // As `createApp` answers a path without a route.
   const app = new Hono()
