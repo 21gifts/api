@@ -463,8 +463,11 @@ function applySparkLookup(
     const rejection =
       transfer === null ? null : used ? 'used' : sparkRejection(payment, sparkDetails, transfer);
     if (transfer === null || transfer.state === 'settling') {
-      // Seen, not final: only a transfer that would be accepted holds back other details.
-      const settling = row.status === 'settling' || (transfer !== null && rejection === null);
+      // Seen, not final: only a transfer that would be accepted holds back other
+      // details, and one row holds it when it was reported under several details.
+      const held = others.some((other) => other.status === 'settling');
+      const settling =
+        row.status === 'settling' || (transfer !== null && rejection === null && !held);
       const nextTryAt = nextSparkRead(row.giveUpAt, settling, nowMs);
       if (nextTryAt === null) {
         logEvent(settling ? 'shop.alert.spark_unresolved' : 'shop.spark.unseen', {

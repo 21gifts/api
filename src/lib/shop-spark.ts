@@ -165,21 +165,19 @@ export function viewerShopSpark(deps: ViewerShopSparkDeps): ShopSpark {
       deps.transfers.hasStoredTransfer(accountId, walletPubkey),
     find: async (walletPubkey, transferId, createdAfter, deadlineMs) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        return await Promise.race([
-          read(walletPubkey, transferId, createdAfter, deadlineMs),
-          new Promise<ShopSparkLookup>((resolve) => {
-            timer = setTimeout(
-              () => resolve({ kind: 'unavailable' }),
-              Math.max(0, deadlineMs - deps.now()),
-            );
-          }),
-        ]);
-      } catch {
-        return { kind: 'unavailable' };
-      } finally {
-        clearTimeout(timer);
-      }
+      const outcome = await Promise.race([
+        read(walletPubkey, transferId, createdAfter, deadlineMs).catch((): ShopSparkLookup => ({
+          kind: 'unavailable',
+        })),
+        new Promise<ShopSparkLookup>((resolve) => {
+          timer = setTimeout(
+            () => resolve({ kind: 'unavailable' }),
+            Math.max(0, deadlineMs - deps.now()),
+          );
+        }),
+      ]);
+      clearTimeout(timer);
+      return outcome;
     },
   };
 }

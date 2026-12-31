@@ -1876,7 +1876,7 @@ async function newHexProof(
     transferAmount: verified.offer.amountIn,
     order: null,
   });
-  /* v8 ignore next 3 -- findRepeat already answered every row of this quote with this hash */
+  /* v8 ignore next 7 -- findRepeat already answered every row of this quote with this hash */
   if (!created) {
     return {
       kind: 'proof',

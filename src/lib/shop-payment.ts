@@ -71,7 +71,7 @@ export const SHOP_MINT_TIMEOUT_MS = 4_000;
  */
 export const SHOP_QUOTES_TIMEOUT_MS = 3_000;
 /**
- * Step 8 writes nothing when, after it holds its locks, the request arrived
+ * Step 5 writes nothing when, after it holds its locks, the request arrived
  * this long ago or longer. For a charge, the route list's 1 s starts at the
  * recheck, so that lock wait shortens the fetch. The mint's 4 s and the
  * quotes' 3 s start with their own steps. Those three are external-call
@@ -1575,7 +1575,7 @@ class HashHeldError extends Error {
 
 /**
  * Input of the creation procedure: a pending charge or an amount the payer
- * entered, with the arrival of the request that started it (step 8's 16 s
+ * entered, with the arrival of the request that started it (step 5's 16 s
  * limit) and, for a payer, the request's abort signal.
  */
 type ShopCreationInput =
@@ -1662,8 +1662,8 @@ export class ShopPayments {
   readonly #chargeCreations = new Map<string, Promise<ShopCreation>>();
   /**
    * The in-flight quote replacement of each payment, by payment id, from the
-   * moment it is queued until it ends. The offers fill of a payer-opened
-   * payment is registered here too. A second fetch joins either one.
+   * moment it is queued until it ends. The offers fill of a new payment is
+   * registered here too. A second fetch joins either one.
    */
   readonly #replacements = new Map<string, Promise<void>>();
   readonly #noPairUntil = new Map<string, number>();
@@ -2188,7 +2188,7 @@ export class ShopPayments {
    * @param username - Its username.
    * @param amountSats - Accepted sats.
    * @param requestArrivedMs - When the api received the request.
-   * @param signal - The request's abort signal; step 8 writes nothing once
+   * @param signal - The request's abort signal; step 5 writes nothing once
    *   it is set (the client disconnected).
    * @returns The outcome.
    */
@@ -2210,10 +2210,10 @@ export class ShopPayments {
   }
 
   /**
-   * Steps 1 to 8 of the creation procedure. The account's in-process creation
-   * lock covers the re-check, the local availability checks, and the insert,
-   * never an Orchestra call: route list, mint, and quotes run outside the
-   * lock. A second caller waits only for those short local sections and then
+   * The creation procedure: re-check, mint, hash checks, and insert. The
+   * account's in-process creation lock covers the re-check, the local
+   * availability checks, and the insert, never the mint; no Orchestra call
+   * runs before the insert. A second caller waits only for those short local sections and then
    * re-reads.
    *
    * @param input - Charge or payer creation.
@@ -2257,7 +2257,7 @@ export class ShopPayments {
     const held = await this.#deps.store.transaction((tx) => tx.paymentForHash(minted.paymentHash));
     if (held !== null) {
       if (input.kind === 'charge' && held.posChargeId === input.charge.id) {
-        // The charge's own shop payment holds the hash: use it, as step 8 does.
+        // The charge's own shop payment holds the hash: use it, as step 5 does.
         return { kind: 'payment', payment: held };
       }
       logEvent(
@@ -2399,7 +2399,7 @@ export class ShopPayments {
   }
 
   /**
-   * Start the offers fill of a payer-opened payment in the background: route
+   * Start the v1 offers fill of a new payment in the background: route
    * list, quotes, and offer checks, then one quote with the passing offers.
    * Its Orchestra work runs without the account's in-process creation lock;
    * only its short re-read and commit take the lock. A concurrent fetch uses
@@ -2445,8 +2445,8 @@ export class ShopPayments {
   }
 
   /**
-   * The offers fill of a payer-opened payment: steps 3, 5, and 6 for the
-   * payment's sats and BOLT11, then one transaction under the account row
+   * The v1 offers fill of a new payment: route list, quotes, and checks for
+   * the payment's sats and BOLT11, then one transaction under the account row
    * lock that inserts a quote with the passing offers only while the payment
    * is still `open`, at least {@link SHOP_REPLACE_BEFORE_MS} remain before
    * `window_ends_at`, and its newest quote is still the Lightning-only first
@@ -2588,7 +2588,7 @@ export class ShopPayments {
   }
 
   /**
-   * Step 8: insert the payment, its first quote, and its offers in one
+   * The insert step: the payment and its Lightning-only first quote in one
    * transaction under the payment hash claim, the account row lock, and the
    * charge row lock, taken in that order.
    *
@@ -2806,7 +2806,7 @@ export class ShopPayments {
    * @param metadata - Metadata of today's pay request.
    * @param query - `timeout`, `method`, `asset`, and repeated keys.
    * @param arrivedMs - When the api received the pay-link fetch; a charge
-   *   creation this fetch starts counts step 8's 16 s limit from here.
+   *   creation this fetch starts counts step 5's 16 s limit from here.
    * @returns Today's request (with an optional pin) or a full response.
    */
   async payLink(
@@ -3369,7 +3369,7 @@ export class ShopPayments {
    * @param account - Shop account.
    * @param row - The new charge.
    * @param requestArrivedMs - When the api received the `POST /pos` request;
-   *   the background creation counts step 8's 16 s limit from here.
+   *   the background creation counts step 5's 16 s limit from here.
    * @returns `false` when a pending charge already exists (nothing written).
    */
   async createCharge(account: Account, row: PosCharge, requestArrivedMs: number): Promise<boolean> {

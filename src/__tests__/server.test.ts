@@ -1942,6 +1942,28 @@ describe('createApp shop payments in USDT and USDC', () => {
     expect(wait).toHaveBeenCalledWith(id, null, expect.any(Number));
   });
 
+  it('hands the payment hash of a signed notice to the shop service', async () => {
+    const settleNotice = vi.fn(async () => true);
+    const app = createApp({
+      env: { ...SHOP_ENV, LNURL_WEBHOOK_SECRET: 'secret' },
+      shopPayments: { settleNotice } as unknown as ShopPayments,
+    });
+    const body = JSON.stringify({
+      template: 'spark_payment_received',
+      data: { payment_hash: 'ab'.repeat(32), user_pubkey: `02${'1'.repeat(64)}`, amount_sat: 21 },
+    });
+    const res = await app.request('/webhooks/lnurl', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-breez-signature': createHmac('sha256', 'secret').update(body).digest('hex'),
+      },
+      body,
+    });
+    expect(res.status).toBe(200);
+    expect(settleNotice).toHaveBeenCalledWith('ab'.repeat(32));
+  });
+
   it('ignores an injected service while the LNURL server is off', async () => {
     const offersStablecoins = vi.fn(() => true);
     const app = createApp({

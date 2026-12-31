@@ -4,7 +4,7 @@
  * charge's `pos_charge_invoice` row or a `shop_payment`.
  *
  * On Postgres both writers of a payment hash (`PostgresPosStore.recordInvoice`
- * and step 8 of the creation procedure) open their transaction with the
+ * and step 5 of the creation procedure) open their transaction with the
  * two-key advisory lock `SELECT pg_advisory_xact_lock($1, $2)`, `$1` =
  * {@link PAYMENT_HASH_LOCK_NAMESPACE} and `$2` = {@link paymentHashLockKey}.
  * On a memory boot the claim is one in-process {@link PaymentHashClaims}

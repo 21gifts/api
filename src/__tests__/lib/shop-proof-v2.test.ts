@@ -89,6 +89,8 @@ function accepted(txId: string): unknown {
 async function details(h: V2Harness, method = 'Polygon', asset = 'USDT'): Promise<string> {
   const answer = await callback(h, method, asset);
   expect(answer.status).toBe(200);
+  // Only the calls of the proof are counted, not the gas price of the details.
+  h.rpcCalls.length = 0;
   return String(answer.body['quote']);
 }
 
@@ -507,6 +509,7 @@ describe('signed transaction', () => {
     const answer = await callback(h, 'Polygon', 'USDT');
     const quote = String(answer.body['quote']);
     const { hex } = await signed(h, quote);
+    h.rpcCalls.length = 0;
     h.clock.now = Date.parse(String(answer.body['expiryDate']));
     expect(await prove(h, evm(quote, { hex }))).toMatchObject(EXPIRED);
     expect(h.rpcCalls).toEqual([]);
@@ -712,6 +715,27 @@ describe('Spark proof', () => {
     expect(await stored(h)).toMatchObject({ status: 'paid', paidBy: 'spark' });
   });
 
+  it('holds a settling transfer reported under two details once and reads both later', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    const second = await moreDetails(h);
+    sendSpark(h, { state: 'settling' });
+    expect(await prove(h, spark(quote))).toMatchObject(PENDING);
+    expect(await prove(h, spark(second))).toMatchObject(PENDING);
+    expect((await sparkProofs(h)).map((row) => row.status).sort()).toEqual([
+      'reported',
+      'settling',
+    ]);
+    h.clock.now += SHOP_V2_SPARK_REREAD_MS;
+    await rereadShopSparkProofs(h.v2);
+    expect((await sparkProofs(h)).map((row) => row.nextTryAt)).toEqual([
+      new Date(h.clock.now + SHOP_V2_SPARK_REREAD_MS),
+      new Date(h.clock.now + SHOP_V2_SPARK_REREAD_MS),
+    ]);
+    sendSpark(h);
+    expect(await prove(h, spark(quote))).toEqual(accepted(TRANSFER));
+    expect(await prove(h, spark(second))).toMatchObject(REJECTED);
+  });
+
   it('rejects a transfer another quote or payment already used', async () => {
     const { h, quote } = await ready('Spark', 'BTC');
     const second = await moreDetails(h);
@@ -727,6 +751,29 @@ describe('Spark proof', () => {
     expect(await prove(h, spark(other))).toMatchObject(REJECTED);
     expect(await stored(h, OTHER_PAYMENT_ID)).toMatchObject({ status: 'open' });
     expect(loggedEvents(warn).filter((row) => row['reason'] === 'used')).toHaveLength(2);
+  });
+
+  it('decides once when two requests for one quote run at the same time', async () => {
+    const same = await ready('Spark', 'BTC');
+    sendSpark(same.h);
+    expect(
+      await Promise.all([
+        prove(same.h, spark(same.quote)),
+        prove(same.h, spark(same.quote, TRANSFER.toUpperCase())),
+      ]),
+    ).toEqual([accepted(TRANSFER), accepted(TRANSFER)]);
+    expect(same.h.find).toHaveBeenCalledTimes(2);
+    expect(await receipts(same.h)).toEqual([]);
+
+    const other = await ready('Spark', 'BTC');
+    sendSpark(other.h, { amountSats: 1 });
+    sendSpark(other.h, { id: TRANSFER_2 });
+    const answers = await Promise.all([
+      prove(other.h, spark(other.quote)),
+      prove(other.h, spark(other.quote, TRANSFER_2)),
+    ]);
+    expect(answers).toMatchObject([REJECTED, REJECTED]);
+    expect(await stored(other.h)).toMatchObject({ status: 'open' });
   });
 
   it('rejects a transfer another container accepted at the same time', async () => {

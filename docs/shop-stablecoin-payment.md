@@ -1,4 +1,4 @@
-# Shop payment in USDT and USDC
+# Shop payment with OpenCryptoPay
 
 Status: **implemented** (2026-10-17). Decided 2026-10-01. Revised
 2026-10-14: this text replaces every earlier version of this document,
@@ -7,7 +7,17 @@ mounted when `LNURL_SERVER_URL` and `PUBLIC_BASE_URL` resolve, and
 `SPEC.md` lists them. Stablecoin rows are offered only when
 `ORCHESTRA_BASE_URL`, `ORCHESTRA_API_KEY`, `SHOP_EVM_RPC`, and
 `SHOP_REFUND_ADDRESS` resolve too. Revised 2026-11-09: Orchestra never
-delays Lightning.
+delays Lightning. Revised 2026-12-31: the api also serves OpenCryptoPay
+v2 ([OpenCryptoPay v2](#opencryptopay-v2)), with Spark as a further way to
+pay, and every payment opens as soon as its BOLT11 is minted.
+
+Two versions are served next to each other. A request with exactly one
+`version=2` gets v2, and every other request gets v1, unchanged. Unless a
+section says otherwise, the sections before
+[OpenCryptoPay v2](#opencryptopay-v2) describe v1 and the rows, proofs, and
+duties that both versions share. A later change removes v1: its
+`transferAmounts`, its callback for `method` and `asset`, its proof
+answers, and the quotes requested before a payer chose a pair.
 
 A payer settles a shop payment in USDT or USDC. Orchestra (Flashnet)
 takes the stablecoin and pays one BOLT11 for the shop's sats. That
@@ -19,7 +29,7 @@ address. Gifts, the till, and loans stay in satoshis.
 
 ## Requirements
 
-Three requirements are hard. The sections below state how each one is
+Four requirements are hard. The sections below state how each one is
 met.
 
 | Requirement                       | Verified against                                                                                                                                                                                                                 |
@@ -27,6 +37,7 @@ met.
 | OpenCryptoPay compatible          | The OpenCryptoPay standard: the README of `openCryptoPay/landingPage` at `c840d64e`, which opencryptopay.io links as its documentation. LUD-01, LUD-06, and LUD-16 as well, because the standard is "LNURL backward compatible". |
 | Consistent with the DFX reference | DFX.swiss, whose API answers every example in that README. Where this document differs, [Deviations](#deviations) gives the reason.                                                                                              |
 | Tether Wallet for Android 1.11.0  | Build 134, read from its compiled OpenCryptoPay client (`services/opencryptopay/api`, `route`, and `pending-proof`) and its wallet worklet. [Tether Wallet 1.11.0](#tether-wallet-1110) lists what that build does.              |
+| OpenCryptoPay v2                  | The v2 draft, `spec/v2-draft.md` of `openCryptoPay/landingPage` at `20817984f9d556088dc6b141710e9c95652b15f7`, with its proposals P1 to P12 as written.                                                                          |
 
 Orchestra facts come from its documentation (`docs.flashnet.xyz`: Quotes,
 Pricing, Order status, Errors, API overview, Rate limits), its OpenAPI
@@ -76,13 +87,14 @@ it. What 21.gifts does with such a refund is outside this document.
 **Orchestra never delays Lightning.** No HTTP answer that a payer or a
 wallet needs to pay by Lightning waits for an Orchestra call (route
 list, quote, or gas price) or for work queued behind one. An Orchestra
-quote is stored as an offer only when it passes every offer check. A
-charge's creation inserts those offers with the new payment. A payer's
-payment opens Lightning-only. A later offers fill or replacement adds an
-offer only while the payment is still `open`, at least 45 s remain in
-its window, and the newest-quote rule still holds. When that later run
-keeps no offer, the payment stays Lightning-only. Orchestra is an
-add-on, never a condition of paying.
+quote is stored as an offer only when it passes every offer check. Every
+payment, of a charge or of a payer, opens Lightning-only as soon as its
+BOLT11 is minted. A charge's payment opens also when Orchestra is not
+configured. A later offers fill or replacement adds an offer only while
+the payment is still `open`, at least 45 s remain in its window, and the
+newest-quote rule still holds. When that later run keeps no offer, the
+payment stays Lightning-only. Orchestra is an add-on, never a condition
+of paying.
 
 1. A till charge, or an amount the payer enters on the payment page,
    opens one **shop payment** for a fixed number of sats.
@@ -90,11 +102,10 @@ add-on, never a condition of paying.
    `POST /pay/:username/payment` answers only `{ payment, expiresAt }`;
    the payment page then fetches the pay link, which serves the
    Lightning-only first quote and, on a later fetch, the offers quote when
-   one was inserted. The api asks Orchestra for one exact-out quote per
-   candidate pair in the background. An answer becomes an offer only when
-   it passes the offer checks. A till charge's creation already runs in
-   the background and asks before its insert. Each request asks Orchestra
-   to pay that BOLT11.
+   one was inserted. After the insert the api asks Orchestra for one
+   exact-out quote per candidate pair in the background, for a charge as
+   for a payer. An answer becomes an offer only when it passes the offer
+   checks. Each request asks Orchestra to pay that BOLT11.
 3. For up to five minutes the shop's sticker is pinned to that payment.
    A wallet that scans it receives an OpenCryptoPay pay request with
    Lightning and the stablecoin options.
@@ -108,9 +119,11 @@ add-on, never a condition of paying.
    An Orchestra order for that transfer is **accepted**. The wallet is
    told the payment succeeded, and the sticker is free again. The api
    also finds orders that Orchestra created without a proof.
-7. Orchestra pays the BOLT11. The api sees the invoice settle and records
-   **paid**. A direct Lightning payment of the same BOLT11 is the same
-   confirmation.
+7. Orchestra pays the BOLT11. The LNURL server's signed notice tells the
+   api that the invoice settled, and the api records **paid** at once. A
+   direct Lightning payment of the same BOLT11 is the same confirmation.
+   With v2, a Spark transfer to the shop's wallet is a second way to
+   **paid** ([Spark](#spark)).
 
 ## Terms
 
@@ -136,7 +149,7 @@ Each term has exactly one meaning in this document.
   shop payment is `ended`. A pending charge whose shop payment is `open`,
   `accepted`, or `paid` is not a waiting charge, so it does not pin the
   sticker.
-- **Quote**: one row of `shop_quote`. It names one set of offers.
+- **Quote**: one row of `shop_quote` with version 1. It names one set of offers.
   `quote.id` is its id. The **current quote** of a payment is its newest
   quote. The quote before it is the **previous quote**.
 - **Offer**: one row of `shop_offer`. It is one committed Orchestra quote
@@ -150,7 +163,8 @@ Each term has exactly one meaning in this document.
   `shop_proof.provider_order` with its last `order_status`.
 - **Accepted**: the one proof of a payment whose order is expected to pay
   the BOLT11 ([States](#states)).
-- **Paid**: the payment's BOLT11 has settled.
+- **Paid**: the payment's BOLT11 has settled, or an accepted Spark
+  transfer paid it (`paid_by`).
 - **Closed**: the payment's final settlement read, 10 minutes after the
   BOLT11 expired, found it unpaid. A closed payment never changes again.
 - **Unresolved**: a proof without an order and without a definitive
@@ -225,26 +239,28 @@ Not offered, by decision:
 - **Plasma**: the name is not in the OpenCryptoPay standard.
 - **Avalanche, Monad, HyperEVM, Tempo**: they have no OpenCryptoPay
   method name.
-- **Spark, Bitcoin, and every other OpenCryptoPay method**: they carry no
-  USDT or USDC.
+- **Bitcoin and every other OpenCryptoPay method**: they carry no USDT or
+  USDC.
+
+Spark is offered by v2 only ([Spark](#spark)). A v1 answer never lists it.
 
 Lightning stays offered as today. It is not an Orchestra pair. Adding a
 method is a change to the table and to its tests.
 
 ## Lifetimes
 
-| Name               | Value                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Window             | Five minutes (`POS_CHARGE_TTL_MS`). A charge-backed payment uses the charge's `expires_at`. A payer-opened payment uses `created_at` + 5 min.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| Offer expiry       | Orchestra's `expiresAt`, 2 minutes after the Orchestra quote was created.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| Funding margin     | 30 s, a design value: a transfer sent at `quote.expiration` has 30 s to reach the chain before Orchestra's `expiresAt`. Release check 4 measures late funding.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `quote.expiration` | A quote with offers: the earliest of `window_ends_at` and every offer's `expiresAt` minus the funding margin. A Lightning-only quote: `window_ends_at`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| Replacement        | A fetch starts a replacement when the quote has a stablecoin entry, less than 45 s remain before its `quote.expiration`, at least 45 s remain before `window_ends_at`, the payment has had fewer than 4 replacements, and stablecoin rows are on for the username. It joins an entry already in `#replacements` when those rows are on. The fetch does not wait for it. When the quote has expired, it re-reads under the account row lock. While the payment is still `open` and its window has not ended, it returns the newest quote when that quote is still valid, and otherwise inserts a Lightning-only row and returns that row. Only a later fetch sees a replacement quote that is not stored yet. A payer-opened payment also gets an offers fill after its Lightning-only first quote; that fill is not a replacement and does not count. |
-| BOLT11 expiry      | The time the mint was requested plus the invoice's `expiry` tag, or plus 3600 s when the tag is absent, as `invoiceStillOpen` computes it from `inspectBolt11` and `DEFAULT_INVOICE_EXPIRY_MS`, both moved from `src/routes/repayment.ts` to `src/lib/bolt11.ts` ([Implementation](#implementation)). Taking the request time, not the later answer, keeps the stored expiry at or before the real one when the LNURL server's clock is not behind the api's; when it runs behind, the real expiry is earlier by that difference. A difference up to 60 s is tolerated; the rest of the 600 s BOLT11 margin stays for Orchestra to pay the invoice after a deposit made just before `expiresAt`, and release check 3 confirms the staging mint's clock.                                                                                               |
-| BOLT11 margin      | An offer commits only when the payment's BOLT11 expires at least 600 s after that offer's `expiresAt`. Over a full window that needs a BOLT11 of 1020 s.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| Settlement watch   | The payment's BOLT11 is watched until its final read, 10 min after its expiry.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| Order watch        | An offer with an issued detail is checked for an Orchestra order until 30 min after its `expiresAt`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| Unresolved limit   | A proof that has no order and no refusal 24 h after it was stored becomes `stuck`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| Name               | Value                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Window             | Five minutes (`POS_CHARGE_TTL_MS`). A charge-backed payment uses the charge's `expires_at`. A payer-opened payment uses `created_at` + 5 min.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| Offer expiry       | Orchestra's `expiresAt`, 2 minutes after the Orchestra quote was created.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| Funding margin     | 30 s, a design value: a transfer sent at `quote.expiration` has 30 s to reach the chain before Orchestra's `expiresAt`. Release check 4 measures late funding.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `quote.expiration` | A quote with offers: the earliest of `window_ends_at` and every offer's `expiresAt` minus the funding margin. A Lightning-only quote: `window_ends_at`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| Replacement        | A fetch starts a replacement when the quote has a stablecoin entry, less than 45 s remain before its `quote.expiration`, at least 45 s remain before `window_ends_at`, the payment has had fewer than 4 replacements, and stablecoin rows are on for the username. It joins an entry already in `#replacements` when those rows are on. The fetch does not wait for it. When the quote has expired, it re-reads under the account row lock. While the payment is still `open` and its window has not ended, it returns the newest quote when that quote is still valid, and otherwise inserts a Lightning-only row and returns that row. Only a later fetch sees a replacement quote that is not stored yet. Every payment also gets an offers fill after its Lightning-only first quote; that fill is not a replacement and does not count. |
+| BOLT11 expiry      | The time the mint was requested plus the invoice's `expiry` tag, or plus 3600 s when the tag is absent, as `invoiceStillOpen` computes it from `inspectBolt11` and `DEFAULT_INVOICE_EXPIRY_MS`, both moved from `src/routes/repayment.ts` to `src/lib/bolt11.ts` ([Implementation](#implementation)). Taking the request time, not the later answer, keeps the stored expiry at or before the real one when the LNURL server's clock is not behind the api's; when it runs behind, the real expiry is earlier by that difference. A difference up to 60 s is tolerated; the rest of the 600 s BOLT11 margin stays for Orchestra to pay the invoice after a deposit made just before `expiresAt`, and release check 3 confirms the staging mint's clock.                                                                                      |
+| BOLT11 margin      | An offer commits only when the payment's BOLT11 expires at least 600 s after that offer's `expiresAt`. Over a full window that needs a BOLT11 of 1020 s.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| Settlement watch   | The payment's BOLT11 is watched until its final read, 10 min after its expiry.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| Order watch        | An offer with an issued detail is checked for an Orchestra order until 30 min after its `expiresAt`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| Unresolved limit   | A proof that has no order and no refusal 24 h after it was stored becomes `stuck`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
 A wallet can take longer than the funding margin, for example when the
 chain is slow. Orchestra then decides about the late deposit. The api
@@ -258,13 +274,13 @@ The caller checks the affected row count. Zero rows means another step
 won, and the caller re-reads. `markPaid` in `pos-store.ts` uses this
 pattern.
 
-| From                        | To         | Trigger                                                                                                                                    | Columns                                             |
-| --------------------------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------- |
-| (none)                      | `open`     | A charge-backed creation, or `POST /pay/:username/payment`.                                                                                | sets `created_at`, `window_ends_at`                 |
-| `open`                      | `ended`    | The window ends; `POST /pos`; a new payer amount; the charge is cancelled; or the charge is paid by an invoice that is not this payment's. | sets `ended_at`, `end_reason`                       |
-| `open`, `ended`             | `accepted` | A proof of the payment becomes `accepted` before the payment is closed.                                                                    | sets `accepted_at`; clears `ended_at`, `end_reason` |
-| `open`, `ended`, `accepted` | `paid`     | The BOLT11 settles, found by any settlement read up to the final one.                                                                      | sets `paid_at`; clears `ended_at`, `end_reason`     |
-| `accepted`                  | `ended`    | The accepted proof leaves `accepted` without another proof taking its place, or the final settlement read finds the BOLT11 unpaid.         | sets `ended_at`, `end_reason`                       |
+| From                        | To         | Trigger                                                                                                                                                                 | Columns                                                    |
+| --------------------------- | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| (none)                      | `open`     | A charge-backed creation, or `POST /pay/:username/payment`.                                                                                                             | sets `created_at`, `window_ends_at`                        |
+| `open`                      | `ended`    | The window ends; `POST /pos`; a new payer amount; the charge is cancelled; or the charge is paid by an invoice that is not this payment's.                              | sets `ended_at`, `end_reason`                              |
+| `open`, `ended`             | `accepted` | A proof of the payment becomes `accepted` before the payment is closed.                                                                                                 | sets `accepted_at`; clears `ended_at`, `end_reason`        |
+| `open`, `ended`, `accepted` | `paid`     | The BOLT11 settles, named by the LNURL server's notice or found by a settlement read up to the final one; or a Spark transfer is accepted before the payment is closed. | sets `paid_at`, `paid_by`; clears `ended_at`, `end_reason` |
+| `accepted`                  | `ended`    | The accepted proof leaves `accepted` without another proof taking its place, or the final settlement read finds the BOLT11 unpaid.                                      | sets `ended_at`, `end_reason`                              |
 
 The final settlement read sets `closed_at` on a payment that is not
 `paid`. `paid` is final, and a closed payment is final. Before that,
@@ -281,6 +297,11 @@ the `shop_payment` row. It also runs
 `markPaid` for its charge, so the till sees the charge paid even after
 the charge's own watch has ended. That watch ends 10 minutes after the
 charge expires (`POS_PAID_WATCH_MS` in `src/lib/pos-paid-worker.ts`).
+
+`paid_by` is `lightning` or `spark`. A payment paid by Spark keeps its
+settlement reads until the final one, because its BOLT11 stays payable. A
+second receipt of sats for a paid payment is one row of
+`shop_second_receipt` ([Races](#races)); it changes no status.
 
 `end_reason` is one of `window`, `superseded` (by `POST /pos`),
 `replaced` (by a new payer amount), `cancelled`, `charge_paid`,
@@ -519,7 +540,9 @@ account row (`SELECT … FROM account WHERE id = $1 FOR UPDATE`, as
 
 After `POST /pos` answers, the api starts the creation procedure for the
 charge in the background, so that the first scan finds the payment
-ready. `DELETE /pos` keeps its behaviour. It cancels the charge and
+ready. The payment opens as soon as its BOLT11 is minted, also when
+Orchestra is not configured; its v1 offers follow through the
+[offers fill](#offers-fill). `DELETE /pos` keeps its behaviour. It cancels the charge and
 ends the charge's `open` shop payment with `end_reason` `cancelled` in
 one database transaction with the same account row lock.
 
@@ -552,6 +575,10 @@ the merge handles shop payments first, in the same transaction:
   `{ "error": "A payment is already open" }`, the text `POST /pos`
   uses. A payment is paid or closed after its final settlement read, 10
   minutes after its BOLT11 expired, and the merge can be repeated then.
+  Every till charge opens a payment, so this also holds after a charge
+  that was only ever payable by Lightning. The Spark proofs, details, and
+  second receipts reference the payment, not the account, and need no
+  step of their own.
 - The merged account's other shop payments are `paid` or closed and
   never change again; they move with the account like every other row.
 - The merge marks due pending charges on both accounts expired, then
@@ -591,15 +618,15 @@ as for `POST /pay/:username/invoice`. The checks run in this order:
 | 6     | A username without stablecoin rows (see Route details), or `ORCHESTRA_BASE_URL`, `ORCHESTRA_API_KEY`, `SHOP_EVM_RPC`, or `SHOP_REFUND_ADDRESS` is not configured. | **503** `{ "error": "Stablecoin payment is unavailable", "code": "stablecoin_unavailable" }` |
 | 7     | The account's 60 s no-pair wait is running, or it started 10 creations in the last minute, or the api started 60 in the last minute.                              | **503** `{ "error": "Stablecoin payment is unavailable", "code": "stablecoin_unavailable" }` |
 | 8     | The mint fails, or the BOLT11 amount differs.                                                                                                                     | **502** `{ "error": "Lightning Address could not be resolved" }`                             |
-| 9     | `findChargeForPayment` fails with an error (step 4), or step 8 finds its request at least 16 s old or its client disconnected.                                    | **503** `{ "error": "Stablecoin payment is unavailable", "code": "stablecoin_unavailable" }` |
+| 9     | `findChargeForPayment` fails with an error (step 4), or step 5 finds its request at least 16 s old or its client disconnected.                                    | **503** `{ "error": "Stablecoin payment is unavailable", "code": "stablecoin_unavailable" }` |
 
 Orders 1, 2, 3, 5, and 8 are the checks and texts of
 `POST /pay/:username/invoice`. Order 4 comes before the range check, because a
 pending charge pins that range to the charge amount. Orders 4 and 6 run again
-under the creation lock. The lock covers those local checks and the insert. For
-a charge, the route list, mint, and quotes run outside it. The payer's creation
-skips the route list and quotes; its offers fill runs them after the insert, in
-the background. No Orchestra call is awaited while the lock is held. Order 7
+under the creation lock. The lock covers those local checks and the insert; the
+mint runs outside it. The offers fill reads the route list and requests the
+quotes after the insert, in the background. No Orchestra call is awaited while
+the lock is held. Order 7
 runs only there, once per creation. `IpRateLimiter.allow` records every allowed
 call with a non-null key. The shop creation counters call it with `'api'` and the
 account id, so every creation they allow is recorded.
@@ -642,31 +669,36 @@ One procedure creates a shop payment, for a charge or for a payer:
 
 1. Take the account's in-process creation lock for the short local re-check,
    availability checks, and insert sections only. No code holds it while it
-   waits for an Orchestra call (route list, quote, or gas price). Route list,
-   mint, quotes, and offer checks run outside the lock. A second caller for
+   waits for the mint or an Orchestra call. A second caller for
    the same account waits only for those short local sections and then
    re-reads.
    `translate-note.ts` keeps in-flight work in a map the same way.
 2. Re-check the state under the lock: end a lapsed `open` payment of the
    account with `end_reason` `window`, stop when the payment to create
    already exists, stop for a charge that is no longer pending, and for a
-   payer stop with order 4 when a charge is now pending.
-3. For a charge, read the route list and select the candidate pairs
-   ([Methods](#methods)). A payer skips this step here; its offers fill
-   reads the route list after step 8.
-4. Mint one BOLT11 with `requestGiftInvoice`, as
+   payer stop with order 4 when a charge is now pending. A payer also stops
+   with order 6 or 7 when stablecoins are off for the username or the
+   account's no-pair wait runs; a charge goes on in both cases, because its
+   payment opens without Orchestra too. The creation counters of order 7
+   count both.
+3. Mint one BOLT11 with `requestGiftInvoice`, as
    `POST /pay/:username/invoice` does, with one 4 s deadline for both of its calls, the pay-request
    resolve and the callback. The implementing change adds that deadline
    as a parameter and hands each call the time left until it through
    `lnurlServerFetch`, whose default of 15 s (`LNURL_SERVER_TIMEOUT_MS`)
    stays for other callers. Decode the BOLT11 with `decodeBolt11` and
    check the amount, and compute its expiry as [Lifetimes](#lifetimes)
-   states, first. A wrong amount stops the procedure, and nothing is recorded. A
+   states, first. A wrong amount stops the procedure, and nothing is recorded.
+   The `metadata` string of the wallet's pay request is kept with the
+   invoice, and so is the wallet's public key. When the invoice's
+   description hash is not SHA-256 of that string, the api logs
+   `shop.alert.description_hash` and goes on.
+4. Check the payment hash. A
    payment hash that another charge's or a payer's shop payment already
    holds stops it the same way, as a failed mint (order 8), and logs
    `shop.alert.duplicate_invoice`, so that another payment's invoice is
    never recorded against a charge. When the charge's own shop payment
-   holds it, the api uses that payment, as step 8 states for a conflict,
+   holds it, the api uses that payment, as step 5 states for a conflict,
    and the procedure ends. Only when no shop payment holds the hash, and
    only for a charge, record the payment hash against that
    charge's id with `posStore.recordInvoice`, when the amount equals the
@@ -675,7 +707,7 @@ One procedure creates a shop payment, for a charge or for a payer:
    [Payment hash claim](#payment-hash-claim) states. On `other_payment`
    the procedure stops as after a failed mint (order 8) and logs
    `shop.alert.duplicate_invoice`. On `recorded` or `this_charge` it goes
-   on. On `not_open` the charge was no longer open at the issue time, and the procedure ends as step 8 ends for such a charge, without that
+   on. On `not_open` the charge was no longer open at the issue time, and the procedure ends as step 5 ends for such a charge, without that
    alert. When `recordInvoice` fails with an error, the api logs
    `pos.invoice.record_failed`, as the invoice routes do, and writes nothing; a fetch then answers today's pinned Lightning request.
    A payer creation never records against a charge, also not against one
@@ -686,45 +718,26 @@ One procedure creates a shop payment, for a charge or for a payer:
    run before the insert; the [Payment hash claim](#payment-hash-claim)
    closes the moment between them and the insert, across both
    containers.
-5. For a charge, read `eth_gasPrice` for each candidate chain and request
-   one Orchestra quote per candidate pair, in parallel. Gas prices and
-   quotes share a 3 s external-call deadline that starts when the quote
-   step starts and also covers its stored-spot read. A retry runs only while
-   that deadline has time left. Pairs beyond what the quote share of the
-   Orchestra budget allows are skipped, in the order of
-   [Methods](#methods).
-6. For a charge, keep each quote that commits and passes
-   [Offer checks](#offer-checks).
-7. For a charge, when none is kept, write nothing, and the account's next
-   creation in this container waits 60 s; the other container of a deploy
-   keeps its own wait, so during a deploy an account can see two creations
-   in 60 s. While a charge is pending, the pay link stays pinned and
-   `POST /pay/:username/payment` answers order 4 after the account lookup or at the creation-lock
-   recheck before the no-pair wait, counters, mint, and insert; inside the insert transaction, its
-   locks come first, the 16 s or client-abort exit answers order 9, and only a transaction that
-   passes that exit can then answer order 4 for a pending charge. Order 7 applies during the
-   wait only when no charge is pending. Order 9 follows a `findChargeForPayment` error after the
-   mint, the insert transaction's 16 s or client-abort exit (nothing written), or an insert that
-   loses both attempts without finding a payment-hash holder, charge-invoice holder, or existing
-   payment of the charge. For a payer, no committed pair is not an error: the payment is
-   already open Lightning-only, and the offers fill simply inserts no second
-   quote.
-8. Insert the payment with its BOLT11, its first quote, and its offers in
-   one database transaction that first takes the
+5. Insert the payment with its BOLT11, its first quote, and its v2 scan
+   quote id in one database transaction that first takes the
    [Payment hash claim](#payment-hash-claim) and then locks the account
-   row, as `POST /pos` does. In that transaction:
+   row, as `POST /pos` does. The first quote is Lightning-only: its
+   `transferAmounts` has only the Lightning entry, and its expiry is
+   `window_ends_at`. In that transaction:
    - For a charge, the api locks the `pos_charge` row too
      (`SELECT … FOR UPDATE`) and inserts only while the charge is still
      `pending`. A charge that was cancelled, expired, or paid meanwhile
      gets no shop payment, and the sticker keeps today's behaviour.
-   - For a payer, the first quote is Lightning-only: its `transferAmounts`
-     has only the Lightning entry, and its expiry is `window_ends_at`. The
-     transaction inserts no offers. A pending charge means nothing is
+   - For a payer, a pending charge means nothing is
      written, and the answer is order 4 (**409** `payment_open`). An `open` payer-opened
      payment is ended with `end_reason` `replaced` before the insert,
      after the hash claim found no
      other payment holding the hash, so a `payment_hash` conflict ends
      nothing.
+
+   After the commit the api raises the in-process signal that wakes the v2
+   scans waiting for this account, and starts the
+   [offers fill](#offers-fill).
 
    The implementing change adds this transactional port to the shop
    payment store, the way `MergeDb.begin` wraps `sql.begin` for
@@ -755,29 +768,36 @@ One procedure creates a shop payment, for a charge or for a payer:
    and a charge ends it with `superseded`; then the insert runs once
    more. No answer ever carries another payer's amount.
 
-For a charge, three separate external-call budgets apply. The route
-list's 1 s starts at the recheck, so that lock wait shortens the fetch.
-The mint's 4 s and the quotes' 3 s start with their own steps. That is
-8 s of external-call budget in all. The insert's account lock, store,
-and transaction waits come on top. Step 8 is the hard limit. After it
+`POST /pay/:username/payment` answers order 4 while a charge is pending,
+after the account lookup, at the re-check, or in the insert transaction.
+Order 7 applies during the no-pair wait only when no charge is pending.
+Order 9 follows a `findChargeForPayment` error after the mint, the insert
+transaction's 16 s or client-abort exit (nothing written), or an insert
+that loses both attempts without finding a payment-hash holder,
+charge-invoice holder, or existing payment of the charge.
+
+The mint's 4 s deadline is the only external-call budget before the
+insert. The insert's account lock, store, and transaction waits come on
+top. Step 5 is the hard limit. After it
 holds its locks, it writes nothing when the request arrived 16 s ago or
 longer (the time the api received it). A payer also writes nothing when
 the client has disconnected (the abort signal is set), and that route
 answers order 9.
 A charge creation that hits the cutoff writes nothing. The sticker stays
 on today's Lightning request. No creation inserts a payment once the
-request is 16 s old or older. For a payer, the mint's 4 s deadline is the
-only external-call budget before the insert. The same lock, store, and
-16 s limit apply. The offers fill runs after the insert, in the
-background.
+request is 16 s old or older. The offers fill runs after the insert, in
+the background.
 Every external call runs outside the database transaction. A losing
 caller's BOLT11 stays recorded against the charge and can still pay the
-charge. Its Orchestra quotes are never shown and expire unused.
+charge.
 
-### Offers fill for a payer
+### Offers fill
 
-After a payer's payment opened Lightning-only, the api runs an offers
-fill in the background. The route list has a 1 s external-call budget.
+After a payment opened Lightning-only, the api runs an offers fill in the
+background, for a charge as for a payer. It serves v1 only: v2 requests an
+Orchestra quote when a payer chose a pair. It does not run when stablecoins
+are off for the username, while the account's no-pair wait runs, or with
+less than 45 s left in the window. The route list has a 1 s external-call budget.
 Gas prices and Orchestra quotes have a 3 s external-call deadline that
 starts when the offers-fill quote step starts and also covers its
 stored-spot read. Candidate pairs and offer checks are local. The route
@@ -809,7 +829,7 @@ A payment hash belongs to one payment only, either a charge's
 Both writers of a payment hash claim it the same way:
 `posStore.recordInvoice`, which the implementing change turns into an
 explicit transaction (`sql.begin`), also when `POST /pay/:username/invoice`
-and the invoice forward call it; and the transaction of step 8 of the
+and the invoice forward call it; and the transaction of step 5 of the
 creation procedure. The first statement of each transaction is
 `SELECT pg_advisory_xact_lock($1, $2)`, the two-key form, as
 `admitWithinPlaces` in `src/lib/funding-store.ts` takes its lock in a
@@ -821,7 +841,7 @@ statement reads `pos_charge_invoice` and `shop_payment` for the hash. A
 row of another payment stops the writer before it ends or inserts
 anything: `recordInvoice` returns `other_payment`, and the creation stops as a
 failed mint (order 8) with `shop.alert.duplicate_invoice`. A row of the
-same charge or the same shop payment is handled as steps 4 and 8 state.
+same charge or the same shop payment is handled as steps 4 and 5 state.
 `recordInvoice` returns one of four outcomes instead of today's
 boolean, decided inside its transaction: `recorded` when it inserted the
 row; `this_charge` when the hash is already recorded against this charge
@@ -835,7 +855,7 @@ payment hash to the charge or shop payment that holds it, which
 each writer reads the map and adds its entry in one synchronous step,
 without an `await` in between, so the same rule and the same outcomes
 hold without PostgreSQL.
-Step 8 takes its locks in this order: the hash claim, the account row,
+Step 5 takes its locks in this order: the hash claim, the account row,
 then the `pos_charge` row; `recordInvoice` takes only the hash claim
 before its insert, so two writers of one hash meet at the claim and
 never wait for a lock the other took first. When `recordInvoice` returns
@@ -924,7 +944,7 @@ lock. While the payment is still `open` and its window has not ended, it
 returns the newest quote when that quote is still valid, and otherwise
 inserts a Lightning-only row and returns that row. It does not wait for a
 replacement. Only a later fetch sees a replacement quote that is not stored
-yet. When that fallback was written while a replacement or a payer's offers
+yet. When that fallback was written while a replacement or an offers
 fill was in flight, an offers fill still inserts its offers quote while
 the payment is `open`, at least 45 s remain in the window, and
 `replacements` is unchanged. A replacement that sent a quote request
@@ -1443,8 +1463,18 @@ not the intended design. The api does not call
 ## Watcher
 
 This section describes the code of today. Every duty below that finds a
-payment, a proof, or an order status by its cadence is a defect against the
+proof or an order status by its cadence is a defect against the
 [hard rule](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
+
+A settled BOLT11 reaches a shop payment as an event. The LNURL server's
+signed notice (`POST /webhooks/lnurl`) carries the payment hash, and the
+api settles the payment that holds it before it answers: `paid` and the
+charge's `markPaid`, or a second receipt when Spark had paid. A repeated
+notice changes nothing. When the store fails, the notice is answered with
+an error, so its sender repeats it. A notice for a closed payment changes
+nothing and logs `shop.alert.closed_settled`. The settlement duty below is
+the safety net: when its read paid a payment and no notice came within
+30 s, the api logs `shop.defect.notice_missed`.
 
 `startPosPaidWorker` starts a second tick for these duties, every 2 s
 and without overlap, separate from the charge watch's tick, so that a
@@ -1463,16 +1493,22 @@ turn.
 A cadence below is the earliest next try, not a promise. Orchestra calls
 also count against the budget in [Calls](#calls).
 
-| Order | Duty               | Calls          | Rows                                                                                                     | Cadence                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| ----- | ------------------ | -------------- | -------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1     | End lapsed windows | 0              | `open` payments whose `window_ends_at` has passed                                                        | Every tick, one conditional update.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| 2     | Settlement         | 8, in parallel | Payments that are not `paid` and not closed; `accepted` and charge-backed payments first                 | Every 5 s for 15 min after creation, then every 30 s, and a final read 10 min after the BOLT11 expiry. Only a successful read that reports the invoice unpaid closes a payment; a failed final read is retried at the same cadence. Closing an `accepted` payment ends it with `expired_unpaid` and logs `shop.alert.accepted_unpaid`. The LUD-21 `/verify` read the charge watch uses.                                                                                                                                          |
-| 3     | Orders             | 1, odd ticks   | Payments with `next_history_at` due, oldest first, paid and closed ones included                         | History by the payment's BOLT11 every 10 s, or every 60 s while only the successor wait keeps it (see below), one page per read. An order whose id no proof holds as `provider_order` is stored through [Storing and submitting](#storing-and-submitting) as a `detected` proof, and duty 8 takes it over. An order whose `recoveredFromOperationId` a proof holds is stored the same way, as its own proof, as the status read in [Calls](#calls) states. An order without `sourceTxHash` yet stores nothing and is read again. |
-| 4     | Lookups            | 4              | `shop_proof_lookup` rows that are not done                                                               | After 10 s, 30 s, and 60 s, then every 2 min for one hour. A found receipt runs the `tx` verification; a verified transfer is stored through the same step, and a refusal (steps 3 and 5 of [Verification of `tx`](#verification-of-tx)) stores nothing. Either way the duty sets `done_at`. After one hour it sets `done_at` and logs `shop.proof.lookup_expired`; Orchestra's own detection still applies. A failed read leaves the row open.                                                                                  |
-| 5     | Receipts           | 4              | `hex` proofs whose transaction is not found or has no receipt, and `detected` proofs without a log index | Read the receipt, or send a `hex` transaction again, after 30 s, then every 2 min: a `hex` proof while it is unresolved and before its `give_up_at`, a `detected` proof for at most 24 h. A receipt fills the log index and value, or refuses as [Verification of `hex`](#verification-of-hex) states. A `detected` proof whose receipt has no matching transfer log stays held, stops being read, and logs `shop.alert.detected_mismatch`.                                                                                      |
-| 6     | Submits            | 1              | Unresolved proofs that may still be submitted and have a log index                                       | Submit after 10 s, 30 s, and 60 s, then every 5 min, under the key rule and the submit budget in [Calls](#calls).                                                                                                                                                                                                                                                                                                                                                                                                                |
-| 7     | Stuck proofs       | 0              | Unresolved proofs past `give_up_at`; held proofs are not touched                                         | Mark `stuck` and log `shop.alert.proof_stuck`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| 8     | Order status       | 1, even ticks  | Proofs with an order whose `order_status` is not final                                                   | Status by `id` every 10 s for 10 min, then every 60 s, until a final status, an `unfulfilled` status with `supersededByOperationId` ([Calls](#calls)), or 24 h after the order was found. Only the 24 h end logs `shop.alert.order_stuck`.                                                                                                                                                                                                                                                                                       |
+| Order | Duty               | Calls          | Rows                                                                                                                                        | Cadence                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| ----- | ------------------ | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1     | End lapsed windows | 0              | `open` payments whose `window_ends_at` has passed                                                                                           | Every tick, one conditional update.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| 2     | Settlement         | 8, in parallel | Payments that are not `paid` and not closed, and payments paid by Spark until their final read; `accepted` and charge-backed payments first | Every 5 s for 15 min after creation, then every 30 s, and a final read 10 min after the BOLT11 expiry. Only a successful read that reports the invoice unpaid closes a payment; a failed final read is retried at the same cadence. Closing an `accepted` payment ends it with `expired_unpaid` and logs `shop.alert.accepted_unpaid`. The LUD-21 `/verify` read the charge watch uses.                                                                                                                                          |
+| 3     | Orders             | 1, odd ticks   | Payments with `next_history_at` due, oldest first, paid and closed ones included                                                            | History by the payment's BOLT11 every 10 s, or every 60 s while only the successor wait keeps it (see below), one page per read. An order whose id no proof holds as `provider_order` is stored through [Storing and submitting](#storing-and-submitting) as a `detected` proof, and duty 8 takes it over. An order whose `recoveredFromOperationId` a proof holds is stored the same way, as its own proof, as the status read in [Calls](#calls) states. An order without `sourceTxHash` yet stores nothing and is read again. |
+| 4     | Lookups            | 4              | `shop_proof_lookup` rows that are not done                                                                                                  | After 10 s, 30 s, and 60 s, then every 2 min for one hour. A found receipt runs the `tx` verification; a verified transfer is stored through the same step, and a refusal (steps 3 and 5 of [Verification of `tx`](#verification-of-tx)) stores nothing. Either way the duty sets `done_at`. After one hour it sets `done_at` and logs `shop.proof.lookup_expired`; Orchestra's own detection still applies. A failed read leaves the row open.                                                                                  |
+| 5     | Receipts           | 4              | `hex` proofs whose transaction is not found or has no receipt, and `detected` proofs without a log index                                    | Read the receipt, or send a `hex` transaction again, after 30 s, then every 2 min: a `hex` proof while it is unresolved and before its `give_up_at`, a `detected` proof for at most 24 h. A receipt fills the log index and value, or refuses as [Verification of `hex`](#verification-of-hex) states. A `detected` proof whose receipt has no matching transfer log stays held, stops being read, and logs `shop.alert.detected_mismatch`.                                                                                      |
+| 6     | Submits            | 1              | Unresolved proofs that may still be submitted and have a log index                                                                          | Submit after 10 s, 30 s, and 60 s, then every 5 min, under the key rule and the submit budget in [Calls](#calls).                                                                                                                                                                                                                                                                                                                                                                                                                |
+| 7     | Stuck proofs       | 0              | Unresolved proofs past `give_up_at`; held proofs are not touched                                                                            | Mark `stuck` and log `shop.alert.proof_stuck`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| 8     | Order status       | 1, even ticks  | Proofs with an order whose `order_status` is not final                                                                                      | Status by `id` every 10 s for 10 min, then every 60 s, until a final status, an `unfulfilled` status with `supersededByOperationId` ([Calls](#calls)), or 24 h after the order was found. Only the 24 h end logs `shop.alert.order_stuck`.                                                                                                                                                                                                                                                                                       |
+
+After the eight duties a tick reports the missing notices named above and
+reads at most 4 undecided Spark proofs that are due
+([Spark](#spark)). The offers of issued v2 details are followed by duties 3
+to 8 like every other offer; duty 3 matches an order to the offers of both
+versions.
 
 Duties 3 and 8 take turns: duty 3 reads on odd ticks and duty 8 on even
 ticks, one read each, so neither can starve the other. That is at most 30 reads per minute, within the status budget, and in
@@ -1530,6 +1566,249 @@ settles after its charge was cancelled, the api logs
 cancelled charge and refunds the payer or hands over the goods. The
 charge stays `cancelled`; the watcher does not reopen it.
 
+## OpenCryptoPay v2
+
+The api serves the v2 draft pinned in [Requirements](#requirements) as
+written. This section states only what the text leaves to a provider and
+what is particular here. `src/lib/shop-payment-v2.ts` holds the scan, the
+callback, and the status; `src/lib/shop-proof-v2.ts` the proof;
+`src/lib/shop-spark.ts` the Spark reads.
+
+A request selects v2 with exactly one `version` whose value is `2`. A
+repeated `version` or any other value is answered as if it were absent. The
+proof and the status carry no `version`: the proof takes it from its quote,
+and the status route is always v2. Every v2 error has the body and HTTP
+status of sections 13.1 and 13.2 of the text; a 503 names `retryAfter` in
+seconds.
+
+### Scan
+
+`GET /.well-known/lnurlp/:username?version=2` is answered from the database
+alone. It calls no LNURL server, no Orchestra, no RPC endpoint, no Spark
+operator, and no price source. A test counts these calls. The database
+statements are a few reads by key, and the endpoint keeps the bound of its
+v1 case in `docs/response-times.csv`; the text asks for 100 ms.
+
+| Field or case                              | Rule here                                                                                                                                        |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `quote`                                    | One per payment, chosen when the payment is inserted (`shop_payment.v2_quote_id`). Its `expiration` is `window_ends_at`.                         |
+| `metadata`                                 | The string of the wallet's pay request at the mint, stored on the payment. The BOLT11 commits to it.                                             |
+| `requestedAmount`                          | BTC, as in v1.                                                                                                                                   |
+| Lightning                                  | Available with its amount, `minSendable`, and `maxSendable`.                                                                                     |
+| Spark                                      | Available with its amount when a stored transfer of the shop's current wallet proves that the viewer reads this wallet ([Spark](#spark)).        |
+| EVM methods                                | Listed without amounts. Available when stablecoins are configured, the username may have them, and `SHOP_EVM_RPC` has an endpoint for the chain. |
+| Not available                              | The method is listed with `available` false and no assets.                                                                                       |
+| Unknown username, or no verified wallet    | `UNKNOWN_LINK`.                                                                                                                                  |
+| Nothing open                               | `NO_PENDING_PAYMENT` with the fields of the link. A pending till charge without a payment starts or joins its creation in the background first.  |
+| Usernames `invoice`, `cb`, and a final `.` | `NO_PENDING_PAYMENT`. They keep LUD-06.                                                                                                          |
+| `timeout`                                  | Held up to 10 s, within the 50 waiting requests v1 has. A payment that opens wakes the request.                                                  |
+
+A payment that an earlier version of the api opened has no stored metadata,
+wallet, or scan quote. The first v2 scan gives it a scan quote under its
+row lock. Lightning and Spark are not available for it, and `metadata` is
+built from the shop's name.
+
+The simplified flow of section 9 answers with the same details as the
+callback, plus `displayName` and `metadata`. The site's own origin is the
+only published pay URL, and the app's proxy forwards the request, so the api
+cannot see which host the wallet asked. It serves the simplified flow
+without a check of the origin.
+
+### v2 callback
+
+`GET /lnurlp/cb/:username?version=2&quote&method&asset` checks in the order
+of section 8.2. One set of transaction details is one `shop_quote` row with
+version 2, its method and asset, and, for an EVM method, one `shop_offer`.
+Version 1 code reads version 1 rows only, so no v1 answer and no replacement
+ever sees them, while the proof code and the watcher follow their offers
+unchanged.
+
+- **Lightning**: `pr` is the payment's BOLT11, `proof` is null, and
+  `expiryDate` is the earlier of the window's end and the BOLT11's expiry.
+- **Spark**: `uri` is `spark:<address>?amount=<BTC>` with the address of the
+  wallet the BOLT11 pays. When the shop's wallet changed since the payment
+  opened, the answer is `METHOD_UNAVAILABLE`. `expiryDate` is the window's
+  end.
+- **EVM**: exactly one Orchestra quote, for the chosen pair. The route list
+  comes from its cache or one fetch, and one gas price is read. All
+  [Offer checks](#offer-checks) apply. The outside calls share 8 s, and no
+  lock is held meanwhile. `expiryDate` is the earlier of the window's end
+  and Orchestra's `expiresAt` minus the funding margin. Any failure is
+  `METHOD_UNAVAILABLE`.
+
+New details are valid for at least 30 s; with less time left in the window
+the answer is `PAYMENT_NOT_PENDING`. A repeat returns the stored details
+until `expiryDate`. Two callbacks in one container share one run. Two
+containers decide under the payment row lock, and `shop_quote_details_idx`
+allows one open row per payment, method, and asset, so the second one
+returns what the first stored; its own Orchestra quote is never shown.
+`PROOF_REJECTED` closes the details, and the next callback issues new ones
+at once. A payment gets at most 10 sets of EVM details; after that the
+answer is `RATE_LIMITED` until the window ends.
+
+No details are handed out, new or repeated, while another payment of the
+same amount can still complete: an EVM transfer that was verified, lies
+inside the amount bounds, and has no final loss, or a Spark transfer the api
+saw and that is still settling. The answer is `TEMPORARILY_UNAVAILABLE`. A
+reported hash nobody verified and a dust deposit do not count. An
+`accepted`, `paid`, or `ended` payment is `PAYMENT_NOT_PENDING`.
+
+A v1 quote in a v2 callback is `QUOTE_EXPIRED`. A v2 quote in a v1 callback
+gets v1's **404** `Quote expired`. The LUD-06 `amount` path is unchanged.
+The api asks for no payer data, so `payerdata` is ignored; only a repeated
+key is `INVALID_REQUEST`.
+
+### v2 proof
+
+`GET /lnurlp/tx/:username` answers in v2 when `quote` names v2 details, a
+v2 scan quote, or nothing this username has. It takes exactly one of `tx`,
+`hex`, and `userOp`; Spark takes `tx` only. `method` and `asset` must be
+those of the details. The outside calls of one request share 13 s, below
+the 15 s of the text.
+
+An EVM proof goes through the verification, storing, submitting, and
+repeating of v1 ([Proof](#proof)). `userOp` is verified as v1 verifies a
+user-operation hash sent as `tx`. The answers differ:
+
+| Stored result                                                                               | Answer                                                                                                            |
+| ------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `accepted`                                                                                  | **200** `{ "version": 2, "txId": "<tx_hash>" }`                                                                   |
+| unresolved, held, `stuck`, or not found yet                                                 | `PROOF_PENDING`                                                                                                   |
+| `superseded`, `late`, `refunded`, `failed`, `refused`                                       | `PROOF_REJECTED`                                                                                                  |
+| refused without a stored proof (reverted, no matching transfer, hash used by another quote) | `PROOF_REJECTED`, kept as a closed `shop_proof_lookup` row, so a repeat gets the same answer without a chain read |
+
+- A quote is valid here until 15 minutes after `expiryDate`. A recorded
+  result is answered after that too, and over the rate limit.
+- A `hex` transaction first received at or after `expiryDate` is
+  `QUOTE_EXPIRED` and is never broadcast. One received while the payment is
+  no longer open, or while another payment is being confirmed, is
+  `PROOF_REJECTED` and is never broadcast.
+- The first answer to a `hex` transaction that was broadcast is **200** or
+  503, never a refusal, even when the chain already reverted it. A repeat
+  gets the recorded refusal.
+- Over the rate limit, a proof without a recorded result is `RATE_LIMITED`.
+
+### Spark
+
+Tether Wallet and other Spark wallets can send sats straight to the shop's
+Spark address. The api holds no key of that wallet. It reads the wallet's
+transfers with the viewer it already uses for the member's wallet view; when
+retired viewers exist, the per-wallet reader chooses the viewer.
+
+**Offered only when a read is proven.** The Spark SDK returns an empty list,
+not an error, for a wallet that granted the viewer no access. A payment to
+such a wallet could never be confirmed. Spark is therefore available only
+when `wallet_transfer` already holds a row the viewer returned for the
+wallet's current public key. A new shop's first payment through Spark needs
+one earlier transfer of any kind.
+
+**Which status is final.** `@buildonspark/spark-sdk` 0.15.0 lists in
+`src/services/transfer.ts`, as `SENDER_PENDING_STATUSES`, the statuses in
+which, in its own words, "the sender still owns the leaves": sender
+initiated (0), key tweak pending (1), and the two initiated-coordinator
+statuses (8, 11). From "sender key tweaked" (2) on, the sender cannot take
+the sats back. The api treats 2, 3, 4, 5, 9, and 10 as final. The later
+ones only describe the receiver's claim, so the shop's phone may be
+offline. Expired (6) and returned (7) are returned. Every other status,
+an unknown one included, is still settling.
+
+**Rules.** A transfer pays the payment when it is a plain incoming transfer
+to this wallet, its sats equal the payment's exactly, it was created while
+any Spark details of this payment were valid (from their issue to before
+their `expiryDate`, without a tolerance), and no other quote or payment
+holds its ID.
+
+| What the read found                            | Answer                                       | `shop_spark_proof.status`                               |
+| ---------------------------------------------- | -------------------------------------------- | ------------------------------------------------------- |
+| No transfer with that ID, or the viewer failed | `PROOF_PENDING`                              | `reported`                                              |
+| Settling, and it obeys the rules               | `PROOF_PENDING`; other details are held back | `settling`                                              |
+| Settling, and it breaks a rule                 | `PROOF_PENDING`                              | `reported`                                              |
+| Final, and it obeys the rules                  | **200** with the transfer ID                 | `accepted`                                              |
+| Final, and it breaks a rule                    | `PROOF_REJECTED`                             | `rejected` with `amount`, `time`, `mismatch`, or `used` |
+| Expired or returned                            | `PROOF_REJECTED`                             | `rejected` with `returned`                              |
+
+A rejected quote takes no further transfer; one reported before the
+rejection is still decided. The same transfer may be reported under new
+details, and every Spark details row of the payment then counts. At most 4
+transfers nobody has seen are stored per quote; a further one is still
+read, and a transfer that is seen is always stored.
+
+**An accepted transfer pays the payment.** One transaction takes the locks
+of a settled BOLT11 (account, charge, payment), accepts the proof, moves the
+payment to `paid` with `paid_by` `spark`, also from `accepted` or `ended`,
+and marks the till charge paid. The till's list of receipts leaves out the
+wallet transfer of a Spark proof that paid a charge, so a sale is not
+counted twice.
+
+**Events.** The wallet's own request is the event, and the transfer is read
+at once. When the wallet transfer worker stores a transfer whose ID is
+undecided, it is decided then. A safety net reads an undecided transfer
+every 60 s until the end of its proof window, and one that was seen settling
+for 24 h more; when it decides one, it logs
+`shop.defect.spark_proof_missed`.
+
+### v2 status
+
+`GET /lnurlp/status/:payment?wait=0..25` returns
+`{ "version": 2, "status": <status> }` with the statuses of [Wait](#wait):
+an `accepted` payment is `Pending`. With `wait` it is held while the
+payment is `Pending`.
+
+The hold of the status route and of the scan's `timeout` reads no row at
+intervals. The store raises an in-process signal after the commit of every
+transaction that changed a payment or opened one. A waiting request
+subscribes before its first read, so it misses no change. One read at the
+end of the hold covers a change that the other container made during a
+deploy.
+
+### Races
+
+The BOLT11 cannot be withdrawn at the LNURL server, and Orchestra detects a
+deposit by itself, so the api cannot always prevent a second receipt. It
+records each one once in `shop_second_receipt`, logs
+`shop.alert.second_payment`, and the payment stays paid exactly once.
+
+| Case                                                        | End                                                                                                                          |
+| ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| A Spark transfer sent in time and reported after the window | Accepted until 15 minutes after `expiryDate`; the payment moves from `ended` to `paid`.                                      |
+| A Spark transfer sent after `expiryDate`                    | `PROOF_REJECTED` (`time`). The sats stay in the shop's wallet, and its wallet view shows them.                               |
+| An EVM transfer after `expiryDate`                          | Orchestra decides: its order is accepted, or the proof is `late` and rejected with `shop.alert.late_deposit`.                |
+| A quote used after its proof window                         | `QUOTE_EXPIRED`, unless a result is recorded. Orchestra's own detection still stores an EVM order.                           |
+| A wrong Spark amount                                        | `PROOF_REJECTED` (`amount`); the sats stay in the shop's wallet.                                                             |
+| A wrong EVM amount                                          | `PROOF_PENDING` until Orchestra fills, refunds, or refuses it. It holds back no other details.                               |
+| Spark accepted while an EVM order is `accepted`             | The payment becomes `paid` by Spark. The order is followed on; when it pays the BOLT11, that is a second receipt.            |
+| An EVM deposit after Spark paid                             | `PROOF_PENDING` until the order is final: completed is **200** and a second receipt, refunded or failed is `PROOF_REJECTED`. |
+| Orchestra pays the BOLT11 after Spark paid                  | One second receipt of kind `lightning`.                                                                                      |
+| A direct Lightning payment after Spark paid                 | The same row; one BOLT11 settles once.                                                                                       |
+| A Spark transfer after Lightning paid                       | **200**, and one second receipt of kind `spark`.                                                                             |
+| Two Spark transfers under two sets of details               | The first pays; the second is **200** and a second receipt.                                                                  |
+| One Spark transfer reported for two quotes or payments      | The first accepted one holds it; the other is `PROOF_REJECTED` (`used`).                                                     |
+| A payment on a replaced, cancelled, or superseded payment   | It becomes `paid`, as in v1. A cancelled charge stays cancelled and logs `shop.alert.cancelled_settled`.                     |
+| A Spark transfer for a closed payment                       | **200**; the payment stays closed, the accepted proof is the record, and `shop.alert.late_deposit` is logged.                |
+| Orchestra refunds to `SHOP_REFUND_ADDRESS`                  | `PROOF_REJECTED`; an accepted payment ends with `orchestra_refunded`.                                                        |
+
+A signed `hex` transaction that was stored but whose send the node did not
+confirm is sent again by the watcher until its 24 h limit, also when the
+payment was paid another way meanwhile. That deposit then ends as a refund
+or as a second receipt.
+
+### Readings of the text
+
+The draft leaves these points open. The api reads them as follows.
+
+- `payerdata` is compared with nothing, because no payer data is requested.
+- A valid Spark transfer for a payment that is already paid is **200**, not a
+  refusal: the shop holds the sats.
+- An unknown quote at the proof URL gets the v2 body, also from a v1 wallet.
+  Its HTTP status is the one v1 used.
+- A `method` or `asset` at the proof that differs from the details is
+  `INVALID_REQUEST`.
+- A Spark transfer to another address is invisible to the viewer. It stays
+  `PROOF_PENDING` and then becomes `QUOTE_EXPIRED`; it is never called a
+  wrong address.
+- The origin rule of the simplified flow is met by the only published URL,
+  as [Scan](#scan) states.
+
 ## Rows
 
 The implementing change adds these tables in
@@ -1540,6 +1819,15 @@ The implementing change adds these tables in
 every write except an UPDATE that changes only `next_settle_at` or
 `next_history_at` (operational columns, CONTRIBUTING.md, Durable writes).
 No column holds a secret, so `db_change_redact` is unchanged.
+
+OpenCryptoPay v2 only adds columns, indexes, and two tables. During a
+deploy the earlier container goes on working on the new schema: it inserts
+payments and quotes without the new columns, which are nullable or have a
+default. For the seconds of the overlap it can read a row of issued v2
+details as a quote of the payment; such a row has no `transferAmounts`
+entries, and the next fetch at the new container answers from the version
+1 rows alone. A payment it opened has no metadata, no wallet key, and no
+scan quote id; [Scan](#scan) states how v2 answers for it.
 
 ```sql
 CREATE TABLE IF NOT EXISTS shop_payment (
@@ -1673,6 +1961,57 @@ CREATE TABLE IF NOT EXISTS shop_proof_lookup (
 );
 CREATE INDEX IF NOT EXISTS shop_proof_lookup_due_idx
   ON shop_proof_lookup (next_try_at) WHERE done_at IS NULL;
+
+-- OpenCryptoPay v2: the BOLT11's metadata and wallet, the payment's one scan
+-- quote, and how it was paid. Issued details are shop_quote rows with version 2.
+ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS metadata text;
+ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS wallet_pubkey text;
+ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS v2_quote_id uuid;
+ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS paid_by text
+  CHECK (paid_by IN ('lightning', 'spark'));
+CREATE UNIQUE INDEX IF NOT EXISTS shop_payment_v2_quote_idx
+  ON shop_payment (v2_quote_id) WHERE v2_quote_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS shop_payment_settle_due_idx
+  ON shop_payment (next_settle_at) WHERE next_settle_at IS NOT NULL AND closed_at IS NULL;
+ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS version smallint NOT NULL DEFAULT 1
+  CHECK (version IN (1, 2));
+ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS method text;
+ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS asset text;
+ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS closed_at timestamptz;
+CREATE UNIQUE INDEX IF NOT EXISTS shop_quote_details_idx
+  ON shop_quote (payment_id, method, asset) WHERE version = 2 AND closed_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS shop_spark_proof (
+  id           uuid PRIMARY KEY,
+  payment_id   uuid NOT NULL REFERENCES shop_payment (id),
+  quote_id     uuid NOT NULL REFERENCES shop_quote (id),
+  transfer_id  text NOT NULL,
+  status       text NOT NULL CHECK (status IN ('reported', 'settling', 'accepted', 'rejected')),
+  reason       text CHECK (reason IN ('returned', 'mismatch', 'amount', 'time', 'used')),
+  next_try_at  timestamptz,
+  give_up_at   timestamptz NOT NULL,
+  resolved_at  timestamptz,
+  created_at   timestamptz NOT NULL,
+  CHECK ((status = 'rejected') = (reason IS NOT NULL)),
+  CHECK ((status IN ('accepted', 'rejected')) = (resolved_at IS NOT NULL)),
+  UNIQUE (quote_id, transfer_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS shop_spark_proof_transfer_idx
+  ON shop_spark_proof (transfer_id) WHERE status IN ('settling', 'accepted');
+CREATE INDEX IF NOT EXISTS shop_spark_proof_payment_idx
+  ON shop_spark_proof (payment_id, created_at);
+CREATE INDEX IF NOT EXISTS shop_spark_proof_due_idx
+  ON shop_spark_proof (next_try_at) WHERE next_try_at IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS shop_second_receipt (
+  id           uuid PRIMARY KEY,
+  payment_id   uuid NOT NULL REFERENCES shop_payment (id),
+  kind         text NOT NULL CHECK (kind IN ('lightning', 'spark')),
+  ref          text NOT NULL,
+  amount_sats  bigint NOT NULL CHECK (amount_sats > 0),
+  created_at   timestamptz NOT NULL,
+  UNIQUE (payment_id, kind, ref)
+);
 ```
 
 A `detected` proof stores the order's `sourceTxHash` with `log_index`
@@ -1930,17 +2269,26 @@ api never logs a key, an RPC URL, raw `hex`, or a BOLT11.
   `.unresolved`, `.lookup_expired`, `.retried`
 - `shop.orchestra.error`, `shop.orchestra.rate_limited`,
   `shop.orchestra.budget_exhausted`
+- `shop.details.issued`, `shop.spark.accepted`, `shop.spark.rejected`
+  (with its `reason`), `shop.spark.unseen`, `shop.spark.read_failed`
+- `shop.defect.notice_missed` (a settlement read paid a payment whose notice
+  did not come) and `shop.defect.spark_proof_missed` (the safety net decided
+  a Spark transfer that an event should have decided)
 - `shop.alert.orchestra_request`, `shop.alert.order_failed`,
   `shop.alert.order_stuck`, `shop.alert.late_deposit`,
   `shop.alert.proof_stuck`, `shop.alert.detected_mismatch`,
   `shop.alert.accepted_unpaid`,
   `shop.alert.double_settled`, `shop.alert.cancelled_settled`,
   `shop.alert.duplicate_invoice`, `shop.alert.successor_missing`,
-  `shop.alert.shared_deposit_address`, and
+  `shop.alert.shared_deposit_address`,
+  `shop.alert.description_hash` (an invoice does not commit to the served
+  metadata), `shop.alert.second_payment` (one row of `shop_second_receipt`
+  was written), `shop.alert.spark_unresolved` (a seen Spark transfer still
+  settles 24 h after its proof window), `shop.alert.closed_settled`, and
   `shop.alert.accepted_long` (a payment `accepted` for more than one
   hour)
 
-The operator alerts on `shop.alert.*` and reads the five tables through
+The operator alerts on `shop.alert.*` and reads the seven tables through
 `GET /debug/db`, as for other tables. `POST /debug/shop-proofs/:id/retry`
 uses the existing debug authorization. It moves a `stuck` proof back to
 unresolved, sets `give_up_at` 24 h ahead, sets `next_receipt_at` to now
@@ -1963,7 +2311,7 @@ The implementing change adds:
 - `resolveShopPaymentConfig`, and the four variables in CONTRIBUTING's
   environment table and in its `webServer.env` pin list;
 - the [Payment hash claim](#payment-hash-claim) in `recordInvoice`, as an
-  explicit transaction, and in step 8 of the creation procedure, and the
+  explicit transaction, and in step 5 of the creation procedure, and the
   four outcomes `recordInvoice` returns instead of a boolean, and the
   failed-mint answer of the invoice route and the invoice forward on
   `other_payment`, and the in-process hash map that the two in-memory
@@ -2084,6 +2432,23 @@ amount it held before the payment.
 11. For every offered pair, two staging quotes created one after the other
     return two different EVM deposit addresses, and a submit without
     `sourceAddress` for a deposit to one of them returns its order.
+12. The BOLT11 of a staging payment has a description hash that is SHA-256
+    of the `metadata` string the v2 scan serves.
+13. A Spark wallet pays the `spark:` URI of a v2 callback while the shop's
+    phone is offline. The transfer the viewer returns has one of the final
+    statuses of [Spark](#spark), its ID is the one the wallet reports, and
+    the payment becomes `paid` with the first proof request that follows.
+14. The viewer returns the creation time of a transfer as the Spark network
+    recorded it, not earlier than the details' issue time for a transfer
+    sent right after the callback.
+15. The LNURL server's notice for a shop payment's BOLT11 reaches the api
+    and settles the payment in under one second.
+16. A v2 callback for each offered pair answers in under 10 s against the
+    real Orchestra and RPC endpoints, and its details are valid for at least
+    30 s.
+17. When Orchestra pays a BOLT11 after a Spark transfer paid the same
+    payment, `shop_second_receipt` holds one row and
+    `shop.alert.second_payment` was logged once.
 
 ## Unchanged
 
@@ -2092,6 +2457,7 @@ amount it held before the payment.
 - The till's Spark invoice is unchanged. It is a separate way to pay the
   same charge.
 - A gift is still sats to the same wallet. Loans are unchanged.
-- The 12 words stay on the phone. This payment does not read them and
-  does not deliver to a Spark address.
+- The 12 words stay on the phone. This payment does not read them. With
+  v2 a payer can send to the Spark address of the shop's wallet; the api
+  only reads that wallet's transfers with the viewer.
 - No zap, gift, or message is written for a shop payment.

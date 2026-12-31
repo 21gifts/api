@@ -490,7 +490,7 @@ export function payRoutes(deps: PayRouteDeps): Hono {
       return c.json({ pr: invoice.pr, amountSats, sparkInvoice });
     })
     .post('/:username/payment', async (c) => {
-      // The request's arrival: step 8 of the creation writes nothing 16 s after it.
+      // The request's arrival: step 5 of the creation writes nothing 16 s after it.
       const arrivedMs = deps.now();
       const shop = deps.shopPayments;
       const lookup = await lookupPayAccount(c.req.param('username'), deps);

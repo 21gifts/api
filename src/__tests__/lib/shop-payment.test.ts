@@ -3056,6 +3056,27 @@ describe('creation procedure steps 1–8 (Creation procedure, By the payer, By a
     expect(h.net.issued).toHaveLength(3);
   });
 
+  it('a fetch asks again for the offers of a charge after the no-pair wait', async () => {
+    const h = await setup();
+    const charge = chargeRow();
+    await h.pos.create(charge);
+    h.orchestra.routesResult = { ok: true, assets: [], validForMs: 0 };
+    const created = await h.svc.createForCharge(h.account, USER, charge, clock);
+    await settle();
+    const { payment } = created as { payment: ShopPayment };
+    h.orchestra.routesResult = { ok: true, assets: defaultRoutes(), validForMs: 0 };
+    for (const [atMs, quotes] of [
+      [T0 + 59_999, 1],
+      [T0 + 60_000, 2],
+    ] as const) {
+      clock = atMs;
+      await h.svc.payLink(h.account, USER, METADATA, NO_QUERY, clock);
+      await settle();
+      expect(await quotesOf(h, payment.id)).toHaveLength(quotes);
+    }
+    expect(h.net.issued).toHaveLength(1);
+  });
+
   it.each([{ config: 'off' as const }, { orchestra: 'off' as const }])(
     'a charge opens Lightning-only without stablecoins (%o)',
     async (options) => {

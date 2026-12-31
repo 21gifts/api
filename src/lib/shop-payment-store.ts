@@ -1,9 +1,9 @@
 /**
- * Persistence for shop payments in USDT and USDC
- * (`docs/shop-stablecoin-payment.md`, Rows).
+ * Persistence for shop payments (`docs/shop-stablecoin-payment.md`, Rows).
  *
- * Five tables: `shop_payment`, `shop_quote`, `shop_offer`, `shop_proof`, and
- * `shop_proof_lookup` (`docs/schema/shop_payment.sql`). Every read and write
+ * Seven tables: `shop_payment`, `shop_quote`, `shop_offer`, `shop_proof`,
+ * `shop_proof_lookup`, `shop_spark_proof`, and `shop_second_receipt`
+ * (`docs/schema/shop_payment.sql`). Every read and write
  * runs inside {@link ShopPaymentStore.transaction}; the domain logic in
  * `shop-payment.ts` uses the row operations of {@link ShopTx} only, so one
  * rule set serves the in-memory boot and Postgres. Charge rows
@@ -1500,6 +1500,7 @@ class InMemoryShopTx implements ShopTx {
   /** Store a copy unless open details of the payment, method, and asset exist. */
   async insertDetails(row: ShopDetails): Promise<boolean> {
     if (
+      row.closedAt === null &&
       this.#t.details.some(
         (other) =>
           other.closedAt === null &&
