@@ -72,7 +72,7 @@ export function memberEventId(accountId: string, event: ParsedMemberEvent): stri
   return deterministicUuidFromHex(hex);
 }
 
-const PROP_KEY_RE =/^[A-Za-z][A-Za-z0-9_]{0,39}$/;
+const PROP_KEY_RE = /^[A-Za-z][A-Za-z0-9_]{0,39}$/;
 const PROP_STRING_MAX = 200;
 const PATH_MAX = 256;
 

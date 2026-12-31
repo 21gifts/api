@@ -4462,7 +4462,7 @@ test('Function: memberEventId — the same event twice in one batch is 200 accep
   expect(await res.json()).toEqual({ accepted: 2, dropped: 0 });
 });
 
-test('Function: memberEventRoutes — no bearer is 401',async ({ request }) => {
+test('Function: memberEventRoutes — no bearer is 401', async ({ request }) => {
   const res = await request.post('/me/events');
   expect(res.status()).toBe(401);
 });
