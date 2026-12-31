@@ -10,6 +10,12 @@ This repository is the **canonical home** for project-level documentation
 in [`SPEC.md`](./SPEC.md). The frontend lives at
 [`21gifts/app`](https://github.com/21gifts/app).
 
+> **Hard rule: news is pushed to the user within one second.**
+> Whatever changes what a member sees, such as a payment, its status or a message, has to appear in the open app
+> within a second, because the event itself is pushed there. Asking again at intervals does not meet this rule.
+> The api does not meet this yet; what is missing is a defect. The binding text is in
+> [`CONTRIBUTING.md`](./CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
+
 21.gifts stands on three convictions: giving is a duty of every
 Christian; the best gift travels from one person to another with no
 middleman; Bitcoin is the most effective money available today. The
@@ -34,7 +40,7 @@ The api is the "thick server" in a thin-client / thick-server architecture.
 It handles everything that doesn't have to run client-side:
 
 - **NOSTR fan-out** — accepts signed events from clients, verifies signatures, publishes to the shared `nostr.space` relay
-- **NOSTR aggregation** — subscribes to the relay, indexes events, exposes paginated reads
+- **NOSTR aggregation** — indexes relay events and exposes paginated reads. It has to keep a subscription to the relay open; today it queries the relay by timer, a defect against the [hard rule](./CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)
 - **LN-Address resolution + caching** — LUD-16 endpoints health-checked and normalized
 - **Discovery** — recent campaigns, ordering, future categories / search
 - **Anti-abuse** — rate-limiting, spam scoring, malformed-event rejection

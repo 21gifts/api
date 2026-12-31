@@ -7,6 +7,7 @@
 ## Changes
 
 -
+- Events: <!-- For each event this change touches: what the source sends, how the api forwards it, and how the open app gets it within a second. Otherwise: "no event touched". Rule: CONTRIBUTING.md, "Hard rule: every event reaches the user in under one second, event-based". -->
 
 ## Test plan
 

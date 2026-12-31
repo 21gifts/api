@@ -512,7 +512,12 @@ app  ←──indexed feed──  api  ←──subscribe──  relays
   the configured relay set
 - For reading, the api maintains an indexed view aggregated from the relay set
   and exposes simple REST/GraphQL endpoints — the app fetches one paginated
-  resource, not raw relay traffic
+  resource, not raw relay traffic. The api must push what is new to the open app
+  within a second, over a connection the app keeps open to the api
+  ([hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based);
+  the api does not offer this connection yet). The api has to keep its
+  subscription to the relays open, as the picture shows; today it queries them
+  by timer, a defect against the same rule
 - Default relay set is configured server-side; users can opt into a "raw mode"
   later (deferred) where the app talks to relays directly with the same key
 - Target-state private DMs pass through the api as opaque encrypted payloads
@@ -576,8 +581,10 @@ the same endpoints later.
   signatures (target state — in v1 events originate and are signed
   server-side, see the v1 additions below), publish to the configured relay
   set
-- **NOSTR aggregation / indexing** — subscribe to relays, index events, expose
-  paginated read endpoints for the app
+- **NOSTR aggregation / indexing** — keep a subscription to the relays open,
+  index events, expose paginated read endpoints for the app (today the api
+  queries the relays by timer, a defect against the
+  [hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based))
 - **LN-Address resolution + caching** — LUD-16 endpoints get cached server-side
   with health checks; the app fetches a single normalized response
 - **Discovery** — recent campaigns, ordering, eventual categories / search
@@ -676,7 +683,9 @@ Encryption: AES-GCM 256, with two key-derivation paths:
 - Custodial NOSTR identities: per-account keypair generated on sign-up,
   `nsec` stored encrypted at rest, events signed server-side
 - NOSTR fan-out to a default relay set
-- Subscribe to relays + index `kind:0`, `kind:1` events
+- Subscribe to relays + index `kind:0`, `kind:1` events (today the api queries
+  the relays by timer and keeps no subscription open, a defect against the
+  [hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based))
 - Read endpoints: feed, profile, replies-to-event, recent campaigns
 - LN-Address (LUD-16) resolution + cache + health check
 - Basic anti-abuse: rate-limit per account, malformed-input rejection
