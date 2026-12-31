@@ -978,7 +978,7 @@
 
 - **Purpose:** Reads `TRUSTED_PROXY_CIDRS`, the address ranges whose peers may name the client in `cf-connecting-ip`.
 - **Inputs:** Environment slice. Unset or blank → `127.0.0.0/8`, `::1/128`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`; `none` → no range; otherwise a comma-separated CIDR list that replaces the default.
-- **Returns / side effects:** `TrustedProxies`. Throws `Invalid TRUSTED_PROXY_CIDRS` for an entry that is no CIDR range and for a `/0` range, so a typo stops the boot. No I/O.
+- **Returns / side effects:** `TrustedProxies`. Throws `Invalid TRUSTED_PROXY_CIDRS` for an entry that is no CIDR range, for a `/0` range and for an IPv4-mapped IPv6 range, so a typo stops the boot. A trusted proxy must set `cf-connecting-ip` itself and not pass on what the client sent. No I/O.
 - **Used by:** `createApp`.
 
 ## Function: UnconfiguredPushSender

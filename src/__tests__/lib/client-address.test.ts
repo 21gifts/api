@@ -126,6 +126,7 @@ describe('resolveTrustedProxies', () => {
       '::/0',
       '::1/129',
       '::ffff:10.0.0.0/104',
+      '::ffff:10.0.0.0/8',
       '10.0.0/8',
       '10.0.0.0/8,',
       '10.0.0.0/8,none',
@@ -192,6 +193,51 @@ describe('abuse limits in the app', () => {
     expect(await attempt('172.18.0.5', '203.0.113.1')).toBe(429);
     expect(await attempt('172.18.0.5', '203.0.113.2')).toBe(400);
   });
+
+  // The remaining limit, the wallet pay request, needs a verified wallet: well-known.test.ts.
+  it.each([
+    { method: 'POST', path: '/lnurlpay/x', limit: 30, served: 404, limited: 429 },
+    { method: 'POST', path: '/lnurlpay/x/transfer', limit: 30, served: 404, limited: 429 },
+    { method: 'POST', path: '/lnurlpay/x/recover', limit: 30, served: 404, limited: 429 },
+    { method: 'GET', path: '/lnurlpay/x/metadata', limit: 120, served: 404, limited: 429 },
+    { method: 'GET', path: '/lnurlp/nobody/invoice', limit: 20, served: 404, limited: 429 },
+    { method: 'GET', path: '/verify/abc', limit: 120, served: 200, limited: 429 },
+    { method: 'GET', path: '/lnurlp/cb/nobody', limit: 120, served: 404, limited: 503 },
+    { method: 'GET', path: '/lnurlp/tx/nobody', limit: 120, served: 404, limited: 503 },
+    { method: 'GET', path: '/lnurlp/wait/x', limit: 120, served: 404, limited: 429 },
+    { method: 'POST', path: '/auth/passkey/recovery/begin', limit: 30, served: 400, limited: 429 },
+    { method: 'POST', path: '/auth/passkey/recovery/finish', limit: 30, served: 400, limited: 429 },
+    { method: 'GET', path: '/debug/auth/challenge', limit: 30, served: 200, limited: 429 },
+    { method: 'POST', path: '/debug/auth', limit: 10, served: 400, limited: 429 },
+  ])(
+    '$method $path limits one client behind the proxy and still serves another',
+    async ({ method, path, limit, served, limited }) => {
+      const created = createApp({
+        env: {
+          DEBUG_ALLOWED_SIGNERS_DIR: signersDir,
+          DEBUG_SIGNING_NAMESPACE: '21gifts-debug-dev',
+          LNURL_SERVER_URL: 'http://lnurl.test',
+          PUBLIC_BASE_URL: 'https://example.test',
+        },
+        allowedOrigins: ['http://localhost:3000'],
+        webAuthnRpId: 'localhost',
+        fetchImpl: async () => new Response('{}', { status: 200 }),
+        now: () => 1_000_000,
+      });
+      const send = async (client: string): Promise<number> => {
+        const init = {
+          method,
+          headers: { origin: 'http://localhost:3000', 'cf-connecting-ip': client },
+        };
+        return (await created.request(path, init, serverWithPeer('172.18.0.5'))).status;
+      };
+      for (let i = 0; i < limit; i += 1) {
+        expect(await send('203.0.113.1')).toBe(served);
+      }
+      expect(await send('203.0.113.1')).toBe(limited);
+      expect(await send('203.0.113.2')).toBe(served);
+    },
+  );
 
   it('reads TRUSTED_PROXY_CIDRS from the env of the app', async () => {
     const attempt = app('none');

@@ -376,21 +376,21 @@ describe('GET /.well-known/lnurlp/:username', () => {
           lnurlServer: LNURL_CONFIG,
         }),
       );
+      const scan = async (client: string): Promise<Response> =>
+        app.request(
+          '/.well-known/lnurlp/ada',
+          { headers: { 'cf-connecting-ip': client } },
+          { requestIP: () => ({ address: '172.18.0.5', family: 'IPv4', port: 1 }) },
+        );
       for (let i = 0; i < 120; i += 1) {
-        expect(
-          (
-            await app.request('/.well-known/lnurlp/ada', {
-              headers: { 'cf-connecting-ip': '203.0.113.80' },
-            })
-          ).status,
-        ).toBe(200);
+        expect((await scan('203.0.113.80')).status).toBe(200);
       }
-      const limited = await app.request('/.well-known/lnurlp/ada', {
-        headers: { 'cf-connecting-ip': '203.0.113.80' },
-      });
+      const limited = await scan('203.0.113.80');
       expect(limited.status).toBe(429);
       expect(await limited.json()).toEqual(shopErrorBody(429, 'Too many requests'));
       expect(calls).toBe(120);
+      // Another client behind the same proxy has a count of its own.
+      expect((await scan('203.0.113.81')).status).toBe(200);
     });
 
     it('returns 404 for an unknown username even when the LNURL server is configured', async () => {

@@ -74,8 +74,8 @@ function parseAddress(value: string): ParsedAddress | null {
  *
  * @param env - Process environment.
  * @returns The trusted ranges.
- * @throws Error `Invalid TRUSTED_PROXY_CIDRS` when an entry is no CIDR range
- *   or covers a whole address family (`/0`).
+ * @throws Error `Invalid TRUSTED_PROXY_CIDRS` when an entry is no CIDR range,
+ *   covers a whole address family (`/0`) or is an IPv4-mapped IPv6 range.
  */
 export function resolveTrustedProxies(env: Record<string, string | undefined>): TrustedProxies {
   const configured = env['TRUSTED_PROXY_CIDRS']?.trim() ?? '';
@@ -88,7 +88,9 @@ export function resolveTrustedProxies(env: Record<string, string | undefined>): 
       const match = /^([0-9a-fA-F:.]+)\/([1-9]\d{0,2})$/.exec(entry.trim());
       const address = match === null ? null : parseAddress(match[1]!);
       const length = match === null ? 0 : Number(match[2]);
-      if (address === null || length > address.bits.length) {
+      // `::ffff:10.0.0.0/8` reads as IPv4 10.0.0.0/8 but means an IPv6 prefix.
+      const mapped = address?.bits.length === 32 && entry.includes(':');
+      if (address === null || mapped || length > address.bits.length) {
         throw new Error('Invalid TRUSTED_PROXY_CIDRS');
       }
       return { bits: address.bits.length, prefix: address.bits.slice(0, length) };
