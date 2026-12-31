@@ -1461,8 +1461,8 @@ local sections and then re-reads:
    ends as a failed mint, so nothing else is written and an `open` payment
    stays `open`. Otherwise an `open` payment of the account ends (`window`
    when its window passed, else `superseded` for a charge or `replaced` for
-   a payer), then the payment is inserted with its first quote and the id of
-   its v2 scan quote. The first quote is Lightning-only: its
+   a payer), then the payment is inserted with its first quote and the first part
+   of its v2 scan quotes. The first quote is Lightning-only: its
    `transferAmounts` has only the Lightning entry and its expiry is
    `window_ends_at`; it inserts no offers. The window ends at the charge's
    `expiresAt`, or five minutes after creation for a payer. A lost insert on the payment hash that
@@ -1610,7 +1610,7 @@ and the six EVM methods, shortened here:
   "possibleStandards": ["OpenCryptoPay"],
   "recipient": { "name": "<shop name>" },
   "quote": {
-    "id": "<scan quote id>",
+    "id": "<payment part>.<scan part>",
     "expiration": "<window end>",
     "payment": "<shop payment id>"
   },
@@ -1638,7 +1638,8 @@ and the six EVM methods, shortened here:
 }
 ```
 
-Spark is available only when a stored transfer of the shop's current wallet
+Every answer has its own `quote.id`, and each gets its own transaction
+details. Spark is available only when a stored transfer of the shop's current wallet
 proves that the viewer reads it. An EVM method is available when
 stablecoins are configured and `SHOP_EVM_RPC` has an endpoint for its chain.
 An unavailable method has `available` false and no assets.
@@ -1664,11 +1665,14 @@ A repeat returns the same details until `expiryDate`, or new ones after
 exactly one of `tx`, `hex`, and `userOp`. **Response** `200`
 `{ "version": 2, "txId": "<id>" }`. A Spark transfer ID is checked against
 the transfers of the shop's wallet, and an accepted one pays the payment.
+A second payment of a payment that is already paid is `PROOF_REJECTED`, and
+sats that reached the shop are recorded in `shop_second_receipt`. Only a v1
+quote is answered by v1.
 
 **Status** `GET /lnurlp/status/:payment?wait=0..25`. **Response** `200`
 `{ "version": 2, "status": "Pending" | "Completed" | "Cancelled" | "Expired" }`.
-With `wait` it is held while the status is `Pending` and woken by the
-commit of a change.
+With `wait` (a larger one counts as 25) it is held while the status is
+`Pending` and woken by the commit of a change.
 
 **Errors** carry `version` 2, `code`, the five fields of the v1 error body,
 `field` where one parameter is meant, and `retryAfter` (seconds) with a 503:
@@ -1684,7 +1688,7 @@ commit of a change.
 | `PAYMENT_NOT_PENDING`     | **404** | The payment is accepted, paid, or ended, or less than 30 s remain.                              |
 | `INTERNAL_ERROR`          | **500** | A store failed (logs `lnurl_server.failed`).                                                    |
 | `PROOF_PENDING`           | **503** | The proof is not decided yet, also when a store failed at the proof.                            |
-| `RATE_LIMITED`            | **503** | Over the client limit, or 10 sets of EVM details were issued for the payment.                   |
+| `RATE_LIMITED`            | **503** | Over the client limit, or the payment has 10 sets of EVM or 100 of other details.               |
 | `TEMPORARILY_UNAVAILABLE` | **503** | Another payment of the amount is being confirmed.                                               |
 
 ### `GET /lnurlp/cb/:username`
@@ -1705,8 +1709,10 @@ wallet → **Response** `404` `Not found`.
 
 **LNURL amount path** (no `method`): when the account has an open amount
 and `amount` equals its sats times 1000 → **Response** `200`
-`{ "pr": "<bolt11>", "routes": [] }` with the payment's BOLT11. Otherwise
-→ **Response** `400` `Amount does not match this payment`. This path never
+`{ "pr": "<bolt11>", "routes": [] }` with the payment's BOLT11. Another or
+no amount → **Response** `400` `Amount does not match this payment`; no open
+amount → **Response** `404` `No pending payment found`. Both have exactly the
+LUD-06 body `{ "status": "ERROR", "reason": "<text>" }`. This path never
 mints.
 
 **Detail** (with `method`), checked in this order:
@@ -1748,13 +1754,15 @@ service failure → **Response** `503` `Payment is being confirmed` (logs
 proof as after any 5xx.
 
 Invalid username, the username `invoice`, unknown account, or no verified
-wallet → **Response** `404` `Quote expired`, because no quote of a shop
-payment of that username exists.
+wallet → **Response** `404` `UNKNOWN_LINK`, and a missing, empty, repeated,
+unknown, or v2 `quote` is answered as [OpenCryptoPay v2](#opencryptopay-v2)
+states. Those bodies hold every field of the v1 error body. The rest of
+this section is the answer to a v1 quote.
 
 Query: `quote`, `method`, an optional `asset`, and exactly one of `tx` or
 `hex`; unknown keys are ignored. Checked in this order: a repeated
-`quote`, `method`, `asset`, `tx`, or `hex` → **Response** `400`
-`Payment was not accepted`; `quote` that is not a UUID or not a quote of a
+`method`, `asset`, `tx`, or `hex` → **Response** `400`
+`Payment was not accepted`; `quote` that is not a quote of a
 shop payment of this username (current or earlier, any status) →
 **Response** `404` `Quote expired`; a missing or unknown `method`
 (matched without case), neither or both of `tx` and `hex`, or a malformed
@@ -1807,7 +1815,8 @@ transaction whose chain id is the method's, whose `to` is an offer
 contract of this quote and method (of `asset` when given), whose value is
 zero, whose data equals that offer's transfer data byte for byte, and
 whose fee reaches the offer's `minFee` (`hexFeeReaches`; for EIP-1559 the
-current `eth_gasPrice` is read). A failed check → **Response** `400`
+current `eth_gasPrice` is read), while the payment is neither `accepted` nor
+`paid`. A failed check → **Response** `400`
 `Payment was not accepted`, nothing stored or sent. A gas price that cannot
 be read → **Response** `503` `Payment is being confirmed`, nothing stored.
 Otherwise the proof is stored with `raw_hex` and sent with

@@ -37,7 +37,7 @@ met.
 | OpenCryptoPay compatible          | The OpenCryptoPay standard: the README of `openCryptoPay/landingPage` at `c840d64e`, which opencryptopay.io links as its documentation. LUD-01, LUD-06, and LUD-16 as well, because the standard is "LNURL backward compatible". |
 | Consistent with the DFX reference | DFX.swiss, whose API answers every example in that README. Where this document differs, [Deviations](#deviations) gives the reason.                                                                                              |
 | Tether Wallet for Android 1.11.0  | Build 134, read from its compiled OpenCryptoPay client (`services/opencryptopay/api`, `route`, and `pending-proof`) and its wallet worklet. [Tether Wallet 1.11.0](#tether-wallet-1110) lists what that build does.              |
-| OpenCryptoPay v2                  | The v2 draft, `spec/v2-draft.md` of `openCryptoPay/landingPage` at `20817984f9d556088dc6b141710e9c95652b15f7`, with its proposals P1 to P12 as written.                                                                          |
+| OpenCryptoPay v2                  | The v2 draft, `spec/v2-draft.md` of `openCryptoPay/landingPage` at `1a68a36a6fd044cb40d441270b5d82b4248c1b29`, with its proposals as written, and its conformance set `spec/v2-conformance.json` 0.4.0. |
 
 Orchestra facts come from its documentation (`docs.flashnet.xyz`: Quotes,
 Pricing, Order status, Errors, API overview, Rate limits), its OpenAPI
@@ -1015,8 +1015,11 @@ final answer.
 A request without `method` is the LUD-06 second step. `amount` is in
 millisats. When the account has an open amount and `amount` equals its
 sats times 1000, the response is `{ "pr": "<bolt11>", "routes": [] }`
-for the payment's BOLT11. Otherwise the response is **400**, reason
-`Amount does not match this payment`. This path never mints.
+for the payment's BOLT11. Another or no amount is **400**, reason
+`Amount does not match this payment`; without an open amount the response is
+**404**, reason `No pending payment found`. Both have the LUD-06 body
+`{ "status": "ERROR", "reason": "<text>" }` and no other field, as the v2
+text asks of a plain LNURL answer. This path never mints.
 
 ### Detail
 
@@ -1157,7 +1160,8 @@ still submitted, because only Orchestra can fill or refund it.
 2. Its chain id must equal the method's `chainId`. `to` must be an offer
    contract of this quote and method. `value` must be zero. `data` must
    equal that offer's transfer data byte for byte. When `asset` is
-   present, it must equal the offer's asset. Its fee must reach the
+   present, it must equal the offer's asset. The payment must not be
+   `accepted` or `paid` by another payment. Its fee must reach the
    offer's `minFee` the way DFX checks it: the gas price of a legacy or
    EIP-2930 transaction, or for EIP-1559 the lower of `maxFeePerGas` and
    the current recommended gas price (the `minFee` formula applied to the
@@ -1591,7 +1595,7 @@ v1 case in `docs/response-times.csv`; the text asks for 100 ms.
 
 | Field or case                              | Rule here                                                                                                                                        |
 | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `quote`                                    | One per payment, chosen when the payment is inserted (`shop_payment.v2_quote_id`). Its `expiration` is `window_ends_at`.                         |
+| `quote`                                    | `<payment part>.<scan part>`. The payment part is chosen when the payment is inserted (`shop_payment.v2_quote_id`). Every answer makes up its own random scan part, so each has its own `id` and nothing is written. `expiration` is `window_ends_at`. |
 | `metadata`                                 | The string of the wallet's pay request at the mint, stored on the payment. The BOLT11 commits to it.                                             |
 | `requestedAmount`                          | BTC, as in v1.                                                                                                                                   |
 | Lightning                                  | Available with its amount, `minSendable`, and `maxSendable`.                                                                                     |
@@ -1604,12 +1608,13 @@ v1 case in `docs/response-times.csv`; the text asks for 100 ms.
 | `timeout`                                  | Held up to 10 s, within the 50 waiting requests v1 has. A payment that opens wakes the request.                                                  |
 
 A payment that an earlier version of the api opened has no stored metadata,
-wallet, or scan quote. The first v2 scan gives it a scan quote under its
+wallet, or payment part of a quote. The first v2 scan gives it one under its
 row lock. Lightning and Spark are not available for it, and `metadata` is
 built from the shop's name.
 
 The simplified flow of section 9 answers with the same details as the
-callback, plus `displayName` and `metadata`. The site's own origin is the
+callback, plus `displayName` and `metadata`. All its requests for one payment
+count as one scan, so a repeat gets the same details. The site's own origin is the
 only published pay URL, and the app's proxy forwards the request, so the api
 cannot see which host the wallet asked. It serves the simplified flow
 without a check of the origin.
@@ -1618,8 +1623,9 @@ without a check of the origin.
 
 `GET /lnurlp/cb/:username?version=2&quote&method&asset` checks in the order
 of section 8.2. One set of transaction details is one `shop_quote` row with
-version 2, its method and asset, and, for an EVM method, one `shop_offer`.
-Version 1 code reads version 1 rows only, so no v1 answer and no replacement
+version 2, the scan it belongs to (`scan_id`), its method and asset, and,
+for an EVM method, one `shop_offer`. Two scans get independent details; both
+name the payment's one BOLT11. Version 1 code reads version 1 rows only, so no v1 answer and no replacement
 ever sees them, while the proof code and the watcher follow their offers
 unchanged.
 
@@ -1640,11 +1646,12 @@ New details are valid for at least 30 s; with less time left in the window
 the answer is `PAYMENT_NOT_PENDING`. A repeat returns the stored details
 until `expiryDate`. Two callbacks in one container share one run. Two
 containers decide under the payment row lock, and `shop_quote_details_idx`
-allows one open row per payment, method, and asset, so the second one
+allows one open row per scan, method, and asset, so the second one
 returns what the first stored; its own Orchestra quote is never shown.
 `PROOF_REJECTED` closes the details, and the next callback issues new ones
-at once. A payment gets at most 10 sets of EVM details; after that the
-answer is `RATE_LIMITED` until the window ends.
+at once. A payment gets at most 10 sets of EVM details and 100 sets for
+Lightning and Spark together, over all its scans; after that the answer is
+`RATE_LIMITED` until the window ends.
 
 No details are handed out, new or repeated, while another payment of the
 same amount can still complete: an EVM transfer that was verified, lies
@@ -1654,16 +1661,19 @@ reported hash nobody verified and a dust deposit do not count. An
 `accepted`, `paid`, or `ended` payment is `PAYMENT_NOT_PENDING`.
 
 A v1 quote in a v2 callback is `QUOTE_EXPIRED`. A v2 quote in a v1 callback
-gets v1's **404** `Quote expired`. The LUD-06 `amount` path is unchanged.
-The api asks for no payer data, so `payerdata` is ignored; only a repeated
+gets v1's **404** `Quote expired`. The api asks for no payer data, so `payerdata` is ignored; only a repeated
 key is `INVALID_REQUEST`.
 
 ### v2 proof
 
-`GET /lnurlp/tx/:username` answers in v2 when `quote` names v2 details, a
-v2 scan quote, or nothing this username has. It takes exactly one of `tx`,
-`hex`, and `userOp`; Spark takes `tx` only. `method` and `asset` must be
-those of the details. The outside calls of one request share 13 s, below
+`GET /lnurlp/tx/:username` answers in v1 only when `quote` names a v1 quote;
+every other request gets a v2 body. The checks run in the order of section
+11.3 of the text: exactly one `quote` (else `INVALID_REQUEST`, `field`
+`quote`), a quote of issued details whose proof window has not ended (else
+`QUOTE_EXPIRED`), `method` and `asset` of those details, and exactly one of
+`tx`, `hex`, and `userOp` (else `INVALID_REQUEST`, `field` `proof`); Spark
+takes `tx` only. A recorded result comes before the end of the proof window.
+An unknown username is `UNKNOWN_LINK`. The outside calls of one request share 13 s, below
 the 15 s of the text.
 
 An EVM proof goes through the verification, storing, submitting, and
@@ -1682,7 +1692,13 @@ user-operation hash sent as `tx`. The answers differ:
 - A `hex` transaction first received at or after `expiryDate` is
   `QUOTE_EXPIRED` and is never broadcast. One received while the payment is
   no longer open, or while another payment is being confirmed, is
-  `PROOF_REJECTED` and is never broadcast.
+  `PROOF_REJECTED` and is never broadcast. For a payment that is already
+  `accepted` or `paid` that holds after `expiryDate` too.
+- An EVM transfer the chain confirms after a Spark transfer paid the payment
+  is a double payment: `PROOF_REJECTED` as soon as it is seen, unless its
+  proof was accepted before. Orchestra's order is followed on. A payment paid
+  over Lightning is different, because Orchestra itself pays that way: there
+  the proof's own order decides.
 - The first answer to a `hex` transaction that was broadcast is **200** or
   503, never a refusal, even when the chain already reverted it. A repeat
   gets the recorded refusal.
@@ -1726,6 +1742,7 @@ holds its ID.
 | Final, and it obeys the rules                  | **200** with the transfer ID                 | `accepted`                                              |
 | Final, and it breaks a rule                    | `PROOF_REJECTED`                             | `rejected` with `amount`, `time`, `mismatch`, or `used` |
 | Expired or returned                            | `PROOF_REJECTED`                             | `rejected` with `returned`                              |
+| Final, it obeys the rules, and the payment was already paid | `PROOF_REJECTED`; the sats are a second receipt | `rejected` with `double` |
 
 A rejected quote takes no further transfer; one reported before the
 rejection is still decided. The same transfer may be reported under new
@@ -1752,7 +1769,8 @@ for 24 h more; when it decides one, it logs
 `GET /lnurlp/status/:payment?wait=0..25` returns
 `{ "version": 2, "status": <status> }` with the statuses of [Wait](#wait):
 an `accepted` payment is `Pending`. With `wait` it is held while the
-payment is `Pending`.
+payment is `Pending`. A larger `wait` counts as 25; one that is repeated or
+no whole number is `INVALID_REQUEST`.
 
 The hold of the status route and of the scan's `timeout` reads no row at
 intervals. The store raises an in-process signal after the commit of every
@@ -1777,11 +1795,12 @@ records each one once in `shop_second_receipt`, logs
 | A wrong Spark amount                                        | `PROOF_REJECTED` (`amount`); the sats stay in the shop's wallet.                                                             |
 | A wrong EVM amount                                          | `PROOF_PENDING` until Orchestra fills, refunds, or refuses it. It holds back no other details.                               |
 | Spark accepted while an EVM order is `accepted`             | The payment becomes `paid` by Spark. The order is followed on; when it pays the BOLT11, that is a second receipt.            |
-| An EVM deposit after Spark paid                             | `PROOF_PENDING` until the order is final: completed is **200** and a second receipt, refunded or failed is `PROOF_REJECTED`. |
+| An EVM deposit after Spark paid                             | `PROOF_REJECTED` once the transfer is seen. Its order is followed: completed is a second receipt, refunded goes to `SHOP_REFUND_ADDRESS`. |
 | Orchestra pays the BOLT11 after Spark paid                  | One second receipt of kind `lightning`.                                                                                      |
 | A direct Lightning payment after Spark paid                 | The same row; one BOLT11 settles once.                                                                                       |
-| A Spark transfer after Lightning paid                       | **200**, and one second receipt of kind `spark`.                                                                             |
-| Two Spark transfers under two sets of details               | The first pays; the second is **200** and a second receipt.                                                                  |
+| A Spark transfer after Lightning paid                       | `PROOF_REJECTED` (`double`), and one second receipt of kind `spark`, for the shop to return.                                 |
+| Two Spark transfers under two sets of details               | The first pays; the second is `PROOF_REJECTED` (`double`) and a second receipt.                                              |
+| A signed `hex` transaction for a payment paid another way   | v2 `PROOF_REJECTED`, v1 **400** `Payment was not accepted`; it is never broadcast.                                           |
 | One Spark transfer reported for two quotes or payments      | The first accepted one holds it; the other is `PROOF_REJECTED` (`used`).                                                     |
 | A payment on a replaced, cancelled, or superseded payment   | It becomes `paid`, as in v1. A cancelled charge stays cancelled and logs `shop.alert.cancelled_settled`.                     |
 | A Spark transfer for a closed payment                       | **200**; the payment stays closed, the accepted proof is the record, and `shop.alert.late_deposit` is logged.                |
@@ -1797,12 +1816,17 @@ or as a second receipt.
 The draft leaves these points open. The api reads them as follows.
 
 - `payerdata` is compared with nothing, because no payer data is requested.
-- A valid Spark transfer for a payment that is already paid is **200**, not a
-  refusal: the shop holds the sats.
-- An unknown quote at the proof URL gets the v2 body, also from a v1 wallet.
-  Its HTTP status is the one v1 used.
-- A `method` or `asset` at the proof that differs from the details is
-  `INVALID_REQUEST`.
+- A Spark transfer while an EVM order is only `accepted` pays the payment:
+  the shop's sats have not arrived yet, and the provider's own booking
+  decides which payment came first. The proof accepted earlier keeps its
+  **200**, and the BOLT11 Orchestra pays later is the second receipt.
+- A `hex` transaction that arrives while another payment is being confirmed
+  is rejected instead of kept pending, so nothing is paid twice.
+- A missing, repeated, or unknown quote at the proof URL gets the v2 body,
+  also from a v1 wallet. That body holds every field of the v1 body.
+- One proof kind sent twice names that kind in `field`, not `proof`.
+- A payment has one BOLT11, so the Lightning details of two scans have the
+  same `pr`. The text only recommends that they differ.
 - A Spark transfer to another address is invisible to the viewer. It stays
   `PROOF_PENDING` and then becomes `QUOTE_EXPIRED`; it is never called a
   wrong address.
@@ -1827,7 +1851,7 @@ default. For the seconds of the overlap it can read a row of issued v2
 details as a quote of the payment; such a row has no `transferAmounts`
 entries, and the next fetch at the new container answers from the version
 1 rows alone. A payment it opened has no metadata, no wallet key, and no
-scan quote id; [Scan](#scan) states how v2 answers for it.
+`v2_quote_id`; [Scan](#scan) states how v2 answers for it.
 
 ```sql
 CREATE TABLE IF NOT EXISTS shop_payment (
@@ -1962,8 +1986,8 @@ CREATE TABLE IF NOT EXISTS shop_proof_lookup (
 CREATE INDEX IF NOT EXISTS shop_proof_lookup_due_idx
   ON shop_proof_lookup (next_try_at) WHERE done_at IS NULL;
 
--- OpenCryptoPay v2: the BOLT11's metadata and wallet, the payment's one scan
--- quote, and how it was paid. Issued details are shop_quote rows with version 2.
+-- OpenCryptoPay v2: the BOLT11's metadata and wallet, the payment's part of
+-- its scan quotes, and how it was paid. Issued details are shop_quote rows with version 2.
 ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS metadata text;
 ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS wallet_pubkey text;
 ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS v2_quote_id uuid;
@@ -1978,8 +2002,9 @@ ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS version smallint NOT NULL DEFAUL
 ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS method text;
 ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS asset text;
 ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS closed_at timestamptz;
+ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS scan_id uuid;
 CREATE UNIQUE INDEX IF NOT EXISTS shop_quote_details_idx
-  ON shop_quote (payment_id, method, asset) WHERE version = 2 AND closed_at IS NULL;
+  ON shop_quote (payment_id, scan_id, method, asset) WHERE version = 2 AND closed_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS shop_spark_proof (
   id           uuid PRIMARY KEY,
@@ -1987,7 +2012,8 @@ CREATE TABLE IF NOT EXISTS shop_spark_proof (
   quote_id     uuid NOT NULL REFERENCES shop_quote (id),
   transfer_id  text NOT NULL,
   status       text NOT NULL CHECK (status IN ('reported', 'settling', 'accepted', 'rejected')),
-  reason       text CHECK (reason IN ('returned', 'mismatch', 'amount', 'time', 'used')),
+  reason       text CHECK (reason IN ('returned', 'mismatch', 'amount', 'time', 'used',
+               'double')),
   next_try_at  timestamptz,
   give_up_at   timestamptz NOT NULL,
   resolved_at  timestamptz,
@@ -1997,7 +2023,8 @@ CREATE TABLE IF NOT EXISTS shop_spark_proof (
   UNIQUE (quote_id, transfer_id)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS shop_spark_proof_transfer_idx
-  ON shop_spark_proof (transfer_id) WHERE status IN ('settling', 'accepted');
+  ON shop_spark_proof (transfer_id)
+  WHERE status IN ('settling', 'accepted') OR reason = 'double';
 CREATE INDEX IF NOT EXISTS shop_spark_proof_payment_idx
   ON shop_spark_proof (payment_id, created_at);
 CREATE INDEX IF NOT EXISTS shop_spark_proof_due_idx
@@ -2406,6 +2433,12 @@ limits, `resolveLnurlServerConfig`, `startPosPaidWorker`, the LUD-21
   the callback asks Orchestra for the chosen pair only.
 - A Vitest test replaces `fetch` and the Spark reads and proves that the v2
   scan makes no outside call at all.
+- `src/__tests__/conformance/` holds the pinned conformance set unchanged,
+  with its source commit, and runs its cases of the profiles `v2`, `v1`, and
+  `parallel` against the routes with stand-ins and a clock the test moves. A
+  case that needs something this shop does not have (a fiat price, a native
+  coin, Bitcoin on chain, payer data) is listed there as skipped with its
+  reason.
 - The PostgreSQL tests in `integration/` cover the new statements, the
   unique indexes that decide between two containers, and the rows an earlier
   version of the api inserts.

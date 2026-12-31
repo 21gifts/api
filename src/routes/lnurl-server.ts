@@ -755,7 +755,8 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
           found.account,
           found.username,
           {
-            quote: c.req.query('quote') ?? null,
+            // The v1 quote that made the answer null.
+            quote: c.req.query('quote')!,
             method: c.req.query('method') ?? null,
             asset: c.req.query('asset') ?? null,
             tx: c.req.query('tx') ?? null,
