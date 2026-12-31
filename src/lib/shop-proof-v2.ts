@@ -724,11 +724,12 @@ function watchSpark(
     }
     await rereadSpark(v2, open, 1);
   };
+  const ends = rows.map((row) => sparkReadEndMs(row.giveUpAt, row.status === 'settling'));
   return v2.spark.watch({
     accountId: payment.accountId,
     walletPubkey,
     paymentId: payment.id,
-    untilMs: Math.max(...rows.map((row) => sparkReadEndMs(row.giveUpAt, row.status === 'settling'))),
+    untilMs: Math.max(...ends),
     onConnected: () => inBackground(catchUp()),
     onTransfer: (transferId) => inBackground(shopSparkTransferSeen(v2, transferId)),
   });

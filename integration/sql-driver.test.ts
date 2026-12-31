@@ -10187,6 +10187,9 @@ describe('PostgresShopPaymentStore', () => {
       readable: async () => true,
       find: async () => lookup(),
       findAll: async (_walletPubkey, ids) => new Map(ids.map((id) => [id, lookup()])),
+      walletRead: () => undefined,
+      watch: () => false,
+      unwatch: () => undefined,
     });
   }
 
@@ -10499,16 +10502,14 @@ describe('PostgresShopPaymentStore', () => {
       const container = v2Container(client, mergeDb, pos);
       const { signal } = container.shop.store;
       // The listener of `createBunDatabase(...)` in `src/index.ts`; the pinned types lack it.
+      type Listen = (
+        channel: string,
+        onnotify: (payload: string) => void,
+        onlisten: () => void,
+      ) => Promise<unknown>;
       let listened = 0;
-      await (
-        sql as unknown as {
-          listen(
-            channel: string,
-            onnotify: (payload: string) => void,
-            onlisten: () => void,
-          ): Promise<unknown>;
-        }
-      ).listen(
+      const listening = sql as unknown as { listen: Listen };
+      await listening.listen(
         SHOP_CHANGE_CHANNEL,
         (payload) => signal.receive(payload),
         () => {
@@ -10518,18 +10519,14 @@ describe('PostgresShopPaymentStore', () => {
       );
       expect(listened).toBe(1);
 
-      const change = async (replacements: number, fail: boolean): Promise<void> => {
-        await new PostgresShopPaymentStore(other.client, other.mergeDb).transaction(async (tx) => {
-          await tx.updatePayment(
-            payment.id,
-            {},
-            fail ? { replacements } : { status: 'paid', paidAt: new Date() },
-          );
-          if (fail) {
+      const otherStore = new PostgresShopPaymentStore(other.client, other.mergeDb);
+      const pay = (fails: boolean): Promise<void> =>
+        otherStore.transaction(async (tx) => {
+          await tx.updatePayment(payment.id, {}, { status: 'paid', paidAt: new Date() });
+          if (fails) {
             throw new Error('rolled back');
           }
         });
-      };
       const began = Date.now();
       let answered = false;
       const held = container.status(payment.id, { wait: ['20'] }).then((response) => {
@@ -10539,12 +10536,12 @@ describe('PostgresShopPaymentStore', () => {
       await Bun.sleep(300);
       // A change that is rolled back tells nobody.
       const quiet = signal.subscribe(payment.id);
-      await expect(change(1, true)).rejects.toThrow('rolled back');
+      await expect(pay(true)).rejects.toThrow('rolled back');
       expect(await quiet.wait(500)).toBe(false);
       quiet.close();
       expect(answered).toBe(false);
 
-      await change(0, false);
+      await pay(false);
       expect(await (await held).json()).toEqual({ version: 2, status: 'Completed' });
       expect(Date.now() - began).toBeLessThan(5_000);
 
