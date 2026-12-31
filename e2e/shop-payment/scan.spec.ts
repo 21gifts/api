@@ -123,6 +123,7 @@ test('the pay request and a detail of an open amount are the bodies the contract
   const link = parseOpenCryptoPayLink(sticker(shop.username));
   const answer = await http.get(link?.url ?? '', 20_000);
   expect(answer.status).toBe(200);
+  // All offers of one quote are stored together, BinanceSmartChain's included.
   const body = answer.body as Record<string, unknown>;
   const name = ((await (await request.get(`/pay/${shop.username}`)).json()) as { name: string })
     .name;
@@ -163,14 +164,17 @@ test('the pay request and a detail of an open amount are the bodies the contract
   // Lightning first, then the offered methods in table order, USDT before USDC.
   const offered = (await control.state(shop.username)).quotes;
   const units = (method: string, asset: string) => {
-    const row = offered.find((q) => q.sourceChain === method.toLowerCase() && q.asset === asset);
+    const [chain, decimals] =
+      method === 'BinanceSmartChain' ? ['bsc', 18] : [method.toLowerCase(), 6];
+    const row = offered.find((q) => q.sourceChain === chain && q.asset === asset);
     const amountIn = BigInt(row?.amountIn ?? '0');
-    const fraction = (amountIn % 1_000_000n).toString().padStart(6, '0').replace(/0+$/, '');
-    return `${amountIn / 1_000_000n}${fraction === '' ? '' : `.${fraction}`}`;
+    const unit = 10n ** BigInt(decimals);
+    const fraction = (amountIn % unit).toString().padStart(decimals, '0').replace(/0+$/, '');
+    return `${amountIn / unit}${fraction === '' ? '' : `.${fraction}`}`;
   };
   const stable = (method: string) => ({
     method,
-    minFee: 1_200_000_000,
+    minFee: method === 'BinanceSmartChain' ? 2_000_000_000 : 1_200_000_000,
     assets: [
       { asset: 'USDT', amount: units(method, 'USDT') },
       { asset: 'USDC', amount: units(method, 'USDC') },
@@ -187,6 +191,7 @@ test('the pay request and a detail of an open amount are the bodies the contract
     stable('Ethereum'),
     stable('Arbitrum'),
     stable('Polygon'),
+    stable('BinanceSmartChain'),
   ]);
   // The Arbitrum USDT detail: the four EVM fields, URI in lowercase, hint ends with the proof URL.
   const offer = offered.find((q) => q.sourceChain === 'arbitrum' && q.asset === 'USDT');

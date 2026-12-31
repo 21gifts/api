@@ -60,6 +60,31 @@ export interface TransferResult {
   orderId: string | null;
 }
 
+/** Body of `POST /__control/spark`: one Spark transfer to a wallet. */
+export interface SparkTransferRequest {
+  /** Receiving Spark address. */
+  sparkAddress: string;
+  amountSats: number;
+  /** `TransferStatus` of the Spark SDK; default 2 (`SENDER_KEY_TWEAKED`). */
+  status?: number;
+  /**
+   * The api stored this transfer earlier, which proves that its viewer can
+   * read the wallet.
+   */
+  stored?: boolean;
+}
+
+/** One Spark transfer as `GET /__control/spark/:sparkAddress` lists it. */
+export interface SparkTransferRow {
+  /** Transfer ID. */
+  id: string;
+  amountSats: number;
+  status: number;
+  stored: boolean;
+  /** ISO time. */
+  createdAt: string;
+}
+
 /** Answer of `POST /__control/orders/:id/replace`. */
 export interface ReplaceResult {
   /** The successor order, `processing`, recovered from the replaced one. */
@@ -98,6 +123,8 @@ export interface ShopState {
   submits: Array<{ quoteId: string; txHash: string; status: number }>;
   statusReads: Record<string, number>;
   historyReads: number;
+  /** Requests for the shop's pay request or an invoice at the LNURL server. */
+  lnurlRequests: number;
   invoices: Array<{ paymentHash: string; amountMsat: number; settled: boolean }>;
   /** Receipt reads (`eth_getTransactionReceipt` and `eth_getUserOperationReceipt`) per hash. */
   receiptReads: Record<string, number>;

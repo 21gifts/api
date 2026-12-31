@@ -8,7 +8,7 @@
  *   pay-request URL) is `https`;
  * - Orchestra on {@link ORCHESTRA_PORT}: `/v2/orchestration/routes`,
  *   `/v1/orchestration/quote`, `/submit`, `/history`, `/status`;
- * - one EVM JSON-RPC endpoint per Tether 1.11.0 rail ({@link RPC_PORTS}):
+ * - one EVM JSON-RPC endpoint per chain of {@link RPC_PORTS}:
  *   `eth_gasPrice`, `eth_getTransactionReceipt`,
  *   `eth_getUserOperationReceipt`, `eth_getTransactionByHash`,
  *   `eth_sendRawTransaction`;
@@ -16,7 +16,8 @@
  *   `/lnurlp/<name>/invoice` (with `nostr` for a zap), `/verify/<hash>`,
  *   `/lnurlpay/<pubkey>` with `/metadata`, `/recover` and `/transfer`;
  * - the control endpoint on {@link CONTROL_PORT}, which also serves the
- *   spot price at `/__spot` (the api's `BTC_FIAT_SPOT_URL`);
+ *   spot price at `/__spot` (the api's `BTC_FIAT_SPOT_URL`) and the Spark
+ *   transfers per wallet, which `spark.ts` reads inside the api;
  *
  * Every request the api makes is checked against the contract; a deviation
  * is recorded and served at `GET /__control/violations`, a `hex` transaction
@@ -43,6 +44,8 @@ import type {
   ReplaceResult,
   ShopBehaviour,
   ShopState,
+  SparkTransferRequest,
+  SparkTransferRow,
   TransferRequest,
   TransferResult,
 } from './control-types';
@@ -212,6 +215,9 @@ const orders = new Map<string, Order>();
 const submits: Array<{ username: string; quoteId: string; txHash: string; status: number }> = [];
 const statusReads = new Map<string, number>();
 const historyReads = new Map<string, number>();
+const lnurlRequests = new Map<string, number>();
+/** Spark transfers by receiving Spark address, newest first. */
+const sparkTransfers = new Map<string, SparkTransferRow[]>();
 const receiptReads = new Map<string, number>();
 /**
  * Orchestra's idempotency store per `<endpoint>:<key>`: the body the key was
@@ -936,6 +942,18 @@ function lnurlError(status: number, reason: string): Response {
   return json({ status: 'ERROR', reason }, status);
 }
 
+/** The LUD-06 `metadata` of a name; an invoice without `nostr` commits to its hash. */
+function lnurlMetadata(name: string): string {
+  return JSON.stringify([
+    ['text/plain', `Pay to ${name}`],
+    ['text/identifier', `${name}@${PUBLIC_HOST}`],
+  ]);
+}
+
+function countLnurlRequest(name: string): void {
+  lnurlRequests.set(name, (lnurlRequests.get(name) ?? 0) + 1);
+}
+
 async function lnurl(req: Request): Promise<Response> {
   const url = new URL(req.url);
   const parts = url.pathname.split('/').filter((part) => part !== '');
@@ -981,6 +999,7 @@ async function lnurl(req: Request): Promise<Response> {
   }
   if (parts[0] === '.well-known' && parts[1] === 'lnurlp' && parts.length === 3) {
     const name = parts[2] ?? '';
+    countLnurlRequest(name);
     if (!registrations.has(name)) {
       return lnurlError(404, 'Not found');
     }
@@ -989,10 +1008,7 @@ async function lnurl(req: Request): Promise<Response> {
       callback: `${PUBLIC_BASE_URL}/lnurlp/${name}/invoice`,
       minSendable: 1000,
       maxSendable: 100_000_000_000,
-      metadata: JSON.stringify([
-        ['text/plain', `Pay to ${name}`],
-        ['text/identifier', `${name}@${PUBLIC_HOST}`],
-      ]),
+      metadata: lnurlMetadata(name),
       commentAllowed: 255,
       allowsNostr: true,
       nostrPubkey: ZAP_PUBKEY,
@@ -1000,6 +1016,7 @@ async function lnurl(req: Request): Promise<Response> {
   }
   if (parts[0] === 'lnurlp' && parts[2] === 'invoice' && parts.length === 3) {
     const name = parts[1] ?? '';
+    countLnurlRequest(name);
     if (!registrations.has(name)) {
       return lnurlError(404, 'Not found');
     }
@@ -1010,7 +1027,9 @@ async function lnurl(req: Request): Promise<Response> {
     const zapRequest = url.searchParams.get('nostr');
     const minted = await mintBolt11(
       amount,
-      zapRequest === null ? `Pay to ${name}` : createHash('sha256').update(zapRequest).digest(),
+      createHash('sha256')
+        .update(zapRequest ?? lnurlMetadata(name))
+        .digest(),
       1200,
     );
     const invoice: Invoice = {
@@ -1087,6 +1106,22 @@ function replaceOrder(order: Order, quote: Quote): ReplaceResult {
 // ---------------------------------------------------------------------------
 // Control.
 
+/** A payer sends sats to a Spark address. */
+function sparkTransfer(request: SparkTransferRequest): SparkTransferRow {
+  const row: SparkTransferRow = {
+    id: randomUUID(),
+    amountSats: request.amountSats,
+    status: request.status ?? 2,
+    stored: request.stored === true,
+    createdAt: new Date().toISOString(),
+  };
+  sparkTransfers.set(request.sparkAddress, [
+    row,
+    ...(sparkTransfers.get(request.sparkAddress) ?? []),
+  ]);
+  return row;
+}
+
 function shopState(username: string): ShopState {
   const shopQuotes = [...quotes.values()].filter((quote) => quote.username === username);
   const quoteIds = new Set(shopQuotes.map((quote) => quote.quoteId));
@@ -1135,6 +1170,7 @@ function shopState(username: string): ShopState {
       shopOrders.map((order) => [order.id, statusReads.get(order.id) ?? 0]),
     ),
     historyReads: historyReads.get(username) ?? 0,
+    lnurlRequests: lnurlRequests.get(username) ?? 0,
     invoices: [...invoicesByHash.values()]
       .filter((invoice) => invoice.username === username)
       .map(({ paymentHash, amountMsat, settled }) => ({ paymentHash, amountMsat, settled })),
@@ -1176,6 +1212,22 @@ async function control(req: Request): Promise<Response> {
     if (parts[1] === 'transfer' && req.method === 'POST') {
       const { value } = await readJson(req);
       return json(transfer(value as TransferRequest));
+    }
+    if (parts[1] === 'spark' && parts.length === 2 && req.method === 'POST') {
+      const { value } = await readJson(req);
+      return json(sparkTransfer(value as SparkTransferRequest));
+    }
+    if (parts[1] === 'spark' && parts.length === 3) {
+      const rows = sparkTransfers.get(parts[2] ?? '') ?? [];
+      if (req.method === 'GET') {
+        return json({ transfers: rows });
+      }
+      // Every transfer of the wallet that is still settling gets the status.
+      const { value } = await readJson(req);
+      for (const row of rows.filter((candidate) => !candidate.stored)) {
+        row.status = (value as { status: number }).status;
+      }
+      return json({ transfers: rows });
     }
     if (parts[1] === 'invoices' && parts[3] === 'settle' && req.method === 'POST') {
       const invoice = invoicesByHash.get(parts[2] ?? '');

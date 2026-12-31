@@ -5154,6 +5154,12 @@ test('Function: lockAccountOf — GET /lnurlp/wait/:payment is 404 when the LNUR
   await waitRouteOff(request);
 });
 
+test('Function: shopSparkTransferSeen — GET /lnurlp/tx/:username is 404 when the LNURL server is off', async ({
+  request,
+}) => {
+  await proofRouteOff(request);
+});
+
 test('Function: debugShopProofsRoutes — POST /debug/shop-proofs/:id/retry is 404 when the LNURL server is off', async ({
   request,
 }) => {

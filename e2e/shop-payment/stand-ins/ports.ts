@@ -14,9 +14,13 @@ export const FRONT_PORT = 3410;
 export const API_PORT = 3411;
 /** Orchestra stand-in (TLS). */
 export const ORCHESTRA_PORT = 3412;
-/** EVM JSON-RPC stand-ins (TLS), one per Tether 1.11.0 rail. */
-export const RPC_PORTS: Readonly<Record<1 | 137 | 42161, number>> = {
+/**
+ * EVM JSON-RPC stand-ins (TLS): one per Tether 1.11.0 rail, and BNB Smart
+ * Chain, whose tokens have 18 decimals.
+ */
+export const RPC_PORTS: Readonly<Record<1 | 56 | 137 | 42161, number>> = {
   1: 3413,
+  56: 3419,
   137: 3414,
   42161: 3415,
 };

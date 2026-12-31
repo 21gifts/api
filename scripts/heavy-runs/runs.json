@@ -231,9 +231,13 @@
       "src/lib/orchestra.ts",
       "src/lib/proof.ts",
       "src/lib/shop-payment-store.ts",
+      "src/lib/shop-payment-v2.ts",
       "src/lib/shop-payment-worker.ts",
       "src/lib/shop-payment.ts",
+      "src/lib/shop-proof-v2.ts",
       "src/lib/shop-proof.ts",
+      "src/lib/shop-signal.ts",
+      "src/lib/shop-spark.ts",
       "src/routes/debug-shop-proofs.ts",
       "e2e/shop-payment"
     ],

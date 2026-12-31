@@ -5,43 +5,8 @@
  * known receiver ends at `no_device`.
  */
 
-import { createHmac, randomBytes } from 'node:crypto';
-import { expect, test, type APIRequestContext, type APIResponse } from '@playwright/test';
-import { WEBHOOK_SECRET } from './stand-ins/ports';
-import { verifiedShop } from './fixtures';
-
-function paymentBody(userPubkey: string): string {
-  return JSON.stringify({
-    template: 'spark_payment_received',
-    data: {
-      payment_hash: randomBytes(32).toString('hex'),
-      user_pubkey: userPubkey,
-      invoice: 'lnbc210n1',
-      preimage: randomBytes(32).toString('hex'),
-      amount_sat: 21,
-      lightning_address: null,
-      sender_comment: null,
-      timestamp: Date.now(),
-      nostr_zap_request: null,
-    },
-  });
-}
-
-function postWebhook(
-  request: APIRequestContext,
-  body: string,
-  secret: string | null = WEBHOOK_SECRET,
-): Promise<APIResponse> {
-  return request.post('/webhooks/lnurl', {
-    headers: {
-      'content-type': 'application/json',
-      ...(secret === null
-        ? {}
-        : { 'x-breez-signature': createHmac('sha256', secret).update(body).digest('hex') }),
-    },
-    data: body,
-  });
-}
+import { expect, test } from '@playwright/test';
+import { paymentNotice as paymentBody, postWebhook, verifiedShop } from './fixtures';
 
 test('Function: resolvePaymentWebhookSecret — the shop api mounts POST /webhooks/lnurl', async ({
   request,
