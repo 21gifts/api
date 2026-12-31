@@ -1835,21 +1835,22 @@ the rules above.
 - A transfer the wallet transfer worker stores is decided then too.
 
 **A returned transfer.** The operator tells only the sender that a transfer
-expired or was returned (`spark/so/stream/event_handler.go` of
-`buildonspark/spark`). Two other triggers take the place of that event for
-the shop:
+was returned, and nobody that it expired (`processTransferNotification` in
+`spark/so/stream/event_handler.go` of `buildonspark/spark`, read at
+`b06c4056`, as every file of it named here). Two other triggers take the place
+of that event for the shop:
 
 - *A request.* A request that meets a payment with a settling transfer has
   the transfer compared with the Spark network then (`compareSettlingSpark`),
   whoever the payer is:
 
-  | Request                                  | Comparison                                                                                                       |
-  | ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+  | Request                                   | Comparison                                                                                                       |
+  | ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
   | v2 callback, simplified flow, `hex` proof | Before the answer, for at most 4 s. The 8 s of a callback count from its start.                                  |
-  | Spark proof repeated                     | Before the answer, within the 13 s of the proof.                                                                 |
-  | Status without `wait`                    | Before the answer, for at most 4 s.                                                                              |
-  | Status with `wait`                       | Once, when the hold begins. The result wakes the request.                                                        |
-  | v2 scan                                  | Outside the request. The scan answers from the database; the result raises the signal and is there for the next. |
+  | Spark proof repeated                      | Before the answer, within the 13 s of the proof.                                                                 |
+  | Status without `wait`                     | Before the answer, for at most 4 s.                                                                              |
+  | Status with `wait`                        | Once, when the hold begins. The result wakes the request.                                                        |
+  | v2 scan                                   | Outside the request. The scan answers from the database; the result raises the signal and is there for the next. |
 
   All requests share one read per payment, and the next read starts 2 s after
   the last one ended, so nobody can flood the operator through the api. One
@@ -1884,9 +1885,13 @@ while a transfer settles gets `TEMPORARILY_UNAVAILABLE` with `retryAfter` 5:
 - For as long as the operator itself reports the transfer as settling. After
   its expiry that is up to about a minute, until the operator's job has run.
   A plain wallet transfer names no expiry (the SDK sends none in
-  `start_transfer_v2`, and the operator stores the epoch); it settles until its
-  sender completes or cancels it. The api cannot learn this earlier from any
-  source, and letting the payer pay would risk a second payment.
+  `start_transfer_v2`, and the operator stores the epoch, which its job skips);
+  only a transfer to several receivers names one, 24 h (`start_transfer_v3`).
+  Without an expiry it settles until the operators complete it or take it back
+  with their own recovery jobs; the sender cannot cancel it (`CancelTransfer` in
+  `spark/so/grpc/spark_server.go` is disabled). The api cannot learn this
+  earlier from any source, and letting the payer pay would risk a second
+  payment.
 - After the operator returned it, only until the payer's wallet asks again,
   after the 5 s of `retryAfter`: that request finds the return and gets its
   details. One within 2 s of the last read waits for the next read inside its
