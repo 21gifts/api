@@ -1640,7 +1640,7 @@ interface MintedInvoice {
   /** The LNURL server's `metadata` string, or `null` when it served none. */
   metadata: string | null;
   /** The shop's Spark identity key at the mint. */
-  walletPubkey: string | null;
+  walletPubkey: string;
 }
 
 /**
@@ -2584,7 +2584,7 @@ export class ShopPayments {
       expiresAtMs: bolt11ExpiresAtMs(invoice.pr, requestedAtMs),
       requestedAtMs,
       metadata,
-      walletPubkey: account.sparkPubkey ?? null,
+      walletPubkey: receiving.sparkPubkey,
     };
   }
 
