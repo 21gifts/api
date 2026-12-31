@@ -1,7 +1,8 @@
 import { Hono } from 'hono';
+import { readCheckedRequestMeta, type TrustedProxies } from '@/lib/client-address';
 import type { DiagnosticStore } from '@/lib/diagnostic-log';
 import { requestLogPath } from '@/lib/log';
-import { presentClientFields, readClientRequestMeta } from '@/lib/request-meta';
+import { presentClientFields } from '@/lib/request-meta';
 
 const EVENT_RE = /^client\.[a-z0-9.]{1,60}$/;
 const NAME_RE = /^[A-Za-z]{1,40}$/;
@@ -137,10 +138,15 @@ function parseClientBody(
 /**
  * Public client diagnostic ingest. Allowlisted scalars only; no auth.
  *
- * @param deps - Persistence port and optional injectable clock (epoch ms).
+ * @param deps - Persistence port, peers that may name the client whose address
+ *   is stored, and optional injectable clock (epoch ms).
  * @returns A Hono app exposing `POST /`.
  */
-export function diagnosticsRoutes(deps: { store: DiagnosticStore; now?: () => number }): Hono {
+export function diagnosticsRoutes(deps: {
+  store: DiagnosticStore;
+  trustedProxies: TrustedProxies;
+  now?: () => number;
+}): Hono {
   const clock = deps.now ?? Date.now;
   const globalAccepted: number[] = [];
   let lastRateLimitedAt: number | null = null;
@@ -183,7 +189,7 @@ export function diagnosticsRoutes(deps: { store: DiagnosticStore; now?: () => nu
     globalAccepted.push(now);
     const fields: ClientFields = {
       ...parsed.fields,
-      ...presentClientFields(readClientRequestMeta(c.req.raw.headers)),
+      ...presentClientFields(readCheckedRequestMeta(c, deps.trustedProxies)),
     };
     try {
       await deps.store.append({

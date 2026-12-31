@@ -3,6 +3,7 @@ import { Hono } from 'hono';
 import { InMemoryApiLogStore } from '@/lib/api-log';
 import { issueSession } from '@/lib/auth/service';
 import { InMemoryAuthStore } from '@/lib/auth/store';
+import { resolveTrustedProxies } from '@/lib/client-address';
 import {
   errorLogFields,
   logEvent,
@@ -13,7 +14,12 @@ import {
 } from '@/lib/log';
 import { expectedAddressRef } from '@/__tests__/helpers/address-ref';
 import { seededOperatorLogin } from '@/__tests__/helpers/operator-key-token';
+import { serverWithPeer } from '@/__tests__/helpers/server-with-peer';
 import type { OperatorLogin } from '@/lib/operator-login';
+
+const trustedProxies = resolveTrustedProxies({});
+/** What Bun passes to the app when the request comes from the proxy. */
+const proxy = serverWithPeer('172.18.0.5');
 
 function parsedEvents(warn: ReturnType<typeof vi.spyOn>): Array<Record<string, unknown>> {
   return warn.mock.calls
@@ -270,6 +276,7 @@ describe('requestLog', () => {
       '*',
       requestLog({
         apiLogStore: store,
+        trustedProxies,
         authStore: new InMemoryAuthStore(),
         awaitWrite: true,
       }),
@@ -332,7 +339,7 @@ describe('requestLog', () => {
         'accept-language': 'de-CH',
         origin: 'https://21.gifts',
       },
-    });
+    }, proxy);
     const line = parsedEvents(warn).find((event) => event['event'] === 'http.request');
     expect(line).toMatchObject({
       clientIp: '192.0.2.1',
@@ -356,16 +363,30 @@ describe('requestLog', () => {
     const store = new InMemoryApiLogStore();
     await appWithRequestLog(store).request('/info', {
       headers: { 'cf-connecting-ip': 'not-an-ip' },
-    });
+    }, proxy);
     const line = parsedEvents(warn).find((event) => event['event'] === 'http.request');
     expect(line).not.toHaveProperty('clientIp');
     expect((await store.listLatest(10))[0]?.clientIp).toBeNull();
   });
 
+  it('logs the peer, not the header, when the peer is no trusted proxy', async () => {
+    const store = new InMemoryApiLogStore();
+    await appWithRequestLog(store).request(
+      '/probe',
+      { headers: { 'cf-connecting-ip': '192.0.2.1' } },
+      serverWithPeer('198.51.100.4'),
+    );
+    for (const event of ['probe', 'http.request']) {
+      const line = parsedEvents(warn).find((entry) => entry['event'] === event);
+      expect([event, line?.['clientIp']]).toEqual([event, '198.51.100.4']);
+    }
+    expect((await store.listLatest(10))[0]?.clientIp).toBe('198.51.100.4');
+  });
+
   it('adds request clientIp to logEvent inside the request', async () => {
     await appWithRequestLog().request('/probe', {
       headers: { 'cf-connecting-ip': '192.0.2.1' },
-    });
+    }, proxy);
     const probe = parsedEvents(warn).find((event) => event['event'] === 'probe');
     expect(probe?.['clientIp']).toBe('192.0.2.1');
   });
@@ -381,7 +402,7 @@ describe('requestLog', () => {
   it('lets explicit logEvent fields override request client metadata', async () => {
     await appWithRequestLog().request('/probe-explicit', {
       headers: { 'cf-connecting-ip': '192.0.2.1' },
-    });
+    }, proxy);
     const probe = parsedEvents(warn).find((event) => event['event'] === 'probe');
     expect(probe?.['clientIp']).toBe('kept');
   });
@@ -408,6 +429,7 @@ describe('requestLog', () => {
       '*',
       requestLog({
         apiLogStore: store,
+        trustedProxies,
         authStore: new InMemoryAuthStore(),
         operatorLogin: keys.operatorLogin,
         now: () => clock,
@@ -435,6 +457,7 @@ describe('requestLog', () => {
       '*',
       requestLog({
         apiLogStore: store,
+        trustedProxies,
         authStore: new InMemoryAuthStore(),
         operatorLogin: keys.operatorLogin,
         awaitWrite: true,
@@ -459,6 +482,7 @@ describe('requestLog', () => {
       '*',
       requestLog({
         apiLogStore: store,
+        trustedProxies,
         authStore: new InMemoryAuthStore(),
         operatorLogin: keys.operatorLogin,
         now: () => clock,
@@ -494,6 +518,7 @@ describe('requestLog', () => {
       '*',
       requestLog({
         apiLogStore: store,
+        trustedProxies,
         authStore: new InMemoryAuthStore(),
         operatorLogin: failing,
         awaitWrite: true,
@@ -519,6 +544,7 @@ describe('requestLog', () => {
       '*',
       requestLog({
         apiLogStore: store,
+        trustedProxies,
         authStore,
         awaitWrite: true,
       }),
@@ -554,6 +580,7 @@ describe('requestLog', () => {
       '*',
       requestLog({
         apiLogStore: store,
+        trustedProxies,
         authStore: new InMemoryAuthStore(),
       }),
     );
@@ -584,6 +611,7 @@ describe('requestLog', () => {
       '*',
       requestLog({
         apiLogStore: store,
+        trustedProxies,
         authStore: new InMemoryAuthStore(),
         awaitWrite: true,
       }),
@@ -637,6 +665,7 @@ describe('requestLog', () => {
       '*',
       requestLog({
         apiLogStore: store,
+        trustedProxies,
         authStore,
         awaitWrite: true,
         now: () => 1,
