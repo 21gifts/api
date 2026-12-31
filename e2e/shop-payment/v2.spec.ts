@@ -207,6 +207,17 @@ test('Function: shopV2Error — no open amount and an unknown username carry the
   expect(unknown.body).toMatchObject({ version: 2, code: 'UNKNOWN_LINK' });
 });
 
+test('Function: shopNotFound — a path that is no payment link is UNKNOWN_LINK in v2 only', async ({
+  request,
+}) => {
+  const v2 = await request.get('/no-payment-link?version=2');
+  expect(v2.status()).toBe(404);
+  expect(await v2.json()).toMatchObject({ version: 2, code: 'UNKNOWN_LINK' });
+  const other = await request.get('/no-payment-link');
+  expect(other.status()).toBe(404);
+  expect(await other.text()).toBe('404 Not Found');
+});
+
 test('Function: repeatedShopV2Key — a callback that names a key twice is INVALID_REQUEST', async ({
   request,
 }) => {

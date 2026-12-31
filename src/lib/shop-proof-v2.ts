@@ -318,9 +318,7 @@ async function evmProof(
       return {
         ended: status !== 'open',
         paid:
-          status === 'accepted' ||
-          status === 'paid' ||
-          (await paymentSeen(tx, context.payment.id)),
+          status === 'accepted' || status === 'paid' || (await paymentSeen(tx, context.payment.id)),
       };
     });
     if (!other.paid && lookup === null && shop.deps.now() >= details.expiresAt.getTime()) {

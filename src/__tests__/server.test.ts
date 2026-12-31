@@ -1945,6 +1945,24 @@ describe('createApp shop payments in USDT and USDC', () => {
     }
   });
 
+  it('answers UNKNOWN_LINK to a v2 request without a route, only with the LNURL server', async () => {
+    const shop = createApp({
+      env: { LNURL_SERVER_URL: LNURL_SERVER.baseUrl, PUBLIC_BASE_URL: LNURL_SERVER.publicBaseUrl },
+    });
+    const v2 = await shop.request('/no-payment-link?version=2');
+    expect(v2.status).toBe(404);
+    expect(await v2.json()).toMatchObject({ version: 2, status: 'ERROR', code: 'UNKNOWN_LINK' });
+    for (const [app, path] of [
+      [shop, '/no-payment-link'],
+      [shop, '/no-payment-link?version=2&version=2'],
+      [createApp({ env: {} }), '/no-payment-link?version=2'],
+    ] as const) {
+      const other = await app.request(path);
+      expect(other.status).toBe(404);
+      expect(await other.text()).toBe('404 Not Found');
+    }
+  });
+
   it('builds the service without Orchestra when the shop variables are unset', async () => {
     const authStore = new InMemoryAuthStore();
     await createWalletAccount(authStore, 'wal-shop', 'wally');

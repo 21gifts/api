@@ -209,9 +209,7 @@ const SHOP_V2_PROOF_KINDS: Readonly<Record<ShopV2Choice['kind'], readonly string
  * @returns The 404 response.
  */
 export function shopNotFound(c: Context): Response {
-  return isShopV2(c.req.queries())
-    ? shopV2Error('UNKNOWN_LINK')
-    : c.text('404 Not Found', 404);
+  return isShopV2(c.req.queries()) ? shopV2Error('UNKNOWN_LINK') : c.text('404 Not Found', 404);
 }
 
 /** The parts of a v2 scan quote. */

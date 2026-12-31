@@ -1472,8 +1472,8 @@ local sections and then re-reads:
    ends as a failed mint, so nothing else is written and an `open` payment
    stays `open`. Otherwise an `open` payment of the account ends (`window`
    when its window passed, else `superseded` for a charge or `replaced` for
-   a payer), then the payment is inserted with its first quote and the first part
-   of its v2 scan quotes. The first quote is Lightning-only: its
+   a payer), then the payment is inserted with its first quote and the secret that
+   signs its v2 scan quotes. The first quote is Lightning-only: its
    `transferAmounts` has only the Lightning entry and its expiry is
    `window_ends_at`; it inserts no offers. The window ends at the charge's
    `expiresAt`, or five minutes after creation for a payer. A lost insert on the payment hash that
@@ -1621,7 +1621,7 @@ and the six EVM methods, shortened here:
   "possibleStandards": ["OpenCryptoPay"],
   "recipient": { "name": "<shop name>" },
   "quote": {
-    "id": "<payment part>.<scan part>",
+    "id": "<payment id>.<scan id>.<code>",
     "expiration": "<window end>",
     "payment": "<shop payment id>"
   },
@@ -1649,8 +1649,8 @@ and the six EVM methods, shortened here:
 }
 ```
 
-Every answer has its own `quote.id`, and each gets its own transaction
-details. Spark is available only when a stored transfer of the shop's current wallet
+Every answer has its own `quote.id`, `<payment id>.<scan id>.<code>`, and each
+gets its own transaction details; the code proves that this api issued it. Spark is available only when a stored transfer of the shop's current wallet
 proves that the viewer reads it. An EVM method is available when
 stablecoins are configured and `SHOP_EVM_RPC` has an endpoint for its chain.
 An unavailable method has `available` false and no assets.
@@ -1677,8 +1677,9 @@ exactly one of `tx`, `hex`, and `userOp`. **Response** `200`
 `{ "version": 2, "txId": "<id>" }`. A Spark transfer ID is checked against
 the transfers of the shop's wallet, and an accepted one pays the payment.
 A second payment of a payment that is already paid is `PROOF_REJECTED`, and
-sats that reached the shop are recorded in `shop_second_receipt`. Only a v1
-quote is answered by v1.
+sats that reached the shop are recorded in `shop_second_receipt`. After the
+proof window (15 minutes after `expiryDate`) every proof is `QUOTE_EXPIRED`,
+also one with a recorded result. Only a v1 quote is answered by v1.
 
 **Status** `GET /lnurlp/status/:payment?wait=0..25`. **Response** `200`
 `{ "version": 2, "status": "Pending" | "Completed" | "Cancelled" | "Expired" }`.
@@ -1693,7 +1694,7 @@ With `wait` (a larger one counts as 25) it is held while the status is
 | `INVALID_REQUEST`         | **400** | A parameter is missing, repeated, or malformed.                                                 |
 | `METHOD_UNAVAILABLE`      | **400** | The pair is not available, or its Orchestra quote, route, or gas price failed.                  |
 | `PROOF_REJECTED`          | **400** | The proof does not pay these details, and that is final.                                        |
-| `UNKNOWN_LINK`            | **404** | Unknown username or payment, or no verified wallet.                                             |
+| `UNKNOWN_LINK`            | **404** | Unknown username or payment, no verified wallet, or `version=2` on a path without a route.      |
 | `NO_PENDING_PAYMENT`      | **404** | Nothing is open; the body adds the link's fields.                                               |
 | `QUOTE_EXPIRED`           | **404** | Unknown, foreign, or v1 quote; an expired one; a proof more than 15 minutes after `expiryDate`. |
 | `PAYMENT_NOT_PENDING`     | **404** | The payment is accepted, paid, or ended, or less than 30 s remain.                              |
@@ -1722,8 +1723,7 @@ wallet → **Response** `404` `Not found`.
 and `amount` equals its sats times 1000 → **Response** `200`
 `{ "pr": "<bolt11>", "routes": [] }` with the payment's BOLT11. Another or
 no amount → **Response** `400` `Amount does not match this payment`; no open
-amount → **Response** `404` `No pending payment found`. Both have exactly the
-LUD-06 body `{ "status": "ERROR", "reason": "<text>" }`. This path never
+amount → **Response** `404` `No pending payment found`. This path never
 mints.
 
 **Detail** (with `method`), checked in this order:
@@ -5159,7 +5159,7 @@ process has no SQL client → **Response** `503`
 absent. `bytea` cells, including `nostr_nsec_ciphertext`, `viewer_mnemonic_ciphertext`,
 `recovery_share_ciphertext`, and `held_share_box.ciphertext`, are octet lengths.
 Text in `token`, `challenge`, `nonce`, `view_key`, `endpoint`, `p256dh`,
-`auth`, `delivered_endpoints`, `skip_endpoints`, and `session_token` is the string `"redacted"`. A primary key
+`auth`, `delivered_endpoints`, `skip_endpoints`, `session_token`, and `v2_quote_key` is the string `"redacted"`. A primary key
 that is one of those columns is paged by `ctid`, so the cursor is not the
 secret. A cursor that does not match the key is **Response** `400`
 `{ "error": "Invalid cursor" }`. An unknown table is **Response** `404`

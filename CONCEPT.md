@@ -627,7 +627,7 @@ operational columns (a worker lease, a poll schedule, or a "last seen by our
 poller" time) from the reviewed list in `docs/schema/db_change.sql`. Secret columns `token`, `challenge`,
 `nostr_nsec_ciphertext`, `viewer_mnemonic_ciphertext`, `nsec_ciphertext` (`nostr_retired_key`),
 `mnemonic_ciphertext` (`spark_viewer_retired_key`), `nonce`, `view_key`, `endpoint`, `p256dh`, `auth`,
-`delivered_endpoints`, `skip_endpoints`, `session_token`, `recovery_share_ciphertext`, and
+`delivered_endpoints`, `skip_endpoints`, `session_token`, `v2_quote_key` (`shop_payment`), `recovery_share_ciphertext`, and
 `ciphertext` (`held_share_box`) are stored as SHA-256 hex in that JSON; other columns including `name` stay
 plaintext.
 

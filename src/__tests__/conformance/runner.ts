@@ -329,8 +329,7 @@ function isRegistered(element: unknown, registry: ConformanceSet['registry']): b
     method !== undefined &&
     element['assets'].every(
       (row: unknown) =>
-        isObject(row) &&
-        (registry.assets[method] ?? []).some((name) => same(name)(row['asset'])),
+        isObject(row) && (registry.assets[method] ?? []).some((name) => same(name)(row['asset'])),
     )
   );
 }

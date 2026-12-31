@@ -32,12 +32,12 @@ address. Gifts, the till, and loans stay in satoshis.
 Four requirements are hard. The sections below state how each one is
 met.
 
-| Requirement                       | Verified against                                                                                                                                                                                                                 |
-| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| OpenCryptoPay compatible          | The OpenCryptoPay standard: the README of `openCryptoPay/landingPage` at `c840d64e`, which opencryptopay.io links as its documentation. LUD-01, LUD-06, and LUD-16 as well, because the standard is "LNURL backward compatible". |
-| Consistent with the DFX reference | DFX.swiss, whose API answers every example in that README. Where this document differs, [Deviations](#deviations) gives the reason.                                                                                              |
-| Tether Wallet for Android 1.11.0  | Build 134, read from its compiled OpenCryptoPay client (`services/opencryptopay/api`, `route`, and `pending-proof`) and its wallet worklet. [Tether Wallet 1.11.0](#tether-wallet-1110) lists what that build does.              |
-| OpenCryptoPay v2                  | The v2 draft, `spec/v2-draft.md` of `openCryptoPay/landingPage` at `1a68a36a6fd044cb40d441270b5d82b4248c1b29`, with its proposals as written, and its conformance set `spec/v2-conformance.json` 0.4.0.                          |
+| Requirement                       | Verified against                                                                                                                                                                                                                        |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| OpenCryptoPay compatible          | The OpenCryptoPay standard: the README of `openCryptoPay/landingPage` at `c840d64e`, which opencryptopay.io links as its documentation. LUD-01, LUD-06, and LUD-16 as well, because the standard is "LNURL backward compatible".        |
+| Consistent with the DFX reference | DFX.swiss, whose API answers every example in that README. Where this document differs, [Deviations](#deviations) gives the reason.                                                                                                     |
+| Tether Wallet for Android 1.11.0  | Build 134, read from its compiled OpenCryptoPay client (`services/opencryptopay/api`, `route`, and `pending-proof`) and its wallet worklet. [Tether Wallet 1.11.0](#tether-wallet-1110) lists what that build does.                     |
+| OpenCryptoPay v2                  | The v2 draft, `spec/v2-draft.md` of `openCryptoPay/landingPage` at `177520d08058ab464aadecf53dda595f68a70916` (openCryptoPay/landingPage#115), with its proposals as written, and its conformance set `spec/v2-conformance.json` 0.6.2. |
 
 Orchestra facts come from its documentation (`docs.flashnet.xyz`: Quotes,
 Pricing, Order status, Errors, API overview, Rate limits), its OpenAPI
@@ -1017,9 +1017,9 @@ millisats. When the account has an open amount and `amount` equals its
 sats times 1000, the response is `{ "pr": "<bolt11>", "routes": [] }`
 for the payment's BOLT11. Another or no amount is **400**, reason
 `Amount does not match this payment`; without an open amount the response is
-**404**, reason `No pending payment found`. Both have the LUD-06 body
-`{ "status": "ERROR", "reason": "<text>" }` and no other field, as the v2
-text asks of a plain LNURL answer. This path never mints.
+**404**, reason `No pending payment found`. Both have the
+[error body](#error-bodies) of v1, which holds LUD-06's `status` and
+`reason`. This path never mints.
 
 ### Detail
 
@@ -1593,27 +1593,35 @@ operator, and no price source. A test counts these calls. The database
 statements are a few reads by key, and the endpoint keeps the bound of its
 v1 case in `docs/response-times.csv`; the text asks for 100 ms.
 
-| Field or case                              | Rule here                                                                                                                                                                                                                                              |
-| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `quote`                                    | `<payment part>.<scan part>`. The payment part is chosen when the payment is inserted (`shop_payment.v2_quote_key`). Every answer makes up its own random scan part, so each has its own `id` and nothing is written. `expiration` is `window_ends_at`. |
-| `metadata`                                 | The string of the wallet's pay request at the mint, stored on the payment. The BOLT11 commits to it.                                                                                                                                                   |
-| `requestedAmount`                          | BTC, as in v1.                                                                                                                                                                                                                                         |
-| Lightning                                  | Available with its amount, `minSendable`, and `maxSendable`.                                                                                                                                                                                           |
-| Spark                                      | Available with its amount when a stored transfer of the shop's current wallet proves that the viewer reads this wallet ([Spark](#spark)).                                                                                                              |
-| EVM methods                                | Listed without amounts. Available when stablecoins are configured, the username may have them, and `SHOP_EVM_RPC` has an endpoint for the chain.                                                                                                       |
-| Not available                              | The method is listed with `available` false and no assets.                                                                                                                                                                                             |
-| Unknown username, or no verified wallet    | `UNKNOWN_LINK`.                                                                                                                                                                                                                                        |
-| Nothing open                               | `NO_PENDING_PAYMENT` with the fields of the link. A pending till charge without a payment starts or joins its creation in the background first.                                                                                                        |
-| Usernames `invoice`, `cb`, and a final `.` | `NO_PENDING_PAYMENT`. They keep LUD-06.                                                                                                                                                                                                                |
-| `timeout`                                  | Held up to 10 s, within the 50 waiting requests v1 has. A payment that opens wakes the request.                                                                                                                                                        |
+| Field or case                              | Rule here                                                                                                                                                                                                                                                                                                                                         |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `quote`                                    | `<payment id>.<scan id>.<code>`. Every answer makes up its own random scan id, so each has its own `id` and nothing is written. The code is the first half of an HMAC-SHA-256 over both ids under `shop_payment.v2_quote_key`, a secret of the payment, so the callback refuses a quote this api did not issue. `expiration` is `window_ends_at`. |
+| `metadata`                                 | The string of the wallet's pay request at the mint, stored on the payment. The BOLT11 commits to it.                                                                                                                                                                                                                                              |
+| `requestedAmount`                          | BTC, as in v1.                                                                                                                                                                                                                                                                                                                                    |
+| Lightning                                  | Available with its amount, `minSendable`, and `maxSendable`.                                                                                                                                                                                                                                                                                      |
+| Spark                                      | Available with its amount when a stored transfer of the shop's current wallet proves that the viewer reads this wallet ([Spark](#spark)).                                                                                                                                                                                                         |
+| EVM methods                                | Listed without amounts. Available when stablecoins are configured, the username may have them, and `SHOP_EVM_RPC` has an endpoint for the chain.                                                                                                                                                                                                  |
+| Not available                              | The method is listed with `available` false and no assets.                                                                                                                                                                                                                                                                                        |
+| Unknown username, or no verified wallet    | `UNKNOWN_LINK`.                                                                                                                                                                                                                                                                                                                                   |
+| Nothing open                               | `NO_PENDING_PAYMENT` with the fields of the link. A pending till charge without a payment starts or joins its creation in the background first.                                                                                                                                                                                                   |
+| Usernames `invoice`, `cb`, and a final `.` | `NO_PENDING_PAYMENT`. They keep LUD-06.                                                                                                                                                                                                                                                                                                           |
+| `timeout`                                  | Held up to 10 s, within the 50 waiting requests v1 has. A payment that opens wakes the request.                                                                                                                                                                                                                                                   |
 
 A payment that an earlier version of the api opened has no stored metadata,
-wallet, or payment part of a quote. The first v2 scan gives it one under its
-row lock. Lightning and Spark are not available for it, and `metadata` is
-built from the shop's name.
+wallet, or quote key. The first v2 scan gives it a key under its row lock.
+Lightning is not available for it: the text requires that the BOLT11's
+description hash is the hash of the served `metadata`, that string was not
+stored, and a scan may ask no one for it. Spark is not available either,
+because the wallet its BOLT11 pays is not known. The EVM methods are, and
+`metadata` is built from the shop's name. Such a payment lives for minutes
+and stays payable through v1.
+
+A path of the host that is no payment link answers `UNKNOWN_LINK` to a
+request with `version=2` and the plain 404 to every other request.
 
 The simplified flow of section 9 answers with the same details as the
-callback, plus `displayName` and `metadata`. All its requests for one payment
+callback, plus `displayName` and `metadata`. Its `method` and `asset` are
+checked before the wait of `timeout`. All its requests for one payment
 count as one scan, so a repeat gets the same details. The site's own origin is the
 only published pay URL, and the app's proxy forwards the request, so the api
 cannot see which host the wallet asked. It serves the simplified flow
@@ -1655,8 +1663,9 @@ Lightning and Spark together, over all its scans; after that the answer is
 
 No details are handed out, new or repeated, while another payment of the
 same amount can still complete: an EVM transfer that was verified, lies
-inside the amount bounds, and has no final loss, or a Spark transfer the api
-saw and that is still settling. The answer is `TEMPORARILY_UNAVAILABLE`. A
+inside the amount bounds, and has no final loss, a signed transaction the api
+took for broadcast, or a Spark transfer the api saw and that is still
+settling. The answer is `TEMPORARILY_UNAVAILABLE`. A
 reported hash nobody verified and a dust deposit do not count. An
 `accepted`, `paid`, or `ended` payment is `PAYMENT_NOT_PENDING`.
 
@@ -1672,7 +1681,7 @@ every other request gets a v2 body. The checks run in the order of section
 `quote`), a quote of issued details whose proof window has not ended (else
 `QUOTE_EXPIRED`), `method` and `asset` of those details, and exactly one of
 `tx`, `hex`, and `userOp` (else `INVALID_REQUEST`, `field` `proof`); Spark
-takes `tx` only. A recorded result comes before the end of the proof window.
+takes `tx` only. After the proof window no recorded result answers either.
 An unknown username is `UNKNOWN_LINK`. The outside calls of one request share 13 s, below
 the 15 s of the text.
 
@@ -1687,13 +1696,16 @@ user-operation hash sent as `tx`. The answers differ:
 | `superseded`, `late`, `refunded`, `failed`, `refused`                                       | `PROOF_REJECTED`                                                                                                  |
 | refused without a stored proof (reverted, no matching transfer, hash used by another quote) | `PROOF_REJECTED`, kept as a closed `shop_proof_lookup` row, so a repeat gets the same answer without a chain read |
 
-- A quote is valid here until 15 minutes after `expiryDate`. A recorded
-  result is answered after that too, and over the rate limit.
+- A quote is valid here until 15 minutes after `expiryDate`. Until then a
+  recorded result is answered over the rate limit too; afterwards every proof
+  is `QUOTE_EXPIRED`, and the watcher still ends an undecided one.
 - A `hex` transaction first received at or after `expiryDate` is
   `QUOTE_EXPIRED` and is never broadcast. One received while the payment is
   no longer open, or while another payment is being confirmed, is
-  `PROOF_REJECTED` and is never broadcast. For a payment that is already
-  `accepted` or `paid` that holds after `expiryDate` too.
+  `PROOF_REJECTED` and is never broadcast. When another payment is being
+  confirmed or has completed, that holds after `expiryDate` too. Both are
+  checked again under the payment's row lock before the transaction is
+  stored and sent, so of two that arrive together one is sent.
 - An EVM transfer the chain confirms after a Spark transfer paid the payment
   is a double payment: `PROOF_REJECTED` as soon as it is seen, unless its
   proof was accepted before. Orchestra's order is followed on. A payment paid
@@ -1791,7 +1803,9 @@ records each one once in `shop_second_receipt`, logs
 | A Spark transfer sent in time and reported after the window | Accepted until 15 minutes after `expiryDate`; the payment moves from `ended` to `paid`.                                                   |
 | A Spark transfer sent after `expiryDate`                    | `PROOF_REJECTED` (`time`). The sats stay in the shop's wallet, and its wallet view shows them.                                            |
 | An EVM transfer after `expiryDate`                          | Orchestra decides: its order is accepted, or the proof is `late` and rejected with `shop.alert.late_deposit`.                             |
-| A quote used after its proof window                         | `QUOTE_EXPIRED`, unless a result is recorded. Orchestra's own detection still stores an EVM order.                                        |
+| A quote used after its proof window                         | `QUOTE_EXPIRED`, also when a result is recorded. Orchestra's own detection still stores an EVM order.                                     |
+| Two signed `hex` transactions at the same time              | One is stored and sent. The other is `PROOF_REJECTED` and never broadcast.                                                                |
+| A signed `hex` transaction the chain never mines            | `PROOF_PENDING`, and other details are held back until the window ends. The till can open a new charge at any time.                       |
 | A wrong Spark amount                                        | `PROOF_REJECTED` (`amount`); the sats stay in the shop's wallet.                                                                          |
 | A wrong EVM amount                                          | `PROOF_PENDING` until Orchestra fills, refunds, or refuses it. It holds back no other details.                                            |
 | Spark accepted while an EVM order is `accepted`             | The payment becomes `paid` by Spark. The order is followed on; when it pays the BOLT11, that is a second receipt.                         |
@@ -1826,7 +1840,15 @@ The draft leaves these points open. The api reads them as follows.
   also from a v1 wallet. That body holds every field of the v1 body.
 - One proof kind sent twice names that kind in `field`, not `proof`.
 - A payment has one BOLT11, so the Lightning details of two scans have the
-  same `pr`. The text only recommends that they differ.
+  same `pr`. The text only recommends that they differ. One invoice settles
+  once, so sharing it keeps two payers from both paying by Lightning; v1,
+  the LNURL amount path, and Orchestra use the same one.
+- The text asks for 404 on the LNURL amount path when nothing is pending;
+  v1 answered 400 there before. The body is v1's.
+- Creation times of Spark transfers are compared with the details' validity
+  without a tolerance for clock differences, because the text names none.
+- The text keeps v1 available for a notice period after v2. 21.gifts removes
+  v1 once its own page reads v2; it is the only provider of its pay links.
 - A Spark transfer to another address is invisible to the viewer. It stays
   `PROOF_PENDING` and then becomes `QUOTE_EXPIRED`; it is never called a
   wrong address.
@@ -1842,7 +1864,8 @@ The implementing change adds these tables in
 `boot-stores.ts` before `migrateDbChangeSchema`, so `db_change` records
 every write except an UPDATE that changes only `next_settle_at` or
 `next_history_at` (operational columns, CONTRIBUTING.md, Durable writes).
-No column holds a secret, so `db_change_redact` is unchanged.
+`v2_quote_key` is a secret: `db_change_redact` stores only its hash, and
+`GET /debug/db` shows `redacted`.
 
 OpenCryptoPay v2 only adds columns, indexes, and two tables. During a
 deploy the earlier container goes on working on the new schema: it inserts
@@ -1986,8 +2009,9 @@ CREATE TABLE IF NOT EXISTS shop_proof_lookup (
 CREATE INDEX IF NOT EXISTS shop_proof_lookup_due_idx
   ON shop_proof_lookup (next_try_at) WHERE done_at IS NULL;
 
--- OpenCryptoPay v2: the BOLT11's metadata and wallet, the payment's part of
--- its scan quotes, and how it was paid. Issued details are shop_quote rows with version 2.
+-- OpenCryptoPay v2: the BOLT11's metadata and wallet, the secret that
+-- signs its scan quotes, and how it was paid. Issued details are shop_quote rows
+-- with version 2; scan_id is the second part of the scan quote they belong to.
 ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS metadata text;
 ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS wallet_pubkey text;
 ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS v2_quote_key uuid;
@@ -2086,8 +2110,8 @@ page.
   OpenCryptoPay pay request, with or without stablecoin entries, the page
   uses its `quote.payment` as the payment id and shows that payment's
   BOLT11 from the callback's Lightning detail. It never mints a second
-  invoice then. Only when the response is the plain Lightning request
-  does the page keep today's flow and mint with
+  invoice then. Only when the response is `NO_PENDING_PAYMENT` or the plain
+  Lightning request does the page keep today's flow and mint with
   `POST /pay/:username/invoice`.
 - With an entered amount it calls `POST /pay/:username/payment` instead
   of `POST /pay/:username/invoice`. On **409** `payment_open` it reloads
@@ -2129,9 +2153,18 @@ page.
   payer replaced the amount, and the page shows "Another payer entered
   an amount first. Enter yours again." and the amount field.
 
-- It fetches the pay link on its own origin, without `timeout`. It shows
-  one line per method and asset from `transferAmounts`, with the quote's
-  expiry, and fetches again when the quote expires.
+- It fetches the pay link on its own origin with `version=2&timeout=0`. It
+  shows one line per available method with its assets and no amount, and
+  fetches again when the quote expires. It takes the BOLT11 from the v2
+  callback with `method=Lightning`, checks that it is for the payment's
+  sats, and reads the pay link once more after `QUOTE_EXPIRED` or
+  `PAYMENT_NOT_PENDING`. When Lightning is not available for the payment, it
+  says so in place of the invoice. `NO_PENDING_PAYMENT` means that no amount
+  is open.
+- It falls back to v1 only when the answer carries no v2, that is, has no
+  `version`: then it reads the quote, the Lightning detail, and one line with
+  its amount per method and asset of `transferAmounts` as v1 defines them. A
+  v2 error is never followed by a v1 request.
 - The Wallet of Satoshi button and the desktop invoice QR stay as they
   are today and use the BOLT11 the page shows.
 - It tells the payer to scan the sticker with Tether Wallet or another
@@ -2435,8 +2468,9 @@ limits, `resolveLnurlServerConfig`, `startPosPaidWorker`, the LUD-21
   with its source commit, and runs its cases of the profiles `v2`, `v1`, and
   `parallel` against the routes with stand-ins and a clock the test moves. A
   case that needs something this shop does not have (a fiat price, a native
-  coin, Bitcoin on chain, payer data) is listed there as skipped with its
-  reason.
+  coin, Bitcoin on chain, Binance Pay, payer data) is excluded there by name
+  with its reason, and the test fails when a case is neither run nor
+  excluded.
 - The PostgreSQL tests in `integration/` cover the new statements, the
   unique indexes that decide between two containers, and the rows an earlier
   version of the api inserts.

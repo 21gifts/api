@@ -275,12 +275,11 @@ default boot): `ShopPayments`, `InMemoryShopPaymentStore`, `endPayment`, `lockAc
 `readProofReceipt`, `handleShopProof`, `retryStuckProof`, `runShopPaymentTick`,
 `startShopPaymentWorker`, `verifyLightningPayment`, `debugShopProofsRoutes`, `normalizeUuid`,
 `lockPaymentAndCharge`, `recordSecondReceipt`, `parseProofForm`, `findRepeat`, `bringForward`, `newEvmProof`,
-`ShopSignal`, `ShopPaymentsV2`, `shopV2Error`, `isShopV2`, `repeatedShopV2Key`, `paymentSeen`,
+`ShopSignal`, `ShopPaymentsV2`, `shopV2Error`, `shopNotFound`, `isShopV2`, `repeatedShopV2Key`, `paymentSeen`,
 `handleShopProofV2`, `rereadShopSparkProofs`, `viewerShopSpark`, `shopSparkTransferSeen`, and
 `normalizedTransfer`
-(the second Playwright project `shop-payment` reaches them over HTTP, except `viewerShopSpark`,
-`shopSparkTransferSeen`, and `normalizedTransfer`, which need the Spark viewer of the wallet
-transfer worker and are covered by unit tests);
+(the second Playwright project `shop-payment` reaches them over HTTP, except
+`shopSparkTransferSeen`, which needs the wallet transfer worker and is covered by unit tests);
 `bolt11ExpiresAtMs` and `invoiceStillOpen`, which run only for a shop payment mint or an open
 repayment bill of a loan, and a loan is a post, which needs a verified wallet (their tests assert
 posting 409 `missing: ['lightning-address']`);
@@ -389,7 +388,7 @@ most these two exceptions, each decided in `docs/schema/db_change.sql`:
   cleanup, `db_change` is append-only again exactly as before. No other code
   removes or changes a `db_change` row.
 - In the stored JSON, secret columns `token`, `challenge`, `nostr_nsec_ciphertext`,
-  `viewer_mnemonic_ciphertext`, `nsec_ciphertext` (`nostr_retired_key`), `mnemonic_ciphertext` (`spark_viewer_retired_key`), `nonce`, `view_key`, `endpoint`, `p256dh`, `auth`, `delivered_endpoints`, `skip_endpoints`, `session_token`, `recovery_share_ciphertext`, and `ciphertext` (`held_share_box`) are SHA-256 hex of the column text. All other columns, including
+  `viewer_mnemonic_ciphertext`, `nsec_ciphertext` (`nostr_retired_key`), `mnemonic_ciphertext` (`spark_viewer_retired_key`), `nonce`, `view_key`, `endpoint`, `p256dh`, `auth`, `delivered_endpoints`, `skip_endpoints`, `session_token`, `v2_quote_key` (`shop_payment`), `recovery_share_ciphertext`, and `ciphertext` (`held_share_box`) are SHA-256 hex of the column text. All other columns, including
   `name`, stay plaintext except unchanged bytea columns on UPDATE, see below. Do not omit those secret keys from the JSON (rotation
   **must** still be visible as a hash change).
 - On UPDATE, a bytea column whose value did not change (for example `message.photo`)

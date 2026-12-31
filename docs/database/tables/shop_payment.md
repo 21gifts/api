@@ -30,7 +30,7 @@ Source: [src/lib/shop-payment-store.ts](../../../src/lib/shop-payment-store.ts)
 | `closed_at`            | Date/time          | `timestamp with time zone` | Yes      | –       | –                                  |
 | `metadata`             | Free text          | `text`                     | Yes      | –       | –                                  |
 | `wallet_pubkey`        | Free text          | `text`                     | Yes      | –       | –                                  |
-| `v2_quote_key`          | UUID               | `uuid`                     | Yes      | –       | –                                  |
+| `v2_quote_key`         | UUID               | `uuid`                     | Yes      | –       | –                                  |
 | `paid_by`              | ENUM               | `text`                     | Yes      | –       | –                                  |
 
 ## Indexes
@@ -44,7 +44,6 @@ Source: [src/lib/shop-payment-store.ts](../../../src/lib/shop-payment-store.ts)
 | `next_settle_at`  | No     | `((status <> 'paid'::text) AND (closed_at IS NULL))`     | `CREATE INDEX shop_payment_settle_idx ON public.shop_payment USING btree (next_settle_at) WHERE ((status <> 'paid'::text) AND (closed_at IS NULL))`         |
 | `payment_hash`    | Yes    | –                                                        | `CREATE UNIQUE INDEX shop_payment_payment_hash_key ON public.shop_payment USING btree (payment_hash)`                                                       |
 | `pos_charge_id`   | Yes    | –                                                        | `CREATE UNIQUE INDEX shop_payment_pos_charge_id_key ON public.shop_payment USING btree (pos_charge_id)`                                                     |
-| `v2_quote_key`     | Yes    | `(v2_quote_key IS NOT NULL)`                              | `CREATE UNIQUE INDEX shop_payment_v2_quote_keyx ON public.shop_payment USING btree (v2_quote_key) WHERE (v2_quote_key IS NOT NULL)`                            |
 
 ## Referenced by
 

@@ -21,13 +21,7 @@ import { InMemoryShopPaymentStore } from '@/lib/shop-payment-store';
 import { wellKnownRoutes } from '@/routes/well-known';
 import { resolveWriteSet, writeRelayUrls } from '@/lib/nostr/relays';
 import { PAYMENT_ID } from '@/__tests__/helpers/shop-proof-fixture';
-import {
-  SHOP,
-  USER,
-  open,
-  v2Harness,
-  type V2Harness,
-} from '@/__tests__/helpers/shop-v2-fixture';
+import { SHOP, USER, open, v2Harness, type V2Harness } from '@/__tests__/helpers/shop-v2-fixture';
 
 const PUBKEY = `02${'a'.repeat(64)}`;
 const LNURL_CONFIG: LnurlServerConfig = {
