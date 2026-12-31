@@ -70,7 +70,8 @@ function readTextHeader(
  *
  * @param headers - Header lookup. Only `cf-connecting-ip`, `cf-ipcountry`,
  * `cf-ray`, `user-agent`, `accept-language`, and `origin` are read.
- * @returns Validated fields. Each is the original text or `null`.
+ * @returns Validated fields. Each is the original text or `null`. `clientIp` is
+ * what the sender claims; `readCheckedRequestMeta` gives the checked address.
  */
 export function readClientRequestMeta(headers: {
   get(name: string): string | null | undefined;
