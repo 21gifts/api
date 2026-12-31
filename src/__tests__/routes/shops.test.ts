@@ -3,6 +3,7 @@ import { Hono } from 'hono';
 import { nip19 } from 'nostr-tools';
 import { countingBytes } from '@/__tests__/helpers/counting-bytes';
 import { InMemoryAuthStore, type Account, type AuthStore } from '@/lib/auth/store';
+import { resolveTrustedProxies } from '@/lib/client-address';
 import { unsignedNostrDefaults, type ForumPhoto, type MessageRow } from '@/lib/message';
 import { InMemoryMessageStore, type MessageStore } from '@/lib/message-store';
 import { InMemoryShopIdentityStore, shopNpub, type ShopIdentityStore } from '@/lib/shop-identity';
@@ -681,6 +682,7 @@ describe('GET /shops/:npub', () => {
       const app = new Hono().route('/shops', ctx.app).route(
         '/.well-known',
         wellKnownRoutes({
+          trustedProxies: resolveTrustedProxies({}),
           auth: ctx.auth,
           env: ENV,
           now: () => clock.now,

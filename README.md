@@ -10,6 +10,12 @@ This repository is the **canonical home** for project-level documentation
 in [`SPEC.md`](./SPEC.md). The frontend lives at
 [`21gifts/app`](https://github.com/21gifts/app).
 
+> **Hard rule: news is pushed to the user within one second.**
+> Whatever changes what a member sees, such as a payment, its status or a message, has to appear in the open app
+> within a second, because the event itself is pushed there. Asking again at intervals does not meet this rule.
+> The api does not meet this yet; what is missing is a defect. The binding text is in
+> [`CONTRIBUTING.md`](./CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
+
 21.gifts stands on three convictions: giving is a duty of every
 Christian; the best gift travels from one person to another with no
 middleman; Bitcoin is the most effective money available today. The
@@ -34,7 +40,7 @@ The api is the "thick server" in a thin-client / thick-server architecture.
 It handles everything that doesn't have to run client-side:
 
 - **NOSTR fan-out** — accepts signed events from clients, verifies signatures, publishes to the shared `nostr.space` relay
-- **NOSTR aggregation** — subscribes to the relay, indexes events, exposes paginated reads
+- **NOSTR aggregation** — indexes relay events and exposes paginated reads. It has to keep a subscription to the relay open; today it queries the relay by timer, a defect against the [hard rule](./CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)
 - **LN-Address resolution + caching** — LUD-16 endpoints health-checked and normalized
 - **Discovery** — recent campaigns, ordering, future categories / search
 - **Anti-abuse** — rate-limiting, spam scoring, malformed-event rejection
@@ -98,6 +104,7 @@ The Postgres and Playwright tests run by topic: see
 | `CORS_ALLOWED_ORIGINS`         | no                | Comma-separated browser origins. Passkey finish allows those whose hostname is the RP ID or `app.<rpId>` only.                                                                                  |
 | `LOGINS_OPEN_DEFAULT`          | no                | Login switch until an operator sets it: `open` (default) or `closed`. Any other value stops the boot. Not a secret.                                                                             |
 | `RECOVERY_SHARE_REQUIRED_FROM` | no                | First UTC day (`YYYY-MM-DD`) a grant or moderator payout needs the 21.gifts recovery share. Unset or blank → not required yet. A value that is not a calendar day stops the boot. Not a secret. |
+| `TRUSTED_PROXY_CIDRS`          | no                | CIDR ranges of proxies whose `cf-connecting-ip` names the client for the per-address limits. Unset or blank → loopback and private ranges; `none` → no proxy. See CONTRIBUTING.md.              |
 | `APP_BUILD_REQUIRED`           | no                | App build id that session-creating requests must send in `X-App-Build`. Unset or blank → no check. Not a secret.                                                                                |
 
 ## Documentation

@@ -14,7 +14,7 @@
 
 import { randomBytes } from 'node:crypto';
 import { expect, type APIRequestContext } from '@playwright/test';
-import { operatorHeaders } from '../helpers/operator-keys';
+import { operatorHeaders, ownClientAddress } from '../helpers/operator-keys';
 import { TestPasskey } from '../helpers/passkey';
 import type {
   Broadcast,
@@ -111,6 +111,7 @@ export async function verifiedShop(request: APIRequestContext, prefix = 'shop'):
   });
   expect(wallet.status(), await wallet.text()).toBe(200);
   const registered = await request.post(`/lnurlpay/${sparkPubkey}`, {
+    headers: ownClientAddress(),
     data: { username, signature: 'e2e', timestamp: Math.floor(Date.now() / 1000) },
   });
   expect(registered.status(), await registered.text()).toBe(200);
@@ -156,7 +157,7 @@ export async function paymentStatus(
   request: APIRequestContext,
   payment: string,
 ): Promise<{ status: string; paymentStatus: string; invoiceExpiresAt: string }> {
-  const res = await request.get(`/lnurlp/wait/${payment}`);
+  const res = await request.get(`/lnurlp/wait/${payment}`, { headers: ownClientAddress() });
   expect(res.status()).toBe(200);
   return (await res.json()) as { status: string; paymentStatus: string; invoiceExpiresAt: string };
 }
