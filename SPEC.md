@@ -2210,8 +2210,9 @@ every v2 callback, `hex` or repeated
 Spark proof, status request, and scan that meets the payment compares the
 transfer with the Spark network: the scan outside its request, a held status
 once at its start, the others before they answer (at most 4 s, a Spark proof
-within its 13 s). These requests share one read per payment, and the next
-starts 2 s after the last ended. A transfer that names its expiry is read at
+within its 13 s). The requests of one container share one read per payment, and
+the next starts 2 s after the last ended; while two containers overlap, each
+has its own. A transfer that names its expiry is read at
 that instant and 75 s later (`shop_spark_proof.transfer_expires_at`, planned
 again after a start); the passed expiry itself decides nothing.
 

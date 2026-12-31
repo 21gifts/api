@@ -13,14 +13,22 @@ import { normalizedTransfer } from '@/lib/wallet-transfer-worker';
 const EVIDENCE_MAX_AGE_MS = 10 * 60_000;
 /** An event stream is opened again after this time, for an operator that sends no heartbeat. */
 const WATCH_RENEW_MS = 5 * 60_000;
-/** The operator sends a heartbeat every 5 s; a stream this long without one is broken. */
+/**
+ * A stream has to open within this time, and an operator that sends
+ * heartbeats, one every 5 s, may leave none out for this long.
+ */
 const WATCH_SILENT_MS = 15_000;
 /** A stream that held this long counts as good: the pauses after a break start small again. */
 const WATCH_STABLE_MS = 30_000;
 /** Longest pause before a broken stream is opened again (the first one is 1 s). */
 const WATCH_MAX_PAUSE_MS = 60_000;
-/** Wallets followed at once; the streams share one HTTP/2 connection. */
+/**
+ * Wallets followed at once. The streams share one HTTP/2 connection, on which
+ * a server should allow at least 100 (RFC 9113, 6.5.2).
+ */
 const WATCH_MAX_WALLETS = 50;
+/** Wallets followed for one client's reports of transfers nobody has seen. */
+const WATCH_MAX_UNSEEN_PER_CLIENT = 5;
 /** gRPC status of a viewer the wallet does not (or no longer) grant. */
 const GRPC_PERMISSION_DENIED = 7;
 
@@ -105,7 +113,10 @@ export interface ShopSpark {
    * Follow the wallet of a payment with an undecided transfer: one event
    * stream per wallet, opened again after a break and renewed every five
    * minutes, until the last payment is unwatched or its time has passed. A
-   * repeated call for a payment only extends its time.
+   * repeated call for a payment only extends its time and marks it as seen.
+   * The wallets followed at once are limited: a seen transfer takes the place
+   * of the oldest unseen report when none is free, and the unseen reports of
+   * one client get a few places only.
    *
    * @param watch - The payment, its wallet, and what to do on an event.
    * @returns `true` when the stream is already open, so no `onConnected`
@@ -123,6 +134,14 @@ export interface ShopSparkWatch {
   paymentId: string;
   /** The payment is followed until then. */
   untilMs: number;
+  /** Whether the api saw one of its transfers at the source, not only a report of it. */
+  seen: boolean;
+  /**
+   * `clientRateLimitKey` of the client whose report is followed, kept in
+   * memory only; those without one, or known from the store only (`null`),
+   * count as one client.
+   */
+  clientKey: string | null;
   /** The stream opened: read what may have been missed. */
   onConnected: () => void;
   /** A transfer to the wallet became final. */
@@ -156,9 +175,13 @@ export const NO_SHOP_SPARK: ShopSpark = {
 interface WalletStream {
   /** Wallet owner, for the log. */
   accountId: string;
+  /** The client whose report opened it. */
+  clientKey: string | null;
   /** The payments it serves, by payment id. */
   payments: Map<string, ShopSparkWatch>;
   connected: boolean;
+  /** Its last run was ended for want of a first heartbeat; the next one may do without. */
+  isHeartbeatOptional: boolean;
   /** End the running stream, or the pause before the next one; set as soon as it runs. */
   stop?: () => void;
 }
@@ -177,6 +200,8 @@ function walletStreams(
   onDenied: (accountId: string, walletPubkey: string) => void,
 ): Pick<ShopSpark, 'watch' | 'unwatch'> {
   const streams = new Map<string, WalletStream>();
+  /** Whether this operator sent a heartbeat; its source makes them a setting that is off by default. */
+  let sendsHeartbeats = false;
   /** One stream until it breaks, is renewed, or is stopped; `true` when it broke. */
   const follow = async (walletPubkey: string, stream: WalletStream): Promise<boolean> => {
     const end = new AbortController();
@@ -190,6 +215,12 @@ function walletStreams(
     const silent = new Promise<never>((_resolve, reject) => {
       fail = reject;
     });
+    /** Start the time limit for the next sign of life anew. */
+    const expectWithin = (onSilence: () => void): void => {
+      clearTimeout(silence);
+      silence = setTimeout(onSilence, WATCH_SILENT_MS);
+    };
+    expectWithin(() => fail(new Error('The Spark event stream did not open')));
     const read = async (): Promise<true> => {
       const viewer = await viewerOf(encodeSparkAddress(walletPubkey), walletPubkey);
       if (viewer?.watchTransfers === undefined) {
@@ -204,12 +235,18 @@ function walletStreams(
           }
           const payments = [...stream.payments.values()];
           if (event.kind === 'heartbeat') {
-            clearTimeout(silence);
-            silence = setTimeout(
-              () => fail(new Error('The Spark event stream fell silent')),
-              WATCH_SILENT_MS,
-            );
+            sendsHeartbeats = true;
+            stream.isHeartbeatOptional = false;
+            expectWithin(() => fail(new Error('The Spark event stream fell silent')));
           } else if (event.kind === 'connected') {
+            expectWithin(() => {
+              // An operator may send none, or stop sending them: one new
+              // attempt tells a stream that hangs from such an operator.
+              if (sendsHeartbeats && !stream.isHeartbeatOptional) {
+                stream.isHeartbeatOptional = true;
+                fail(new Error('The Spark event stream sent no heartbeat'));
+              }
+            });
             stream.connected = true;
             payments.forEach((payment) => payment.onConnected());
           } else {
@@ -245,7 +282,10 @@ function walletStreams(
         }
       }
       if (stream.payments.size === 0) {
-        streams.delete(walletPubkey);
+        // A stream that lost its place may have a successor already.
+        if (streams.get(walletPubkey) === stream) {
+          streams.delete(walletPubkey);
+        }
         return;
       }
       const startMs = now();
@@ -261,23 +301,53 @@ function walletStreams(
       }
     }
   };
+  /** Whether a new wallet may be followed; a seen transfer ends the oldest unseen report for it. */
+  const takePlace = (watch: ShopSparkWatch): boolean => {
+    const unseen = [...streams].filter(([, stream]) =>
+      [...stream.payments.values()].every((payment) => !payment.seen),
+    );
+    if (!watch.seen) {
+      const own = unseen.filter(([, stream]) => stream.clientKey === watch.clientKey);
+      return streams.size < WATCH_MAX_WALLETS && own.length < WATCH_MAX_UNSEEN_PER_CLIENT;
+    }
+    if (streams.size < WATCH_MAX_WALLETS) {
+      return true;
+    }
+    const [oldest] = unseen;
+    if (oldest === undefined) {
+      return false;
+    }
+    const [walletPubkey, stream] = oldest;
+    streams.delete(walletPubkey);
+    stream.payments.clear();
+    stream.stop!();
+    return true;
+  };
   return {
     watch: (watch) => {
       const { walletPubkey, paymentId } = watch;
       const known = streams.get(walletPubkey);
       if (known !== undefined) {
-        const untilMs = Math.max(watch.untilMs, known.payments.get(paymentId)?.untilMs ?? 0);
-        known.payments.set(paymentId, { ...watch, untilMs });
+        const before = known.payments.get(paymentId);
+        known.payments.set(paymentId, {
+          ...watch,
+          untilMs: Math.max(watch.untilMs, before?.untilMs ?? 0),
+          seen: watch.seen || before?.seen === true,
+        });
         return known.connected;
       }
-      if (streams.size >= WATCH_MAX_WALLETS) {
-        logEvent('shop.defect.spark_watch_full', { paymentId });
+      if (!takePlace(watch)) {
+        logEvent(watch.seen ? 'shop.defect.spark_watch_full' : 'shop.spark.watch_refused', {
+          paymentId,
+        });
         return false;
       }
       const stream: WalletStream = {
         accountId: watch.accountId,
+        clientKey: watch.clientKey,
         payments: new Map([[paymentId, watch]]),
         connected: false,
+        isHeartbeatOptional: false,
       };
       streams.set(walletPubkey, stream);
       void run(walletPubkey, stream);

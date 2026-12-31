@@ -109,6 +109,8 @@ function watched(over: Partial<ShopSparkWatch> = {}): ShopSparkWatch & {
     walletPubkey: WALLET_PUBKEY,
     paymentId: 'payment',
     untilMs: NOW + 3_600_000,
+    seen: false,
+    clientKey: 'ip:192.0.2.1',
     ...over,
     onConnected: vi.fn(),
     onTransfer: vi.fn(),
@@ -202,12 +204,63 @@ describe('viewerShopSpark.watch', () => {
     const { spark, opened } = streams();
     const one = watched();
     spark.watch(one);
-    await vi.advanceTimersByTimeAsync(300_000);
+    await vi.advanceTimersByTimeAsync(0);
+    // This operator sends no heartbeat, which its published source allows.
+    opened[0]?.onEvent({ kind: 'connected' });
+    await vi.advanceTimersByTimeAsync(299_999);
+    expect(opened).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
     expect(opened).toHaveLength(2);
     expect(opened[0]?.signal.aborted).toBe(true);
     opened[0]?.onEvent({ kind: 'transfer', transferId: TRANSFER });
     expect(one.onTransfer).not.toHaveBeenCalled();
     expect(events()).toEqual([]);
+  });
+
+  it('opens a stream again that hangs while it opens', async () => {
+    const { spark, opened } = streams();
+    const one = watched();
+    spark.watch(one);
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(opened[0]?.signal.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(opened[0]?.signal.aborted).toBe(true);
+    expect(events()).toMatchObject([{ event: 'shop.spark.watch_failed', denied: false }]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(opened).toHaveLength(2);
+    opened[1]?.onEvent({ kind: 'connected' });
+    expect(one.onConnected).toHaveBeenCalledTimes(1);
+  });
+
+  it('opens a stream again that sends no first heartbeat although its operator sends them', async () => {
+    const { spark, opened } = streams();
+    spark.watch(watched());
+    await vi.advanceTimersByTimeAsync(0);
+    opened[0]?.onEvent({ kind: 'connected' });
+    opened[0]?.onEvent({ kind: 'heartbeat' });
+    opened[0]?.end();
+    await vi.advanceTimersByTimeAsync(1_000);
+    opened[1]?.onEvent({ kind: 'connected' });
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(opened[1]?.signal.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(opened[1]?.signal.aborted).toBe(true);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(opened).toHaveLength(3);
+    // The operator may have stopped sending them: the next stream stays open without.
+    opened[2]?.onEvent({ kind: 'connected' });
+    await vi.advanceTimersByTimeAsync(299_999);
+    expect(opened).toHaveLength(3);
+    expect(events()).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    // After a heartbeat they are expected again.
+    opened[3]?.onEvent({ kind: 'connected' });
+    opened[3]?.onEvent({ kind: 'heartbeat' });
+    opened[3]?.end();
+    await vi.advanceTimersByTimeAsync(4_000);
+    opened[4]?.onEvent({ kind: 'connected' });
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(opened[4]?.signal.aborted).toBe(true);
   });
 
   it('opens a stream again whose heartbeats stop, within seconds', async () => {
@@ -257,8 +310,11 @@ describe('viewerShopSpark.watch', () => {
     const { spark, opened } = streams();
     spark.watch(watched({ untilMs: NOW + 400_000 }));
     spark.watch(watched({ untilMs: NOW + 1 }));
+    await vi.advanceTimersByTimeAsync(0);
+    opened[0]?.onEvent({ kind: 'connected' });
     await vi.advanceTimersByTimeAsync(300_000);
     expect(opened).toHaveLength(2);
+    opened[1]?.onEvent({ kind: 'connected' });
     await vi.advanceTimersByTimeAsync(300_000);
     expect(opened).toHaveLength(2);
     expect(vi.getTimerCount()).toBe(0);
@@ -297,16 +353,65 @@ describe('viewerShopSpark.watch', () => {
     }
   });
 
-  it('follows at most fifty wallets and leaves the others to the safety net', async () => {
+  /** Wallet number `n`. */
+  const wallet = (n: number): string => `02${n.toString(16).padStart(64, '0')}`;
+
+  it('follows at most fifty wallets with a seen transfer and logs a defect for one more', async () => {
     const { spark, opened } = streams();
     for (let n = 0; n <= 50; n += 1) {
-      const walletPubkey = `02${n.toString(16).padStart(64, '0')}`;
-      expect(spark.watch(watched({ walletPubkey }))).toBe(false);
+      expect(spark.watch(watched({ walletPubkey: wallet(n), seen: true }))).toBe(false);
     }
     await vi.advanceTimersByTimeAsync(0);
     expect(opened).toHaveLength(50);
     expect(events()).toMatchObject([
       { event: 'shop.defect.spark_watch_full', paymentId: 'payment' },
+    ]);
+  });
+
+  it('follows five wallets for the unseen reports of one client, the seen ones not counted', async () => {
+    const { spark, opened } = streams();
+    const report = (n: number, over: Partial<ShopSparkWatch> = {}): boolean =>
+      spark.watch(watched({ walletPubkey: wallet(n), ...over }));
+    for (let n = 0; n <= 5; n += 1) report(n);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opened).toHaveLength(5);
+    expect(events()).toMatchObject([{ event: 'shop.spark.watch_refused', paymentId: 'payment' }]);
+    // Another client has places of its own, and so have reports without a client.
+    report(6, { clientKey: 'ip:198.51.100.7' });
+    report(7, { clientKey: null });
+    // A report that was seen holds its place as a seen one, also when it is reported again.
+    report(0, { seen: true });
+    report(0);
+    report(8);
+    report(9);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opened.map((stream) => stream.walletPubkey)).toEqual(
+      [0, 1, 2, 3, 4, 6, 7, 8].map(wallet),
+    );
+  });
+
+  it('gives a seen transfer the place of the oldest unseen report when none is free', async () => {
+    const { spark, opened } = streams();
+    for (let n = 0; n < 50; n += 1) {
+      const clientKey = `ip:198.51.100.${n}`;
+      spark.watch(watched({ walletPubkey: wallet(n), clientKey, seen: n === 0 }));
+    }
+    spark.watch(watched({ walletPubkey: wallet(50), clientKey: 'ip:203.0.113.1' }));
+    expect(events()).toMatchObject([{ event: 'shop.spark.watch_refused' }]);
+    spark.watch(watched({ walletPubkey: wallet(51), seen: true }));
+    // The wallet that lost its place gets a new stream once its transfer is seen, too.
+    spark.watch(watched({ walletPubkey: wallet(1), seen: true }));
+    await vi.advanceTimersByTimeAsync(0);
+    const open = opened.filter((stream) => !stream.signal.aborted);
+    expect(open).toHaveLength(50);
+    expect(open.map((stream) => stream.walletPubkey)).toEqual(
+      expect.arrayContaining([0, 1, 3, 51].map(wallet)),
+    );
+    expect(events()).toHaveLength(1);
+    // The new stream of that wallet is still the one an unwatch ends.
+    spark.unwatch(wallet(1), 'payment');
+    expect(open.filter((stream) => stream.signal.aborted)).toMatchObject([
+      { walletPubkey: wallet(1) },
     ]);
   });
 });

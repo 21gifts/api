@@ -1509,8 +1509,9 @@ describe('Spark transfers that arrive without a request', () => {
         walletPubkey: wallet(n),
       });
       const quote = await moreDetails(h, { id: uid(0x1300 + n), paymentId, closedAt: null });
+      const shop = { ...SHOP, id: accountId };
       const asked = query(spark(quote, transferId));
-      const response = await handleShopProofV2(v2, { ...SHOP, id: accountId }, asked, false, client);
+      const response = await handleShopProofV2(v2, shop, asked, false, client);
       expect(response?.status).toBe(503);
     };
     h.clock.now = T0 + 10_000;

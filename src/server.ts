@@ -37,7 +37,7 @@ import { OrchestraClient } from '@/lib/orchestra';
 import { ShopPayments } from '@/lib/shop-payment';
 import { InMemoryShopPaymentStore } from '@/lib/shop-payment-store';
 import { ShopPaymentsV2, shopNotFound } from '@/lib/shop-payment-v2';
-import { NO_SHOP_SPARK, type ShopSpark } from '@/lib/shop-spark';
+import { NO_SHOP_SPARK } from '@/lib/shop-spark';
 import { grantContinuationRoutes } from '@/routes/grant-continuation';
 import { shopActivityRoutes } from '@/routes/shop-activity';
 import { conversationRoutes } from '@/routes/conversations';
@@ -467,8 +467,12 @@ export interface AppDeps {
    * Orchestra when {@link resolveShopPaymentConfig} resolves.
    */
   shopPayments?: ShopPayments;
-  /** Spark reads of a shop's wallet for OpenCryptoPay v2 (default: Spark is not offered). */
-  shopSpark?: ShopSpark;
+  /**
+   * OpenCryptoPay v2 over `shopPayments`. Boot builds one per process and
+   * shares it with the workers, so its reads and limits count for both
+   * (default: one that does not offer Spark).
+   */
+  shopPaymentsV2?: ShopPaymentsV2;
   /**
    * Private messaging threads (default: empty
    * {@link InMemoryConversationStore}). Boot injects
@@ -698,7 +702,7 @@ export function createApp(deps: AppDeps = {}): Hono {
       ? {}
       : {
           shopPayments,
-          shopPaymentsV2: new ShopPaymentsV2(shopPayments, deps.shopSpark ?? NO_SHOP_SPARK),
+          shopPaymentsV2: deps.shopPaymentsV2 ?? new ShopPaymentsV2(shopPayments, NO_SHOP_SPARK),
         };
   const apiLogStore = deps.apiLogStore ?? new InMemoryApiLogStore();
   const diagnosticStore = deps.diagnosticStore ?? new InMemoryDiagnosticStore();

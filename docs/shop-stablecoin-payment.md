@@ -1820,15 +1820,32 @@ final. The event is only the trigger: the api reads the transfer and applies
 the rules above.
 
 - One stream serves all payments of a wallet. It ends when none of them has
-  an undecided transfer any more, or when their time has passed. At most 50
-  wallets are followed at once (`shop.defect.spark_watch_full`).
+  an undecided transfer any more, or when their time has passed.
+- Each container follows at most 50 wallets at once. The streams share one
+  HTTP/2 connection to the operator, whose source sets no limit of its own;
+  RFC 9113 (6.5.2) recommends that a server allows at least 100 at once, and
+  the other half stays free for reads. In use a wallet takes a place only from
+  the report of a transfer until the transfer is decided, so 50 shops would
+  have to wait for one in the same moment. How long that lasts at the live
+  operator is not measured yet.
+- A transfer the api has seen always comes first: when no place is free, it
+  takes the one of the oldest report that nobody has seen. Such unseen reports
+  of one client (`clientRateLimitKey`, kept in memory only) get places for at
+  most 5 wallets; reports without a key, and those read from the store after a
+  start, count as one client together. A report without a place logs
+  `shop.spark.watch_refused`; the payer's repeated request still reads the
+  transfer at once. Only when 50 wallets wait for a seen transfer does a
+  further one get no stream (`shop.defect.spark_watch_full`).
 - The operator repeats no missed event. Each time a stream opens, all
   undecided transfers of its payments are therefore read once.
 - A broken stream opens again after 1 s, then after growing pauses of up to
-  60 s (`shop.spark.watch_failed`). The operator sends a heartbeat every 5 s;
-  a stream that had one and is silent for 15 s counts as broken. An open one
-  is renewed every 5 minutes besides, because the operator's source makes the
-  heartbeat a setting. A refusal
+  60 s (`shop.spark.watch_failed`). A stream counts as broken when it has not
+  opened within 15 s, and when no heartbeat came for 15 s although the
+  operator sends them, one every 5 s. The operator's source makes the
+  heartbeat a setting that is off by default (`event_handler.go` 85-97). An
+  operator that never sent one is therefore not held to it, and when a wallet's
+  stream was ended for want of its first heartbeat, the next one may stay open
+  without. An open stream is renewed every 5 minutes besides. A refusal
   (`PERMISSION_DENIED`) means the viewer grant ended.
 - After a start, the first run of the watcher follows the wallets of all
   undecided transfers again.
@@ -1852,8 +1869,10 @@ of that event for the shop:
   | Status with `wait`                        | Once, when the hold begins. The result wakes the request.                                                        |
   | v2 scan                                   | Outside the request. The scan answers from the database; the result raises the signal and is there for the next. |
 
-  All requests share one read per payment, and the next read starts 2 s after
-  the last one ended, so nobody can flood the operator through the api. One
+  The requests one container answers share one read per payment, and the next
+  read starts 2 s after the last one ended, so nobody can flood the operator
+  through the api. While two containers overlap during a deployment, each has
+  its own shared read, so at most two run at once. One
   read covers every settling transfer of the payment, and one transfer
   settles for one payment only (`shop_spark_proof_transfer_idx`). A request
   that arrives in the pause waits for the next read within its time.
@@ -2489,11 +2508,13 @@ api never logs a key, an RPC URL, raw `hex`, or a BOLT11.
 - `shop.details.issued`, `shop.spark.accepted`, `shop.spark.rejected`
   (with its `reason`), `shop.spark.unseen`, `shop.spark.read_failed`,
   `shop.spark.watch_failed` (the event stream of a wallet broke; `denied`
-  when the operator refused the viewer)
+  when the operator refused the viewer), `shop.spark.watch_refused` (a report
+  nobody has seen got no event stream)
 - `shop.defect.notice_missed` (a settlement read paid a payment whose notice
   did not come), `shop.defect.spark_proof_missed` (a periodic read decided
   a Spark transfer that an event should have decided), and
-  `shop.defect.spark_watch_full` (a wallet is not followed, because 50 are)
+  `shop.defect.spark_watch_full` (a wallet with a seen transfer is not
+  followed, because 50 others with one are)
 - `shop.alert.orchestra_request`, `shop.alert.order_failed`,
   `shop.alert.order_stuck`, `shop.alert.late_deposit`,
   `shop.alert.proof_stuck`, `shop.alert.detected_mismatch`,

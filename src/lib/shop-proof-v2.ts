@@ -719,7 +719,7 @@ async function sparkProof(
   if (
     proof !== null &&
     proof.nextTryAt !== null &&
-    watchSpark(v2, payment, [proof]) &&
+    watchSpark(v2, payment, [proof], clientKey) &&
     known === undefined
   ) {
     // The open stream may have told of it after the read and before the row was stored.
@@ -900,12 +900,16 @@ function planExpiryReads(v2: ShopPaymentsV2, rows: readonly ShopSparkProof[]): v
  * @param v2 - Service.
  * @param payment - The payment.
  * @param rows - Its undecided proofs, at least one.
+ * @param clientKey - `clientRateLimitKey` of the request that reports them;
+ *   `null` when no request does, as the store keeps no client of another
+ *   payment recognisable.
  * @returns `true` when the stream is open already.
  */
 function watchSpark(
   v2: ShopPaymentsV2,
   payment: ShopPayment,
   rows: readonly ShopSparkProof[],
+  clientKey: string | null,
 ): boolean {
   const walletPubkey = payment.walletPubkey!;
   const catchUp = async (): Promise<void> => {
@@ -922,6 +926,8 @@ function watchSpark(
     walletPubkey,
     paymentId: payment.id,
     untilMs: Math.max(...ends),
+    seen: rows.some((row) => row.status === 'settling'),
+    clientKey,
     onConnected: () => void inBackground(catchUp()),
     onTransfer: (transferId) => void inBackground(shopSparkTransferSeen(v2, transferId)),
   });
@@ -966,7 +972,7 @@ async function rereadSpark(
     if (open.length === 0) {
       v2.spark.unwatch(payment!.walletPubkey!, paymentId);
     } else {
-      watchSpark(v2, payment!, open);
+      watchSpark(v2, payment!, open, null);
     }
   }
   return decided;
@@ -1043,6 +1049,7 @@ export async function rereadShopSparkProofs(v2: ShopPaymentsV2): Promise<void> {
         v2,
         payment!,
         rows.filter((row) => row.paymentId === paymentId),
+        null,
       );
     }
     resumed.add(v2);

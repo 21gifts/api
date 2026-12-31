@@ -339,7 +339,7 @@ if (import.meta.main) {
           previousWalletViewer: previousWalletSparkViewer,
           now: Date.now,
         });
-  // The workers' own instance: it holds no state the routes' one needs.
+  // One instance for the routes and the workers: they share its Spark reads and planned reads.
   const shopPaymentsV2 =
     shopPayments === undefined ? undefined : new ShopPaymentsV2(shopPayments, shopSpark);
   const welcomeSweep: WelcomeSweepSwitch = { enabled: false };
@@ -391,7 +391,8 @@ if (import.meta.main) {
         });
   const app = createApp({
     welcomeSweep,
-    ...(shopPayments === undefined ? {} : { shopPayments, shopSpark }),
+    ...(shopPayments === undefined ? {} : { shopPayments }),
+    ...(shopPaymentsV2 === undefined ? {} : { shopPaymentsV2 }),
     authStore,
     btcUsdRates,
     fiatRates,
