@@ -10,7 +10,6 @@
 import { canSignFondPayouts } from '@/lib/auth/roles';
 import type { Account, AuthStore } from '@/lib/auth/store';
 import { logEvent } from '@/lib/log';
-import type { WalletPaymentRecord } from '@/lib/wallet-store';
 import type { ObservedPaymentStore } from '@/lib/wallet-transfer-store';
 
 /** Pause between two comment lines that keep an idle connection open, below the 10 s idle limit of the server. */
@@ -21,9 +20,6 @@ export const FOND_EVENTS_MAX_CONNECTIONS = 1_000;
 
 /** Unread chunks after which a connection that no longer reads is closed. */
 const MAX_UNREAD_CHUNKS = 100;
-
-/** Newest unreported payments a periodic pass looks its own finds up in. */
-const MISSED_EVENT_WINDOW = 100;
 
 /** Tells every open connection that the public Fond payment list changed. */
 export class FondPaymentFeed {
@@ -86,28 +82,20 @@ async function publicFond(deps: FondPaymentEventDeps): Promise<Account | undefin
 }
 
 /**
- * Publish a stored wallet report that changes the public list: one of the
- * Fond's own wallet, or one that names the Fond as the other side (it can name
- * the member on the Fond's row). Never throws.
+ * Publish a payment row a wallet report changed when it is a row of the Fond:
+ * the public list shows no other rows. A member's report changes one when
+ * pairing names the member on it. Never throws.
  *
  * @param deps - Feed, account lookup, and username.
- * @param accountId - Reporting account.
- * @param payments - Stored payments of the report.
+ * @param accountId - Account of the changed row.
  */
 export async function publishWalletReport(
   deps: FondPaymentEventDeps,
   accountId: string,
-  payments: readonly Pick<WalletPaymentRecord, 'counterpartyAccountId'>[],
 ): Promise<void> {
-  if (payments.length === 0) {
-    return;
-  }
   try {
     const fond = await publicFond(deps);
-    if (
-      fond !== undefined &&
-      (accountId === fond.id || payments.some((row) => row.counterpartyAccountId === fond.id))
-    ) {
+    if (accountId === fond?.id) {
       deps.feed.publish();
     }
   } catch {
@@ -116,20 +104,20 @@ export async function publishWalletReport(
 }
 
 /**
- * Publish what a read of the Fond's wallet at the source changed. A periodic
- * pass is only a safety net: a completed payment it finds first, before a
- * report brought it, is a defect of the event path and logs
+ * Publish one transfer a read of the Fond's wallet at the source changed. A
+ * periodic pass is only a safety net: every completed payment it finds first,
+ * before a report brought it, is a defect of the event path and logs
  * `fond.payments.event_missed`. Never throws.
  *
  * @param deps - Feed, account lookup, username, and transfer read.
  * @param accountId - Account of the wallet that was read.
- * @param transferIds - Transfers the read inserted or updated.
+ * @param transferId - Transfer the read inserted or updated.
  * @param isPass - `true` for the periodic pass, `false` for a read an event or a visitor asked for.
  */
 export async function publishWalletRead(
   deps: FondPaymentEventDeps & { observedPayments: ObservedPaymentStore },
   accountId: string,
-  transferIds: readonly string[],
+  transferId: string,
   isPass: boolean,
 ): Promise<void> {
   try {
@@ -142,12 +130,10 @@ export async function publishWalletRead(
     if (!isPass || wallet === null) {
       return;
     }
-    const unreported = await deps.observedPayments.listObservedPayments(
-      fond.id,
-      wallet,
-      MISSED_EVENT_WINDOW,
-    );
-    if (unreported.some((payment) => transferIds.includes(payment.id))) {
+    const unreported = await deps.observedPayments.listObservedPayments(fond.id, wallet, 1, {
+      paymentId: transferId,
+    });
+    if (unreported.length > 0) {
       logEvent('fond.payments.event_missed');
     }
   } catch {

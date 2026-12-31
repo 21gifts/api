@@ -111,18 +111,11 @@ describe('comparableWallet', () => {
 
 describe('publishWalletReport', () => {
   it.each([
-    ['the Fond reports', 'fond-account', [{ counterpartyAccountId: null }], 1],
-    [
-      'a member reports a payment with the Fond',
-      'ada',
-      [{ counterpartyAccountId: 'fond-account' }],
-      1,
-    ],
-    ['a member reports another payment', 'ada', [{ counterpartyAccountId: 'bob' }], 0],
-    ['a report has no payment', 'fond-account', [], 0],
-  ])('publishes only what changes the list: %s', async (_name, reporter, payments, times) => {
+    ['a row of the Fond', 'fond-account', 1],
+    ['a row of a member', 'ada', 0],
+  ])('publishes only what changes the list: %s', async (_name, accountId, times) => {
     const { deps, heard } = setup();
-    await publishWalletReport(deps, reporter, payments);
+    await publishWalletReport(deps, accountId);
     expect(heard).toHaveBeenCalledTimes(times);
     expect(events).toEqual([]);
   });
@@ -132,13 +125,13 @@ describe('publishWalletReport', () => {
     ['cannot sign payouts', account({ role: 'basis' })],
   ])('publishes nothing when the Fond account %s', async (_name, fond) => {
     const { deps, heard } = setup(fond);
-    await publishWalletReport(deps, 'fond-account', [{ counterpartyAccountId: null }]);
+    await publishWalletReport(deps, 'fond-account');
     expect(heard).not.toHaveBeenCalled();
   });
 
   it('logs a failed account lookup and does not throw', async () => {
     const { deps, heard } = setup(new Error('down'));
-    await publishWalletReport(deps, 'fond-account', [{ counterpartyAccountId: null }]);
+    await publishWalletReport(deps, 'fond-account');
     expect(heard).not.toHaveBeenCalled();
     expect(events).toEqual(['fond.payments.event_failed']);
   });
@@ -147,28 +140,33 @@ describe('publishWalletReport', () => {
 describe('publishWalletRead', () => {
   it('publishes a read of the Fond wallet and looks for no missed event outside a pass', async () => {
     const { deps, heard, listObservedPayments } = setup(account(), [observed('t1')]);
-    await publishWalletRead(deps, 'fond-account', ['t1'], false);
+    await publishWalletRead(deps, 'fond-account', 't1', false);
     expect(heard).toHaveBeenCalledTimes(1);
     expect(listObservedPayments).not.toHaveBeenCalled();
     expect(events).toEqual([]);
   });
 
-  it('logs an event that only the periodic pass found', async () => {
-    const { deps, heard } = setup(account(), [observed('t1')]);
-    await publishWalletRead(deps, 'fond-account', ['t1'], true);
-    expect(heard).toHaveBeenCalledTimes(1);
-    expect(events).toEqual(['fond.payments.event_missed']);
+  it('logs every payment that only the periodic pass found, looked up by its own id', async () => {
+    const { deps, heard, listObservedPayments } = setup(account(), [observed('t1')]);
+    await publishWalletRead(deps, 'fond-account', 't1', true);
+    await publishWalletRead(deps, 'fond-account', 't2', true);
+    expect(heard).toHaveBeenCalledTimes(2);
+    expect(events).toEqual(['fond.payments.event_missed', 'fond.payments.event_missed']);
+    expect(listObservedPayments.mock.calls).toEqual([
+      ['fond-account', WALLET, 1, { paymentId: 't1' }],
+      ['fond-account', WALLET, 1, { paymentId: 't2' }],
+    ]);
   });
 
-  it('logs nothing when the pass changed only payments a report brought', async () => {
-    const { deps } = setup(account(), [observed('old')]);
-    await publishWalletRead(deps, 'fond-account', ['t1'], true);
+  it('logs nothing when a report had brought the payment', async () => {
+    const { deps } = setup();
+    await publishWalletRead(deps, 'fond-account', 't1', true);
     expect(events).toEqual([]);
   });
 
   it('asks for no missed event without a verified wallet', async () => {
     const { deps, heard, listObservedPayments } = setup(account({ sparkPubkeyVerifiedAt: null }));
-    await publishWalletRead(deps, 'fond-account', ['t1'], true);
+    await publishWalletRead(deps, 'fond-account', 't1', true);
     expect(heard).toHaveBeenCalledTimes(1);
     expect(listObservedPayments).not.toHaveBeenCalled();
   });
@@ -178,13 +176,13 @@ describe('publishWalletRead', () => {
     ['no Fond account', 'fond-account', null],
   ])('publishes nothing for %s', async (_name, accountId, fond) => {
     const { deps, heard } = setup(fond);
-    await publishWalletRead(deps, accountId, ['t1'], true);
+    await publishWalletRead(deps, accountId, 't1', true);
     expect(heard).not.toHaveBeenCalled();
   });
 
   it('logs a failed lookup and does not throw', async () => {
     const { deps } = setup(new Error('down'));
-    await publishWalletRead(deps, 'fond-account', ['t1'], true);
+    await publishWalletRead(deps, 'fond-account', 't1', true);
     expect(events).toEqual(['fond.payments.event_failed']);
   });
 });

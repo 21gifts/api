@@ -2221,7 +2221,8 @@ describe('startWalletTransferWorker readNow', () => {
       failList?: unknown;
       failAddress?: string;
       failBalance?: boolean;
-      onTransfers?: (accountId: string, transferIds: readonly string[], isPass: boolean) => void;
+      onTransfer?: (accountId: string, transferId: string, isPass: boolean) => void;
+      onTokenRead?: () => void;
     } = {},
   ) {
     vi.useFakeTimers();
@@ -2275,7 +2276,10 @@ describe('startWalletTransferWorker readNow', () => {
             rawCount: 1,
           };
         },
-        tokenTransactions: noTokenTransactions,
+        tokenTransactions: async () => {
+          options.onTokenRead?.();
+          return noTokenTransactions();
+        },
         balance: async () => {
           if (options.failBalance === true) throw new Error('balance failed');
           return 0;
@@ -2296,7 +2300,7 @@ describe('startWalletTransferWorker readNow', () => {
         authStore: { hasRecoveryShareForVerifiedWallet: async () => false },
       },
       now: () => NOW,
-      ...(options.onTransfers === undefined ? {} : { onTransfers: options.onTransfers }),
+      ...(options.onTransfer === undefined ? {} : { onTransfer: options.onTransfer }),
     });
     const release = async (address: string): Promise<void> => {
       const waiting = gates.get(address) ?? [];
@@ -2442,26 +2446,43 @@ describe('startWalletTransferWorker readNow', () => {
   it('tells which transfers a requested read stored, also when the read fails later', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     for (const failBalance of [false, true]) {
-      const onTransfers = vi.fn();
-      const { handle, release } = harness({ onTransfers, failBalance });
+      const onTransfer = vi.fn();
+      const { handle, release } = harness({ onTransfer, failBalance });
       await vi.advanceTimersByTimeAsync(0);
       const compared = handle.compareNow(OWNER);
       await vi.advanceTimersByTimeAsync(0);
       await release(`spark1${OWNER.slice(2, 8)}`);
       await expect(compared).resolves.toBe(!failBalance);
-      expect(onTransfers.mock.calls).toEqual([['account-0', [transfer().id], false]]);
+      expect(onTransfer.mock.calls).toEqual([['account-0', transfer().id, false]]);
       handle.stop();
     }
     vi.restoreAllMocks();
   });
 
+  it('tells of a stored transfer before the read goes on', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const steps: string[] = [];
+    const { handle, release } = harness({
+      onTransfer: (_accountId, transferId) => steps.push(transferId),
+      onTokenRead: () => steps.push('tokens'),
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    const compared = handle.compareNow(OWNER);
+    await vi.advanceTimersByTimeAsync(0);
+    await release(`spark1${OWNER.slice(2, 8)}`);
+    await expect(compared).resolves.toBe(true);
+    expect(steps).toEqual([transfer().id, 'tokens']);
+    handle.stop();
+    vi.restoreAllMocks();
+  });
+
   it('tells which transfers the periodic pass stored', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    const onTransfers = vi.fn();
-    const { handle, release } = harness({ onTransfers });
+    const onTransfer = vi.fn();
+    const { handle, release } = harness({ onTransfer });
     await vi.advanceTimersByTimeAsync(60_000);
     await release(`spark1${OWNER.slice(2, 8)}`);
-    expect(onTransfers.mock.calls).toEqual([['account-0', [transfer().id], true]]);
+    expect(onTransfer.mock.calls).toEqual([['account-0', transfer().id, true]]);
     handle.stop();
     vi.restoreAllMocks();
   });

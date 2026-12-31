@@ -60,18 +60,17 @@ export interface WalletTransferWorkerDeps {
   ping: TodayMediaPingDeps;
   now: () => number;
   /**
-   * Hears which transfers of an account a read inserted or updated; `isPass`
-   * is `true` for the periodic pass and `false` for a requested read. Called
-   * after the read, also when it failed half way.
+   * Hears of every transfer of an account a read inserted or updated, as soon
+   * as it is stored and before the read goes on; `isPass` is `true` for the
+   * periodic pass and `false` for a requested read.
    */
-  onTransfers?: (accountId: string, transferIds: readonly string[], isPass: boolean) => void;
+  onTransfer?: (accountId: string, transferId: string, isPass: boolean) => void;
 }
 
 /** What one wallet read changed. */
 interface WalletReadChanges {
   inserted: number;
   updated: number;
-  transferIds: string[];
 }
 
 function transferType(value: number): WalletTransferType {
@@ -402,6 +401,7 @@ async function viewerOf(
 async function syncWallet(
   deps: WalletTransferWorkerDeps,
   wallet: WalletTransferWallet,
+  isPass: boolean,
   changes: WalletReadChanges,
 ): Promise<void> {
   const { viewer, reader } = await viewerOf(deps, wallet);
@@ -432,7 +432,10 @@ async function syncWallet(
       const outcome = await deps.transfers.upsertTransfer(row);
       if (outcome.inserted) changes.inserted += 1;
       if (outcome.updated) changes.updated += 1;
-      if (outcome.inserted || outcome.updated) changes.transferIds.push(row.transferId);
+      if (outcome.inserted || outcome.updated) {
+        // At once: the pages, token reads, and balance read that follow can take seconds or fail.
+        deps.onTransfer?.(wallet.accountId, row.transferId, isPass);
+      }
     }
     if (shouldStopTransferPaging(page)) break;
     if (seenOffsets.has(page.offset)) {
@@ -601,29 +604,24 @@ async function syncAndLog(
   wallet: WalletTransferWallet,
   isPass: boolean,
 ): Promise<boolean> {
-  const changes: WalletReadChanges = { inserted: 0, updated: 0, transferIds: [] };
-  let isRead = false;
+  const changes: WalletReadChanges = { inserted: 0, updated: 0 };
   try {
-    await syncWallet(deps, wallet, changes);
-    if (changes.transferIds.length > 0) {
+    await syncWallet(deps, wallet, isPass, changes);
+    if (changes.inserted + changes.updated > 0) {
       logEvent('wallet_transfer.synced', {
         accountId: wallet.accountId,
         inserted: changes.inserted,
         updated: changes.updated,
       });
     }
-    isRead = true;
+    return true;
   } catch (error) {
     logEvent('wallet_transfer.failed', {
       accountId: wallet.accountId,
       reason: error instanceof Error ? error.name : 'unknown',
     });
+    return false;
   }
-  // A read that failed on the way may have stored transfers before.
-  if (changes.transferIds.length > 0) {
-    deps.onTransfers?.(wallet.accountId, changes.transferIds, isPass);
-  }
-  return isRead;
 }
 
 /**

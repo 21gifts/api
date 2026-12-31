@@ -845,11 +845,10 @@ export function createApp(deps: AppDeps = {}): Hono {
       now,
       ...(payoutSigner === 'fond'
         ? {
-            onReport: (accountId, payments) =>
+            onPaymentChange: (accountId) =>
               void publishWalletReport(
                 { feed: fondPaymentFeed, authStore: store, fondUsername },
                 accountId,
-                payments,
               ),
           }
         : {}),

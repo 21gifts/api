@@ -1411,6 +1411,10 @@ describe('listObservedPayments', () => {
     expect(await ids(2)).toEqual(['b', 'a']);
     expect(await ids(9, { since: at('08:00:00.000') })).toEqual(['b', 'a']);
     expect(await ids(9, { paidAt: at('07:00:00.000') })).toEqual(['swap-in']);
+    expect(await ids(9, { paymentId: 'a' })).toEqual(['a']);
+    // A reported payment and one that is not completed.
+    expect(await ids(9, { paymentId: 'c' })).toEqual([]);
+    expect(await ids(9, { paymentId: 'pending' })).toEqual([]);
     expect(await ids(9, { after: { paidAt: at('08:00:00.000'), paymentId: 'b' } })).toEqual([
       'a',
       'swap-in',
@@ -1441,6 +1445,7 @@ describe('listObservedPayments', () => {
       after: { paidAt: at('11:00:00.000'), paymentId: 'z' },
       since: at('01:00:00.000'),
       paidAt: at('10:00:00.000'),
+      paymentId: 'b',
     });
     expect(found).toEqual([
       {
@@ -1460,7 +1465,9 @@ describe('listObservedPayments', () => {
       'z',
       at('01:00:00.000'),
       at('10:00:00.000'),
+      'b',
     ]);
+    expect(text).toContain('AND t.transfer_id = $8');
     expect(text).toContain('t.transfer_id COLLATE "C" < $5');
     expect(text).toContain("date_trunc('second', t.transfer_created_at) >= $6");
     expect(text).toContain("date_trunc('second', t.transfer_created_at) = $7");

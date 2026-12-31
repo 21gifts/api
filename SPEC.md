@@ -7489,8 +7489,10 @@ the Fond account's completed payments, newest first, at most 50, with `next`
 as the cursor of the following page or `null`. `direction` is `in` or `out`,
 `counterparty` is `{ accountId, username, name }` for a direct transfer
 between a member and the Fond and `null` otherwise, and `storedFiat` is
-`{ "currency": "USD", "amount" }` for a paid grant payout and `null`
-otherwise. The list is empty when that account is missing or cannot sign Fond
+`{ "currency": "USD", "amount" }` for a paid Fond payout and `null`
+otherwise. A payment the server saw at the source before the Fond's wallet
+reported it has `counterparty: null` until that report; outgoing Lightning and
+on-chain payments appear only with it. The list is empty when that account is missing or cannot sign Fond
 payouts. A cursor that is malformed or matches no payment is **400**
 `{ "error": "Invalid cursor" }`.
 

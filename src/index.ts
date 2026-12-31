@@ -318,7 +318,7 @@ if (import.meta.main) {
           now: Date.now,
           ...(payoutSigner === 'fond'
             ? {
-                onTransfers: (accountId, transferIds, isPass) =>
+                onTransfer: (accountId, transferId, isPass) =>
                   void publishWalletRead(
                     {
                       feed: fondPaymentFeed,
@@ -327,7 +327,7 @@ if (import.meta.main) {
                       observedPayments: walletTransferStore,
                     },
                     accountId,
-                    transferIds,
+                    transferId,
                     isPass,
                   ),
               }

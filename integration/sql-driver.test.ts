@@ -5171,6 +5171,8 @@ describe('GET /pos received without a till charge in Postgres', () => {
       ).toEqual(['self', 'from-previous']);
       expect(await observed(9, { paidAt: second(at(13)) })).toEqual([]);
       expect(await observed(9, { paidAt: second(at(15)) })).toEqual(['ln-out-report']);
+      expect(await observed(1, { paymentId: id('ln-out-report') })).toEqual(['ln-out-report']);
+      expect(await observed(1, { paymentId: id('ln-pending') })).toEqual([]);
       expect(
         await transfers.listObservedPayments(shopId, shopKey, 1, { paidAt: second(at(10)) }),
       ).toEqual([
@@ -6269,9 +6271,17 @@ describe('PostgresWalletStore pairing by payment id', () => {
       // Bare out-row first, categorized in-row later fills the earlier row.
       const [s2, r2] = [await newAccount(), await newAccount()];
       const p2 = transfer();
-      await store.upsertPayments([bare(s2, p2, { updatedAt: at(1) })]);
+      const heard: string[] = [];
+      const hear = (accountId: string): number => heard.push(accountId);
+      await store.upsertPayments([bare(s2, p2, { updatedAt: at(0) })], hear);
+      // The same payment again, then an older observation of it: nothing changes, nobody is told.
+      await store.upsertPayments([bare(s2, p2, { updatedAt: at(1) })], hear);
+      await store.upsertPayments([bare(s2, p2, { amountSats: 99, updatedAt: at(0) })], hear);
+      expect(heard).toEqual([s2]);
       expect((await row(s2))?.['category']).toBe('unknown');
-      await store.upsertPayments([zapIn(r2, p2, s2, { updatedAt: at(5) })]);
+      await store.upsertPayments([zapIn(r2, p2, s2, { updatedAt: at(5) })], hear);
+      // The stored row and the row of the other account that pairing filled.
+      expect(heard).toEqual([s2, r2, s2]);
       const filled = await row(s2);
       expect(filled).toMatchObject({ category: 'gift', counterparty_account_id: r2 });
       expect(new Date(filled?.['updated_at'] as string).getTime()).toBe(at(5).getTime());
@@ -6283,8 +6293,9 @@ describe('PostgresWalletStore pairing by payment id', () => {
          ORDER BY id ASC`,
         [s2],
       );
-      expect(changes.map((change) => change.op)).toEqual(['INSERT', 'UPDATE']);
-      expect(changes[1]?.before['category']).toBe('unknown');
+      // The stored row, its repetition (only `last_observed_at`), and the pairing.
+      expect(changes.map((change) => change.op)).toEqual(['INSERT', 'UPDATE', 'UPDATE']);
+      expect(changes[2]?.before['category']).toBe('unknown');
 
       // Reverse direction: a bare in-row from a shop's resolved out-row is a shop payment.
       const [shop, buyer] = [await newAccount(), await newAccount()];

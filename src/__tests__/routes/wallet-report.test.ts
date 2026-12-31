@@ -21,7 +21,10 @@ const START = Date.parse('2026-10-01T12:00:00.000Z');
 class CapturingSql implements SqlClient {
   readonly executes: Array<{ text: string; params: readonly unknown[] }> = [];
 
-  query<T>(): Promise<T[]> {
+  readonly queries: Array<{ text: string; params: readonly unknown[] }> = [];
+
+  query<T>(text: string, params: readonly unknown[] = []): Promise<T[]> {
+    this.queries.push({ text, params });
     return Promise.resolve([]);
   }
 
@@ -74,7 +77,7 @@ async function mount(
     posStore?: InMemoryPosStore;
     limiter?: IpRateLimiter;
     auth?: InMemoryAuthStore;
-    onReport?: WalletReportRouteDeps['onReport'];
+    onPaymentChange?: WalletReportRouteDeps['onPaymentChange'];
   } = {},
 ): Promise<{ app: Hono; walletStore: WalletStore }> {
   const walletStore = options.walletStore ?? new InMemoryWalletStore();
@@ -87,7 +90,9 @@ async function mount(
       posStore: options.posStore ?? new InMemoryPosStore(),
       now: options.now ?? (() => START),
       ...(options.limiter === undefined ? {} : { limiter: options.limiter }),
-      ...(options.onReport === undefined ? {} : { onReport: options.onReport }),
+      ...(options.onPaymentChange === undefined
+        ? {}
+        : { onPaymentChange: options.onPaymentChange }),
     }),
   );
   return { app, walletStore };
@@ -110,18 +115,38 @@ afterEach(() => {
 });
 
 describe('POST /me/wallet/report', () => {
-  it('tells of a report after it is stored', async () => {
+  it('tells of a payment after it is stored', async () => {
     const walletStore = new InMemoryWalletStore();
     const stored: number[] = [];
-    const onReport = vi.fn((accountId: string) => {
+    const onPaymentChange = vi.fn((accountId: string) => {
       void walletStore
         .listPayments(accountId, 10, undefined)
         .then((payments) => stored.push(payments.length));
     });
-    const { app } = await mount({ walletStore, onReport });
+    const { app } = await mount({ walletStore, onPaymentChange });
     expect((await post(app, body({ payments: [reported()] }))).status).toBe(200);
-    expect(onReport).toHaveBeenCalledWith(ACCOUNT, [expect.objectContaining({ paymentId: 'p1' })]);
+    expect(onPaymentChange.mock.calls).toEqual([[ACCOUNT]]);
     await vi.waitFor(() => expect(stored).toEqual([1]));
+  });
+
+  it('tells of the stored payments of a report whose later write fails', async () => {
+    class HalfwayWalletStore extends InMemoryWalletStore {
+      override async upsertPayments(
+        ...[rows, onChange]: Parameters<WalletStore['upsertPayments']>
+      ): Promise<void> {
+        await super.upsertPayments(rows.slice(0, 1), onChange);
+        throw new Error('database down');
+      }
+    }
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const onPaymentChange = vi.fn();
+    const { app } = await mount({ walletStore: new HalfwayWalletStore(), onPaymentChange });
+    const response = await post(
+      app,
+      body({ payments: [reported({ id: 'first' }), reported({ id: 'second' })] }),
+    );
+    expect(response.status).toBe(503);
+    expect(onPaymentChange.mock.calls).toEqual([[ACCOUNT]]);
   });
 
   it('returns 401 before reading the body for missing or invalid sessions', async () => {
@@ -373,11 +398,12 @@ describe('POST /me/wallet/report', () => {
     );
     expect(response.status).toBe(200);
     // Balance snapshot, payment upsert, then the pairing of that payment id.
-    expect(sql.executes).toHaveLength(3);
-    expect(sql.executes[1]?.params.slice(11, 13)).toEqual([null, null]);
-    expect(sql.executes[2]?.text).toContain('UPDATE wallet_payment AS t');
+    expect(sql.executes).toHaveLength(1);
+    expect(sql.queries).toHaveLength(2);
+    expect(sql.queries[0]?.params.slice(11, 13)).toEqual([null, null]);
+    expect(sql.queries[1]?.text).toContain('UPDATE wallet_payment AS t');
     const output = JSON.stringify({
-      sql: sql.executes,
+      sql: [sql.executes, sql.queries],
       warn: warn.mock.calls,
       error: error.mock.calls,
     });

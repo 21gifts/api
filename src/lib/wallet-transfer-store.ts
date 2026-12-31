@@ -205,6 +205,8 @@ export interface ObservedPaymentWindow {
   since?: Date | undefined;
   /** Only rows created at exactly this time. */
   paidAt?: Date | undefined;
+  /** Only the row of this payment. */
+  paymentId?: string | undefined;
 }
 
 /** Read port over completed payments the source knows and no wallet report brought yet. */
@@ -767,7 +769,7 @@ export class InMemoryWalletTransferStore
     limit: number,
     window: ObservedPaymentWindow = {},
   ): Promise<ObservedPayment[]> {
-    const { after, since, paidAt } = window;
+    const { after, since, paidAt, paymentId } = window;
     const payments: ObservedPayment[] = [];
     for (const row of this.#rows.values()) {
       if (
@@ -781,6 +783,7 @@ export class InMemoryWalletTransferStore
       }
       const at = Math.floor(row.transferCreatedAt.getTime() / 1000) * 1000;
       if (
+        (paymentId !== undefined && row.transferId !== paymentId) ||
         (since !== undefined && at < since.getTime()) ||
         (paidAt !== undefined && at !== paidAt.getTime()) ||
         (after !== undefined &&
@@ -1334,6 +1337,10 @@ export class PostgresWalletTransferStore
     if (window.paidAt !== undefined) {
       params.push(window.paidAt);
       bounds += ` AND date_trunc('second', t.transfer_created_at) = $${params.length}`;
+    }
+    if (window.paymentId !== undefined) {
+      params.push(window.paymentId);
+      bounds += ` AND t.transfer_id = $${params.length}`;
     }
     const rows = await this.sql.query<{
       transfer_id: string;
