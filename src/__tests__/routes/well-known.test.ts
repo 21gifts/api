@@ -605,6 +605,7 @@ describe('GET /.well-known/lnurlp/:username with shop payments', () => {
       const app = new Hono().route(
         '/.well-known',
         wellKnownRoutes({
+          trustedProxies: TRUSTED,
           auth,
           fetchImpl,
           now: () => h.clock.now,

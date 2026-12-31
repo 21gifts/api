@@ -11,6 +11,7 @@ import { vi } from 'vitest';
 import { keccak256, parseTransaction, type Hex } from 'viem';
 import { InMemoryAuthStore } from '@/lib/auth/store';
 import { decodeBolt11 } from '@/lib/bolt11';
+import { resolveTrustedProxies } from '@/lib/client-address';
 import type { FxSpotStore } from '@/lib/fx-spot-store';
 import type { OrchestraClient, OrchestraQuoteRequest } from '@/lib/orchestra';
 import { POS_CHARGE_TTL_MS } from '@/lib/pos-charge';
@@ -49,6 +50,7 @@ const REFUND = `0x${'99'.repeat(20)}`;
 const RPC_CHAINS = [1, 56, 137];
 const WATCHER_MS = 5_000;
 const ORIGIN = LNURL_SERVER.publicBaseUrl;
+const TRUSTED = resolveTrustedProxies({});
 
 const realImmediate = setImmediate;
 
@@ -309,6 +311,7 @@ export async function openWorld(pair: EvmPair): Promise<CaseWorld> {
     .route(
       '/.well-known',
       wellKnownRoutes({
+        trustedProxies: TRUSTED,
         auth,
         env: {},
         fetchImpl,
@@ -322,6 +325,7 @@ export async function openWorld(pair: EvmPair): Promise<CaseWorld> {
     .route(
       '/',
       lnurlServerRoutes({
+        trustedProxies: TRUSTED,
         auth,
         config: LNURL_SERVER,
         fetchImpl,
