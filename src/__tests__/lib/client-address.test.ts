@@ -93,8 +93,9 @@ describe('clientRateLimitKey', () => {
     const app = new Hono().get('/', (c) =>
       c.json(clientRateLimitKey(c, resolveTrustedProxies({}))),
     );
-    const res = await app.request('/', {}, { requestIP: () => null });
-    expect(await res.json()).toBeNull();
+    for (const server of [{ requestIP: () => null }, {}]) {
+      expect(await (await app.request('/', {}, server)).json()).toBeNull();
+    }
   });
 });
 

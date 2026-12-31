@@ -8,7 +8,6 @@
  */
 
 import type { Context } from 'hono';
-import { getConnInfo } from 'hono/bun';
 import { isIPv4, isIPv6 } from 'node:net';
 import { readClientRequestMeta } from '@/lib/request-meta';
 
@@ -100,16 +99,16 @@ export function resolveTrustedProxies(env: Record<string, string | undefined>): 
 /**
  * The transport peer of a request, or `null` when the server cannot name it.
  *
+ * `Bun.serve` hands its server to the app as `c.env`; an in-process request
+ * has none. `getConnInfo` of `hono/bun` reads the same, but that module needs
+ * the `Bun` global on import, which the unit tests on Node do not have.
+ *
  * @param c - Request context.
  */
 function readPeer(c: Context): ParsedAddress | null {
-  let address: string | undefined;
-  try {
-    address = getConnInfo(c).remote.address;
-  } catch {
-    // No Bun server behind this request (an in-process call).
-    return null;
-  }
+  const server = c.env as
+    { requestIP?: (request: Request) => { address: string } | null } | undefined;
+  const address = server?.requestIP?.(c.req.raw)?.address;
   // A link-local peer may carry a zone id (`fe80::1%eth0`).
   return address === undefined ? null : parseAddress(address.replace(/%.*$/, ''));
 }

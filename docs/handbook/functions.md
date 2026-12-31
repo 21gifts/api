@@ -969,7 +969,7 @@
 
 ## Function: clientRateLimitKey
 
-- **Purpose:** The key a per-address limit counts a request under, taken from an address the client cannot choose. The transport peer (`getConnInfo`) decides: only when it lies in a trusted proxy range is `cf-connecting-ip` read. From any other peer the header is ignored.
+- **Purpose:** The key a per-address limit counts a request under, taken from an address the client cannot choose. The transport peer (`requestIP` of the Bun server) decides: only when it lies in a trusted proxy range is `cf-connecting-ip` read. From any other peer the header is ignored.
 - **Inputs:** The Hono context and the `TrustedProxies` of `resolveTrustedProxies`.
 - **Returns / side effects:** `ip:<address>` for the client a trusted proxy names; `peer:<address>` for the peer itself when it is not trusted or names no valid address; `null` when the server cannot name the peer, and then the header is not read. An IPv4 address is kept whole, an IPv4-mapped IPv6 address counts as its IPv4 address, and any other IPv6 address counts as its /64 network. No I/O.
 - **Used by:** `lnurlServerRoutes`, `wellKnownRoutes`, `authRoutes` (social recovery), and `debugAuthRoutes`.
