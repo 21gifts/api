@@ -1822,8 +1822,10 @@ the rules above.
 - The operator repeats no missed event. Each time a stream opens, all
   undecided transfers of its payments are therefore read once.
 - A broken stream opens again after 1 s, then after growing pauses of up to
-  60 s (`shop.spark.watch_failed`). An open one is renewed every 5 minutes,
-  because the operator sends no sign of life. A refusal
+  60 s (`shop.spark.watch_failed`). The operator sends a heartbeat every 5 s;
+  a stream that had one and is silent for 15 s counts as broken. An open one
+  is renewed every 5 minutes besides, because the operator's source makes the
+  heartbeat a setting. A refusal
   (`PERMISSION_DENIED`) means the viewer grant ended.
 - After a start, the first run of the watcher follows the wallets of all
   undecided transfers again.
@@ -2634,6 +2636,11 @@ amount it held before the payment.
 17. When Orchestra pays a BOLT11 after a Spark transfer paid the same
     payment, `shop_second_receipt` holds one row and
     `shop.alert.second_payment` was logged once.
+18. For a wallet that granted the viewer, the coordinator's event stream
+    opens, and a transfer reported before it was final completes the payment
+    in under one second after it became final, without another request of
+    the payer. No `shop.spark.watch_failed` with `denied` and no
+    `shop.defect.spark_proof_missed` is logged.
 
 ## Unchanged
 

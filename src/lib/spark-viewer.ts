@@ -76,6 +76,8 @@ export interface SparkViewerTokenOwnerResolution {
 export type SparkViewerEvent =
   /** The stream is open: every transfer that becomes final from now on is told. */
   | { kind: 'connected' }
+  /** Sign of life of an open stream; the operators send one every 5 s. */
+  | { kind: 'heartbeat' }
   /** An incoming transfer became final (its sender cannot take it back). */
   | { kind: 'transfer'; transferId: string };
 
@@ -980,8 +982,8 @@ async function viewerFromMnemonic(mnemonic: string): Promise<SparkViewer> {
       const identityPublicKey = new Uint8Array(Buffer.from(walletPubkey, 'hex'));
       for await (const { event } of client.subscribe_to_events({ identityPublicKey }, { signal })) {
         const transferId = event?.receiverTransfer?.transfer?.id;
-        if (event?.$case === 'connected') {
-          onEvent({ kind: 'connected' });
+        if (event?.$case === 'connected' || event?.$case === 'heartbeat') {
+          onEvent({ kind: event.$case });
         } else if (event?.$case === 'receiverTransfer' && transferId !== undefined) {
           onEvent({ kind: 'transfer', transferId });
         }

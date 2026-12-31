@@ -1085,6 +1085,7 @@ describe('ensureSparkViewer', () => {
     );
     expect(onEvent.mock.calls).toEqual([
       [{ kind: 'connected' }],
+      [{ kind: 'heartbeat' }],
       [{ kind: 'transfer', transferId: 'in' }],
     ]);
     createSparkStreamClient.mockRejectedValueOnce(new Error('refused'));

@@ -210,6 +210,26 @@ describe('viewerShopSpark.watch', () => {
     expect(events()).toEqual([]);
   });
 
+  it('opens a stream again whose heartbeats stop, within seconds', async () => {
+    const { spark, opened } = streams();
+    const one = watched();
+    spark.watch(one);
+    await vi.advanceTimersByTimeAsync(0);
+    opened[0]?.onEvent({ kind: 'connected' });
+    for (let n = 0; n < 4; n += 1) {
+      opened[0]?.onEvent({ kind: 'heartbeat' });
+      await vi.advanceTimersByTimeAsync(5_000);
+    }
+    expect(opened[0]?.signal.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(opened[0]?.signal.aborted).toBe(true);
+    expect(events()).toMatchObject([{ event: 'shop.spark.watch_failed', denied: false }]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(opened).toHaveLength(2);
+    opened[1]?.onEvent({ kind: 'connected' });
+    expect(one.onConnected).toHaveBeenCalledTimes(2);
+  });
+
   it('ends the stream, or the pause before it, with the last payment', async () => {
     const { spark, opened } = streams();
     spark.watch(watched());

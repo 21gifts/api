@@ -1700,7 +1700,7 @@ With `wait` (a larger one counts as 25) it is held while the status is
 | `PAYMENT_NOT_PENDING`     | **404** | The payment is accepted, paid, or ended, or less than 30 s remain.                              |
 | `INTERNAL_ERROR`          | **500** | A store failed (logs `lnurl_server.failed`).                                                    |
 | `PROOF_PENDING`           | **503** | The proof is not decided yet, also when a store failed at the proof.                            |
-| `RATE_LIMITED`            | **503** | Over the client limit, or the payment has 10 sets of EVM or 100 of other details.               |
+| `RATE_LIMITED`            | **503** | Over the client limit, or over the details limits of the client or of the payment.              |
 | `TEMPORARILY_UNAVAILABLE` | **503** | Another payment of the amount is being confirmed.                                               |
 
 ### `GET /lnurlp/cb/:username`

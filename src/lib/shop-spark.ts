@@ -11,8 +11,10 @@ import { normalizedTransfer } from '@/lib/wallet-transfer-worker';
 
 /** Data a read returned proves for this long that the viewer reads the wallet (one pass a minute). */
 const EVIDENCE_MAX_AGE_MS = 10 * 60_000;
-/** An event stream is opened again after this time: the operator sends no sign of life. */
+/** An event stream is opened again after this time, for an operator that sends no heartbeat. */
 const WATCH_RENEW_MS = 5 * 60_000;
+/** The operator sends a heartbeat every 5 s; a stream this long without one is broken. */
+const WATCH_SILENT_MS = 15_000;
 /** A stream that held this long counts as good: the pauses after a break start small again. */
 const WATCH_STABLE_MS = 30_000;
 /** Longest pause before a broken stream is opened again (the first one is 1 s). */
@@ -152,8 +154,8 @@ interface WalletStream {
   /** The payments it serves, by payment id. */
   payments: Map<string, ShopSparkWatch>;
   connected: boolean;
-  /** End the running stream, or the pause before the next one. */
-  stop: () => void;
+  /** End the running stream, or the pause before the next one; set as soon as it runs. */
+  stop?: () => void;
 }
 
 /**
@@ -178,6 +180,11 @@ function walletStreams(
     });
     stream.stop = () => end.abort();
     const renewal = setTimeout(stream.stop, WATCH_RENEW_MS);
+    let silence: ReturnType<typeof setTimeout> | undefined;
+    let fail: (error: Error) => void;
+    const silent = new Promise<never>((_resolve, reject) => {
+      fail = reject;
+    });
     const read = async (): Promise<true> => {
       const viewer = await viewerOf(encodeSparkAddress(walletPubkey), walletPubkey);
       if (viewer?.watchTransfers === undefined) {
@@ -191,7 +198,13 @@ function walletStreams(
             return;
           }
           const payments = [...stream.payments.values()];
-          if (event.kind === 'connected') {
+          if (event.kind === 'heartbeat') {
+            clearTimeout(silence);
+            silence = setTimeout(
+              () => fail(new Error('The Spark event stream fell silent')),
+              WATCH_SILENT_MS,
+            );
+          } else if (event.kind === 'connected') {
             stream.connected = true;
             payments.forEach((payment) => payment.onConnected());
           } else {
@@ -203,7 +216,7 @@ function walletStreams(
       return true;
     };
     try {
-      return await Promise.race([ended, read()]);
+      return await Promise.race([ended, silent, read()]);
     } catch (error) {
       const denied = (error as { code?: unknown } | null)?.code === GRPC_PERMISSION_DENIED;
       logEvent('shop.spark.watch_failed', { ...errorLogFields(error), denied });
@@ -213,6 +226,8 @@ function walletStreams(
       return true;
     } finally {
       clearTimeout(renewal);
+      clearTimeout(silence);
+      end.abort();
       stream.connected = false;
     }
   };
@@ -258,7 +273,6 @@ function walletStreams(
         accountId: watch.accountId,
         payments: new Map([[paymentId, watch]]),
         connected: false,
-        stop: () => undefined,
       };
       streams.set(walletPubkey, stream);
       void run(walletPubkey, stream);
@@ -267,7 +281,7 @@ function walletStreams(
     unwatch: (walletPubkey, paymentId) => {
       const stream = streams.get(walletPubkey);
       if (stream?.payments.delete(paymentId) === true && stream.payments.size === 0) {
-        stream.stop();
+        stream.stop!();
       }
     },
   };
