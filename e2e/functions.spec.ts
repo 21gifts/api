@@ -1354,6 +1354,27 @@ test('Function: readClientRequestMeta — GET /info stores validated client head
   });
 });
 
+test('Function: readCheckedRequestMeta — the audit row holds the whole address the loopback proxy names, and none without one', async ({
+  request,
+}) => {
+  const named = 'e2e-checked-meta-named';
+  const unnamed = 'e2e-checked-meta-unnamed';
+  const client = { 'user-agent': named, 'cf-connecting-ip': '2001:db8:21:1::9' };
+  expect((await request.get('/info', { headers: client })).status()).toBe(200);
+  expect((await request.get('/info', { headers: { 'user-agent': unnamed } })).status()).toBe(200);
+  const listed = await request.get('/debug/api-log', {
+    headers: await operatorHeaders(request, 'read'),
+  });
+  expect(listed.status()).toBe(200);
+  const body = (await listed.json()) as {
+    logs: Array<{ userAgent: string | null; clientIp: string | null }>;
+  };
+  const loggedFor = (agent: string): string | null | undefined =>
+    body.logs.find((log) => log.userAgent === agent)?.clientIp;
+  expect(loggedFor(named)).toBe('2001:db8:21:1::9');
+  expect(loggedFor(unnamed)).toBeNull();
+});
+
 test('Function: presentClientFields — POST /diagnostics stores present client headers', async ({
   request,
 }) => {

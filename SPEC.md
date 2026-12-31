@@ -5847,8 +5847,11 @@ session account when `authKind` is `session`; otherwise JSON `null`.
 operator login with SSH keys (`authKind` `debug`); every other request has JSON `null`.
 `clientIp`, `clientCountry`, `cfRay`, `userAgent`, `acceptLanguage`, and
 `origin` are always present and are JSON `null` when that header is missing
-or fails validation. `clientIp` is `CF-Connecting-IP` only when it is an
-IPv4 or IPv6 address. `clientCountry` is `CF-IPCountry`, uppercased, when it
+or fails validation. `clientIp` is the checked client address:
+`CF-Connecting-IP` when it is an IPv4 or IPv6 address and the transport peer is
+a trusted proxy (`TRUSTED_PROXY_CIDRS`), otherwise the address of a peer that is
+no trusted proxy, whatever the header says. It is JSON `null` when a trusted
+proxy names no valid client or the peer is unknown. `clientCountry` is `CF-IPCountry`, uppercased, when it
 is two letters or digits. `cfRay` is `CF-Ray` when it is 16 hex digits, a
 hyphen, and three letters. `userAgent` and `acceptLanguage` are those
 headers with controls removed and at most 200 characters. `origin` is an

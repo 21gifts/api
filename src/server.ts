@@ -760,7 +760,7 @@ export function createApp(deps: AppDeps = {}): Hono {
 
   const app = new Hono();
 
-  app.use('*', requestLog({ apiLogStore, authStore: store, operatorLogin, now }));
+  app.use('*', requestLog({ apiLogStore, authStore: store, trustedProxies, operatorLogin, now }));
   // NIP-05 must stay CORS `*` for any Origin (Damus / browsers). Register this
   // before the restrictive allowlist cors so `*` is applied last on the way out
   // (Hono middleware registered first wraps later middleware).
@@ -1038,7 +1038,7 @@ export function createApp(deps: AppDeps = {}): Hono {
     '/debug/diagnostics',
     debugDiagnosticsRoutes({ store: diagnosticStore, operatorLogin }),
   );
-  app.route('/diagnostics', diagnosticsRoutes({ store: diagnosticStore, now }));
+  app.route('/diagnostics', diagnosticsRoutes({ store: diagnosticStore, trustedProxies, now }));
   app.route(
     '/debug/db',
     debugDbRoutes({
