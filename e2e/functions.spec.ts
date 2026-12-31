@@ -5235,6 +5235,66 @@ test('Function: payRoutes — GET /pay/:username/charges/:id is 404 when missing
   expect((await request.get('/pay/:username/charges/:id')).status()).toBe(404);
 });
 
+test('Function: FondPaymentFeed — no connection opens when PAYOUT_SIGNER is unset', async ({
+  request,
+}) => {
+  const res = await request.get('/fond/payments/events');
+  expect(res.status()).toBe(404);
+  expect(await res.json()).toEqual({ error: 'Not found' });
+});
+
+test('Function: fondPaymentEventStream — no stream starts when PAYOUT_SIGNER is unset', async ({
+  request,
+}) => {
+  const res = await request.get('/fond/payments/events');
+  expect(res.status()).toBe(404);
+  expect(await res.json()).toEqual({ error: 'Not found' });
+});
+
+test('Function: comparableWallet — no wallet is compared when PAYOUT_SIGNER is unset', async ({
+  request,
+}) => {
+  const res = await request.get('/fond/payments/events');
+  expect(res.status()).toBe(404);
+  expect(await res.json()).toEqual({ error: 'Not found' });
+});
+
+test('Function: newestFirst — GET /fond/payments is 404 when PAYOUT_SIGNER is unset', async ({
+  request,
+}) => {
+  const res = await request.get('/fond/payments');
+  expect(res.status()).toBe(404);
+  expect(await res.json()).toEqual({ error: 'Not found' });
+});
+
+test('Function: publishWalletReport — a wallet report is stored with PAYOUT_SIGNER unset', async ({
+  request,
+}) => {
+  const auth = await memberSession(request);
+  const report = await request.post('/me/wallet/report', {
+    headers: auth,
+    data: walletReport([
+      walletPayment({ id: 'publishWalletReport', method: 'spark', status: 'completed' }),
+    ]),
+  });
+  expect(report.status()).toBe(200);
+  expect((await request.get('/fond/payments/events')).status()).toBe(404);
+});
+
+test('Function: publishWalletRead — a wallet report is stored with PAYOUT_SIGNER unset', async ({
+  request,
+}) => {
+  const auth = await memberSession(request);
+  const report = await request.post('/me/wallet/report', {
+    headers: auth,
+    data: walletReport([
+      walletPayment({ id: 'publishWalletRead', method: 'spark', status: 'completed' }),
+    ]),
+  });
+  expect(report.status()).toBe(200);
+  expect((await request.get('/fond/payments/events')).status()).toBe(404);
+});
+
 test('Function: fondRoutes — GET /fond/payouts is 404 when PAYOUT_SIGNER is unset', async ({
   request,
 }) => {

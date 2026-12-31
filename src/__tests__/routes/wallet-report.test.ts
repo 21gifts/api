@@ -7,7 +7,11 @@ import { InMemoryMessageStore } from '@/lib/message-store';
 import { InMemoryPosStore } from '@/lib/pos-store';
 import type { WalletStore } from '@/lib/wallet-store';
 import { InMemoryWalletStore, PostgresWalletStore } from '@/lib/wallet-store';
-import { WALLET_REPORT_BODY_LIMIT_BYTES, walletReportRoutes } from '@/routes/wallet-report';
+import {
+  WALLET_REPORT_BODY_LIMIT_BYTES,
+  walletReportRoutes,
+  type WalletReportRouteDeps,
+} from '@/routes/wallet-report';
 
 const ACCOUNT = '11111111-1111-4111-8111-111111111111';
 const TOKEN = 'wallet-token';
@@ -70,6 +74,7 @@ async function mount(
     posStore?: InMemoryPosStore;
     limiter?: IpRateLimiter;
     auth?: InMemoryAuthStore;
+    onReport?: WalletReportRouteDeps['onReport'];
   } = {},
 ): Promise<{ app: Hono; walletStore: WalletStore }> {
   const walletStore = options.walletStore ?? new InMemoryWalletStore();
@@ -82,6 +87,7 @@ async function mount(
       posStore: options.posStore ?? new InMemoryPosStore(),
       now: options.now ?? (() => START),
       ...(options.limiter === undefined ? {} : { limiter: options.limiter }),
+      ...(options.onReport === undefined ? {} : { onReport: options.onReport }),
     }),
   );
   return { app, walletStore };
@@ -104,6 +110,20 @@ afterEach(() => {
 });
 
 describe('POST /me/wallet/report', () => {
+  it('tells of a report after it is stored', async () => {
+    const walletStore = new InMemoryWalletStore();
+    const stored: number[] = [];
+    const onReport = vi.fn((accountId: string) => {
+      void walletStore
+        .listPayments(accountId, 10, undefined)
+        .then((payments) => stored.push(payments.length));
+    });
+    const { app } = await mount({ walletStore, onReport });
+    expect((await post(app, body({ payments: [reported()] }))).status).toBe(200);
+    expect(onReport).toHaveBeenCalledWith(ACCOUNT, [expect.objectContaining({ paymentId: 'p1' })]);
+    await vi.waitFor(() => expect(stored).toEqual([1]));
+  });
+
   it('returns 401 before reading the body for missing or invalid sessions', async () => {
     const { app } = await mount();
     const missing = await post(app, body(), { 'content-type': 'application/json' });

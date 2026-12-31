@@ -6,7 +6,8 @@
  * payouts are being paid. `GET /summary` is public and reads the Fond
  * account's completed wallet totals, latest balance snapshot, and paid
  * payouts. `GET /payments` is public and lists the account's completed
- * payments. The other routes are the member session of the single `fond`
+ * payments. `GET /payments/events` is public and tells an open connection when
+ * that list changes. The other routes are the member session of the single `fond`
  * account that pays the queued instructions from its own in-app wallet. The
  * API decides every payout in the ping path. Those routes only request the
  * recipient invoice and convert the stored USD amount at the current spot.
@@ -34,6 +35,12 @@ import {
   type FondPayoutRow,
   type FondPayoutStore,
 } from '@/lib/fond-payout-store';
+import {
+  FOND_EVENTS_MAX_CONNECTIONS,
+  comparableWallet,
+  fondPaymentEventStream,
+  type FondPaymentFeed,
+} from '@/lib/fond-payment-feed';
 import type { FetchFn } from '@/lib/lnurlp';
 import { logEvent } from '@/lib/log';
 import { addUtcDays } from '@/lib/member-habit';
@@ -42,6 +49,7 @@ import { accountByReceivingAddress } from '@/lib/receiving-address';
 import { encodeSparkInvoice, uuidV7 } from '@/lib/spark-invoice';
 import { normalizeUuid } from '@/lib/uuid';
 import type { WalletPaymentRecord, WalletStore } from '@/lib/wallet-store';
+import { newestFirst, type ObservedPaymentStore } from '@/lib/wallet-transfer-store';
 import { bearerToken } from '@/routes/me';
 import {
   issueGiftInvoice,
@@ -57,6 +65,12 @@ export interface FondRouteDeps {
   fondPayoutStore: FondPayoutStore;
   /** Wallet snapshots and payments of the Fond account. */
   walletStore: WalletStore;
+  /** Completed payments the server saw at the source and the wallet has not reported yet. */
+  observedPayments: ObservedPaymentStore;
+  /** Tells open connections that the payment list changed. */
+  paymentFeed: FondPaymentFeed;
+  /** Compares one wallet with the source now; omitted when the server cannot read wallets. */
+  compareWallet?: (walletPubkey: string) => Promise<boolean>;
   /** `PAYOUT_SIGNER`; only `fond` mounts the surface. */
   payoutSigner: PayoutSigner;
   /** `FOND_USERNAME`; the one account allowed on the surface. */
@@ -110,6 +124,13 @@ const SUMMARY_UNAVAILABLE = 'Fond summary is unavailable';
 /** `503` body when the Fond payment list or its counterparty lookup throws. */
 const PAYMENTS_UNAVAILABLE = 'Fond payments are unavailable';
 
+/** Headers of the `GET /fond/payments/events` stream; the last one keeps a proxy from holding it back. */
+const EVENT_STREAM_HEADERS = {
+  ...FOND_NO_STORE,
+  'Content-Type': 'text/event-stream; charset=utf-8',
+  'X-Accel-Buffering': 'no',
+} as const;
+
 /** Completed payments in one `GET /fond/payments` page. */
 const PAYMENTS_PAGE_SIZE = 50;
 
@@ -118,6 +139,19 @@ const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
 
 /** Public payment id: first 16 lowercase hex characters of its HMAC-SHA-256 digest. */
 const PUBLIC_PAYMENT_ID_RE = /^[0-9a-f]{16}$/;
+
+/** What the list needs of a payment, reported by the wallet or only observed at the source. */
+type ListedPayment = Pick<
+  WalletPaymentRecord,
+  | 'paymentId'
+  | 'direction'
+  | 'amountSats'
+  | 'paidAt'
+  | 'category'
+  | 'counterpartyAccountId'
+  | 'paymentHash'
+  | 'invoice'
+>;
 
 /** Exclusive `(paidAt, public id)` position of a `GET /fond/payments` page. */
 interface FondPaymentsCursor {
@@ -156,7 +190,7 @@ interface FondPaymentListRow {
  * @param key - Server secret used to derive the public id.
  * @returns Canonical unpadded base64url JSON `{ paidAt, id }` with only the public id.
  */
-function encodeFondPaymentsCursor(row: WalletPaymentRecord, key: string): string {
+function encodeFondPaymentsCursor(row: ListedPayment, key: string): string {
   return Buffer.from(
     JSON.stringify({
       paidAt: row.paidAt.toISOString(),
@@ -233,24 +267,78 @@ function publicPaymentId(paymentId: string, key: string): string {
 
 /** The completed payment whose public id a cursor names, if any. */
 function cursorPayment(
-  rows: readonly WalletPaymentRecord[],
+  rows: readonly ListedPayment[],
   id: string,
   key: string,
-): WalletPaymentRecord | null {
+): ListedPayment | null {
   return rows.find((row) => publicPaymentId(row.paymentId, key) === id) ?? null;
 }
 
 /**
- * Project a stored payment to the public Fond list row.
+ * Completed payments of the Fond, newest first: what its wallet reported, and
+ * what the server saw at the source before the report arrived. An observed row
+ * names nobody, because only a report tells a direct transfer from a payment
+ * out of a conversation.
  *
- * @param row - Completed stored payment.
+ * @param deps - Route collaborators.
+ * @param account - Fond account.
+ * @param limit - Maximum rows.
+ * @param window - Exclusive keyset position, or the exact time to look at.
+ * @returns At most `limit` rows, each payment once.
+ */
+async function completedPayments(
+  deps: FondRouteDeps,
+  account: Account,
+  limit: number,
+  window: { after?: { paidAt: Date; paymentId: string } | undefined; paidAt?: Date },
+): Promise<ListedPayment[]> {
+  const reported = await deps.walletStore.listPayments(account.id, limit, window.after, {
+    status: 'completed',
+    ...(window.paidAt === undefined ? {} : { paidAt: window.paidAt }),
+  });
+  const wallet = comparableWallet(account);
+  if (wallet === null) {
+    return reported;
+  }
+  const observed = await deps.observedPayments.listObservedPayments(account.id, wallet, limit, {
+    ...window,
+    // A full page needs no row older than its last one.
+    since: reported.length < limit ? undefined : reported[reported.length - 1]?.paidAt,
+  });
+  const rows: ListedPayment[] = [
+    ...reported,
+    ...observed.map((payment) => ({
+      paymentId: payment.id,
+      direction: payment.direction,
+      amountSats: payment.amountSats,
+      paidAt: payment.paidAt,
+      category: 'unknown' as const,
+      counterpartyAccountId: null,
+      paymentHash: null,
+      invoice: payment.sparkInvoice,
+    })),
+  ];
+  return rows
+    .sort((left, right) =>
+      newestFirst(
+        { paidAt: left.paidAt, id: left.paymentId },
+        { paidAt: right.paidAt, id: right.paymentId },
+      ),
+    )
+    .slice(0, limit);
+}
+
+/**
+ * Project a payment to the public Fond list row.
+ *
+ * @param row - Completed payment.
  * @param counterparties - Known non-platform accounts by id.
  * @param paidUsd - Stored USD amount of each outgoing row's paid payout, by hash or invoice.
  * @param publicIdKey - Server secret used to derive the public id.
  * @returns Only the public id, direction, amount, time, counterparty, and stored fiat.
  */
 function publicPaymentRow(
-  row: WalletPaymentRecord,
+  row: ListedPayment,
   counterparties: ReadonlyMap<string, FondPaymentCounterparty>,
   paidUsd: ReadonlyMap<string, string>,
   publicIdKey: string,
@@ -503,10 +591,10 @@ async function payoutSparkInvoice(
 /**
  * Build the `/fond` route group.
  *
- * `GET /health`, `GET /summary`, and `GET /payments` are public and do not
- * read a session. The other routes are the fond payer's session routes.
+ * `GET /health`, `GET /summary`, `GET /payments`, and `GET /payments/events`
+ * are public and do not read a session. The other routes are the fond payer's session routes.
  *
- * @param deps - Auth, queue, wallet, switch, username, clock, fetch, LNURL
+ * @param deps - Auth, queue, wallet, payment feed, switch, username, clock, fetch, LNURL
  *   config, free-payment switch, and the extracted issue collaborators.
  * @returns Hono app mounted at `/fond`.
  */
@@ -624,24 +712,18 @@ export function fondRoutes(deps: FondRouteDeps): Hono {
         }
         let keyset: { paidAt: Date; paymentId: string } | undefined;
         if (before !== null) {
-          const matching = await deps.walletStore.listPayments(
-            account.id,
-            Number.MAX_SAFE_INTEGER,
-            undefined,
-            { status: 'completed', paidAt: before.paidAt },
-          );
+          const matching = await completedPayments(deps, account, Number.MAX_SAFE_INTEGER, {
+            paidAt: before.paidAt,
+          });
           const cursorRow = cursorPayment(matching, before.id, publicPaymentIdKey);
           if (cursorRow === null) {
             return c.json({ error: 'Invalid cursor' }, 400, FOND_NO_STORE);
           }
           keyset = { paidAt: cursorRow.paidAt, paymentId: cursorRow.paymentId };
         }
-        const rows = await deps.walletStore.listPayments(
-          account.id,
-          PAYMENTS_PAGE_SIZE + 1,
-          keyset,
-          { status: 'completed' },
-        );
+        const rows = await completedPayments(deps, account, PAYMENTS_PAGE_SIZE + 1, {
+          after: keyset,
+        });
         const hasMore = rows.length > PAYMENTS_PAGE_SIZE;
         const page = rows.slice(0, PAYMENTS_PAGE_SIZE);
         const counterpartyIds = [
@@ -688,10 +770,7 @@ export function fondRoutes(deps: FondRouteDeps): Hono {
                 outgoingInvoices,
               );
         const next = hasMore
-          ? encodeFondPaymentsCursor(
-              page[page.length - 1] as WalletPaymentRecord,
-              publicPaymentIdKey,
-            )
+          ? encodeFondPaymentsCursor(page[page.length - 1] as ListedPayment, publicPaymentIdKey)
           : null;
         return c.json(
           {
@@ -707,6 +786,24 @@ export function fondRoutes(deps: FondRouteDeps): Hono {
         logEvent('fond.payments.failed');
         return c.json({ error: PAYMENTS_UNAVAILABLE }, 503, FOND_NO_STORE);
       }
+    })
+    .get('/payments/events', (c) => {
+      if (deps.payoutSigner !== 'fond') {
+        return c.json({ error: 'Not found' }, 404, FOND_NO_STORE);
+      }
+      if (publicPaymentIdKey === '' || deps.paymentFeed.size >= FOND_EVENTS_MAX_CONNECTIONS) {
+        logEvent('fond.payments.events_unavailable');
+        return c.json({ error: PAYMENTS_UNAVAILABLE }, 503, FOND_NO_STORE);
+      }
+      const compare = async (): Promise<boolean> => {
+        const account = await deps.authStore.getAccountByUsername(deps.fondUsername);
+        const wallet =
+          account !== undefined && canSignFondPayouts(account, deps.fondUsername)
+            ? comparableWallet(account)
+            : null;
+        return wallet !== null && (await deps.compareWallet?.(wallet)) === true;
+      };
+      return c.body(fondPaymentEventStream(deps.paymentFeed, compare), 200, EVENT_STREAM_HEADERS);
     })
     .get('/payouts', async (c) => {
       if (deps.payoutSigner !== 'fond') {

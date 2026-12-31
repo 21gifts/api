@@ -10,6 +10,7 @@ import {
   type FondPayoutEnqueue,
   type FondPayoutRow,
 } from '@/lib/fond-payout-store';
+import { FOND_EVENTS_MAX_CONNECTIONS, FondPaymentFeed } from '@/lib/fond-payment-feed';
 import { InMemoryFundingStore } from '@/lib/funding-store';
 import { InMemoryDailyRosterStore } from '@/lib/daily-roster-store';
 import { InMemoryFxSpotStore } from '@/lib/fx-spot-store';
@@ -24,7 +25,11 @@ import {
   type WalletPaymentRecord,
   type WalletStore,
 } from '@/lib/wallet-store';
-import type { WalletTransferStore } from '@/lib/wallet-transfer-store';
+import {
+  InMemoryWalletTransferStore,
+  type WalletTransferRecord,
+  type WalletTransferStore,
+} from '@/lib/wallet-transfer-store';
 import { fondRoutes } from '@/routes/fond';
 import { issueGiftInvoice } from '@/routes/invoices';
 
@@ -202,6 +207,8 @@ interface AppOptions {
   freePayments?: boolean;
   randomBytes?: (length: number) => Uint8Array;
   spendApiToken?: string | null;
+  paymentFeed?: FondPaymentFeed;
+  compareWallet?: (walletPubkey: string) => Promise<boolean>;
 }
 
 async function makeApp(options: AppOptions = {}): Promise<{
@@ -209,6 +216,7 @@ async function makeApp(options: AppOptions = {}): Promise<{
   auth: InMemoryAuthStore;
   payouts: InMemoryFondPayoutStore;
   walletStore: WalletStore;
+  transfers: InMemoryWalletTransferStore;
   invoices: InMemoryInvoiceStore;
   messages: InMemoryMessageStore;
 }> {
@@ -236,6 +244,9 @@ async function makeApp(options: AppOptions = {}): Promise<{
   }
   const payouts = options.payoutStore ?? new InMemoryFondPayoutStore(now);
   const walletStore: WalletStore = options.walletStore ?? new InMemoryWalletStore();
+  const transfers = new InMemoryWalletTransferStore({
+    completedReports: (accountId, keys) => walletStore.findCompletedPayments(accountId, keys),
+  });
   const invoices = options.actionsStore ?? new InMemoryInvoiceStore();
   const messages = options.messageStore ?? new InMemoryMessageStore();
   const fetchImpl = options.fetchImpl ?? (async () => new Response(null, { status: 500 }));
@@ -247,6 +258,9 @@ async function makeApp(options: AppOptions = {}): Promise<{
       authStore: auth,
       fondPayoutStore: payouts,
       walletStore,
+      observedPayments: transfers,
+      paymentFeed: options.paymentFeed ?? new FondPaymentFeed(),
+      ...(options.compareWallet === undefined ? {} : { compareWallet: options.compareWallet }),
       payoutSigner: options.signer ?? 'fond',
       fondUsername: FOND,
       spendApiToken,
@@ -280,6 +294,7 @@ async function makeApp(options: AppOptions = {}): Promise<{
     auth,
     payouts,
     walletStore,
+    transfers,
     invoices,
     messages,
   };
@@ -473,6 +488,8 @@ describe('fondRoutes switch and auth', () => {
         authStore: platformAuth,
         fondPayoutStore: new InMemoryFondPayoutStore(),
         walletStore: new InMemoryWalletStore(),
+        observedPayments: new InMemoryWalletTransferStore(),
+        paymentFeed: new FondPaymentFeed(),
         payoutSigner: 'fond',
         fondUsername: FOND,
         spendApiToken: SPEND_API_TOKEN,
@@ -3136,5 +3153,196 @@ describe('PUT /fond/deposit-address', () => {
     expect(res.status).toBe(200);
     expect(lookup).not.toHaveBeenCalled();
     expect(await payouts.depositAddress('fond-account')).toBe(P2WPKH);
+  });
+});
+
+describe('GET /fond/payments with payments the wallet has not reported', () => {
+  const WALLET = `02${'cd'.repeat(32)}`;
+  const at = (second: number): Date => new Date(NOW - second * 1000);
+
+  function transferRow(partial: Partial<WalletTransferRecord>): WalletTransferRecord {
+    return {
+      accountId: 'fond-account',
+      walletPubkey: WALLET,
+      transferId: 't',
+      direction: 'in',
+      type: 'transfer',
+      status: 'completed',
+      amountSats: 5,
+      counterpartyPubkey: RECIPIENT_SPARK_PUBKEY,
+      counterpartyPubkeys: [RECIPIENT_SPARK_PUBKEY],
+      sparkInvoice: null,
+      transferCreatedAt: at(0),
+      transferUpdatedAt: null,
+      seenAt: at(0),
+      ...partial,
+    };
+  }
+
+  async function withWallet(
+    options: AppOptions = {},
+  ): Promise<Awaited<ReturnType<typeof makeApp>>> {
+    const made = await makeApp(options);
+    await made.auth.claimSparkPubkey('fond-account', WALLET);
+    await made.auth.markSparkPubkeyVerified('fond-account', WALLET, FOND, 1);
+    return made;
+  }
+
+  interface Page {
+    payments: Array<{ amountSats: number; counterparty: unknown; storedFiat: unknown }>;
+    next: string | null;
+  }
+
+  async function page(app: Hono, before: string | null = null): Promise<Page> {
+    const res = await app.request(
+      `/fond/payments${before === null ? '' : `?before=${encodeURIComponent(before)}`}`,
+    );
+    expect(res.status).toBe(200);
+    return (await res.json()) as Page;
+  }
+
+  it('shows an observed payment without a name, and once after its report', async () => {
+    const { app, payouts, transfers, walletStore } = await withWallet();
+    await payouts.enqueue(rowInput({ id: 'paid' }));
+    await payouts.claimForInvoice('paid', TODAY);
+    await payouts.setInvoiced('paid', {
+      invoiceId: 'inv-paid',
+      paymentHash: HASH,
+      bolt11: BOLT11,
+      sparkInvoice: 'spark1paid',
+      amountMsat: 5_000,
+    });
+    await payouts.claimSettlement('paid');
+    await payouts.markPaid('paid');
+    await transfers.upsertTransfer(
+      transferRow({ transferId: 'out', direction: 'out', sparkInvoice: 'spark1paid' }),
+    );
+    await walletStore.upsertPayments([walletPayment({ paymentId: 'old', paidAt: at(9) })]);
+    expect(await page(app)).toMatchObject({
+      payments: [
+        { amountSats: 5, counterparty: null, storedFiat: { currency: 'USD', amount: '1.00' } },
+        { amountSats: 21 },
+      ],
+      next: null,
+    });
+    await walletStore.upsertPayments([
+      walletPayment({ paymentId: 'out', direction: 'out', amountSats: 5, paidAt: at(0) }),
+    ]);
+    expect((await page(app)).payments).toHaveLength(2);
+  });
+
+  it('pages over reported and observed payments in one order', async () => {
+    const { app, transfers, walletStore } = await withWallet();
+    for (let i = 0; i < 60; i += 1) {
+      if (i % 2 === 0) {
+        await transfers.upsertTransfer(
+          transferRow({ transferId: `p${i}`, amountSats: i + 1, transferCreatedAt: at(i) }),
+        );
+      } else {
+        await walletStore.upsertPayments([
+          walletPayment({ paymentId: `p${i}`, amountSats: i + 1, paidAt: at(i) }),
+        ]);
+      }
+    }
+    const first = await page(app);
+    expect(first.payments.map((row) => row.amountSats)).toEqual(
+      Array.from({ length: 50 }, (_, i) => i + 1),
+    );
+    const second = await page(app, first.next);
+    expect(second.payments.map((row) => row.amountSats)).toEqual(
+      Array.from({ length: 10 }, (_, i) => i + 51),
+    );
+    expect(second.next).toBeNull();
+  });
+
+  it('reads no observed payment older than a full page of reported ones', async () => {
+    const { app, transfers, walletStore } = await withWallet();
+    await walletStore.upsertPayments(
+      Array.from({ length: 51 }, (_, i) => walletPayment({ paymentId: `p${i}`, paidAt: at(i) })),
+    );
+    const list = vi.spyOn(transfers, 'listObservedPayments');
+    await page(app);
+    expect(list).toHaveBeenCalledWith('fond-account', WALLET, 51, {
+      after: undefined,
+      since: at(50),
+    });
+  });
+});
+
+describe('GET /fond/payments/events', () => {
+  const WALLET = `02${'cd'.repeat(32)}`;
+
+  async function opened(res: Response): Promise<{
+    next: () => Promise<string>;
+    end: () => Promise<void>;
+  }> {
+    const reader = (res.body as ReadableStream<Uint8Array>).getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe('retry: 1000\n\n');
+    return {
+      next: async () => new TextDecoder().decode((await reader.read()).value),
+      end: () => reader.cancel(),
+    };
+  }
+
+  it('returns 404 unless PAYOUT_SIGNER is fond', async () => {
+    const { app } = await makeApp({ signer: 'none' });
+    const res = await app.request('/fond/payments/events');
+    expect(res.status).toBe(404);
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+  });
+
+  it('returns 503 without the public-id key or a free connection', async () => {
+    const events = captureEvents();
+    const { app } = await makeApp({ spendApiToken: null });
+    expect((await app.request('/fond/payments/events')).status).toBe(503);
+    const paymentFeed = new FondPaymentFeed();
+    for (let i = 0; i < FOND_EVENTS_MAX_CONNECTIONS; i += 1) {
+      paymentFeed.subscribe(() => undefined);
+    }
+    const full = await makeApp({ paymentFeed });
+    const res = await full.app.request('/fond/payments/events');
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ error: 'Fond payments are unavailable' });
+    expect(events).toEqual([
+      'fond.payments.events_unavailable',
+      'fond.payments.events_unavailable',
+    ]);
+  });
+
+  it('compares the verified wallet at once and pushes every change', async () => {
+    const paymentFeed = new FondPaymentFeed();
+    const compareWallet = vi.fn(async () => true);
+    const { app, auth } = await makeApp({ paymentFeed, compareWallet });
+    await auth.claimSparkPubkey('fond-account', WALLET);
+    await auth.markSparkPubkeyVerified('fond-account', WALLET, FOND, 1);
+    const res = await app.request('/fond/payments/events');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Content-Type')).toBe('text/event-stream; charset=utf-8');
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+    expect(res.headers.get('X-Accel-Buffering')).toBe('no');
+    const stream = await opened(res);
+    expect(await stream.next()).toBe('event: compared\ndata: {"ok":true}\n\n');
+    expect(compareWallet.mock.calls).toEqual([[WALLET]]);
+    paymentFeed.publish();
+    expect(await stream.next()).toBe('event: payments\ndata: {}\n\n');
+    await stream.end();
+    expect(paymentFeed.size).toBe(0);
+  });
+
+  it.each([
+    ['the wallet is not verified', {}, false],
+    ['there is no Fond account', { seedFond: false }, false],
+    ['the server cannot read wallets', {}, true],
+  ] as const)('says that nothing was compared when %s', async (_name, options, verify) => {
+    const compareWallet = vi.fn(async () => true);
+    const { app, auth } = await makeApp(verify ? options : { ...options, compareWallet });
+    if (verify) {
+      await auth.claimSparkPubkey('fond-account', WALLET);
+      await auth.markSparkPubkeyVerified('fond-account', WALLET, FOND, 1);
+    }
+    const stream = await opened(await app.request('/fond/payments/events'));
+    expect(await stream.next()).toBe('event: compared\ndata: {"ok":false}\n\n');
+    expect(compareWallet).not.toHaveBeenCalled();
+    await stream.end();
   });
 });

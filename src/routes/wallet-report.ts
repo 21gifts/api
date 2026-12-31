@@ -43,6 +43,8 @@ export interface WalletReportRouteDeps {
   lnurlServer?: LnurlServerConfig;
   /** Clock returning epoch milliseconds. */
   now: () => number;
+  /** Hears of every stored report; a report is the event of the public Fond payment list. */
+  onReport?: (accountId: string, payments: readonly WalletPaymentRecord[]) => void;
   /** Optional injected per-account limiter. */
   limiter?: IpRateLimiter;
 }
@@ -129,6 +131,7 @@ export function walletReportRoutes(deps: WalletReportRouteDeps): Hono {
         receivedAt: seenAt,
       });
       await deps.walletStore.upsertPayments(records);
+      deps.onReport?.(account.id, records);
       return c.json({ acknowledgedIds: records.map((row) => row.paymentId) }, 200);
     } catch {
       logEvent('wallet_report.write.failed', { accountId: account.id });

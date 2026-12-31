@@ -160,6 +160,7 @@ describe('runFondPaidTick', () => {
     const store = new InMemoryFondPayoutStore(() => NOW);
     await invoiced(store, { sparkInvoice: SPARK, address: 'ada@example.com' });
     const net = network(new Map([[SPARK, 2]]), new Map([[HASH, settled]]));
+    const onPaid = vi.fn();
     await runFondPaidTick({
       store,
       lnurlServer: LNURL,
@@ -168,7 +169,9 @@ describe('runFondPaidTick', () => {
       now: () => NOW,
       fondUsername: FOND_USERNAME,
       actions: actions(),
+      onPaid,
     });
+    expect(onPaid).toHaveBeenCalledTimes(1);
 
     expect(net.sparkBatches).toEqual([[SPARK]]);
     expect(net.verified).toEqual([]);
@@ -543,6 +546,7 @@ describe('runFondPaidTick', () => {
     clock = NOW + FOND_CLAIM_LEASE_MS + 1;
     const lookup = vi.fn(async () => true);
     const net = network(new Map(), new Map([[HASH, settled]]));
+    const onPaid = vi.fn();
     await runFondPaidTick({
       store,
       lnurlServer: LNURL,
@@ -550,7 +554,9 @@ describe('runFondPaidTick', () => {
       now: () => clock,
       fondUsername: FOND_USERNAME,
       actions: actions({ hasOutboundInvoice: lookup }),
+      onPaid,
     });
+    expect(onPaid).toHaveBeenCalledTimes(1);
     expect(lookup).toHaveBeenCalledWith(BOLT11);
     expect((await store.get('row-a'))?.status).toBe('paid');
     expect(mockedSettle).not.toHaveBeenCalled();

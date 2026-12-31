@@ -5152,6 +5152,36 @@ describe('GET /pos received without a till charge in Postgres', () => {
         'before',
       ]);
       expect(await read(2)).toEqual(['future-edge', 'ln']);
+
+      // Completed payments of one wallet that no completed report of the same direction brought.
+      const second = (date: Date): Date => new Date(Math.floor(date.getTime() / 1000) * 1000);
+      const observed = async (
+        limit: number,
+        window?: Parameters<PostgresWalletTransferStore['listObservedPayments']>[3],
+      ): Promise<string[]> =>
+        (await transfers.listObservedPayments(shopId, shopKey, limit, window)).map((entry) =>
+          entry.id.slice(prefix.length + 1),
+        );
+      expect(await observed(2)).toEqual(['future', 'future-edge']);
+      expect(
+        await observed(2, {
+          after: { paidAt: second(at(-5)), paymentId: id('future-edge') },
+          since: second(at(5)),
+        }),
+      ).toEqual(['self', 'from-previous']);
+      expect(await observed(9, { paidAt: second(at(13)) })).toEqual([]);
+      expect(await observed(9, { paidAt: second(at(15)) })).toEqual(['ln-out-report']);
+      expect(
+        await transfers.listObservedPayments(shopId, shopKey, 1, { paidAt: second(at(10)) }),
+      ).toEqual([
+        {
+          id: id('ln'),
+          direction: 'in',
+          amountSats: 2100,
+          paidAt: second(at(10)),
+          sparkInvoice: null,
+        },
+      ]);
       const both = (
         await transfers.listTillReceipts({
           accountId: shopId,
