@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { bech32 } from '@scure/base';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { InMemoryAuthStore, type Account } from '@/lib/auth/store';
@@ -31,6 +32,7 @@ import {
   SHOP_METHODS,
   SHOP_LNURL_HEADERS,
   SHOP_CREATION_INSERT_LIMIT_MS,
+  SHOP_NOTICE_GRACE_MS,
   SHOP_SETTLE_FAST_INTERVAL_MS,
   SHOP_SETTLE_SLOW_INTERVAL_MS,
   ShopPayments,
@@ -116,12 +118,24 @@ function tagged(type: number, data: number[]): number[] {
   return [type, ...words(data.length, 2), ...data];
 }
 
-/** A BOLT11 that `light-bolt11-decoder` decodes (unsigned: the signature is zeros). */
-function bolt11For(sats: number, paymentHash: string, expirySeconds: number | null): string {
+/**
+ * A BOLT11 that `light-bolt11-decoder` decodes (unsigned: the signature is
+ * zeros). With `committed` its description hash is SHA-256 of that string.
+ */
+function bolt11For(
+  sats: number,
+  paymentHash: string,
+  expirySeconds: number | null,
+  committed: string | null = null,
+): string {
   const data = [
     ...words(1_700_000_000, 7),
     ...tagged(1, bech32.toWords(Buffer.from(paymentHash, 'hex'))),
   ];
+  if (committed !== null) {
+    const digest = createHash('sha256').update(committed, 'utf8').digest();
+    data.push(...tagged(23, bech32.toWords(digest)));
+  }
   if (expirySeconds !== null) {
     let length = 1;
     while (32 ** length <= expirySeconds) {
@@ -224,6 +238,8 @@ interface FakeNet {
   expirySec: number | null;
   invoiceStatus: number;
   prOverride: string | null;
+  /** String the invoice's description hash commits to, or `null` for no hash. */
+  committed: string | null;
   satsDelta: number;
   nextHash: string | null;
   issued: { pr: string; hash: string }[];
@@ -238,6 +254,7 @@ function newNet(): FakeNet {
     expirySec: 3600,
     invoiceStatus: 200,
     prOverride: null,
+    committed: METADATA,
     satsDelta: 0,
     nextHash: null,
     issued: [],
@@ -272,7 +289,9 @@ function fakeFetch(net: FakeNet) {
       const amount = Number(new URL(url).searchParams.get('amount'));
       const hash = net.nextHash ?? nextHash();
       net.nextHash = null;
-      const pr = net.prOverride ?? bolt11For(amount / 1000 + net.satsDelta, hash, net.expirySec);
+      const pr =
+        net.prOverride ??
+        bolt11For(amount / 1000 + net.satsDelta, hash, net.expirySec, net.committed);
       net.issued.push({ pr, hash });
       return Response.json({ pr });
     }
@@ -3076,6 +3095,71 @@ describe('creation procedure steps 1–8 (Creation procedure, By the payer, By a
       v2QuoteId: expect.any(String),
       paidBy: null,
     });
+    expect(eventsNamed('shop.alert.description_hash')).toEqual([]);
+  });
+
+  it.each([null, 'another string'])(
+    'alerts and still offers Lightning when the invoice commits to %s, not to the metadata',
+    async (committed) => {
+      const h = await setup();
+      h.net.committed = committed;
+      expect(await payerPayment(h)).toMatchObject({ status: 'open', metadata: METADATA });
+      expect(eventsNamed('shop.alert.description_hash')).toHaveLength(1);
+    },
+  );
+
+  it('settles a payment by the notice of its hash, once', async () => {
+    const h = await setup();
+    const payment = await payerPayment(h);
+    expect(await h.svc.settleNotice('ff'.repeat(32))).toBe(false);
+    expect(await h.svc.settleNotice(payment.paymentHash)).toBe(true);
+    expect(await h.svc.settleNotice(payment.paymentHash)).toBe(true);
+    expect(eventsNamed('shop.payment.paid')).toHaveLength(1);
+    expect(await h.store.transaction((tx) => tx.getPayment(payment.id))).toMatchObject({
+      status: 'paid',
+      paidBy: 'lightning',
+      nextSettleAt: null,
+    });
+    // The notice came: a missed one is never reported.
+    h.svc.reportMissedNotices(clock + SHOP_NOTICE_GRACE_MS);
+    expect(eventsNamed('shop.defect.notice_missed')).toEqual([]);
+  });
+
+  it('alerts for a notice of a closed payment and changes nothing', async () => {
+    const h = await setup();
+    const payment = await payerPayment(h);
+    await h.store.transaction((tx) =>
+      tx.updatePayment(
+        payment.id,
+        {},
+        { status: 'ended', endReason: 'window', closedAt: new Date(clock) },
+      ),
+    );
+    expect(await h.svc.settleNotice(payment.paymentHash)).toBe(true);
+    expect(eventsNamed('shop.alert.closed_settled')).toHaveLength(1);
+    expect(await h.store.transaction((tx) => tx.getPayment(payment.id))).toMatchObject({
+      status: 'ended',
+    });
+  });
+
+  it('fails a notice whose payment is gone, so the sender repeats it', async () => {
+    const h = await setup();
+    const payment = await payerPayment(h);
+    h.store.hooks.lockPayment = async () => null;
+    await expect(h.svc.settleNotice(payment.paymentHash)).rejects.toThrow('Shop payment moved');
+  });
+
+  it('reports a settlement whose notice did not come within 30 s, once', async () => {
+    const h = await setup();
+    const payment = await payerPayment(h);
+    await h.svc.applySettlement(payment.id, true, clock);
+    h.svc.reportMissedNotices(clock + SHOP_NOTICE_GRACE_MS - 1);
+    expect(eventsNamed('shop.defect.notice_missed')).toEqual([]);
+    h.svc.reportMissedNotices(clock + SHOP_NOTICE_GRACE_MS);
+    h.svc.reportMissedNotices(clock + SHOP_NOTICE_GRACE_MS);
+    expect(eventsNamed('shop.defect.notice_missed')).toMatchObject([
+      { fields: { paymentId: payment.id } },
+    ]);
   });
 
   it('step 3: route-list pairs that do not match the table are not requested', async () => {

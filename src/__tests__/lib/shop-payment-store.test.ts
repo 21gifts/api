@@ -730,6 +730,8 @@ describe('InMemoryShopPaymentStore', () => {
         uid(4),
         uid(3),
         uid(2),
+        // Paid by Spark: its BOLT11 stays payable, so it is still read.
+        uid(6),
         uid(1),
         uid(5),
       ]);
@@ -752,7 +754,7 @@ describe('InMemoryShopPaymentStore', () => {
             ]),
           )
         ).map((row) => row.id),
-      ).toEqual([uid(3), uid(2), uid(5), uid(1)]);
+      ).toEqual([uid(3), uid(2), uid(6), uid(5), uid(1)]);
       expect((await tx.duePayments('history', T0 + 10, 10)).map((row) => row.id)).toEqual([
         uid(6),
         uid(7),
@@ -1113,9 +1115,9 @@ describe('InMemoryShopPaymentStore', () => {
       await tx.closeDetails(uid(0x601), T0 + 1);
       await tx.closeDetails(uid(0x601), T0 + 2);
       await tx.closeDetails(uid(0x6ff), T0 + 2);
-      expect(
-        await tx.insertDetails(details({ id: uid(0x602), createdAt: new Date(T0 + 3) })),
-      ).toBe(true);
+      expect(await tx.insertDetails(details({ id: uid(0x602), createdAt: new Date(T0 + 3) }))).toBe(
+        true,
+      );
       expect(await tx.getDetails(uid(0x601))).toEqual(details({ closedAt: new Date(T0 + 1) }));
       expect(await tx.getDetails(uid(0x6ff))).toBeNull();
       expect((await tx.detailsOf(uid(1))).map((row) => row.id)).toEqual([
@@ -2166,14 +2168,7 @@ describe('PostgresShopPaymentStore', () => {
       expect(await t.insertSecondReceipt(receipt())).toBe(false);
     });
     expect(tx.calls[0]?.text).toMatch(/\$6\)\nON CONFLICT DO NOTHING\nRETURNING id$/);
-    expect(tx.calls[0]?.params).toEqual([
-      uid(0x901),
-      uid(1),
-      'spark',
-      'transfer-1',
-      2100,
-      ISO(0),
-    ]);
+    expect(tx.calls[0]?.params).toEqual([uid(0x901), uid(1), 'spark', 'transfer-1', 2100, ISO(0)]);
     expect(tx.calls[1]?.text).toMatch(/WHERE payment_id = \$1\nORDER BY created_at, id$/);
   });
 

@@ -127,14 +127,12 @@ export function wellKnownRoutes(deps: WellKnownRouteDeps): Hono {
       const username = normalizeUsername(c.req.param('username'));
       if (v2 !== undefined && isShopV2(c.req.queries())) {
         // Before the LNURL server call: a v2 scan reads the database only.
+        if (username === null) {
+          return shopV2Error('UNKNOWN_LINK');
+        }
         try {
-          const account =
-            username === null ? undefined : await deps.auth.getAccountByUsername(username);
-          if (
-            username === null ||
-            account === undefined ||
-            typeof account.sparkPubkeyVerifiedAt !== 'number'
-          ) {
+          const account = await deps.auth.getAccountByUsername(username);
+          if (account === undefined || typeof account.sparkPubkeyVerifiedAt !== 'number') {
             return shopV2Error('UNKNOWN_LINK');
           }
           const clientIp = readClientRequestMeta(c.req.raw.headers).clientIp;
@@ -143,7 +141,7 @@ export function wellKnownRoutes(deps: WellKnownRouteDeps): Hono {
           }
           return await v2.scan(account, username, c.req.queries(), arrivedMs);
         } catch (error) {
-          logEvent('lnurlp.failed', { username: username ?? '', ...errorLogFields(error) });
+          logEvent('lnurlp.failed', { username, ...errorLogFields(error) });
           return shopV2Error('INTERNAL_ERROR');
         }
       }

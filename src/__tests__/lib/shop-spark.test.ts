@@ -1,0 +1,227 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  NO_SHOP_SPARK,
+  viewerShopSpark,
+  type ShopSparkLookup,
+  type ViewerShopSparkDeps,
+} from '@/lib/shop-spark';
+import { encodeSparkAddress } from '@/lib/spark-address';
+import type { SparkViewer, SparkViewerTransfer } from '@/lib/spark-viewer';
+import { WALLET_PUBKEY } from '@/__tests__/helpers/wallet-lnurl';
+
+const NOW = Date.parse('2026-10-14T12:00:00.000Z');
+const PAYER_PUBKEY = `03${'ab'.repeat(32)}`;
+const TRANSFER = '01900000-0000-7000-8000-000000000001';
+const AFTER = new Date(NOW - 3_600_000);
+
+/** Bytes of a hex key. */
+function bytes(hex: string): Uint8Array {
+  return Uint8Array.from(Buffer.from(hex, 'hex'));
+}
+
+/** A transfer to the shop's wallet as the viewer returns it. */
+function transfer(over: Partial<SparkViewerTransfer> = {}): SparkViewerTransfer {
+  return {
+    id: TRANSFER.toUpperCase(),
+    senderIdentityPublicKey: bytes(PAYER_PUBKEY),
+    receiverIdentityPublicKey: bytes(WALLET_PUBKEY),
+    status: 2,
+    totalValue: 2100,
+    createdTime: new Date(NOW - 1_000),
+    updatedTime: undefined,
+    type: 2,
+    sparkInvoice: '',
+    senders: [],
+    receivers: [],
+    leaves: [],
+    ...over,
+  };
+}
+
+/** A page of other transfers. */
+function others(count: number): SparkViewerTransfer[] {
+  return Array.from({ length: count }, (_, i) => transfer({ id: `other-${i}` }));
+}
+
+type Transfers = SparkViewer['transfers'];
+
+/** The reader over one viewer. */
+function reader(
+  transfers: Transfers,
+  over: Partial<ViewerShopSparkDeps> = {},
+): ReturnType<typeof viewerShopSpark> {
+  return viewerShopSpark({
+    viewer: { transfers } as SparkViewer,
+    transfers: { hasStoredTransfer: async () => true },
+    now: () => NOW,
+    ...over,
+  });
+}
+
+/** Read the transfer with ten seconds left. */
+function find(transfers: Transfers, over?: Partial<ViewerShopSparkDeps>): Promise<ShopSparkLookup> {
+  return reader(transfers, over).find(WALLET_PUBKEY, TRANSFER, AFTER, NOW + 10_000);
+}
+
+/** One page with the given transfers. */
+function page(...rows: SparkViewerTransfer[]): Transfers {
+  return async () => ({ transfers: rows, offset: rows.length, rawCount: rows.length });
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe('NO_SHOP_SPARK', () => {
+  it('reads nothing', async () => {
+    expect(await NO_SHOP_SPARK.readable('a', WALLET_PUBKEY)).toBe(false);
+    expect(await NO_SHOP_SPARK.find(WALLET_PUBKEY, TRANSFER, AFTER, NOW)).toEqual({
+      kind: 'unavailable',
+    });
+  });
+});
+
+describe('viewerShopSpark', () => {
+  it('asks the stored transfers whether a wallet is readable', async () => {
+    const hasStoredTransfer = vi.fn(async () => false);
+    const spark = reader(page(), { transfers: { hasStoredTransfer } });
+    expect(await spark.readable('account', WALLET_PUBKEY)).toBe(false);
+    expect(hasStoredTransfer).toHaveBeenCalledWith('account', WALLET_PUBKEY);
+  });
+
+  it('finds a transfer to the wallet by its ID, without regard to case', async () => {
+    const transfers = vi.fn(page(...others(2), transfer()));
+    expect(await find(transfers)).toEqual({
+      kind: 'found',
+      transfer: {
+        id: TRANSFER,
+        incoming: true,
+        amountSats: 2100,
+        createdAt: new Date(NOW - 1_000),
+        state: 'final',
+      },
+    });
+    expect(transfers).toHaveBeenCalledWith({
+      sparkAddress: encodeSparkAddress(WALLET_PUBKEY),
+      limit: 100,
+      offset: 0,
+      createdAfter: AFTER,
+    });
+  });
+
+  it.each([
+    [0, 'settling'],
+    [1, 'settling'],
+    [2, 'final'],
+    [3, 'final'],
+    [4, 'final'],
+    [5, 'final'],
+    [6, 'returned'],
+    [7, 'returned'],
+    [8, 'settling'],
+    [9, 'final'],
+    [10, 'final'],
+    [11, 'settling'],
+    [-1, 'settling'],
+  ])('reads transfer status %i as %s', async (status, state) => {
+    expect(await find(page(transfer({ status })))).toMatchObject({ transfer: { state } });
+  });
+
+  it('marks an outgoing transfer and another transfer type as not incoming', async () => {
+    const outgoing = transfer({
+      senderIdentityPublicKey: bytes(WALLET_PUBKEY),
+      receiverIdentityPublicKey: bytes(PAYER_PUBKEY),
+    });
+    for (const row of [outgoing, transfer({ type: 30 })]) {
+      expect(await find(page(row))).toMatchObject({ transfer: { incoming: false } });
+    }
+  });
+
+  it('keeps a missing creation time as null', async () => {
+    expect(await find(page(transfer({ createdTime: undefined })))).toMatchObject({
+      transfer: { createdAt: null },
+    });
+  });
+
+  it('decides nothing about a transfer whose facts cannot be read', async () => {
+    const row = transfer({ senderIdentityPublicKey: new Uint8Array() });
+    expect(await find(page(row))).toEqual({ kind: 'unavailable' });
+  });
+
+  it('answers not found after the last page and pages on after a full one', async () => {
+    expect(await find(page(...others(3)))).toEqual({ kind: 'not_found' });
+    const transfers = vi.fn<Transfers>(async ({ offset }) =>
+      offset === 0
+        ? { transfers: others(100), offset: 100, rawCount: 100 }
+        : { transfers: [transfer()], offset: 101, rawCount: 1 },
+    );
+    expect(await find(transfers)).toMatchObject({ kind: 'found' });
+    expect(transfers.mock.calls.map(([input]) => input.offset)).toEqual([0, 100]);
+  });
+
+  it('stops when the offset does not advance', async () => {
+    const transfers = vi.fn<Transfers>(async () => ({
+      transfers: others(100),
+      offset: 0,
+      rawCount: 100,
+    }));
+    expect(await find(transfers)).toEqual({ kind: 'not_found' });
+    expect(transfers).toHaveBeenCalledTimes(1);
+  });
+
+  it('decides nothing after five full pages', async () => {
+    const transfers = vi.fn<Transfers>(async ({ offset }) => ({
+      transfers: others(100),
+      offset: offset + 100,
+      rawCount: 100,
+    }));
+    expect(await find(transfers)).toEqual({ kind: 'unavailable' });
+    expect(transfers).toHaveBeenCalledTimes(5);
+  });
+
+  it('decides nothing when the read fails or passes its deadline', async () => {
+    expect(await find(async () => Promise.reject(new Error('down')))).toEqual({
+      kind: 'unavailable',
+    });
+    vi.useFakeTimers();
+    const slow = find(() => new Promise(() => undefined));
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await slow).toEqual({ kind: 'unavailable' });
+    vi.useRealTimers();
+    const transfers = vi.fn(page(transfer()));
+    expect(await reader(transfers).find(WALLET_PUBKEY, TRANSFER, AFTER, NOW)).toEqual({
+      kind: 'unavailable',
+    });
+    expect(transfers).not.toHaveBeenCalled();
+  });
+
+  it('reads through the viewer the wallet granted while retired viewers exist', async () => {
+    const current = vi.fn(page());
+    const granted = { transfers: page(transfer()) } as SparkViewer;
+    const viewerFor = vi.fn(async (): Promise<SparkViewer | null> => granted);
+    const chooser = { hasRetiredViewers: true, viewerFor, forget: () => undefined };
+    expect(await find(current, { previousWalletViewer: chooser })).toMatchObject({ kind: 'found' });
+    expect(viewerFor).toHaveBeenCalledWith({
+      sparkAddress: encodeSparkAddress(WALLET_PUBKEY),
+      walletPubkey: WALLET_PUBKEY,
+      current: true,
+    });
+    expect(current).not.toHaveBeenCalled();
+    // No viewer reads the wallet: that is no statement about the transfer.
+    viewerFor.mockResolvedValueOnce(null);
+    expect(await find(current, { previousWalletViewer: chooser })).toEqual({ kind: 'unavailable' });
+  });
+
+  it('reads through the current viewer without retired viewers', async () => {
+    const viewerFor = vi.fn();
+    for (const previousWalletViewer of [
+      { hasRetiredViewers: false, viewerFor, forget: () => undefined },
+      { transfers: page() } as SparkViewer,
+    ]) {
+      expect(await find(page(transfer()), { previousWalletViewer })).toMatchObject({
+        kind: 'found',
+      });
+    }
+    expect(viewerFor).not.toHaveBeenCalled();
+  });
+});

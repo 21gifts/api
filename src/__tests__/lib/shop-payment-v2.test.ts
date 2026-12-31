@@ -260,8 +260,9 @@ describe('scan', () => {
       proofKinds: [],
       assets: [],
     });
-    expect((await callback(h, 'Lightning', 'BTC', { quote: (await stored(h)).v2QuoteId! })).body)
-      .toMatchObject({ code: 'METHOD_UNAVAILABLE' });
+    expect(
+      (await callback(h, 'Lightning', 'BTC', { quote: (await stored(h)).v2QuoteId! })).body,
+    ).toMatchObject({ code: 'METHOD_UNAVAILABLE' });
   });
 
   it('keeps the scan quote another container stored first', async () => {
@@ -316,9 +317,7 @@ describe('scan', () => {
       paidAt: null,
     } as PosCharge;
     await h.shop.deps.posStore.create(charge);
-    const create = vi
-      .spyOn(h.shop, 'createForCharge')
-      .mockRejectedValue(new Error('mint failed'));
+    const create = vi.spyOn(h.shop, 'createForCharge').mockRejectedValue(new Error('mint failed'));
     expect((await scan(h)).body).toMatchObject({ code: 'NO_PENDING_PAYMENT' });
     expect(create).toHaveBeenCalledWith(SHOP, USER, expect.objectContaining({ id: charge.id }), T0);
     // The charge's payment exists but ended: nothing is started again.
@@ -750,8 +749,7 @@ describe('paymentSeen', () => {
     const h = v2Harness();
     await open(h);
     await v1Quote(h);
-    const seen = (): Promise<boolean> =>
-      h.store.transaction((tx) => paymentSeen(tx, PAYMENT_ID));
+    const seen = (): Promise<boolean> => h.store.transaction((tx) => paymentSeen(tx, PAYMENT_ID));
     await h.store.transaction((tx) =>
       tx.insertSparkProof(sparkProof({ id: uid(0x611), status: 'reported' })),
     );
@@ -793,8 +791,9 @@ describe('status', () => {
     const h = v2Harness();
     await open(h);
     expect(await status(h)).toEqual({ status: 200, body: { version: 2, status: 'Pending' } });
+    // Accepted: Orchestra has the deposit, the shop not yet its sats.
     await setStatus(h, 'accepted');
-    expect(await status(h)).toMatchObject({ body: { status: 'Completed' } });
+    expect(await status(h)).toMatchObject({ body: { status: 'Pending' } });
     await setStatus(h, 'paid');
     expect(await status(h, { wait: '25' })).toMatchObject({ body: { status: 'Completed' } });
     for (const [endReason, text] of [
@@ -802,7 +801,11 @@ describe('status', () => {
       ['window', 'Expired'],
     ] as const) {
       await h.store.transaction((tx) =>
-        tx.updatePayment(PAYMENT_ID, {}, { status: 'ended', endReason, endedAt: new Date(T0) }),
+        tx.updatePayment(
+          PAYMENT_ID,
+          {},
+          { status: 'ended', endReason, endedAt: new Date(T0), closedAt: new Date(T0) },
+        ),
       );
       expect(await status(h, { wait: '25' })).toMatchObject({ body: { status: text } });
     }

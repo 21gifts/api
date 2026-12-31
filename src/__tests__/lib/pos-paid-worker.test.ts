@@ -11,6 +11,7 @@ import { InMemoryPosStore, type PosStore } from '@/lib/pos-store';
 import { ShopPayments } from '@/lib/shop-payment';
 import { InMemoryFxSpotStore } from '@/lib/fx-spot-store';
 import { InMemoryShopPaymentStore } from '@/lib/shop-payment-store';
+import type { ShopPaymentsV2 } from '@/lib/shop-payment-v2';
 import * as shopWorker from '@/lib/shop-payment-worker';
 import type { AuthStore } from '@/lib/auth/store';
 import { concatBytes, decodeProto, protoBytesField, protoVarintField } from '@/lib/protobuf';
@@ -503,14 +504,16 @@ describe('startPosPaidWorker', () => {
       .spyOn(shopWorker, 'startShopPaymentWorker')
       .mockReturnValue({ stop: stopShop });
     const shop = {} as ShopPayments;
+    const shopV2 = {} as ShopPaymentsV2;
     const handle = startPosPaidWorker({
       store: blockingStore(vi.fn(async () => [])),
       lnurlServer: LNURL,
       fetchImpl: vi.fn(),
       now: () => NOW,
       shop,
+      shopV2,
     });
-    expect(start).toHaveBeenCalledWith(shop);
+    expect(start).toHaveBeenCalledWith(shop, undefined, shopV2);
     expect(stopShop).not.toHaveBeenCalled();
     handle.stop();
     expect(stopShop).toHaveBeenCalledTimes(1);

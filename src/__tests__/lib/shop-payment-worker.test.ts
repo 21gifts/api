@@ -44,6 +44,7 @@ import {
   uid,
   type Harness,
 } from '../helpers/shop-proof-fixture';
+import { TRANSFER, callback, open, prove, sendSpark, v2Harness } from '../helpers/shop-v2-fixture';
 
 const H1 = txHash('a1');
 const H2 = txHash('a2');
@@ -2034,6 +2035,57 @@ describe('duty 8: order status', () => {
       ]);
       expect((await getProof(h, uid(0x401)))?.nextStatusAt).toBeNull();
     });
+  });
+});
+
+describe('after the duties', () => {
+  it('reports a settlement whose notice did not come', async () => {
+    const h = harness();
+    await seed(h, { nextSettleAt: new Date(T0) });
+    h.verify.set(PAYMENT_HASH, 'settled');
+    await runShopPaymentTick(h.shop, 2);
+    expect(events()).not.toContain('shop.defect.notice_missed');
+    h.clock.now += 30_000;
+    await runShopPaymentTick(h.shop, 2);
+    expect(events()).toContain('shop.defect.notice_missed');
+  });
+
+  it('reads undecided Spark proofs with the v2 service only', async () => {
+    const h = v2Harness();
+    await open(h, { nextSettleAt: null });
+    const quote = String((await callback(h, 'Spark', 'BTC')).body['quote']);
+    await prove(h, { quote, method: 'Spark', asset: 'BTC', tx: TRANSFER });
+    sendSpark(h, { createdAt: new Date(T0) });
+    h.clock.now += 60_000;
+    await runShopPaymentTick(h.shop, 2);
+    expect(await getPayment(h)).toMatchObject({ status: 'open' });
+    await runShopPaymentTick(h.shop, 2, h.v2);
+    expect(await getPayment(h)).toMatchObject({ status: 'paid', paidBy: 'spark' });
+    expect(events()).toContain('shop.defect.spark_proof_missed');
+  });
+
+  it('follows the order of a v2 deposit the wallet never reported', async () => {
+    const h = v2Harness();
+    await open(h, { nextSettleAt: null });
+    const quote = String((await callback(h, 'Polygon', 'USDT')).body['quote']);
+    const [offer] = await h.store.transaction((tx) => tx.offersOf(quote));
+    h.orchestra.history.mockResolvedValueOnce({
+      ok: true,
+      full: false,
+      orders: [
+        {
+          id: 'order-1',
+          quoteId: offer!.providerRef,
+          status: 'swapping',
+          sourceTxHash: H1,
+          recoveredFromOperationId: null,
+          supersededByOperationId: null,
+        },
+      ],
+    });
+    h.clock.now += 10_000;
+    await runShopPaymentTick(h.shop, 1, h.v2);
+    expect(await proofsOf(h)).toMatchObject([{ source: 'detected', providerOrder: 'order-1' }]);
   });
 });
 

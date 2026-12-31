@@ -611,6 +611,30 @@ describe('InMemoryWalletTransferStore', () => {
   });
 });
 
+describe('hasStoredTransfer', () => {
+  it('finds a stored transfer of exactly this account and wallet', async () => {
+    const store = new InMemoryWalletTransferStore();
+    expect(await store.hasStoredTransfer('account', OWNER)).toBe(false);
+    await store.upsertTransfer(row({}));
+    expect(await store.hasStoredTransfer('account', OWNER)).toBe(true);
+    expect(await store.hasStoredTransfer('account', SHOP)).toBe(false);
+    expect(await store.hasStoredTransfer('other', OWNER)).toBe(false);
+  });
+
+  it('asks Postgres with one bound existence query', async () => {
+    const query = vi.fn(async (): Promise<unknown[]> => [{ found: true }]);
+    const sql = { query, execute: vi.fn(async () => undefined) } as unknown as SqlClient;
+    const store = new PostgresWalletTransferStore(sql);
+    expect(await store.hasStoredTransfer('account', OWNER)).toBe(true);
+    expect(query).toHaveBeenCalledWith(expect.stringContaining('SELECT EXISTS'), [
+      'account',
+      OWNER,
+    ]);
+    query.mockResolvedValueOnce([{ found: false }]);
+    expect(await store.hasStoredTransfer('account', OWNER)).toBe(false);
+  });
+});
+
 describe('InMemoryWalletTransferStore.findObservedCounterparties', () => {
   it('names only the resolved other account of the caller’s completed observed transfers', async () => {
     const PREVIOUS = `03${'e'.repeat(64)}`;
@@ -1149,6 +1173,25 @@ describe('InMemoryWalletTransferStore.listTillReceipts', () => {
       { id: 'mixed', amountSats: 42, receivedAt: at(41), kind: 'lightning' },
       { id: 'mixed-spark-last', amountSats: 42, receivedAt: at(43), kind: 'lightning' },
     ]);
+  });
+
+  it('shows a Spark transfer accepted for a charge only as that charge', async () => {
+    const charge: TillReceiptCharge = {
+      status: 'paid',
+      sparkInvoice: null,
+      paidAt: at(9),
+      invoices: [{ paymentHash: HASH_A, createdAt: at(12) }],
+      sparkTransferIds: ['shop-transfer'],
+    };
+    const store = await storeWith(
+      [
+        receipt('SHOP-TRANSFER', 10, { type: 'transfer' }),
+        // The charge's payment is known, so an unreported Lightning receipt is no longer withheld.
+        receipt('ln', 11),
+      ],
+      { charges: [charge] },
+    );
+    await expect(store.listTillReceipts(query())).resolves.toMatchObject([{ id: 'ln' }]);
   });
 
   it('shows a payment that settled an open or paid charge only as that charge', async () => {

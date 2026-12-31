@@ -1418,6 +1418,61 @@ describe('runWalletTransferTick', () => {
     );
   });
 
+  it('tells onTransfer of every stored or changed transfer and of no other', async () => {
+    const outcomes = [
+      { inserted: true, updated: false, shopPaymentBecameCompleted: false },
+      { inserted: false, updated: true, shopPaymentBecameCompleted: false },
+      { inserted: false, updated: false, shopPaymentBecameCompleted: false },
+    ];
+    const store: WalletTransferStore = {
+      listWallets: async () => [
+        { accountId: 'account', sparkPubkey: OWNER, sparkAddress: 'spark1address' },
+      ],
+      syncState: async () => ({
+        newestCreatedAt: new Date(NOW),
+        oldestPendingCreatedAt: null,
+        pendingWithoutCreatedAt: false,
+        lastFullSyncAt: new Date(NOW),
+      }),
+      upsertTransfer: async () => outcomes.shift()!,
+      upsertTokenTransaction: noTokenWrite,
+      markFullSync: noFullSyncWrite,
+      shopPaymentSats: async () => 0,
+      hasStoredTransfer: async () => false,
+      shopPaymentPendingSats: async () => 0,
+      hasShopPayment: async () => false,
+    };
+    const told: string[] = [];
+    await runWalletTransferTick({
+      viewer: {
+        transfers: async () => ({
+          transfers: ['new', 'changed', 'same'].map((id) => transfer({ id })),
+          offset: -1,
+          rawCount: 3,
+        }),
+        tokenTransactions: noTokenTransactions,
+        balance: async () => 0,
+      },
+      transfers: store,
+      balances: { recordBalance: async () => undefined },
+      auth: {
+        getAccount: async () => undefined,
+        hasRecoveryShareForVerifiedWallet: async () => false,
+      },
+      funding: { getByAccountId: async () => undefined },
+      ping: {
+        messageStore: {
+          latestLiveTopLevelMediaId: async () => null,
+          getById: async () => undefined,
+        },
+        authStore: { hasRecoveryShareForVerifiedWallet: async () => false },
+      },
+      onTransfer: (id) => told.push(id),
+      now: () => NOW,
+    });
+    expect(told).toEqual(['new', 'changed']);
+  });
+
   it('fails a wallet when the transfer offset repeats', async () => {
     const store: WalletTransferStore = {
       listWallets: async () => [

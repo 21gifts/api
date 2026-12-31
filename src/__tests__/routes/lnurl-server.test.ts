@@ -2140,7 +2140,11 @@ describe('shop payment routes', () => {
         `/lnurlp/tx/ada?quote=${body['quote']}&method=Lightning&asset=BTC&tx=${txHash('a1')}`,
       );
       expect(proof.status).toBe(400);
-      expect(await proof.json()).toMatchObject({ version: 2, code: 'INVALID_REQUEST', field: 'tx' });
+      expect(await proof.json()).toMatchObject({
+        version: 2,
+        code: 'INVALID_REQUEST',
+        field: 'tx',
+      });
       const status = await app.request(`/lnurlp/status/${PAYMENT_ID}`);
       expect(await status.json()).toEqual({ version: 2, status: 'Pending' });
     });

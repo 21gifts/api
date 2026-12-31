@@ -427,8 +427,9 @@ function applySparkLookup(
     if (known !== undefined && known.resolvedAt !== null) {
       return known;
     }
+    // A rejected quote takes no further transfer; one reported before is still decided.
     const refused = ofQuote.find((row) => row.status === 'rejected');
-    if (refused !== undefined) {
+    if (known === undefined && refused !== undefined) {
       return refused;
     }
     const transfer =
@@ -606,12 +607,9 @@ async function sparkProof(
   const ofQuote = (
     await v2.shop.store.transaction((tx) => tx.sparkProofsOf(context.payment.id))
   ).filter((row) => row.quoteId === details.id);
-  const known = ofQuote.find((row) => row.transferId === transferId) ?? null;
-  const decided =
-    known !== null && known.resolvedAt !== null
-      ? known
-      : ofQuote.find((row) => row.status === 'rejected');
-  if (decided !== undefined) {
+  const known = ofQuote.find((row) => row.transferId === transferId);
+  const decided = known ?? ofQuote.find((row) => row.status === 'rejected');
+  if (decided !== undefined && decided.resolvedAt !== null) {
     return answer(v2, details.id, sparkVerdict(decided));
   }
   if (deadlineMs === null) {
@@ -690,7 +688,7 @@ export async function rereadShopSparkProofs(v2: ShopPaymentsV2): Promise<void> {
   );
   for (const row of due) {
     const after = await rereadSpark(v2, row);
-    if (after !== null && after.id === row.id && after.resolvedAt !== null) {
+    if (after?.resolvedAt instanceof Date) {
       logEvent('shop.defect.spark_proof_missed', {
         paymentId: row.paymentId,
         sparkProofId: row.id,

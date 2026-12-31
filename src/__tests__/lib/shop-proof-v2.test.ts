@@ -1,0 +1,962 @@
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
+import { POS_CHARGE_TTL_MS, type PosCharge } from '@/lib/pos-charge';
+import {
+  SHOP_ASSETS,
+  SHOP_FINAL_SETTLE_DELAY_MS,
+  SHOP_METHODS,
+  recordProofOrder,
+} from '@/lib/shop-payment';
+import type {
+  ShopDetails,
+  ShopEndReason,
+  ShopPayment,
+  ShopSecondReceipt,
+  ShopSparkProof,
+} from '@/lib/shop-payment-store';
+import { parseProofForm } from '@/lib/shop-proof';
+import {
+  SHOP_V2_MAX_SPARK_REPORTS,
+  SHOP_V2_PROOF_WINDOW_MS,
+  SHOP_V2_SPARK_REREAD_MS,
+  rereadShopSparkProofs,
+  shopSparkTransferSeen,
+} from '@/lib/shop-proof-v2';
+import {
+  ACCOUNT_ID,
+  OFFER_USDT,
+  OTHER_ACCOUNT_ID,
+  OTHER_PAYMENT_ID,
+  PAYMENT_HASH,
+  PAYMENT_ID,
+  QUOTE_ID,
+  T0,
+  getProof,
+  insertProofs,
+  loggedEvents,
+  offerRow,
+  proofRow,
+  proofsOf,
+  quoteRow,
+  signedTransfer,
+  txHash,
+  uid,
+  userOpReceiptJson,
+} from '@/__tests__/helpers/shop-proof-fixture';
+import {
+  SCAN_QUOTE,
+  TRANSFER,
+  TRANSFER_2,
+  callback,
+  hookTx,
+  open,
+  prove,
+  sendEvm,
+  sendSpark,
+  stored,
+  v2Harness,
+  type V2Harness,
+} from '@/__tests__/helpers/shop-v2-fixture';
+import { WALLET_PUBKEY } from '@/__tests__/helpers/wallet-lnurl';
+
+const HASH = txHash('a1');
+const HASH_2 = txHash('b2');
+const PENDING = { status: 503, body: { code: 'PROOF_PENDING', retryAfter: 5 } };
+const REJECTED = { status: 400, body: { code: 'PROOF_REJECTED' } };
+const EXPIRED = { status: 404, body: { code: 'QUOTE_EXPIRED' } };
+const LIMITED = { status: 503, body: { code: 'RATE_LIMITED', retryAfter: 60 } };
+
+let warn: MockInstance;
+
+beforeEach(() => {
+  warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+/** Names of the logged events. */
+function events(): unknown[] {
+  return loggedEvents(warn).map((row) => row['event']);
+}
+
+/** The 200 answer of an accepted proof. */
+function accepted(txId: string): unknown {
+  return { status: 200, body: { version: 2, txId } };
+}
+
+/** Details of a method, issued through the callback. */
+async function details(h: V2Harness, method = 'Polygon', asset = 'USDT'): Promise<string> {
+  const answer = await callback(h, method, asset);
+  expect(answer.status).toBe(200);
+  return String(answer.body['quote']);
+}
+
+/** An open payment with details of a method, ten seconds later. */
+async function ready(method = 'Polygon', asset = 'USDT'): Promise<{ h: V2Harness; quote: string }> {
+  const h = v2Harness();
+  await open(h);
+  const quote = await details(h, method, asset);
+  h.clock.now = T0 + 10_000;
+  return { h, quote };
+}
+
+/** An EVM proof request on Polygon USDT details. */
+function evm(quote: string, values: Record<string, string>): Record<string, string> {
+  return { quote, method: 'Polygon', asset: 'USDT', ...values };
+}
+
+/** A Spark proof request. */
+function spark(quote: string, tx: string = TRANSFER): Record<string, string> {
+  return { quote, method: 'Spark', asset: 'BTC', tx };
+}
+
+/** Orchestra answers the next submit with an order. */
+function orderOnSubmit(h: V2Harness, status: string): void {
+  h.orchestra.submit.mockResolvedValueOnce({ kind: 'order', orderId: 'order-1', status });
+}
+
+/** Orchestra reports a later status of the order of a proof. */
+async function orderStatus(h: V2Harness, proofId: string, status: string): Promise<void> {
+  await h.store.transaction((tx) =>
+    recordProofOrder(tx, proofId, { orderId: 'order-1', status }, h.clock.now),
+  );
+}
+
+/** The signed transfer of an EVM quote and its hash. */
+async function signed(h: V2Harness, quote: string): Promise<{ hex: string; hash: string }> {
+  const [offer] = await h.store.transaction((tx) => tx.offersOf(quote));
+  const hex = await signedTransfer({
+    to: offer!.tokenAddress,
+    deposit: offer!.depositAddress,
+    amount: BigInt(offer!.amountIn),
+  });
+  return { hex, hash: parseProofForm({ tx: null, hex })!.hash };
+}
+
+/** Methods the fake RPC node was asked. */
+function rpcMethods(h: V2Harness): string[] {
+  return h.rpcCalls.map((call) => call.method);
+}
+
+/** Spark proofs of the payment. */
+function sparkProofs(h: V2Harness): Promise<ShopSparkProof[]> {
+  return h.store.transaction((tx) => tx.sparkProofsOf(PAYMENT_ID));
+}
+
+/** Second receipts of the payment. */
+function receipts(h: V2Harness): Promise<ShopSecondReceipt[]> {
+  return h.store.transaction((tx) => tx.secondReceiptsOf(PAYMENT_ID));
+}
+
+/** Insert closed Spark details beside the current ones. */
+async function moreDetails(h: V2Harness, over: Partial<ShopDetails> = {}): Promise<string> {
+  const row: ShopDetails = {
+    id: uid(0x701),
+    paymentId: PAYMENT_ID,
+    method: 'Spark',
+    asset: 'BTC',
+    expiresAt: new Date(T0 + 300_000),
+    createdAt: new Date(T0),
+    closedAt: new Date(T0 + 1),
+    ...over,
+  };
+  await h.store.transaction((tx) => tx.insertDetails(row));
+  return row.id;
+}
+
+/** A till charge of the shop. */
+async function charge(h: V2Harness): Promise<PosCharge> {
+  const row: PosCharge = {
+    id: uid(0x801),
+    accountId: ACCOUNT_ID,
+    amountSats: 2100,
+    status: 'pending',
+    createdAt: new Date(T0),
+    expiresAt: new Date(T0 + POS_CHARGE_TTL_MS),
+    paidAt: null,
+    sparkInvoice: null,
+    amountCurrency: null,
+    amountText: null,
+    fiatUsd: null,
+    fiatChf: null,
+    fiatEur: null,
+    fiatPhp: null,
+  };
+  await h.shop.deps.posStore.create(row);
+  return row;
+}
+
+/** The till charge as stored. */
+function storedCharge(h: V2Harness): Promise<PosCharge | null> {
+  return h.store.transaction((tx) => tx.getCharge(uid(0x801)));
+}
+
+/** Change the seeded payment. */
+async function patch(h: V2Harness, values: Partial<ShopPayment>): Promise<void> {
+  await h.store.transaction((tx) => tx.updatePayment(PAYMENT_ID, {}, values));
+}
+
+describe('version and quote', () => {
+  it('leaves a request without a quote and a v1 quote to v1', async () => {
+    const h = v2Harness();
+    await open(h);
+    await h.store.transaction(async (tx) => {
+      await tx.insertQuote(quoteRow());
+      await tx.insertOffers([offerRow()]);
+    });
+    expect(await prove(h, { method: 'Polygon', tx: HASH })).toBeNull();
+    expect(await prove(h, evm(QUOTE_ID, { tx: HASH }))).toBeNull();
+  });
+
+  it('answers QUOTE_EXPIRED for a malformed, unknown, scan, or foreign quote', async () => {
+    const h = v2Harness();
+    await open(h);
+    await open(h, {
+      id: OTHER_PAYMENT_ID,
+      accountId: OTHER_ACCOUNT_ID,
+      paymentHash: 'cd'.repeat(32),
+      v2QuoteId: uid(0x502),
+    });
+    const foreign = await moreDetails(h, { paymentId: OTHER_PAYMENT_ID });
+    for (const quote of ['x', uid(0x999), SCAN_QUOTE, foreign]) {
+      expect(await prove(h, spark(quote))).toMatchObject(EXPIRED);
+      expect(await prove(h, spark(quote), true)).toMatchObject(LIMITED);
+    }
+    expect(h.find).not.toHaveBeenCalled();
+  });
+
+  it('names the parameter at fault', async () => {
+    const { h, quote } = await ready();
+    const good = evm(quote, { tx: HASH });
+    const cases: [Record<string, string | string[]>, string][] = [
+      [{ ...good, tx: [HASH, HASH] }, 'tx'],
+      [{ ...good, quote: [quote, quote] }, 'quote'],
+      [{ quote, asset: 'USDT', tx: HASH }, 'method'],
+      [{ ...good, method: 'Ethereum' }, 'method'],
+      [{ ...good, asset: 'USDC' }, 'asset'],
+      [{ quote, method: 'Polygon', asset: 'USDT' }, 'tx'],
+      [{ ...good, hex: 'ab' }, 'hex'],
+      [evm(quote, { sender: 'x' }), 'sender'],
+      [evm(quote, { tx: '0x12' }), 'tx'],
+      [evm(quote, { hex: '0x12' }), 'hex'],
+      [evm(quote, { userOp: 'zz' }), 'userOp'],
+    ];
+    for (const [values, field] of cases) {
+      expect(await prove(h, values)).toMatchObject({
+        status: 400,
+        body: { version: 2, code: 'INVALID_REQUEST', field },
+      });
+      expect(await prove(h, values, true)).toMatchObject(LIMITED);
+    }
+    expect(h.rpcCalls).toEqual([]);
+  });
+
+  it('takes only a transfer ID for Spark and no proof for Lightning', async () => {
+    const h = v2Harness();
+    await open(h);
+    const sparkQuote = await details(h, 'Spark', 'BTC');
+    const base = { quote: sparkQuote, method: 'Spark', asset: 'BTC' };
+    const lightning = await details(h, 'Lightning', 'BTC');
+    for (const [values, field] of [
+      [{ ...base, tx: HASH }, 'tx'],
+      [{ ...base, hex: 'ab' }, 'hex'],
+      [{ quote: lightning, method: 'Lightning', asset: 'BTC', tx: HASH }, 'tx'],
+    ] as const) {
+      expect(await prove(h, values)).toMatchObject({ body: { code: 'INVALID_REQUEST', field } });
+    }
+  });
+});
+
+describe('EVM proof', () => {
+  it.each(
+    SHOP_METHODS.flatMap((row) => SHOP_ASSETS.map((asset) => [row.method, asset, row] as const)),
+  )('accepts a transfer of %s %s', async (method, asset, row) => {
+    const h = v2Harness();
+    (h.shop.deps.config!.evmRpc as Map<number, string>).set(
+      row.chainId,
+      `https://rpc.${row.chainId}.test`,
+    );
+    await open(h);
+    const quote = await details(h, method, asset);
+    await sendEvm(h, quote, HASH);
+    orderOnSubmit(h, 'swapping');
+    // Names match without regard to case, the hash also without 0x.
+    expect(
+      await prove(h, {
+        quote: quote.toUpperCase(),
+        method: method.toLowerCase(),
+        asset: asset.toLowerCase(),
+        tx: HASH.slice(2).toUpperCase(),
+      }),
+    ).toEqual(accepted(HASH));
+    expect(await stored(h)).toMatchObject({ status: 'accepted' });
+  });
+
+  it('accepts a user operation and answers its repeats from the record', async () => {
+    const { h, quote } = await ready();
+    const [offer] = await h.store.transaction((tx) => tx.offersOf(quote));
+    await sendEvm(h, quote, HASH);
+    const receipt = h.rpc['eth_getTransactionReceipt']!([HASH], '') as {
+      result: { logs: unknown[] };
+    };
+    h.rpc['eth_getTransactionReceipt'] = () => ({ result: null });
+    h.rpc['eth_getUserOperationReceipt'] = () => ({
+      result: userOpReceiptJson(HASH, true, receipt.result.logs),
+    });
+    orderOnSubmit(h, 'swapping');
+    const values = evm(quote, { userOp: HASH_2 });
+    expect(await prove(h, values)).toEqual(accepted(HASH));
+    const calls = h.rpcCalls.length;
+    // Over the limit, and long after the proof window.
+    expect(await prove(h, values, true)).toEqual(accepted(HASH));
+    h.clock.now = offer!.expiresAt.getTime() + SHOP_V2_PROOF_WINDOW_MS + 1;
+    expect(await prove(h, values)).toEqual(accepted(HASH));
+    expect(h.rpcCalls).toHaveLength(calls);
+  });
+
+  it('keeps a hash nobody knows pending and stores it once', async () => {
+    const { h, quote } = await ready();
+    const values = evm(quote, { tx: HASH });
+    expect(await prove(h, values)).toMatchObject(PENDING);
+    expect(await prove(h, values)).toMatchObject(PENDING);
+    expect(await h.store.transaction((tx) => tx.countLookups(quote))).toBe(1);
+    // An unverified hash does not hold back other details.
+    expect((await callback(h, 'Ethereum', 'USDT')).status).toBe(200);
+    // A hash without a stored proof is not answered over the limit.
+    expect(await prove(h, values, true)).toMatchObject(LIMITED);
+    await sendEvm(h, quote, HASH);
+    orderOnSubmit(h, 'swapping');
+    expect(await prove(h, values)).toEqual(accepted(HASH));
+  });
+
+  it('records a reverted transaction as rejected and then issues new details', async () => {
+    const { h, quote } = await ready();
+    h.rpc['eth_getTransactionReceipt'] = () => ({
+      result: { transactionHash: HASH, status: '0x0', logs: [] },
+    });
+    const values = evm(quote, { tx: HASH });
+    expect(await prove(h, values)).toMatchObject(REJECTED);
+    const calls = h.rpcCalls.length;
+    expect(await prove(h, values)).toMatchObject(REJECTED);
+    expect(await prove(h, values, true)).toMatchObject(REJECTED);
+    expect(h.rpcCalls).toHaveLength(calls);
+    expect(await details(h)).not.toBe(quote);
+  });
+
+  it('closes the lookup of a hash that is found rejected later', async () => {
+    const { h, quote } = await ready();
+    const values = evm(quote, { tx: HASH });
+    expect(await prove(h, values)).toMatchObject(PENDING);
+    h.rpc['eth_getTransactionReceipt'] = () => ({
+      result: { transactionHash: HASH, status: '0x1', logs: [] },
+    });
+    expect(await prove(h, values)).toMatchObject(REJECTED);
+    const lookup = await h.store.transaction((tx) => tx.findLookup(137, HASH, quote));
+    expect(lookup?.doneAt).toEqual(new Date(h.clock.now));
+    expect(await prove(h, values)).toMatchObject(REJECTED);
+  });
+
+  it('decides nothing from a lookup that only expired', async () => {
+    const { h, quote } = await ready();
+    const values = evm(quote, { tx: HASH });
+    await prove(h, values);
+    h.clock.now += 3_600_000;
+    await h.store.transaction(async (tx) => {
+      const lookup = await tx.findLookup(137, HASH, quote);
+      await tx.updateLookup(lookup!.id, { doneAt: new Date(h.clock.now) });
+    });
+    expect(await prove(h, values)).toMatchObject(EXPIRED);
+  });
+
+  it('rejects a transfer another quote already used', async () => {
+    const { h, quote } = await ready();
+    await h.store.transaction(async (tx) => {
+      await tx.insertQuote(quoteRow());
+      await tx.insertOffers([offerRow()]);
+    });
+    await insertProofs(h, proofRow({ offerId: OFFER_USDT, result: 'refused' }));
+    await sendEvm(h, quote, HASH);
+    expect(await prove(h, evm(quote, { tx: HASH }))).toMatchObject(REJECTED);
+  });
+
+  it('keeps an unresolved or held order pending and holds back other details', async () => {
+    const { h, quote } = await ready();
+    await sendEvm(h, quote, HASH);
+    const values = evm(quote, { tx: HASH });
+    expect(await prove(h, values)).toMatchObject(PENDING);
+    expect(await callback(h, 'Spark', 'BTC')).toMatchObject({
+      status: 503,
+      body: { code: 'TEMPORARILY_UNAVAILABLE', retryAfter: 5 },
+    });
+    orderOnSubmit(h, 'unfulfilled');
+    h.clock.now += 5_000;
+    expect(await prove(h, values)).toMatchObject(PENDING);
+    const [proof] = await proofsOf(h);
+    expect(proof).toMatchObject({ providerOrder: 'order-1', result: null });
+    // A stuck proof waits for an operator; it is no refusal.
+    await h.store.transaction((tx) => tx.updateProof(proof!.id, {}, { result: 'stuck' }));
+    expect(await prove(h, values)).toMatchObject(PENDING);
+  });
+
+  it('does not let a dust deposit hold back other details', async () => {
+    const { h, quote } = await ready();
+    await sendEvm(h, quote, HASH, 1n);
+    expect(await prove(h, evm(quote, { tx: HASH }))).toMatchObject(PENDING);
+    expect((await callback(h, 'Ethereum', 'USDT')).status).toBe(200);
+  });
+
+  it('rejects a wrong amount once Orchestra refuses it', async () => {
+    const { h, quote } = await ready();
+    await sendEvm(h, quote, HASH, 1n);
+    h.orchestra.submit.mockResolvedValueOnce({ kind: 'mismatch' });
+    expect(await prove(h, evm(quote, { tx: HASH }))).toMatchObject(REJECTED);
+    expect(await details(h)).not.toBe(quote);
+  });
+
+  it.each(['refunded', 'failed', 'fallback_delivered', 'expired'])(
+    'rejects a proof whose order ends as %s, also after it was accepted',
+    async (status) => {
+      const { h, quote } = await ready();
+      await sendEvm(h, quote, HASH);
+      orderOnSubmit(h, 'swapping');
+      const values = evm(quote, { tx: HASH });
+      expect(await prove(h, values)).toEqual(accepted(HASH));
+      const [proof] = await proofsOf(h);
+      await orderStatus(h, proof!.id, status);
+      expect(await prove(h, values)).toMatchObject(REJECTED);
+      expect(await stored(h)).toMatchObject({ status: 'ended' });
+    },
+  );
+
+  it('rejects a deposit Orchestra saw too late', async () => {
+    const { h, quote } = await ready();
+    h.clock.now = T0 + 300_000;
+    await sendEvm(h, quote, HASH);
+    h.orchestra.submit.mockResolvedValueOnce({ kind: 'quote_expired' });
+    expect(await prove(h, evm(quote, { tx: HASH }))).toMatchObject(REJECTED);
+    expect(events()).toContain('shop.alert.late_deposit');
+  });
+
+  it('rejects the second of two transfers for one payment', async () => {
+    const h = v2Harness();
+    await open(h);
+    const first = await details(h);
+    const second = await details(h, 'Ethereum');
+    await sendEvm(h, first, HASH);
+    orderOnSubmit(h, 'swapping');
+    expect(await prove(h, evm(first, { tx: HASH }))).toEqual(accepted(HASH));
+    await sendEvm(h, second, HASH_2);
+    h.orchestra.submit.mockResolvedValueOnce({
+      kind: 'order',
+      orderId: 'order-2',
+      status: 'swapping',
+    });
+    expect(await prove(h, { ...evm(second, { tx: HASH_2 }), method: 'Ethereum' })).toMatchObject(
+      REJECTED,
+    );
+    expect(events()).toContain('shop.proof.superseded');
+  });
+
+  it('accepts a hash until 15 minutes after expiryDate', async () => {
+    const h = v2Harness();
+    await open(h);
+    const answer = await callback(h, 'Polygon', 'USDT');
+    const quote = String(answer.body['quote']);
+    const endMs = Date.parse(String(answer.body['expiryDate'])) + SHOP_V2_PROOF_WINDOW_MS;
+    h.clock.now = endMs - 1;
+    expect(await prove(h, evm(quote, { tx: HASH }))).toMatchObject(PENDING);
+    h.clock.now = endMs;
+    expect(await prove(h, evm(quote, { tx: HASH }))).toMatchObject(EXPIRED);
+  });
+
+  it('keeps a proof pending while the chain has no endpoint', async () => {
+    const { h, quote } = await ready();
+    (h.shop.deps.config!.evmRpc as Map<number, string>).delete(137);
+    expect(await prove(h, evm(quote, { tx: HASH }))).toMatchObject(PENDING);
+    expect(await h.store.transaction((tx) => tx.countLookups(quote))).toBe(1);
+    // Stored once, and at most four hashes per quote.
+    await prove(h, evm(quote, { tx: HASH }));
+    for (const byte of ['b1', 'b2', 'b3', 'b4']) {
+      expect(await prove(h, evm(quote, { tx: txHash(byte) }))).toMatchObject(PENDING);
+    }
+    expect(await h.store.transaction((tx) => tx.countLookups(quote))).toBe(4);
+    // A stored proof is answered as it stands.
+    const [offer] = await h.store.transaction((tx) => tx.offersOf(quote));
+    await insertProofs(h, proofRow({ offerId: offer!.id, txHash: txHash('c1') }));
+    expect(await prove(h, evm(quote, { tx: txHash('c1') }))).toMatchObject(PENDING);
+    expect(h.rpcCalls).toEqual([]);
+  });
+});
+
+describe('signed transaction', () => {
+  it('broadcasts it once and accepts it when it is mined', async () => {
+    const { h, quote } = await ready();
+    const { hex, hash } = await signed(h, quote);
+    expect(await prove(h, evm(quote, { hex }))).toMatchObject(PENDING);
+    await sendEvm(h, quote, hash);
+    orderOnSubmit(h, 'swapping');
+    h.clock.now += 5_000;
+    expect(await prove(h, evm(quote, { hex: `0x${hex}` }))).toEqual(accepted(hash));
+    expect(rpcMethods(h).filter((name) => name === 'eth_sendRawTransaction')).toHaveLength(1);
+  });
+
+  it('never broadcasts one first received at or after expiryDate', async () => {
+    const h = v2Harness();
+    await open(h);
+    const answer = await callback(h, 'Polygon', 'USDT');
+    const quote = String(answer.body['quote']);
+    const { hex } = await signed(h, quote);
+    h.clock.now = Date.parse(String(answer.body['expiryDate']));
+    expect(await prove(h, evm(quote, { hex }))).toMatchObject(EXPIRED);
+    expect(h.rpcCalls).toEqual([]);
+  });
+
+  it('broadcasts a repeat after expiryDate when the first was received in time', async () => {
+    const h = v2Harness();
+    await open(h);
+    const answer = await callback(h, 'Polygon', 'USDT');
+    const quote = String(answer.body['quote']);
+    const { hex, hash } = await signed(h, quote);
+    const gasPrice = h.rpc['eth_gasPrice']!;
+    h.rpc['eth_gasPrice'] = () => 'transport';
+    expect(await prove(h, evm(quote, { hex }))).toMatchObject(PENDING);
+    expect(rpcMethods(h)).not.toContain('eth_sendRawTransaction');
+    h.rpc['eth_gasPrice'] = gasPrice;
+    h.clock.now = Date.parse(String(answer.body['expiryDate'])) + 1_000;
+    await sendEvm(h, quote, hash);
+    orderOnSubmit(h, 'swapping');
+    expect(await prove(h, evm(quote, { hex }))).toEqual(accepted(hash));
+  });
+
+  it('rejects one that does not pay the details, without a broadcast', async () => {
+    const { h, quote } = await ready();
+    const hex = await signedTransfer({ amount: 1n });
+    expect(await prove(h, evm(quote, { hex }))).toMatchObject(REJECTED);
+    expect(await prove(h, evm(quote, { hex }))).toMatchObject(REJECTED);
+    expect(rpcMethods(h)).not.toContain('eth_sendRawTransaction');
+  });
+
+  it('answers a refusal at once only when the node took nothing', async () => {
+    const { h, quote } = await ready();
+    const { hex } = await signed(h, quote);
+    h.rpc['eth_sendRawTransaction'] = () => ({ error: 'insufficient funds for gas' });
+    expect(await prove(h, evm(quote, { hex }))).toMatchObject(REJECTED);
+  });
+
+  it('answers the first request with 503 when the broadcast transaction reverted', async () => {
+    const { h, quote } = await ready();
+    const { hex, hash } = await signed(h, quote);
+    h.rpc['eth_getTransactionReceipt'] = () => ({
+      result: { transactionHash: hash, status: '0x0', logs: [] },
+    });
+    expect(await prove(h, evm(quote, { hex }))).toMatchObject(PENDING);
+    expect(await prove(h, evm(quote, { hex }))).toMatchObject(REJECTED);
+  });
+
+  it.each(['paid', 'ended', 'accepted'] as const)(
+    'does not broadcast for a payment that is %s',
+    async (status) => {
+      const { h, quote } = await ready();
+      const { hex } = await signed(h, quote);
+      await patch(h, { status });
+      expect(await prove(h, evm(quote, { hex }))).toMatchObject(REJECTED);
+      expect(h.rpcCalls).toEqual([]);
+    },
+  );
+
+  it('does not broadcast while a Spark transfer settles', async () => {
+    const h = v2Harness();
+    await open(h);
+    const quote = await details(h);
+    const sparkQuote = await details(h, 'Spark', 'BTC');
+    h.clock.now = T0 + 15_000;
+    sendSpark(h, { state: 'settling' });
+    expect(await prove(h, spark(sparkQuote))).toMatchObject(PENDING);
+    const { hex } = await signed(h, quote);
+    expect(await prove(h, evm(quote, { hex }))).toMatchObject(REJECTED);
+    expect(h.rpcCalls).toEqual([]);
+  });
+});
+
+describe('Spark proof', () => {
+  it('pays the payment and its till charge once', async () => {
+    const h = v2Harness();
+    const row = await charge(h);
+    await open(h, { posChargeId: row.id });
+    const quote = await details(h, 'Spark', 'BTC');
+    h.clock.now = T0 + 15_000;
+    sendSpark(h);
+    expect(await prove(h, spark(quote, TRANSFER.toUpperCase()))).toEqual(accepted(TRANSFER));
+    expect(h.find).toHaveBeenCalledWith(
+      WALLET_PUBKEY,
+      TRANSFER,
+      new Date(T0 - 3_600_000),
+      h.clock.now + 13_000,
+    );
+    // The BOLT11 stays payable, so its settlement reads go on.
+    expect(await stored(h)).toMatchObject({
+      status: 'paid',
+      paidBy: 'spark',
+      paidAt: new Date(h.clock.now),
+      nextSettleAt: new Date(T0 + 5_000),
+    });
+    expect(await storedCharge(h)).toMatchObject({ status: 'paid' });
+    // Repeats come from the record, also over the limit and after the window.
+    h.clock.now = T0 + 86_400_000;
+    expect(await prove(h, spark(quote))).toEqual(accepted(TRANSFER));
+    expect(await prove(h, spark(quote), true)).toEqual(accepted(TRANSFER));
+    expect(h.find).toHaveBeenCalledTimes(1);
+    expect(events().filter((event) => event === 'shop.payment.paid')).toHaveLength(1);
+    expect(await receipts(h)).toEqual([]);
+  });
+
+  it('keeps an unseen transfer pending until it is seen', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    expect(await prove(h, spark(quote))).toMatchObject(PENDING);
+    expect(await prove(h, spark(quote))).toMatchObject(PENDING);
+    expect(await sparkProofs(h)).toMatchObject([{ status: 'reported', transferId: TRANSFER }]);
+    // A merely reported transfer does not hold back other details.
+    expect((await callback(h, 'Polygon', 'USDT')).status).toBe(200);
+    expect(await prove(h, spark(quote), true)).toMatchObject(LIMITED);
+    sendSpark(h);
+    expect(await prove(h, spark(quote))).toEqual(accepted(TRANSFER));
+  });
+
+  it('decides nothing while the viewer is unavailable or names no creation time', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    h.find.mockResolvedValueOnce({ kind: 'unavailable' });
+    expect(await prove(h, spark(quote))).toMatchObject(PENDING);
+    sendSpark(h, { createdAt: null });
+    expect(await prove(h, spark(quote))).toMatchObject(PENDING);
+  });
+
+  it('waits for the sender and holds back other details meanwhile', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    sendSpark(h, { state: 'settling' });
+    expect(await prove(h, spark(quote))).toMatchObject(PENDING);
+    for (const [method, asset] of [
+      ['Spark', 'BTC'],
+      ['Polygon', 'USDT'],
+    ] as const) {
+      expect(await callback(h, method, asset)).toMatchObject({
+        body: { code: 'TEMPORARILY_UNAVAILABLE', retryAfter: 5 },
+      });
+    }
+    // An unavailable viewer does not undo what was seen, and the window's end neither.
+    h.find.mockResolvedValueOnce({ kind: 'unavailable' });
+    expect(await prove(h, spark(quote))).toMatchObject(PENDING);
+    expect(await sparkProofs(h)).toMatchObject([{ status: 'settling' }]);
+    h.clock.now = T0 + 300_000 + SHOP_V2_PROOF_WINDOW_MS;
+    sendSpark(h);
+    expect(await prove(h, spark(quote))).toEqual(accepted(TRANSFER));
+  });
+
+  it.each([
+    ['one sat too few', { amountSats: 2099 }, 'amount'],
+    ['one sat too many', { amountSats: 2101 }, 'amount'],
+    ['an outgoing transfer', { incoming: false }, 'mismatch'],
+    ['a transfer before the details', { createdAt: new Date(T0 - 1) }, 'time'],
+    ['a transfer at expiryDate', { createdAt: new Date(T0 + 300_000) }, 'time'],
+    ['a returned transfer', { state: 'returned' }, 'returned'],
+  ] as const)('rejects %s', async (_name, over, reason) => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    sendSpark(h, over);
+    expect(await prove(h, spark(quote))).toMatchObject(REJECTED);
+    expect(await sparkProofs(h)).toMatchObject([{ status: 'rejected', reason }]);
+    expect(await stored(h)).toMatchObject({ status: 'open' });
+    // The quote takes no other transfer; the next callback issues a new one at once.
+    sendSpark(h, { id: TRANSFER_2 });
+    expect(await prove(h, spark(quote, TRANSFER_2))).toMatchObject(REJECTED);
+    expect(h.find).toHaveBeenCalledTimes(1);
+    const next = await details(h, 'Spark', 'BTC');
+    expect(next).not.toBe(quote);
+    expect(await prove(h, spark(next, TRANSFER_2))).toEqual(accepted(TRANSFER_2));
+  });
+
+  it('accepts a transfer created at the first instant of the details', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    sendSpark(h, { createdAt: new Date(T0) });
+    expect(await prove(h, spark(quote))).toEqual(accepted(TRANSFER));
+  });
+
+  it('does not let a settling transfer of the wrong amount hold back other details', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    sendSpark(h, { state: 'settling', amountSats: 1 });
+    expect(await prove(h, spark(quote))).toMatchObject(PENDING);
+    expect((await callback(h, 'Polygon', 'USDT')).status).toBe(200);
+  });
+
+  it('judges a transfer reported again under new details by all details of the payment', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    sendSpark(h, { amountSats: 1 });
+    expect(await prove(h, spark(quote))).toMatchObject(REJECTED);
+    h.clock.now = T0 + 60_000;
+    const next = await details(h, 'Spark', 'BTC');
+    // The rejected one stays rejected under new details, for the same rule.
+    expect(await prove(h, spark(next))).toMatchObject(REJECTED);
+    const last = await details(h, 'Spark', 'BTC');
+    // Sent while the first details were valid, reported under the last ones.
+    sendSpark(h, { id: TRANSFER_2, createdAt: new Date(T0 + 30_000) });
+    expect(await prove(h, spark(last, TRANSFER_2))).toEqual(accepted(TRANSFER_2));
+  });
+
+  it('still decides a transfer reported before the quote was rejected', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    sendSpark(h, { state: 'settling' });
+    expect(await prove(h, spark(quote))).toMatchObject(PENDING);
+    sendSpark(h, { id: TRANSFER_2, amountSats: 1 });
+    expect(await prove(h, spark(quote, TRANSFER_2))).toMatchObject(REJECTED);
+    sendSpark(h);
+    expect(await prove(h, spark(quote))).toEqual(accepted(TRANSFER));
+    expect(await stored(h)).toMatchObject({ status: 'paid', paidBy: 'spark' });
+  });
+
+  it('rejects a transfer another quote or payment already used', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    const second = await moreDetails(h);
+    sendSpark(h);
+    expect(await prove(h, spark(quote))).toEqual(accepted(TRANSFER));
+    expect(await prove(h, spark(second))).toMatchObject(REJECTED);
+    await open(h, {
+      id: OTHER_PAYMENT_ID,
+      paymentHash: 'cd'.repeat(32),
+      v2QuoteId: uid(0x502),
+    });
+    const other = await moreDetails(h, { id: uid(0x702), paymentId: OTHER_PAYMENT_ID });
+    expect(await prove(h, spark(other))).toMatchObject(REJECTED);
+    expect(await stored(h, OTHER_PAYMENT_ID)).toMatchObject({ status: 'open' });
+    expect(loggedEvents(warn).filter((row) => row['reason'] === 'used')).toHaveLength(2);
+  });
+
+  it('rejects a transfer another container accepted at the same time', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    sendSpark(h);
+    hookTx(h, 'updateSparkProof', (tx, id: string, values: Partial<ShopSparkProof>) =>
+      values.status === 'accepted'
+        ? Promise.resolve('conflict')
+        : tx.updateSparkProof(id, values as never),
+    );
+    expect(await prove(h, spark(quote))).toMatchObject(REJECTED);
+    expect(await sparkProofs(h)).toMatchObject([{ status: 'rejected', reason: 'used' }]);
+    expect(await stored(h)).toMatchObject({ status: 'open' });
+  });
+
+  it('answers from the row it holds when an update changes nothing', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    hookTx(h, 'updateSparkProof', () => Promise.resolve(null));
+    expect(await prove(h, spark(quote))).toMatchObject(PENDING);
+  });
+
+  it('stores at most four unseen transfer IDs per quote and always a seen one', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    const id = (n: number): string => `01900000-0000-7000-8000-0000000001${n}0`;
+    for (let n = 0; n <= SHOP_V2_MAX_SPARK_REPORTS; n += 1) {
+      expect(await prove(h, spark(quote, id(n)))).toMatchObject(PENDING);
+    }
+    expect(await sparkProofs(h)).toHaveLength(SHOP_V2_MAX_SPARK_REPORTS);
+    sendSpark(h, { id: id(SHOP_V2_MAX_SPARK_REPORTS) });
+    expect(await prove(h, spark(quote, id(SHOP_V2_MAX_SPARK_REPORTS)))).toEqual(
+      accepted(id(SHOP_V2_MAX_SPARK_REPORTS)),
+    );
+  });
+
+  it('accepts a report until 15 minutes after expiryDate', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    sendSpark(h);
+    h.clock.now = T0 + 300_000 + SHOP_V2_PROOF_WINDOW_MS;
+    expect(await prove(h, spark(quote))).toMatchObject(EXPIRED);
+    h.clock.now -= 1;
+    expect(await prove(h, spark(quote))).toEqual(accepted(TRANSFER));
+  });
+
+  it('fails when the payment keeps moving between accounts, so the wallet repeats', async () => {
+    const h = v2Harness();
+    const row = await charge(h);
+    await open(h, { posChargeId: row.id });
+    const quote = await details(h, 'Spark', 'BTC');
+    sendSpark(h);
+    let reads = 0;
+    hookTx(h, 'getPayment', async (tx, id: string) => {
+      reads += 1;
+      const payment = await tx.getPayment(id);
+      return reads === 1 ? payment : { ...payment, accountId: uid(0x900 + reads) };
+    });
+    await expect(prove(h, spark(quote))).rejects.toThrow('Shop payment moved');
+  });
+});
+
+describe('races between two ways to pay', () => {
+  /** A payment with Spark and Polygon details, fifteen seconds later. */
+  async function both(): Promise<{ h: V2Harness; sparkQuote: string; evmQuote: string }> {
+    const h = v2Harness();
+    await open(h);
+    const sparkQuote = await details(h, 'Spark', 'BTC');
+    const evmQuote = await details(h);
+    h.clock.now = T0 + 15_000;
+    sendSpark(h);
+    await sendEvm(h, evmQuote, HASH);
+    return { h, sparkQuote, evmQuote };
+  }
+
+  it('records the Lightning payment of Orchestra after Spark paid an accepted order', async () => {
+    const { h, sparkQuote, evmQuote } = await both();
+    orderOnSubmit(h, 'swapping');
+    expect(await prove(h, evm(evmQuote, { tx: HASH }))).toEqual(accepted(HASH));
+    expect(await prove(h, spark(sparkQuote))).toEqual(accepted(TRANSFER));
+    expect(await stored(h)).toMatchObject({ status: 'paid', paidBy: 'spark' });
+    expect(await h.shop.applySettlement(PAYMENT_ID, true, h.clock.now)).toBeNull();
+    // The notice comes too, twice: one row, one alert.
+    expect(await h.shop.settleNotice(PAYMENT_HASH)).toBe(true);
+    expect(await h.shop.settleNotice(PAYMENT_HASH)).toBe(true);
+    expect(await receipts(h)).toMatchObject([
+      { kind: 'lightning', ref: PAYMENT_HASH, amountSats: 2100 },
+    ]);
+    expect(events().filter((event) => event === 'shop.alert.second_payment')).toHaveLength(1);
+    expect(events().filter((event) => event === 'shop.payment.paid')).toHaveLength(1);
+    expect(await stored(h)).toMatchObject({ paidBy: 'spark', nextSettleAt: null });
+    // The order still completes and its proof keeps its answer.
+    expect(await prove(h, evm(evmQuote, { tx: HASH }))).toEqual(accepted(HASH));
+  });
+
+  it('follows an EVM deposit after Spark paid until its order ends', async () => {
+    for (const [status, answer] of [
+      ['completed', accepted(HASH)],
+      ['refunded', REJECTED],
+    ] as const) {
+      const { h, sparkQuote, evmQuote } = await both();
+      expect(await prove(h, spark(sparkQuote))).toEqual(accepted(TRANSFER));
+      orderOnSubmit(h, 'swapping');
+      expect(await prove(h, evm(evmQuote, { tx: HASH }))).toMatchObject(PENDING);
+      const [proof] = await proofsOf(h);
+      await orderStatus(h, proof!.id, status);
+      expect((await getProof(h, proof!.id))?.orderStatus).toBe(status);
+      expect(await prove(h, evm(evmQuote, { tx: HASH }))).toMatchObject(answer as object);
+      expect(await stored(h)).toMatchObject({ status: 'paid', paidBy: 'spark' });
+    }
+  });
+
+  it('records a Spark transfer after the payment was paid by Lightning', async () => {
+    const { h, sparkQuote } = await both();
+    expect(await h.shop.settleNotice(PAYMENT_HASH)).toBe(true);
+    expect(await prove(h, spark(sparkQuote))).toEqual(accepted(TRANSFER));
+    expect(await receipts(h)).toMatchObject([{ kind: 'spark', ref: TRANSFER }]);
+    expect(await stored(h)).toMatchObject({ status: 'paid', paidBy: 'lightning' });
+    expect(events()).toContain('shop.alert.second_payment');
+  });
+
+  it('records the second of two Spark transfers', async () => {
+    const { h, sparkQuote } = await both();
+    const second = await moreDetails(h);
+    sendSpark(h, { id: TRANSFER_2 });
+    expect(await prove(h, spark(sparkQuote))).toEqual(accepted(TRANSFER));
+    expect(await prove(h, spark(second, TRANSFER_2))).toEqual(accepted(TRANSFER_2));
+    expect(await prove(h, spark(second, TRANSFER_2))).toEqual(accepted(TRANSFER_2));
+    expect(await receipts(h)).toMatchObject([{ kind: 'spark', ref: TRANSFER_2 }]);
+  });
+
+  it('stops reading the BOLT11 of a payment paid by Spark after its final read', async () => {
+    const { h, sparkQuote } = await both();
+    await prove(h, spark(sparkQuote));
+    const { bolt11ExpiresAt } = await stored(h);
+    const finalMs = bolt11ExpiresAt.getTime() + SHOP_FINAL_SETTLE_DELAY_MS;
+    expect(await h.shop.applySettlement(PAYMENT_ID, false, finalMs - 1)).toBe(finalMs);
+    expect(await h.shop.applySettlement(PAYMENT_ID, false, finalMs)).toBeNull();
+    expect(await stored(h)).toMatchObject({ status: 'paid', nextSettleAt: null, closedAt: null });
+  });
+
+  it.each<ShopEndReason>(['window', 'replaced', 'superseded', 'cancelled', 'charge_paid'])(
+    'pays a payment that ended as %s',
+    async (endReason) => {
+      const { h, sparkQuote } = await both();
+      await patch(h, { status: 'ended', endReason, endedAt: new Date(h.clock.now) });
+      expect(await prove(h, spark(sparkQuote))).toEqual(accepted(TRANSFER));
+      expect(await stored(h)).toMatchObject({ status: 'paid', paidBy: 'spark', endReason: null });
+    },
+  );
+
+  it('leaves a cancelled till charge cancelled and alerts', async () => {
+    const h = v2Harness();
+    const row = await charge(h);
+    await open(h, { posChargeId: row.id });
+    const quote = await details(h, 'Spark', 'BTC');
+    h.clock.now = T0 + 15_000;
+    await h.shop.cancelCharge(ACCOUNT_ID, h.clock.now);
+    sendSpark(h);
+    expect(await prove(h, spark(quote))).toEqual(accepted(TRANSFER));
+    expect(await storedCharge(h)).toMatchObject({ status: 'cancelled' });
+    expect(events()).toContain('shop.alert.cancelled_settled');
+  });
+
+  it('keeps the record of a transfer that reached a closed payment', async () => {
+    const { h, sparkQuote } = await both();
+    await patch(h, { status: 'ended', endReason: 'window', closedAt: new Date(h.clock.now) });
+    expect(await prove(h, spark(sparkQuote))).toEqual(accepted(TRANSFER));
+    expect(await stored(h)).toMatchObject({ status: 'ended' });
+    expect(await sparkProofs(h)).toMatchObject([{ status: 'accepted' }]);
+    expect(events()).toContain('shop.alert.late_deposit');
+  });
+});
+
+describe('Spark transfers that arrive without a request', () => {
+  it('decides an undecided transfer when the wallet worker stored it', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    await prove(h, spark(quote));
+    sendSpark(h);
+    await shopSparkTransferSeen(h.v2, TRANSFER_2);
+    expect(h.find).toHaveBeenCalledTimes(1);
+    await shopSparkTransferSeen(h.v2, TRANSFER.toUpperCase());
+    expect(await stored(h)).toMatchObject({ status: 'paid', paidBy: 'spark' });
+    await shopSparkTransferSeen(h.v2, TRANSFER);
+    expect(h.find).toHaveBeenCalledTimes(2);
+    expect(events()).not.toContain('shop.defect.spark_proof_missed');
+  });
+
+  it('logs a defect when only the safety net finds the result', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    await prove(h, spark(quote));
+    sendSpark(h);
+    h.clock.now += SHOP_V2_SPARK_REREAD_MS - 1;
+    await rereadShopSparkProofs(h.v2);
+    expect(await stored(h)).toMatchObject({ status: 'open' });
+    h.clock.now += 1;
+    await rereadShopSparkProofs(h.v2);
+    expect(await stored(h)).toMatchObject({ status: 'paid' });
+    expect(loggedEvents(warn)).toContainEqual(
+      expect.objectContaining({
+        event: 'shop.defect.spark_proof_missed',
+        paymentId: PAYMENT_ID,
+        status: 'accepted',
+      }),
+    );
+  });
+
+  it('stops reading an unseen transfer at the end of the proof window', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    await prove(h, spark(quote));
+    h.clock.now += SHOP_V2_SPARK_REREAD_MS;
+    await rereadShopSparkProofs(h.v2);
+    const endMs = T0 + 300_000 + SHOP_V2_PROOF_WINDOW_MS;
+    expect(await sparkProofs(h)).toMatchObject([
+      { nextTryAt: new Date(h.clock.now + SHOP_V2_SPARK_REREAD_MS) },
+    ]);
+    h.clock.now = endMs;
+    await rereadShopSparkProofs(h.v2);
+    expect(await sparkProofs(h)).toMatchObject([{ status: 'reported', nextTryAt: null }]);
+    expect(events()).toContain('shop.spark.unseen');
+    expect(events()).not.toContain('shop.defect.spark_proof_missed');
+  });
+
+  it('alerts when a seen transfer still settles a day after the window', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    sendSpark(h, { state: 'settling' });
+    await prove(h, spark(quote));
+    h.clock.now = T0 + 300_000 + SHOP_V2_PROOF_WINDOW_MS;
+    await rereadShopSparkProofs(h.v2);
+    expect(await sparkProofs(h)).toMatchObject([{ nextTryAt: expect.any(Date) }]);
+    h.clock.now += 86_400_000;
+    await rereadShopSparkProofs(h.v2);
+    expect(await sparkProofs(h)).toMatchObject([{ status: 'settling', nextTryAt: null }]);
+    expect(events()).toContain('shop.alert.spark_unresolved');
+  });
+});

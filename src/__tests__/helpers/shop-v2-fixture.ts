@@ -174,7 +174,10 @@ export async function open(h: V2Harness, over: Partial<ShopPayment> = {}): Promi
  */
 export function query(values: Record<string, string | string[]>): ShopV2Query {
   return Object.fromEntries(
-    Object.entries(values).map(([key, value]) => [key, typeof value === 'string' ? [value] : value]),
+    Object.entries(values).map(([key, value]) => [
+      key,
+      typeof value === 'string' ? [value] : value,
+    ]),
   );
 }
 
@@ -285,7 +288,7 @@ export async function sendEvm(
   amount?: bigint,
 ): Promise<void> {
   const [offer] = await h.store.transaction((tx) => tx.offersOf(quoteId));
-  h.rpc.eth_getTransactionReceipt = ([asked]) => ({
+  h.rpc['eth_getTransactionReceipt'] = ([asked]) => ({
     result:
       asked === hash
         ? receiptJson(hash, '0x1', [
