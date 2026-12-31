@@ -20,8 +20,10 @@ import {
   QUOTE_ID,
   getPayment,
   harness,
+  paymentRow,
   seed,
   txHash,
+  uid,
 } from '@/__tests__/helpers/shop-proof-fixture';
 import {
   PINNED,
@@ -1891,7 +1893,12 @@ describe('shop payment routes', () => {
     const app = mount(store, async () => {
       throw new Error('fetch must not be called');
     });
-    for (const path of ['/lnurlp/cb/ada', '/lnurlp/tx/ada', `/lnurlp/wait/${PAYMENT_ID}`]) {
+    for (const path of [
+      '/lnurlp/cb/ada',
+      '/lnurlp/tx/ada',
+      `/lnurlp/wait/${PAYMENT_ID}`,
+      `/lnurlp/status/${PAYMENT_ID}`,
+    ]) {
       const res = await app.request(path);
       expect(res.status).toBe(404);
       expect(await res.text()).toBe('404 Not Found');
@@ -2006,13 +2013,26 @@ describe('shop payment routes', () => {
   describe('GET /lnurlp/tx/:username', () => {
     it('answers 503 Payment is being confirmed and logs when the proof handler throws', async () => {
       const h = harness();
+      await seed(h);
       vi.spyOn(shopProof, 'handleShopProof').mockRejectedValue(storeError());
       const { app } = await shopApp(h.shop);
-      await expectStoreFailure(
-        await app.request(`/lnurlp/tx/ada?quote=${QUOTE_ID}&method=Polygon&tx=${txHash('a1')}`),
-        warn,
-        'proof',
-        'Payment is being confirmed',
+      const res = await app.request(
+        `/lnurlp/tx/ada?quote=${QUOTE_ID}&method=Polygon&tx=${txHash('a1')}`,
+      );
+      expect(res.status).toBe(503);
+      expect(res.headers.get('Cache-Control')).toBe('no-store');
+      expect(await res.json()).toEqual({
+        version: 2,
+        status: 'ERROR',
+        code: 'PROOF_PENDING',
+        reason: 'Payment is being confirmed',
+        statusCode: 503,
+        message: 'Payment is being confirmed',
+        error: 'Service Unavailable',
+        retryAfter: 5,
+      });
+      expect(parsedEvents(warn)).toContainEqual(
+        expect.objectContaining({ event: 'lnurl_server.failed', route: 'proof', code: '57P01' }),
       );
     });
 
@@ -2029,16 +2049,18 @@ describe('shop payment routes', () => {
 
     it('passes the query, the repeated keys, and the limit to the proof handler', async () => {
       const h = harness();
+      await seed(h);
       const proof = vi
         .spyOn(shopProof, 'handleShopProof')
         .mockImplementation(async () => new Response('ok', { status: 200 }));
       const { app } = await shopApp(h.shop);
-      await app.request('/lnurlp/tx/Ada?quote=q&method=Polygon&asset=USDT&tx=t&hex=h');
+      // A v1 quote: the version is taken from it.
+      await app.request(`/lnurlp/tx/Ada?quote=${QUOTE_ID}&method=Polygon&asset=USDT&tx=t&hex=h`);
       expect(proof).toHaveBeenLastCalledWith(
         h.shop,
         expect.objectContaining({ id: ACCOUNT_ID }),
         'ada',
-        { quote: 'q', method: 'Polygon', asset: 'USDT', tx: 't', hex: 'h', repeated: false },
+        { quote: QUOTE_ID, method: 'Polygon', asset: 'USDT', tx: 't', hex: 'h', repeated: false },
         false,
       );
       await app.request('/lnurlp/tx/ada');
@@ -2051,7 +2073,7 @@ describe('shop payment routes', () => {
         repeated: false,
       });
       for (const key of ['quote', 'method', 'asset', 'tx', 'hex']) {
-        await app.request(`/lnurlp/tx/ada?${key}=1&${key}=2`);
+        await app.request(`/lnurlp/tx/ada?${key}=${QUOTE_ID}&${key}=${QUOTE_ID}`);
         expect(proof.mock.lastCall?.[3]).toMatchObject({ repeated: true });
       }
     });
@@ -2067,7 +2089,11 @@ describe('shop payment routes', () => {
         const res = await app.request('/lnurlp/tx/missing', { headers });
         expect(res.status).toBe(404);
         // No quote of a shop payment of an unknown username exists.
-        expect(await res.json()).toEqual(shopErrorBody(404, 'Quote expired'));
+        expect(await res.json()).toMatchObject({
+          version: 2,
+          code: 'QUOTE_EXPIRED',
+          message: 'Quote expired',
+        });
       }
       const limited = await app.request('/lnurlp/tx/missing', { headers });
       expect(limited.status).toBe(503);
@@ -2081,6 +2107,91 @@ describe('shop payment routes', () => {
     it('returns 404 for HEAD', async () => {
       const { app } = await shopApp(harness().shop);
       expect((await app.request('/lnurlp/tx/ada', { method: 'HEAD' })).status).toBe(404);
+    });
+  });
+
+  describe('OpenCryptoPay v2', () => {
+    /** The mounted routes with an open payment of `ada` that has a v2 scan quote. */
+    async function v2App(): Promise<{ app: Hono; h: ReturnType<typeof harness> }> {
+      const h = harness();
+      await h.store.transaction((tx) =>
+        tx.insertPayment(
+          paymentRow({ accountId: ACCOUNT_ID, v2QuoteId: uid(0x501), metadata: '[]' }),
+        ),
+      );
+      const { app } = await shopApp(h.shop);
+      return { app, h };
+    }
+
+    it('answers a version=2 callback, its proof, and the status', async () => {
+      const { app } = await v2App();
+      const scan = `quote=${uid(0x501)}&method=Lightning&asset=BTC`;
+      const details = await app.request(`/lnurlp/cb/Ada?version=2&${scan}`);
+      expect(details.status).toBe(200);
+      expect(details.headers.get('Access-Control-Allow-Origin')).toBe('*');
+      const body = (await details.json()) as Record<string, string>;
+      expect(body).toMatchObject({ version: 2, method: 'Lightning', proof: null });
+      // The same quote is unknown to v1.
+      const old = await app.request(`/lnurlp/cb/ada?${scan}`);
+      expect(old.status).toBe(404);
+      expect(await old.json()).not.toHaveProperty('version');
+      // The proof takes its version from the quote.
+      const proof = await app.request(
+        `/lnurlp/tx/ada?quote=${body['quote']}&method=Lightning&asset=BTC&tx=${txHash('a1')}`,
+      );
+      expect(proof.status).toBe(400);
+      expect(await proof.json()).toMatchObject({ version: 2, code: 'INVALID_REQUEST', field: 'tx' });
+      const status = await app.request(`/lnurlp/status/${PAYMENT_ID}`);
+      expect(await status.json()).toEqual({ version: 2, status: 'Pending' });
+    });
+
+    it('answers UNKNOWN_LINK for an unknown or unverified username', async () => {
+      const { app } = await v2App();
+      for (const username of ['missing', 'bob']) {
+        const res = await app.request(`/lnurlp/cb/${username}?version=2`);
+        expect(res.status).toBe(404);
+        expect(await res.json()).toMatchObject({ version: 2, code: 'UNKNOWN_LINK' });
+      }
+    });
+
+    it('answers RATE_LIMITED over the client limit of the callback and the status', async () => {
+      const { app } = await v2App();
+      const headers = { 'cf-connecting-ip': '203.0.113.95' };
+      for (const path of ['/lnurlp/cb/missing?version=2', '/lnurlp/status/x']) {
+        for (let i = 0; i < 120; i += 1) {
+          expect((await app.request(path, { headers })).status).toBe(404);
+        }
+        const limited = await app.request(path, { headers });
+        expect(limited.status).toBe(503);
+        expect(await limited.json()).toMatchObject({
+          version: 2,
+          code: 'RATE_LIMITED',
+          retryAfter: 60,
+        });
+      }
+    });
+
+    it('answers INTERNAL_ERROR and logs when the store fails', async () => {
+      const { app, h } = await v2App();
+      vi.spyOn(h.store, 'transaction').mockRejectedValue(storeError());
+      for (const [path, route] of [
+        [`/lnurlp/cb/ada?version=2&quote=${uid(0x501)}&method=Spark&asset=BTC`, 'callback'],
+        [`/lnurlp/status/${PAYMENT_ID}`, 'status'],
+      ]) {
+        const res = await app.request(path!);
+        expect(res.status).toBe(500);
+        expect(await res.json()).toMatchObject({ version: 2, code: 'INTERNAL_ERROR' });
+        expect(parsedEvents(warn)).toContainEqual(
+          expect.objectContaining({ event: 'lnurl_server.failed', route, code: '57P01' }),
+        );
+      }
+    });
+
+    it('returns 404 for HEAD', async () => {
+      const { app } = await v2App();
+      expect((await app.request(`/lnurlp/status/${PAYMENT_ID}`, { method: 'HEAD' })).status).toBe(
+        404,
+      );
     });
   });
 

@@ -595,6 +595,23 @@ async function settle(): Promise<void> {
 }
 
 /**
+ * Run `work` once in a charge creation, after its BOLT11 was recorded and
+ * before the payment is inserted.
+ *
+ * @param h - Harness.
+ * @param work - What another request does in between.
+ */
+function afterRecord(h: Harness, work: () => Promise<void> | void): void {
+  const record = h.pos.recordInvoice.bind(h.pos);
+  h.pos.recordInvoice = async (...args) => {
+    h.pos.recordInvoice = record;
+    const result = await record(...args);
+    await work();
+    return result;
+  };
+}
+
+/**
  * Route-list fetches that wait until released; the returned function answers
  * the first held fetch.
  *
@@ -2629,7 +2646,8 @@ describe('creation procedure steps 1–8 (Creation procedure, By the payer, By a
     const h = await setup({
       newId: () => {
         ids += 1;
-        return ids === 1 || ids === 3 ? paymentId : crypto.randomUUID();
+        // Each creation draws the payment id, the v2 scan quote id, and the first quote id.
+        return ids === 1 || ids === 4 ? paymentId : crypto.randomUUID();
       },
     });
     const releaseRoutes = holdRouteList(h);
@@ -2698,7 +2716,7 @@ describe('creation procedure steps 1–8 (Creation procedure, By the payer, By a
     });
   });
 
-  it('createForPayer answers at once while a till charge creation is blocked in Orchestra', async () => {
+  it('createForPayer answers at once while the offers of a till charge are blocked in Orchestra', async () => {
     const h = await setup();
     const charge = chargeRow();
     await h.pos.create(charge);
@@ -2708,8 +2726,8 @@ describe('creation procedure steps 1–8 (Creation procedure, By the payer, By a
         : Promise.resolve({ ok: false } as const);
     void h.svc.createForCharge(h.account, USER, charge, clock);
     await vi.waitFor(() => expect(h.orchestra.routesCalls).toHaveLength(1));
-    // The charge stays pending, but its creation is blocked in Orchestra. A
-    // payer request must not wait behind that external call; cancel the
+    // The charge's payment is open, and its offers are blocked in Orchestra.
+    // A payer request must not wait behind that external call; cancel the
     // charge first so order 4 does not refuse it with 409.
     await h.pos.cancelPending(ACCOUNT_ID, clock);
     clock = T0 + 1_000;
@@ -2718,7 +2736,7 @@ describe('creation procedure steps 1–8 (Creation procedure, By the payer, By a
     // The charge's first route-list promise is still pending. The payer has
     // already answered and its own background fill made the second call.
     expect(h.orchestra.routesCalls).toHaveLength(2);
-    expect(h.net.issued).toHaveLength(1);
+    expect(h.net.issued).toHaveLength(2);
   });
 
   it('two concurrent runs for one payment produce at most one offers quote and count one replacement', async () => {
@@ -2992,41 +3010,72 @@ describe('creation procedure steps 1–8 (Creation procedure, By the payer, By a
     expect((await h.svc.createForPayer(h.account, USER, SATS, clock)).kind).toBe('payment');
   });
 
-  it('step 3: a charge with no candidate pair is unavailable and starts the no-pair wait', async () => {
+  it('step 3: a charge with no candidate pair opens Lightning-only; the no-pair wait holds back only the offers', async () => {
     const h = await setup();
-    const charge = chargeRow();
-    await h.pos.create(charge);
+    const openCharge = async (): Promise<ShopPayment> => {
+      const charge = chargeRow();
+      await h.svc.cancelCharge(ACCOUNT_ID, clock);
+      await h.pos.create(charge);
+      const created = await h.svc.createForCharge(h.account, USER, charge, clock);
+      await settle();
+      expect(created.kind).toBe('payment');
+      return (created as { payment: ShopPayment }).payment;
+    };
     h.orchestra.routesResult = { ok: true, assets: [], validForMs: 0 };
-    expect(await h.svc.createForCharge(h.account, USER, charge, clock)).toEqual({
-      kind: 'unavailable',
-    });
-    expect(h.net.issued).toHaveLength(0);
+    const first = await openCharge();
+    expect(await quotesOf(h, first.id)).toHaveLength(1);
     expect(h.orchestra.routesCalls).toHaveLength(1);
 
     h.orchestra.routesResult = { ok: true, assets: defaultRoutes(), validForMs: 0 };
     clock = T0 + 59_999;
-    expect(await h.svc.createForCharge(h.account, USER, charge, clock)).toEqual({
-      kind: 'unavailable',
-    });
+    const second = await openCharge();
+    expect(await quotesOf(h, second.id)).toHaveLength(1);
     expect(h.orchestra.routesCalls).toHaveLength(1);
-    expect(h.net.issued).toHaveLength(0);
     clock = T0 + 60_000;
-    expect((await h.svc.createForCharge(h.account, USER, charge, clock)).kind).toBe('payment');
+    const third = await openCharge();
+    expect(await quotesOf(h, third.id)).toHaveLength(2);
+    expect(h.net.issued).toHaveLength(3);
   });
 
-  it('step 3: no route list once its 1 s share is used up', async () => {
+  it.each([{ config: 'off' as const }, { orchestra: 'off' as const }])(
+    'a charge opens Lightning-only without stablecoins (%o)',
+    async (options) => {
+      const h = await setup(options);
+      const charge = chargeRow();
+      await h.pos.create(charge);
+      const created = await h.svc.createForCharge(h.account, USER, charge, clock);
+      expect(created).toMatchObject({ kind: 'payment', payment: { posChargeId: charge.id } });
+      await settle();
+      const { status, json } = await bodyOf(
+        await h.svc.payLink(h.account, USER, METADATA, NO_QUERY, clock),
+      );
+      expect(status).toBe(200);
+      expect(json['transferAmounts']).toEqual([
+        {
+          method: 'Lightning',
+          minFee: 0,
+          assets: [{ asset: 'BTC', amount: '0.000021' }],
+          available: true,
+        },
+      ]);
+      expect(h.orchestra.routesCalls).toHaveLength(0);
+    },
+  );
+
+  it('step 3: no offer and no route-list fetch once the deadline has passed', async () => {
     const h = await setup();
-    const charge = chargeRow();
-    await h.pos.create(charge);
-    h.store.hooks.lockAccount = async (tx, ...args) => {
-      clock += 2_000;
-      return tx.lockAccount(...(args as unknown as [string]));
-    };
-    expect(await h.svc.createForCharge(h.account, USER, charge, clock)).toEqual({
-      kind: 'unavailable',
-    });
-    delete h.store.hooks.lockAccount;
+    expect(await h.svc.offerForPair(paymentRow(), 'Polygon', 'USDT', clock)).toBeNull();
     expect(h.orchestra.routesCalls).toHaveLength(0);
+  });
+
+  it('stores the metadata, the wallet, and a v2 scan quote with the payment', async () => {
+    const h = await setup();
+    expect(await payerPayment(h)).toMatchObject({
+      metadata: METADATA,
+      walletPubkey: pubkeyFor(ACCOUNT_ID),
+      v2QuoteId: expect.any(String),
+      paidBy: null,
+    });
   });
 
   it('step 3: route-list pairs that do not match the table are not requested', async () => {
@@ -3585,7 +3634,7 @@ describe('creation procedure steps 1–8 (Creation procedure, By the payer, By a
     expect(rejected.every((entry) => entry.fields?.['check'] === 'price')).toBe(true);
   });
 
-  it('price check: with a stale spot the pay link of a charge answers today’s pinned request', async () => {
+  it('price check: with a stale spot the payment of a charge stays Lightning-only', async () => {
     const stale = {
       latest: async () => ({
         asOf: new Date(T0 - 600_000).toISOString(),
@@ -3599,40 +3648,40 @@ describe('creation procedure steps 1–8 (Creation procedure, By the payer, By a
       kind: 'today',
       pinSats: CHARGE_SATS,
     });
+    await settle();
     expect(h.orchestra.quoteCalls).toHaveLength(0);
-    expect(await h.store.transaction((tx) => tx.paymentForCharge(charge.id))).toBeNull();
+    const payment = await h.store.transaction((tx) => tx.paymentForCharge(charge.id));
+    expect(await quotesOf(h, payment!.id)).toHaveLength(1);
   });
 
-  it('step 7: no kept quote writes nothing; the next creation of the account waits 60 s', async () => {
+  it('step 7: a charge without a kept quote stays Lightning-only and starts the no-pair wait', async () => {
     const h = await setup();
     h.orchestra.quoteImpl = () => ({ ok: false, reason: 'unavailable', sent: true });
     const charge = chargeRow();
     await h.pos.create(charge);
-    expect(await h.svc.createForCharge(h.account, USER, charge, clock)).toEqual({
-      kind: 'unavailable',
-    });
-    // The losing BOLT11 stays recorded against the charge.
+    const created = await h.svc.createForCharge(h.account, USER, charge, clock);
+    await settle();
+    expect(created.kind).toBe('payment');
     expect((await h.pos.findChargeForPayment({ paymentHash: h.net.issued[0]!.hash }))?.id).toBe(
       charge.id,
     );
-    expect(await h.store.transaction((tx) => tx.paymentForCharge(charge.id))).toBeNull();
-    h.orchestra.quoteImpl = null;
-    clock = T0 + 59_999;
-    expect(await h.svc.createForCharge(h.account, USER, charge, clock)).toEqual({
+    const payment = await h.store.transaction((tx) => tx.paymentForCharge(charge.id));
+    expect(await quotesOf(h, payment!.id)).toHaveLength(1);
+    expect(h.orchestra.quoteCalls).toHaveLength(12);
+    // An amount a payer enters is refused during the wait, as for a payer's own creation.
+    await h.svc.cancelCharge(ACCOUNT_ID, clock);
+    expect(await h.svc.createForPayer(h.account, USER, SATS, clock)).toEqual({
       kind: 'unavailable',
     });
-    expect(h.net.issued).toHaveLength(1);
-    clock = T0 + 60_000;
-    expect((await h.svc.createForCharge(h.account, USER, charge, clock)).kind).toBe('payment');
   });
 
-  it('step 8: a charge cancelled during the quotes gets no shop payment', async () => {
+  it('step 8: a charge cancelled before the insert gets no shop payment', async () => {
     const h = await setup();
     const charge = chargeRow();
     await h.pos.create(charge);
-    h.orchestra.onQuote = async () => {
+    afterRecord(h, async () => {
       await h.pos.cancelPending(ACCOUNT_ID, clock);
-    };
+    });
     expect(await h.svc.createForCharge(h.account, USER, charge, clock)).toEqual({
       kind: 'skipped',
     });
@@ -3668,16 +3717,15 @@ describe('creation procedure steps 1–8 (Creation procedure, By the payer, By a
       endReason: 'superseded',
     });
 
-    // The payer's window lapses while the charge's quotes run: `window`.
+    // The payer's window lapses during the charge's mint: `window`.
     const h2 = await setup();
     const lapsing = await payerPayment(h2);
     const charge2 = chargeRow({ expiresAt: new Date(T0 + 299_000 + POS_CHARGE_TTL_MS) });
     clock = T0 + 299_000;
     await h2.pos.create(charge2);
-    h2.orchestra.onQuote = async () => {
-      h2.orchestra.onQuote = null;
+    afterRecord(h2, () => {
       clock = T0 + 300_000;
-    };
+    });
     const created2 = await h2.svc.createForCharge(h2.account, USER, charge2, clock);
     expect(created2).toMatchObject({
       kind: 'payment',
@@ -3695,8 +3743,7 @@ describe('creation procedure steps 1–8 (Creation procedure, By the payer, By a
     const charge = chargeRow();
     await h.pos.create(charge);
     let own: ShopPayment | null = null;
-    h.orchestra.onQuote = async () => {
-      h.orchestra.onQuote = null;
+    afterRecord(h, async () => {
       own = paymentRow({
         posChargeId: charge.id,
         paymentHash: h.net.issued[0]!.hash,
@@ -3704,7 +3751,7 @@ describe('creation procedure steps 1–8 (Creation procedure, By the payer, By a
         acceptedAt: new Date(clock),
       });
       await h.store.transaction((tx) => tx.insertPayment(own!));
-    };
+    });
     const created = await h.svc.createForCharge(h.account, USER, charge, clock);
     expect(created).toEqual({ kind: 'payment', payment: own });
   });
@@ -3716,15 +3763,14 @@ describe('creation procedure steps 1–8 (Creation procedure, By the payer, By a
       const charge = chargeRow();
       await h.pos.create(charge);
       let own: ShopPayment | null = null;
-      h.orchestra.onQuote = async () => {
-        h.orchestra.onQuote = null;
+      afterRecord(h, async () => {
         own = paymentRow({
           posChargeId: charge.id,
           windowEndsAt: charge.expiresAt,
           ...(variant === 'same hash' ? { paymentHash: h.net.issued[0]!.hash } : {}),
         });
         await h.store.transaction((tx) => tx.insertPayment(own!));
-      };
+      });
       const created = await h.svc.createForCharge(h.account, USER, charge, clock);
       expect(created).toEqual({ kind: 'payment', payment: own });
       expect((await readPayment(h, own!.id)).status).toBe('open');
@@ -3738,11 +3784,10 @@ describe('creation procedure steps 1–8 (Creation procedure, By the payer, By a
     const charge = chargeRow();
     await h.pos.create(charge);
     let own: ShopPayment | null = null;
-    h.orchestra.onQuote = async () => {
-      h.orchestra.onQuote = null;
+    afterRecord(h, async () => {
       own = paymentRow({ posChargeId: charge.id, status: 'accepted', acceptedAt: new Date(clock) });
       await h.store.transaction((tx) => tx.insertPayment(own!));
-    };
+    });
     expect(await h.svc.createForCharge(h.account, USER, charge, clock)).toEqual({
       kind: 'payment',
       payment: own,
@@ -3768,10 +3813,9 @@ describe('creation procedure steps 1–8 (Creation procedure, By the payer, By a
         status: 'paid',
         paidAt: new Date(clock),
       });
-      h.orchestra.onQuote = async () => {
-        h.orchestra.onQuote = null;
+      afterRecord(h, () => {
         h.store.hooks.paymentForHash = async () => holder;
-      };
+      });
       expect(await h.svc.createForCharge(h.account, USER, charge, clock)).toEqual({
         kind: 'mint_failed',
       });
@@ -3990,10 +4034,9 @@ describe('creation procedure steps 1–8 (Creation procedure, By the payer, By a
     const h = await setup();
     const charge = chargeRow();
     await h.pos.create(charge);
-    h.orchestra.onQuote = async () => {
-      h.orchestra.onQuote = null;
+    afterRecord(h, () => {
       h.store.hooks.chargeIdForInvoice = async () => 'other-charge';
-    };
+    });
     expect(await h.svc.createForCharge(h.account, USER, charge, clock)).toEqual({
       kind: 'mint_failed',
     });
@@ -4055,10 +4098,9 @@ describe('creation procedure steps 1–8 (Creation procedure, By the payer, By a
   it('step 8: the background creation of POST /pos writes nothing 16 s after its request; the pay link stays pinned', async () => {
     const h = await setup();
     const arrivedMs = clock;
-    h.orchestra.onQuote = async () => {
-      h.orchestra.onQuote = null;
+    afterRecord(h, () => {
       clock = arrivedMs + SHOP_CREATION_INSERT_LIMIT_MS;
-    };
+    });
     const charge = chargeRow();
     expect(await h.svc.createCharge(h.account, charge, arrivedMs)).toBe(true);
     // A later caller joins the running creation, which keeps the first arrival.
@@ -4067,16 +4109,15 @@ describe('creation procedure steps 1–8 (Creation procedure, By the payer, By a
     });
     expect(await h.store.transaction((tx) => tx.paymentForCharge(charge.id))).toBeNull();
     // The pay link's own creation runs late too: today's request, pinned to the charge.
-    h.orchestra.onQuote = async () => {
-      h.orchestra.onQuote = null;
+    afterRecord(h, () => {
       clock += SHOP_CREATION_INSERT_LIMIT_MS;
-    };
+    });
     expect(await h.svc.payLink(h.account, USER, METADATA, NO_QUERY, clock)).toEqual({
       kind: 'today',
       pinSats: CHARGE_SATS,
     });
-    // Join the creation that payLink started in the background. Its quote
-    // hook advances the shared test clock and must finish before beforeEach
+    // Join the creation that payLink started in the background. Its hook
+    // advances the shared test clock and must finish before beforeEach
     // resets that clock for the next test.
     expect(await h.svc.createForCharge(h.account, USER, charge, clock)).toEqual({
       kind: 'unavailable',
@@ -4241,10 +4282,10 @@ describe('pay link without and with timeout (Pay link: No open amount, Open amou
     expect(text).toContain('"requestedAmount":{"asset":"BTC","amount":0.000021}');
   });
 
-  it('answers today’s pinned request without waiting when the creation offers nothing or throws', async () => {
+  it('answers today’s pinned request without waiting when the creation fails or throws', async () => {
     const h = await setup();
     await h.pos.create(chargeRow());
-    h.orchestra.routesResult = { ok: false };
+    h.net.invoiceStatus = 500;
     expect(await h.svc.payLink(h.account, USER, METADATA, NO_QUERY, clock)).toEqual({
       kind: 'today',
       pinSats: CHARGE_SATS,
@@ -4254,7 +4295,7 @@ describe('pay link without and with timeout (Pay link: No open amount, Open amou
     const thrown = await setup();
     const thrownCharge = chargeRow();
     await thrown.pos.create(thrownCharge);
-    thrown.orchestra.routesImpl = () => Promise.reject(new Error('boom'));
+    thrown.store.hooks.insertPayment = () => Promise.reject(new Error('boom'));
     expect(await thrown.svc.payLink(thrown.account, USER, METADATA, NO_QUERY, clock)).toEqual({
       kind: 'today',
       pinSats: CHARGE_SATS,
@@ -4266,7 +4307,7 @@ describe('pay link without and with timeout (Pay link: No open amount, Open amou
       pinSats: CHARGE_SATS,
     });
     await settle();
-    expect(thrown.orchestra.routesCalls).toHaveLength(2);
+    expect(thrown.net.issued).toHaveLength(2);
     // Each failed run logs once, although a pay-link fetch started it.
     expect(eventsNamed('shop.creation.failed').map((entry) => entry.fields)).toEqual([
       { accountId: ACCOUNT_ID, chargeId: thrownCharge.id, name: 'Error' },
@@ -4299,15 +4340,22 @@ describe('pay link without and with timeout (Pay link: No open amount, Open amou
     const charge = chargeRow();
     await h.pos.create(charge);
     h.orchestra.routesImpl = () => new Promise(() => undefined);
+    expect(await h.svc.payLink(h.account, USER, METADATA, NO_QUERY, clock)).toEqual({
+      kind: 'today',
+      pinSats: CHARGE_SATS,
+    });
+    await settle();
+    // The payment opened without waiting for Orchestra, so later fetches serve it.
     for (const timeout of [null, '5', '0']) {
-      sleepCalls = [];
       clock = T0 + 3_000;
-      expect(
+      const { status, json } = await bodyOf(
         await h.svc.payLink(h.account, USER, METADATA, { ...NO_QUERY, timeout }, clock),
-      ).toEqual({ kind: 'today', pinSats: CHARGE_SATS });
+      );
+      expect(status).toBe(200);
+      expect(json['transferAmounts']).toHaveLength(1);
       expect(sleepCalls).toEqual([]);
     }
-    // One background creation serves every fetch.
+    // One background fill serves every fetch.
     expect(h.orchestra.routesCalls).toHaveLength(1);
   });
 
@@ -4366,19 +4414,19 @@ describe('pay link without and with timeout (Pay link: No open amount, Open amou
     const h = await setup();
     const charge = chargeRow();
     await h.pos.create(charge);
-    h.orchestra.routesResult = { ok: false };
+    h.net.invoiceStatus = 500;
     expect(await h.svc.createForCharge(h.account, USER, charge, clock)).toEqual({
-      kind: 'unavailable',
+      kind: 'mint_failed',
     });
     clock = T0 + 5_000;
-    h.orchestra.routesImpl = () => new Promise(() => undefined);
+    h.net.invoiceStatus = 200;
     expect(await h.svc.payLink(h.account, USER, METADATA, NO_QUERY, clock)).toEqual({
       kind: 'today',
       pinSats: CHARGE_SATS,
     });
     expect(sleepCalls).toEqual([]);
     await settle();
-    expect(h.orchestra.routesCalls).toHaveLength(2);
+    expect(await h.svc.shopPaymentOfCharge(charge.id)).toMatchObject({ status: 'open' });
   });
 
   it('keeps the pin for a waiting charge: no payment (stablecoins off) or an ended one; no pin for accepted or paid', async () => {
@@ -4582,14 +4630,13 @@ describe('pay link without and with timeout (Pay link: No open amount, Open amou
       const h = await setup();
       const charge = chargeRow();
       await h.pos.create(charge);
-      h.orchestra.onQuote = async () => {
-        h.orchestra.onQuote = null;
+      afterRecord(h, async () => {
         if (outcome === 'cancelled') {
           await h.pos.cancelPending(ACCOUNT_ID, clock);
         } else {
           await h.pos.markPaid(charge.id, clock);
         }
-      };
+      });
       expect(await h.svc.payLink(h.account, USER, METADATA, NO_QUERY, clock)).toEqual({
         kind: 'today',
         pinSats: CHARGE_SATS,
@@ -5649,7 +5696,7 @@ describe('till hooks (By a till charge, Till)', () => {
 
   it('logs shop.creation.failed when the background creation throws', async () => {
     const h = await setup();
-    h.orchestra.routesImpl = () => Promise.reject(new Error('boom'));
+    h.store.hooks.insertPayment = () => Promise.reject(new Error('boom'));
     const charge = chargeRow();
     await h.svc.createCharge(h.account, charge, clock);
     await vi.waitFor(() => {
@@ -5668,7 +5715,8 @@ describe('till hooks (By a till charge, Till)', () => {
     const charge = chargeRow({ accountId: anonymous.id });
     await h.pos.create(charge);
     h.svc.startForCharge(anonymous, charge, clock);
-    await vi.waitFor(() => expect(h.orchestra.routesCalls).toHaveLength(1));
+    await settle();
+    expect(h.net.issued).toHaveLength(0);
     expect(eventsNamed('shop.payment.opened')).toHaveLength(0);
     expect(await h.svc.shopPaymentOfCharge(charge.id)).toBeNull();
   });
