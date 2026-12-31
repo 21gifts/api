@@ -180,6 +180,7 @@
       "src/lib/daily-roster-store.ts",
       "src/lib/daily-roster.ts",
       "src/lib/fond-paid-worker.ts",
+      "src/lib/fond-payment-feed.ts",
       "src/lib/fond-payout-store.ts",
       "src/lib/funding-payout-today.ts",
       "src/lib/funding-payouts.ts",
