@@ -58,6 +58,11 @@ export interface WalletTransferWorkerDeps {
   funding: Pick<FundingStore, 'getByAccountId'>;
   gifts?: Pick<GiftStore, 'listOutbound'>;
   ping: TodayMediaPingDeps;
+  /**
+   * Told of every transfer this worker stored or changed (its Spark transfer
+   * ID). It must not throw, and the pass does not wait for it.
+   */
+  onTransfer?: (transferId: string) => void;
   now: () => number;
 }
 
@@ -144,7 +149,16 @@ function safeSum(values: readonly number[]): number | null {
   return sum;
 }
 
-function normalizedTransfer(
+/**
+ * The stored facts of one viewer transfer, seen from `wallet`.
+ *
+ * @param wallet - The wallet that was read.
+ * @param transfer - The transfer the viewer returned.
+ * @param seenAt - Read time.
+ * @returns The record, or `null` when the wallet has no part in the transfer
+ *   or its amount or counterparty cannot be read.
+ */
+export function normalizedTransfer(
   wallet: WalletTransferWallet,
   transfer: SparkViewerTransfer,
   seenAt: Date,
@@ -420,6 +434,7 @@ async function syncWallet(
       const outcome = await deps.transfers.upsertTransfer(row);
       if (outcome.inserted) inserted += 1;
       if (outcome.updated) updated += 1;
+      if (outcome.inserted || outcome.updated) deps.onTransfer?.(transfer.id);
     }
     if (shouldStopTransferPaging(page)) break;
     if (seenOffsets.has(page.offset)) {

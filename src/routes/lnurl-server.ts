@@ -37,7 +37,15 @@ import {
 } from '@/lib/recovery-signature';
 import { readClientRequestMeta } from '@/lib/request-meta';
 import { shopError, shopResponse, type ShopPayments } from '@/lib/shop-payment';
+import {
+  SHOP_V2_RETRY_SECONDS,
+  ShopPaymentsV2,
+  isShopV2,
+  shopV2Error,
+} from '@/lib/shop-payment-v2';
 import { handleShopProof } from '@/lib/shop-proof';
+import { handleShopProofV2 } from '@/lib/shop-proof-v2';
+import { NO_SHOP_SPARK } from '@/lib/shop-spark';
 import { normalizeSparkPubkey } from '@/lib/spark-pubkey';
 import { normalizeUsername } from '@/lib/username';
 import { normalizeUuid } from '@/lib/uuid';
@@ -56,6 +64,8 @@ export interface LnurlServerRouteDeps {
   posStore: PosStore;
   /** Shop payments in USDT and USDC (callback, proof, and wait routes); omitted → not mounted. */
   shopPayments?: ShopPayments;
+  /** OpenCryptoPay v2 over `shopPayments` (default: one that reads no Spark wallet). */
+  shopPaymentsV2?: ShopPaymentsV2;
   /** Hold limit of `GET /lnurlp/wait/:payment` (default {@link WAIT_SATS_TIMEOUT_MS}). */
   waitTimeoutMs?: number;
 }
@@ -107,7 +117,7 @@ interface TransferClaim {
 }
 
 /** Shop route name for diagnostic logs (never a path or query). */
-type ShopRouteName = 'callback' | 'proof' | 'wait';
+type ShopRouteName = 'callback' | 'proof' | 'wait' | 'status';
 
 /**
  * Log a store or service failure on a shop route and answer it with the
@@ -687,6 +697,7 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
   if (shop === undefined) {
     return app;
   }
+  const v2 = deps.shopPaymentsV2 ?? new ShopPaymentsV2(shop, NO_SHOP_SPARK);
   // Registered after `/lnurlp/:username/invoice`, which keeps the literal
   // segment `invoice` (`/lnurlp/cb/invoice` stays the forward of user `cb`).
   return app
@@ -694,14 +705,20 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
       if (c.req.method !== 'GET') {
         return c.notFound();
       }
+      const isV2 = isShopV2(c.req.queries());
       try {
         const clientIp = readClientRequestMeta(c.req.raw.headers).clientIp;
         if (!callbackLimiter.allow(clientIp, deps.now())) {
-          return shopError(503, 'Too many requests');
+          return isV2
+            ? shopV2Error('RATE_LIMITED', { retryAfter: SHOP_V2_RETRY_SECONDS })
+            : shopError(503, 'Too many requests');
         }
         const found = await shopAccount(deps, c.req.param('username'));
         if (found === null) {
-          return shopError(404, 'Not found');
+          return isV2 ? shopV2Error('UNKNOWN_LINK') : shopError(404, 'Not found');
+        }
+        if (isV2) {
+          return await v2.callback(found.account, found.username, c.req.queries());
         }
         return await shop.callback(found.account, found.username, {
           amount: c.req.query('amount') ?? null,
@@ -711,7 +728,8 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
           repeated: repeatedKey(c.req.queries(), ['quote', 'method', 'asset', 'amount']),
         });
       } catch (error) {
-        return shopRouteFailed('callback', error, UNAVAILABLE.error);
+        const failed = shopRouteFailed('callback', error, UNAVAILABLE.error);
+        return isV2 ? shopV2Error('INTERNAL_ERROR') : failed;
       }
     })
     .get('/lnurlp/tx/:username', async (c) => {
@@ -723,7 +741,12 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
         const overLimit = !proofLimiter.allow(clientIp, deps.now());
         const found = await shopAccount(deps, c.req.param('username'));
         if (found === null) {
-          return overLimit ? shopError(503, 'Too many requests') : shopError(404, 'Quote expired');
+          return overLimit ? shopError(503, 'Too many requests') : shopV2Error('QUOTE_EXPIRED');
+        }
+        // The version is the quote's: null leaves a v1 quote to v1.
+        const answer = await handleShopProofV2(v2, found.account, c.req.queries(), overLimit);
+        if (answer !== null) {
+          return answer;
         }
         return await handleShopProof(
           shop,
@@ -740,8 +763,25 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
           overLimit,
         );
       } catch (error) {
-        // A 5xx, so the wallet repeats the proof, as it does after any 5xx.
-        return shopRouteFailed('proof', error, 'Payment is being confirmed');
+        // A 5xx, so the wallet repeats the proof, as it does after any 5xx. The
+        // v2 body holds every v1 field: the failed store cannot tell the version.
+        shopRouteFailed('proof', error, 'Payment is being confirmed');
+        return shopV2Error('PROOF_PENDING');
+      }
+    })
+    .get('/lnurlp/status/:payment', async (c) => {
+      if (c.req.method !== 'GET') {
+        return c.notFound();
+      }
+      try {
+        const clientIp = readClientRequestMeta(c.req.raw.headers).clientIp;
+        if (!waitLimiter.allow(clientIp, deps.now())) {
+          return shopV2Error('RATE_LIMITED', { retryAfter: SHOP_V2_RETRY_SECONDS });
+        }
+        return await v2.status(c.req.param('payment'), c.req.queries());
+      } catch (error) {
+        shopRouteFailed('status', error, UNAVAILABLE.error);
+        return shopV2Error('INTERNAL_ERROR');
       }
     })
     .get('/lnurlp/wait/:payment', async (c) => {

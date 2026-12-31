@@ -123,6 +123,15 @@ export interface WalletTransferStore {
   upsertTokenTransaction(row: WalletTokenTransactionRecord): Promise<void>;
   markFullSync(accountId: string, walletPubkey: string, syncedAt: Date): Promise<void>;
   /**
+   * Whether a transfer of this wallet is stored. Rows come only from the
+   * deployment viewer, so one row proves that a viewer can read the wallet.
+   *
+   * @param accountId - Wallet owner.
+   * @param walletPubkey - Lowercase wallet identity key.
+   * @returns `true` when at least one row exists.
+   */
+  hasStoredTransfer(accountId: string, walletPubkey: string): Promise<boolean>;
+  /**
    * Sum the member's qualifying shop payments in an inclusive UTC-day window.
    *
    * A payment is outgoing, `completed`, of type `transfer`, and its day
@@ -220,6 +229,8 @@ export interface TillReceiptCharge {
   paidAt: Date | null;
   /** BOLT11 payment hashes handed out for the charge, with their issue time. */
   invoices: readonly { paymentHash: string; createdAt: Date }[];
+  /** Spark transfer IDs accepted as this charge's OpenCryptoPay payment (default none). */
+  sparkTransferIds?: readonly string[];
 }
 
 /** Collaborator data of the in-memory till receipt read (the SQL adapter joins the tables). */
@@ -306,6 +317,7 @@ function selectTillReceipts(
     const invoice = lowerOrNull(row.sparkInvoice);
     const hash = reported.get(row.transferId);
     return (
+      (charge.sparkTransferIds ?? []).includes(row.transferId.toLowerCase()) ||
       (invoice !== null && invoice === lowerOrNull(charge.sparkInvoice)) ||
       (hash !== undefined && charge.invoices.some((entry) => entry.paymentHash === hash))
     );
@@ -314,6 +326,7 @@ function selectTillReceipts(
     const invoice = lowerOrNull(charge.sparkInvoice);
     return (
       charge.invoices.length > 0 &&
+      (charge.sparkTransferIds ?? []).length === 0 &&
       !(invoice !== null && observedInvoices.has(invoice)) &&
       !charge.invoices.some((entry) => reportedHashes.has(entry.paymentHash))
     );
@@ -623,6 +636,14 @@ export class InMemoryWalletTransferStore
   markFullSync(accountId: string, walletPubkey: string, syncedAt: Date): Promise<void> {
     this.#fullSyncAt.set(`${accountId}\u0000${walletPubkey}`, new Date(syncedAt.getTime()));
     return Promise.resolve();
+  }
+
+  hasStoredTransfer(accountId: string, walletPubkey: string): Promise<boolean> {
+    return Promise.resolve(
+      [...this.#rows.values()].some(
+        (row) => row.accountId === accountId && row.walletPubkey === walletPubkey,
+      ),
+    );
   }
 
   shopPaymentSats(accountId: string, fromUtcDay: string, toUtcDay: string): Promise<number> {
@@ -1113,6 +1134,16 @@ export class PostgresWalletTransferStore
     );
   }
 
+  async hasStoredTransfer(accountId: string, walletPubkey: string): Promise<boolean> {
+    const rows = await this.sql.query<{ found: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1 FROM wallet_transfer WHERE account_id = $1 AND wallet_pubkey = $2
+       ) AS found`,
+      [accountId, walletPubkey],
+    );
+    return rows[0]?.found === true;
+  }
+
   async shopPaymentSats(accountId: string, fromUtcDay: string, toUtcDay: string): Promise<number> {
     const rows = await this.sql.query<{ sats: number | string | bigint | null }>(
       `SELECT COALESCE(SUM(wallet_transfer.amount_sats), 0) AS sats
@@ -1222,11 +1253,21 @@ export class PostgresWalletTransferStore
            AND (status = 'pending'
                 OR (status = 'paid' AND paid_at >= $2::timestamptz - $4 * interval '1 millisecond'))
        ),
+       shop_transfer AS (
+         -- Spark transfers accepted as the OpenCryptoPay payment of such a charge.
+         SELECT c.id AS charge_id, s.transfer_id
+         FROM till_charge AS c
+         JOIN shop_payment AS p ON p.pos_charge_id = c.id
+         JOIN shop_spark_proof AS s ON s.payment_id = p.id AND s.status = 'accepted'
+       ),
        received AS (
          -- A row that is not a payment from someone else, settled a charge, or is withheld
          -- marks its whole transfer id; only transfer ids without such a row are listed.
          SELECT t.transfer_id, t.type, t.amount_sats, t.transfer_created_at,
                 (NOT (t.counterparty_pubkeys && ARRAY(SELECT pubkey FROM own_key))
+                  AND NOT EXISTS (
+                    SELECT 1 FROM shop_transfer AS s WHERE s.transfer_id = lower(t.transfer_id)
+                  )
                   AND NOT EXISTS (
                     SELECT 1 FROM till_charge AS c
                     WHERE t.spark_invoice IS NOT NULL AND c.spark_invoice = lower(btrim(t.spark_invoice))
@@ -1255,6 +1296,7 @@ export class PostgresWalletTransferStore
                         AND t.transfer_created_at >= issued.first_at - $4 * interval '1 millisecond'
                         AND t.transfer_created_at
                             <= COALESCE(c.paid_at, $3::timestamptz) + $4 * interval '1 millisecond'
+                        AND NOT EXISTS (SELECT 1 FROM shop_transfer AS s WHERE s.charge_id = c.id)
                         AND NOT EXISTS (
                           SELECT 1 FROM wallet_transfer AS s
                           WHERE s.account_id = $1 AND s.direction = 'in' AND s.status = 'completed'

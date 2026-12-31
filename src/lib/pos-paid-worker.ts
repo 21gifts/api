@@ -16,6 +16,7 @@ import type { FetchFn } from '@/lib/lnurlp';
 import type { PosCharge } from '@/lib/pos-charge';
 import type { PosStore, PosWatch } from '@/lib/pos-store';
 import type { ShopPayments } from '@/lib/shop-payment';
+import type { ShopPaymentsV2 } from '@/lib/shop-payment-v2';
 import { startShopPaymentWorker } from '@/lib/shop-payment-worker';
 import { SPARK_QUERY_LIMIT, querySparkInvoices } from '@/lib/spark-operator';
 import { SPARK_WORKER_INTERVAL_MS } from '@/lib/spark-worker';
@@ -41,6 +42,8 @@ export interface PosPaidWorkerDeps {
    * {@link startPosPaidWorker} starts the shop payment tick.
    */
   shop?: ShopPayments;
+  /** OpenCryptoPay v2 over {@link PosPaidWorkerDeps.shop}, for its Spark proofs. */
+  shopV2?: ShopPaymentsV2;
 }
 
 /**
@@ -224,7 +227,8 @@ export function startPosPaidWorker(
   };
   tick();
   const timer = setInterval(tick, intervalMs);
-  const shopWorker = deps.shop === undefined ? null : startShopPaymentWorker(deps.shop);
+  const shopWorker =
+    deps.shop === undefined ? null : startShopPaymentWorker(deps.shop, undefined, deps.shopV2);
   return {
     stop: () => {
       clearInterval(timer);

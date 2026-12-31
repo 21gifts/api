@@ -1436,7 +1436,7 @@ async function closeLookup(
 }
 
 /** A parsed proof form. */
-type ProofForm =
+export type ShopProofForm =
   | { kind: 'tx'; hash: string }
   | { kind: 'hex'; hash: string; rawHex: string; decoded: DecodedEvmTransaction };
 
@@ -1446,7 +1446,7 @@ type ProofForm =
  * @param query - Proof query.
  * @returns The form, or `null` when neither or both are present or the value is malformed.
  */
-function parseProofForm(query: ShopProofQuery): ProofForm | null {
+export function parseProofForm(query: Pick<ShopProofQuery, 'tx' | 'hex'>): ShopProofForm | null {
   if (query.tx !== null) {
     if (query.hex !== null) {
       return null;
@@ -1484,11 +1484,11 @@ function parseProofForm(query: ShopProofQuery): ProofForm | null {
  * @param asset - Requested asset, or `null`.
  * @returns The row, or `null` when the request is no repeat.
  */
-async function findRepeat(
+export async function findRepeat(
   shop: ShopPayments,
   context: ShopProofContext,
   chainId: number,
-  form: ProofForm,
+  form: ShopProofForm,
   asset: string | null,
 ): Promise<ShopProof | null> {
   const offerIds = new Map(context.offers.map((offer) => [offer.id, offer]));
@@ -1603,7 +1603,7 @@ function reread(shop: ShopPayments, proof: ShopProof): Promise<ShopProof> {
  * @param deadlineMs - Request deadline.
  * @returns The row afterwards.
  */
-async function bringForward(
+export async function bringForward(
   shop: ShopPayments,
   row: ShopProof,
   url: string,
@@ -1708,9 +1708,60 @@ export async function handleShopProof(
   if (url === undefined) {
     return shopError(503, BEING_CONFIRMED);
   }
+  const outcome = await newEvmProof(shop, context, method, query.asset, form, url, deadlineMs);
+  switch (outcome.kind) {
+    case 'proof':
+      return proofResponse(outcome.proof);
+    case 'not_found':
+      return shopError(503, 'Transfer not found yet');
+    case 'unavailable':
+      return shopError(503, BEING_CONFIRMED);
+    case 'used':
+      return shopError(400, TX_USED);
+    case 'rejected':
+      return shopError(400, NOT_ACCEPTED);
+  }
+}
+
+/** Outcome of an EVM proof that repeats no stored row. */
+export type ShopNewProofOutcome =
+  | {
+      kind: 'proof';
+      /** The stored proof afterwards. */
+      proof: ShopProof;
+      /** `true` when this request may have broadcast its signed transaction. */
+      broadcast: boolean;
+    }
+  | { kind: 'not_found' }
+  | { kind: 'unavailable' }
+  | { kind: 'used' }
+  | { kind: 'rejected' };
+
+/**
+ * Verify, store, and submit an EVM proof that repeats no stored row; the
+ * caller writes the answer.
+ *
+ * @param shop - Service.
+ * @param context - Quote context.
+ * @param method - Table row of the method.
+ * @param asset - Requested asset, or `null`.
+ * @param form - Parsed proof form.
+ * @param url - RPC endpoint.
+ * @param deadlineMs - Request deadline.
+ * @returns The stored proof, or why nothing was stored.
+ */
+export function newEvmProof(
+  shop: ShopPayments,
+  context: ShopProofContext,
+  method: ShopMethod,
+  asset: string | null,
+  form: ShopProofForm,
+  url: string,
+  deadlineMs: number,
+): Promise<ShopNewProofOutcome> {
   return form.kind === 'tx'
-    ? newTxProof(shop, context, method, query.asset, form.hash, url, deadlineMs)
-    : newHexProof(shop, context, method, query.asset, form, url, deadlineMs);
+    ? newTxProof(shop, context, method, asset, form.hash, url, deadlineMs)
+    : newHexProof(shop, context, method, asset, form, url, deadlineMs);
 }
 
 /**
@@ -1725,7 +1776,7 @@ export async function handleShopProof(
  * @param hash - Normalised hash.
  * @param url - RPC endpoint.
  * @param deadlineMs - Request deadline.
- * @returns The response.
+ * @returns The outcome.
  */
 async function newTxProof(
   shop: ShopPayments,
@@ -1735,7 +1786,7 @@ async function newTxProof(
   hash: string,
   url: string,
   deadlineMs: number,
-): Promise<Response> {
+): Promise<ShopNewProofOutcome> {
   const verified = await verifyTxProof(shop, {
     quoteOffers: context.offers,
     method,
@@ -1748,12 +1799,12 @@ async function newTxProof(
   switch (verified.kind) {
     case 'not_found':
       await recordLookup(shop, context.quote, method, asset, hash);
-      return shopError(503, 'Transfer not found yet');
+      return { kind: 'not_found' };
     case 'failed':
     case 'no_log':
-      return shopError(400, NOT_ACCEPTED);
+      return { kind: 'rejected' };
     case 'used':
-      return shopError(400, TX_USED);
+      return { kind: 'used' };
   }
   const { proof, created } = await storeProof(shop, {
     offer: verified.offer,
@@ -1767,7 +1818,11 @@ async function newTxProof(
     order: null,
   });
   await closeLookup(shop, method.chainId, hash, context.quote.id);
-  return proofResponse(await submitForRequest(shop, proof, created, deadlineMs));
+  return {
+    kind: 'proof',
+    proof: await submitForRequest(shop, proof, created, deadlineMs),
+    broadcast: false,
+  };
 }
 
 /**
@@ -1785,17 +1840,17 @@ async function newTxProof(
  * @param form - Parsed `hex` form.
  * @param url - RPC endpoint.
  * @param deadlineMs - Request deadline.
- * @returns The response.
+ * @returns The outcome.
  */
 async function newHexProof(
   shop: ShopPayments,
   context: ShopProofContext,
   method: ShopMethod,
   asset: string | null,
-  form: Extract<ProofForm, { kind: 'hex' }>,
+  form: Extract<ShopProofForm, { kind: 'hex' }>,
   url: string,
   deadlineMs: number,
-): Promise<Response> {
+): Promise<ShopNewProofOutcome> {
   const verified = await verifyHexProof(shop, {
     quoteOffers: context.offers,
     method,
@@ -1805,10 +1860,10 @@ async function newHexProof(
     deadlineMs,
   });
   if (verified.kind === 'invalid') {
-    return shopError(400, NOT_ACCEPTED);
+    return { kind: 'rejected' };
   }
   if (verified.kind === 'unavailable') {
-    return shopError(503, BEING_CONFIRMED);
+    return { kind: 'unavailable' };
   }
   const { proof, created } = await storeProof(shop, {
     offer: verified.offer,
@@ -1823,7 +1878,11 @@ async function newHexProof(
   });
   /* v8 ignore next 3 -- findRepeat already answered every row of this quote with this hash */
   if (!created) {
-    return proofResponse(await bringForward(shop, proof, url, deadlineMs));
+    return {
+      kind: 'proof',
+      proof: await bringForward(shop, proof, url, deadlineMs),
+      broadcast: true,
+    };
   }
   const outcome = await sendHexProof(
     shop,
@@ -1833,13 +1892,17 @@ async function newHexProof(
   );
   const sent = await reread(shop, proof);
   if (outcome !== 'sent') {
-    return proofResponse(sent);
+    return { kind: 'proof', proof: sent, broadcast: outcome === 'retry' };
   }
   if (deadlineMs - shop.deps.now() > 0) {
     await readProofReceipt(shop, sent, url, callTimeout(shop, deadlineMs, SHOP_RPC_TIMEOUT_MS));
   }
   const current = await reread(shop, sent);
-  return proofResponse(await submitForRequest(shop, current, true, deadlineMs));
+  return {
+    kind: 'proof',
+    proof: await submitForRequest(shop, current, true, deadlineMs),
+    broadcast: true,
+  };
 }
 
 /**

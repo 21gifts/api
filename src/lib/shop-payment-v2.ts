@@ -1,0 +1,917 @@
+/**
+ * OpenCryptoPay v2 of the shop payment (`docs/shop-stablecoin-payment.md`,
+ * OpenCryptoPay v2): the scan, the callback, the simplified flow, the payment
+ * status, and the v2 error body. It works on the payment rows of
+ * `shop-payment.ts` and shares no answer with v1. The proof is in
+ * `shop-proof-v2.ts`.
+ *
+ * The scan reads the database only. An Orchestra quote is requested only for
+ * the pair a callback names, outside every lock and transaction.
+ */
+
+import type { Account } from '@/lib/auth/store';
+import { logEvent } from '@/lib/log';
+import {
+  SHOP_ASSETS,
+  SHOP_HISTORY_INTERVAL_MS,
+  SHOP_MAX_TIMEOUT_SECONDS,
+  SHOP_METHODS,
+  btcAmount,
+  decimalAmount,
+  dfxPaymentStatus,
+  isExcludedShopUsername,
+  offerUri,
+  proofUrl,
+  proofWithinBounds,
+  quoteExpiration,
+  shopName,
+  shopResponse,
+  type ShopMethod,
+  type ShopPayments,
+} from '@/lib/shop-payment';
+import type { ShopDetails, ShopOffer, ShopPayment, ShopTx } from '@/lib/shop-payment-store';
+import type { ShopSpark } from '@/lib/shop-spark';
+import { encodeSparkAddress } from '@/lib/spark-address';
+import { normalizeUuid } from '@/lib/uuid';
+
+/** Longest `wait` of the status route, in seconds. */
+export const SHOP_V2_MAX_WAIT_SECONDS = 25;
+/** Budget of the outside calls of one callback, so that it answers below 10 s. */
+export const SHOP_V2_CALLBACK_BUDGET_MS = 8_000;
+/** New details are valid for at least this long. */
+export const SHOP_V2_MIN_VALIDITY_MS = 30_000;
+/** EVM details one payment may get. */
+export const SHOP_V2_MAX_EVM_DETAILS = 10;
+/** `retryAfter` of a refused client, in seconds (the limiter's window). */
+export const SHOP_V2_RETRY_SECONDS = 60;
+/** `retryAfter` while another payment for the same amount is being confirmed. */
+const CONFIRMING_RETRY_SECONDS = 5;
+
+/** Error codes of the v2 text, section 13.2, that this api answers. */
+export type ShopV2Code =
+  | 'NO_PENDING_PAYMENT'
+  | 'UNKNOWN_LINK'
+  | 'QUOTE_EXPIRED'
+  | 'PAYMENT_NOT_PENDING'
+  | 'METHOD_UNAVAILABLE'
+  | 'INVALID_REQUEST'
+  | 'PROOF_REJECTED'
+  | 'PROOF_PENDING'
+  | 'TEMPORARILY_UNAVAILABLE'
+  | 'RATE_LIMITED'
+  | 'INTERNAL_ERROR';
+
+/** HTTP status and default text of each code. */
+const CODES: Readonly<Record<ShopV2Code, readonly [status: number, reason: string]>> = {
+  NO_PENDING_PAYMENT: [404, 'No pending payment found'],
+  UNKNOWN_LINK: [404, 'Payment link not found'],
+  QUOTE_EXPIRED: [404, 'Quote expired'],
+  PAYMENT_NOT_PENDING: [404, 'Payment is no longer pending'],
+  METHOD_UNAVAILABLE: [400, 'This payment method is not available'],
+  INVALID_REQUEST: [400, 'Invalid request'],
+  PROOF_REJECTED: [400, 'Payment was not accepted'],
+  PROOF_PENDING: [503, 'Payment is being confirmed'],
+  TEMPORARILY_UNAVAILABLE: [503, 'Temporarily unavailable'],
+  RATE_LIMITED: [503, 'Too many requests'],
+  INTERNAL_ERROR: [500, 'Internal error'],
+};
+
+/** HTTP reason phrase per status the codes use. */
+const PHRASES: Readonly<Record<number, string>> = {
+  400: 'Bad Request',
+  404: 'Not Found',
+  500: 'Internal Server Error',
+  503: 'Service Unavailable',
+};
+
+/** Optional fields of a v2 error. */
+export interface ShopV2ErrorFields {
+  /** Text instead of the code's default. */
+  reason?: string;
+  /** The parameter at fault (`INVALID_REQUEST`). */
+  field?: string;
+  /** Seconds to wait before a repeat (HTTP 503). */
+  retryAfter?: number;
+}
+
+/** All values per query key (`c.req.queries()`). */
+export type ShopV2Query = Readonly<Record<string, readonly string[] | undefined>>;
+
+/**
+ * The v2 error body (section 13.1).
+ *
+ * @param code - Machine code.
+ * @param fields - Text, field at fault, and retry time.
+ * @returns The body.
+ */
+export function shopV2ErrorBody(
+  code: ShopV2Code,
+  fields: ShopV2ErrorFields = {},
+): Record<string, unknown> {
+  const [statusCode, text] = CODES[code];
+  const reason = fields.reason ?? text;
+  return {
+    version: 2,
+    status: 'ERROR',
+    code,
+    reason,
+    statusCode,
+    message: reason,
+    error: PHRASES[statusCode],
+    ...(fields.field === undefined ? {} : { field: fields.field }),
+    ...(fields.retryAfter === undefined ? {} : { retryAfter: fields.retryAfter }),
+  };
+}
+
+/**
+ * A v2 error response with the HTTP status of its code.
+ *
+ * @param code - Machine code.
+ * @param fields - Text, field at fault, and retry time.
+ * @returns The response.
+ */
+export function shopV2Error(code: ShopV2Code, fields: ShopV2ErrorFields = {}): Response {
+  return shopResponse(shopV2ErrorBody(code, fields), CODES[code][0]);
+}
+
+/**
+ * Whether a request selects v2: exactly one `version`, with the exact value
+ * `2`. Every other request is answered as if `version` were absent.
+ *
+ * @param query - All query values.
+ * @returns `true` for a v2 request.
+ */
+export function isShopV2(query: ShopV2Query): boolean {
+  const values = query['version'];
+  return values !== undefined && values.length === 1 && values[0] === '2';
+}
+
+/**
+ * The first key that appears more than once.
+ *
+ * @param query - All query values.
+ * @param keys - Keys to check, in order.
+ * @returns The key, or `null`.
+ */
+export function repeatedShopV2Key(query: ShopV2Query, keys: readonly string[]): string | null {
+  return keys.find((key) => (query[key] ?? []).length > 1) ?? null;
+}
+
+/** A method and asset a v2 request named, in registry spelling. */
+export type ShopV2Choice =
+  | { kind: 'lightning'; method: 'Lightning'; asset: 'BTC' }
+  | { kind: 'spark'; method: 'Spark'; asset: 'BTC' }
+  | { kind: 'evm'; method: string; asset: string; row: ShopMethod };
+
+/** Every choice of the scan, in the order it is listed. */
+const CHOICES: readonly ShopV2Choice[] = [
+  { kind: 'lightning', method: 'Lightning', asset: 'BTC' },
+  { kind: 'spark', method: 'Spark', asset: 'BTC' },
+  ...SHOP_METHODS.flatMap((row) =>
+    SHOP_ASSETS.map(
+      (asset): ShopV2Choice => ({ kind: 'evm', method: row.method, asset, row }),
+    ),
+  ),
+];
+
+/**
+ * Find a method and asset of the registry, matched without regard to case.
+ *
+ * @param method - `method` of a request.
+ * @param asset - `asset` of a request.
+ * @returns The choice, or `null` when this api never offers it.
+ */
+export function shopV2Choice(method: string, asset: string): ShopV2Choice | null {
+  return (
+    CHOICES.find(
+      (row) =>
+        row.method.toLowerCase() === method.toLowerCase() &&
+        row.asset.toLowerCase() === asset.toLowerCase(),
+    ) ?? null
+  );
+}
+
+/** Proof kinds per choice (`methods[].proofKinds` and `proof.accepts`). */
+export const SHOP_V2_PROOF_KINDS: Readonly<Record<ShopV2Choice['kind'], readonly string[]>> = {
+  lightning: [],
+  spark: ['tx'],
+  evm: ['tx', 'hex', 'userOp'],
+};
+
+/** Outcome of issuing or repeating details. */
+type DetailsResult =
+  | { kind: 'details'; payment: ShopPayment; details: ShopDetails; offer: ShopOffer | null }
+  | { kind: 'error'; code: ShopV2Code; retryAfter?: number };
+
+/** Thrown out of the insert when the deposit address belongs to another offer. */
+class SharedDepositError extends Error {}
+
+/**
+ * Whether another way of paying this payment was already seen and can still
+ * complete: a verified EVM transfer within its offer's bounds whose proof has
+ * no final loss, or a Spark transfer that is still settling. A reported hash
+ * nobody verified and a transfer of the wrong amount do not count.
+ *
+ * @param tx - Transaction.
+ * @param paymentId - Payment id.
+ * @returns `true` while no details may be handed out.
+ */
+export async function paymentSeen(tx: ShopTx, paymentId: string): Promise<boolean> {
+  if ((await tx.sparkProofsOf(paymentId)).some((proof) => proof.status === 'settling')) {
+    return true;
+  }
+  for (const proof of await tx.proofsOf(paymentId)) {
+    if (
+      proof.logIndex === null ||
+      proof.result === 'refunded' ||
+      proof.result === 'failed' ||
+      proof.result === 'refused' ||
+      proof.result === 'late'
+    ) {
+      continue;
+    }
+    const offer = await tx.getOffer(proof.offerId);
+    if (offer !== null && proofWithinBounds(proof, offer)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** OpenCryptoPay v2 over the shop payment service: one instance per process. */
+export class ShopPaymentsV2 {
+  /** The shop payment service whose payments v2 serves. */
+  readonly shop: ShopPayments;
+  /** Spark reads of the shop's wallet. */
+  readonly spark: ShopSpark;
+  /** Details being issued, by payment, method, and asset; a second callback joins. */
+  readonly #issuing = new Map<string, Promise<DetailsResult>>();
+
+  /**
+   * Bind the v2 surface to a service.
+   *
+   * @param shop - Shop payment service.
+   * @param spark - Spark reads.
+   */
+  constructor(shop: ShopPayments, spark: ShopSpark) {
+    this.shop = shop;
+    this.spark = spark;
+  }
+
+  /**
+   * `GET /.well-known/lnurlp/:username?version=2` after the username, wallet,
+   * and rate limit checks: the pay request of the open payment, the details
+   * of the simplified flow when `method` or `asset` is present, or
+   * `NO_PENDING_PAYMENT` after the wait of `timeout`.
+   *
+   * The api answers below the origin of `PUBLIC_BASE_URL` and is reached
+   * through a proxy, so it cannot see the requested host. Every published pay
+   * URL has that origin, as the callback, proof, and status URLs have.
+   *
+   * @param account - Shop account.
+   * @param username - Its username.
+   * @param query - All query values.
+   * @param arrivedMs - When the request arrived.
+   * @returns The response.
+   */
+  async scan(
+    account: Account,
+    username: string,
+    query: ShopV2Query,
+    arrivedMs: number,
+  ): Promise<Response> {
+    const payment = isExcludedShopUsername(username)
+      ? null
+      : await this.#awaitPayment(account, username, query, arrivedMs);
+    const name = shopName(account, username);
+    if (payment === null) {
+      return shopResponse(
+        {
+          ...shopV2ErrorBody('NO_PENDING_PAYMENT'),
+          id: username,
+          displayName: name,
+          standard: 'OpenCryptoPay',
+          possibleStandards: ['OpenCryptoPay'],
+          recipient: { name },
+        },
+        404,
+      );
+    }
+    if (query['method'] !== undefined || query['asset'] !== undefined) {
+      const choice = this.#choiceOf(query, []);
+      return choice instanceof Response
+        ? choice
+        : this.#answer(account, username, payment, choice.found, true);
+    }
+    return shopResponse(await this.#payRequest(account, username, payment), 200);
+  }
+
+  /**
+   * `GET /lnurlp/cb/:username?version=2`, checked in the order of section 8.2.
+   *
+   * @param account - Shop account.
+   * @param username - Its username.
+   * @param query - All query values.
+   * @returns The transaction details or an error.
+   */
+  async callback(account: Account, username: string, query: ShopV2Query): Promise<Response> {
+    const choice = this.#choiceOf(query, ['quote']);
+    if (choice instanceof Response) {
+      return choice;
+    }
+    const quoteId = normalizeUuid(query['quote']![0]!);
+    const payment =
+      quoteId === null
+        ? null
+        : await this.shop.store.transaction((tx) => tx.paymentForV2Quote(quoteId));
+    if (
+      payment === null ||
+      payment.accountId !== account.id ||
+      payment.windowEndsAt.getTime() <= this.shop.deps.now()
+    ) {
+      return shopV2Error('QUOTE_EXPIRED');
+    }
+    return this.#answer(account, username, payment, choice.found, false);
+  }
+
+  /**
+   * `GET /lnurlp/status/:payment`: the payment's status, held up to `wait`
+   * seconds while it is `Pending`. A committed change wakes the request; the
+   * read at the end of the wait covers a change made by another container.
+   *
+   * @param rawPayment - Path parameter.
+   * @param query - All query values.
+   * @returns The status or an error.
+   */
+  async status(rawPayment: string, query: ShopV2Query): Promise<Response> {
+    const values = query['wait'] ?? ['0'];
+    const wait = values[0]!;
+    if (
+      values.length !== 1 ||
+      !/^[0-9]{1,2}$/.test(wait) ||
+      Number(wait) > SHOP_V2_MAX_WAIT_SECONDS
+    ) {
+      return shopV2Error('INVALID_REQUEST', { field: 'wait' });
+    }
+    const paymentId = normalizeUuid(rawPayment);
+    if (paymentId === null) {
+      return shopV2Error('UNKNOWN_LINK');
+    }
+    const status = await this.#held(paymentId, Number(wait) * 1000, async () => {
+      const payment = await this.shop.store.transaction((tx) => tx.getPayment(paymentId));
+      return payment === null ? 'unknown' : dfxPaymentStatus(payment);
+    }, (value) => value !== 'Pending');
+    return status === 'unknown'
+      ? shopV2Error('UNKNOWN_LINK')
+      : shopResponse({ version: 2, status }, 200);
+  }
+
+  /**
+   * Read a value and, while it is not final, wait for the signal of `key` and
+   * read again until `waitMs` have passed. The subscription starts before the
+   * first read, so no change between a read and its wait is missed.
+   *
+   * @param key - Payment id or account id.
+   * @param waitMs - Longest hold.
+   * @param read - Reads the value.
+   * @param final - Whether the value ends the hold.
+   * @returns The last value read.
+   */
+  async #held<T>(
+    key: string,
+    waitMs: number,
+    read: () => Promise<T>,
+    final: (value: T) => boolean,
+  ): Promise<T> {
+    const { now } = this.shop.deps;
+    const endMs = now() + waitMs;
+    const changes = this.shop.store.signal.subscribe(key);
+    try {
+      let value = await read();
+      while (!final(value) && now() < endMs) {
+        const changed = await changes.wait(endMs - now());
+        value = await read();
+        if (!changed) {
+          break;
+        }
+      }
+      return value;
+    } finally {
+      changes.close();
+    }
+  }
+
+  /**
+   * The account's open payment, waited for up to `timeout` seconds. A pending
+   * till charge without a payment starts or joins its creation in the
+   * background.
+   *
+   * @param account - Shop account.
+   * @param username - Its username.
+   * @param query - All query values (`timeout`).
+   * @param arrivedMs - When the request arrived.
+   * @returns The payment with its scan quote, or `null`.
+   */
+  async #awaitPayment(
+    account: Account,
+    username: string,
+    query: ShopV2Query,
+    arrivedMs: number,
+  ): Promise<ShopPayment | null> {
+    const raw = query['timeout'];
+    const seconds = raw?.length === 1 && /^[0-9]+$/.test(raw[0]!) ? Number(raw[0]) : 0;
+    const waitMs = Math.min(seconds, SHOP_MAX_TIMEOUT_SECONDS) * 1000;
+    const read = (): Promise<ShopPayment | null> => this.#openPayment(account, username, arrivedMs);
+    if (waitMs === 0) {
+      return read();
+    }
+    const release = this.shop.takeWaitingPlace();
+    if (release === null) {
+      return read();
+    }
+    try {
+      return await this.#held(account.id, waitMs, read, (payment) => payment !== null);
+    } finally {
+      release();
+    }
+  }
+
+  /**
+   * One read of the account's open payment. A payment opened by an earlier
+   * version gets its scan quote here, once, under its row lock.
+   *
+   * @param account - Shop account.
+   * @param username - Its username.
+   * @param arrivedMs - When the request arrived (a creation counts from here).
+   * @returns The payment, or `null` when nothing is pending.
+   */
+  async #openPayment(
+    account: Account,
+    username: string,
+    arrivedMs: number,
+  ): Promise<ShopPayment | null> {
+    const found = await this.shop.store.transaction(async (tx) => {
+      const nowMs = this.shop.deps.now();
+      const open = await tx.openPayment(account.id);
+      if (open !== null && nowMs < open.windowEndsAt.getTime()) {
+        if (open.v2QuoteId !== null) {
+          return { payment: open };
+        }
+        const locked = await tx.lockPayment(open.id);
+        return {
+          payment:
+            locked === null || locked.v2QuoteId !== null
+              ? locked
+              : await tx.updatePayment(locked.id, {}, { v2QuoteId: this.shop.newId() }),
+        };
+      }
+      const charge = await tx.pendingCharge(account.id, nowMs);
+      return {
+        payment: null,
+        charge: charge !== null && (await tx.paymentForCharge(charge.id)) === null ? charge : null,
+      };
+    });
+    if (found.charge !== undefined && found.charge !== null) {
+      // The creation logs its own failure; the payment's insert raises the signal.
+      void this.shop
+        .createForCharge(account, username, found.charge, arrivedMs)
+        .catch(() => undefined);
+    }
+    return found.payment;
+  }
+
+  /**
+   * The method and asset of a callback or a simplified-flow request.
+   *
+   * @param query - All query values.
+   * @param required - Further required keys, checked first.
+   * @returns The choice (`found` is `null` when this api never offers it), or
+   *   the `INVALID_REQUEST` answer.
+   */
+  #choiceOf(
+    query: ShopV2Query,
+    required: readonly string[],
+  ): Response | { found: ShopV2Choice | null } {
+    const keys = [...required, 'method', 'asset'];
+    const field =
+      repeatedShopV2Key(query, [...keys, 'payerdata']) ??
+      keys.find((key) => (query[key]?.[0] ?? '') === '');
+    if (field !== undefined) {
+      return shopV2Error('INVALID_REQUEST', { field });
+    }
+    return { found: shopV2Choice(query['method']![0]!, query['asset']![0]!) };
+  }
+
+  /**
+   * Whether a choice can be paid for this payment, from local configuration
+   * and stored data only.
+   *
+   * @param account - Shop account.
+   * @param username - Its username.
+   * @param payment - The payment.
+   * @param choice - Method and asset.
+   * @returns `available` of the method.
+   */
+  async #available(
+    account: Account,
+    username: string,
+    payment: ShopPayment,
+    choice: ShopV2Choice,
+  ): Promise<boolean> {
+    switch (choice.kind) {
+      case 'lightning':
+        // Without the stored metadata the invoice's description hash cannot be served.
+        return payment.metadata !== null;
+      case 'spark':
+        return (
+          payment.walletPubkey !== null &&
+          payment.walletPubkey === account.sparkPubkey &&
+          (await this.spark.readable(account.id, payment.walletPubkey))
+        );
+      case 'evm':
+        return (
+          this.shop.offersStablecoins(username) &&
+          this.shop.deps.config?.evmRpc.has(choice.row.chainId) === true
+        );
+    }
+  }
+
+  /**
+   * The v2 pay request (section 7.2).
+   *
+   * @param account - Shop account.
+   * @param username - Its username.
+   * @param payment - The open payment, with its scan quote.
+   * @returns The body.
+   */
+  async #payRequest(
+    account: Account,
+    username: string,
+    payment: ShopPayment,
+  ): Promise<Record<string, unknown>> {
+    const name = shopName(account, username);
+    const amount = btcAmount(payment.amountSats);
+    const methods: {
+      method: string;
+      available: boolean;
+      proofKinds: readonly string[];
+      assets: { asset: string; amount?: string }[];
+    }[] = [];
+    for (const choice of CHOICES) {
+      const last = methods[methods.length - 1];
+      if (last?.method === choice.method) {
+        if (last.available) {
+          last.assets.push({ asset: choice.asset });
+        }
+        continue;
+      }
+      const available = await this.#available(account, username, payment, choice);
+      methods.push({
+        method: choice.method,
+        available,
+        proofKinds: SHOP_V2_PROOF_KINDS[choice.kind],
+        assets: available
+          ? [{ asset: choice.asset, ...(choice.kind === 'evm' ? {} : { amount }) }]
+          : [],
+      });
+    }
+    const millisats = payment.amountSats * 1000;
+    return {
+      version: 2,
+      id: username,
+      tag: 'payRequest',
+      callback: `${this.shop.deps.lnurlServer.publicBaseUrl}/lnurlp/cb/${username}`,
+      ...(payment.metadata === null ? {} : { minSendable: millisats, maxSendable: millisats }),
+      metadata: this.#metadata(payment, name),
+      displayName: name,
+      standard: 'OpenCryptoPay',
+      possibleStandards: ['OpenCryptoPay'],
+      recipient: { name },
+      quote: {
+        id: payment.v2QuoteId,
+        expiration: payment.windowEndsAt.toISOString(),
+        payment: payment.id,
+      },
+      requestedAmount: { asset: 'BTC', amount },
+      methods,
+    };
+  }
+
+  /**
+   * The payment's `metadata`: the string its BOLT11 commits to, or one built
+   * from the shop name for a payment opened before that string was stored.
+   *
+   * @param payment - The payment.
+   * @param name - Shop name.
+   * @returns The metadata string.
+   */
+  #metadata(payment: ShopPayment, name: string): string {
+    return payment.metadata ?? JSON.stringify([['text/plain', name]]);
+  }
+
+  /**
+   * Issue or repeat the details of a choice and write the answer.
+   *
+   * @param account - Shop account.
+   * @param username - Its username.
+   * @param payment - The payment the quote belongs to.
+   * @param choice - Method and asset, or `null` when never offered.
+   * @param simplified - Whether the simplified flow asked (it adds
+   *   `displayName` and `metadata`).
+   * @returns The response.
+   */
+  async #answer(
+    account: Account,
+    username: string,
+    payment: ShopPayment,
+    choice: ShopV2Choice | null,
+    simplified: boolean,
+  ): Promise<Response> {
+    const key = `${payment.id}|${choice?.method ?? ''}|${choice?.asset ?? ''}`;
+    let run = this.#issuing.get(key);
+    if (run === undefined) {
+      run = this.#issue(account, username, payment.id, choice).finally(() => {
+        this.#issuing.delete(key);
+      });
+      this.#issuing.set(key, run);
+    }
+    const result = await run;
+    if (result.kind === 'error') {
+      return shopV2Error(
+        result.code,
+        result.retryAfter === undefined ? {} : { retryAfter: result.retryAfter },
+      );
+    }
+    const name = shopName(account, username);
+    return shopResponse(
+      {
+        ...this.#detailsBody(username, result),
+        ...(simplified
+          ? { displayName: name, metadata: this.#metadata(result.payment, name) }
+          : {}),
+      },
+      200,
+    );
+  }
+
+  /**
+   * The transaction details (section 8.3).
+   *
+   * @param username - Shop username.
+   * @param result - Payment, details, and the offer of an EVM method.
+   * @returns The body.
+   */
+  #detailsBody(
+    username: string,
+    result: Extract<DetailsResult, { kind: 'details' }>,
+  ): Record<string, unknown> {
+    const { payment, details, offer } = result;
+    const { publicBaseUrl } = this.shop.deps.lnurlServer;
+    const common = {
+      version: 2,
+      quote: details.id,
+      method: details.method,
+      asset: details.asset,
+      expiryDate: details.expiresAt.toISOString(),
+      statusUrl: `${publicBaseUrl}/lnurlp/status/${payment.id}`,
+    };
+    const amount = btcAmount(payment.amountSats);
+    if (details.method === 'Lightning') {
+      return { ...common, amount, minFee: 0, pr: payment.bolt11, proof: null };
+    }
+    const url = proofUrl(publicBaseUrl, username);
+    if (offer === null) {
+      return {
+        ...common,
+        amount,
+        minFee: 0,
+        uri: `spark:${encodeSparkAddress(payment.walletPubkey!)}?amount=${amount}`,
+        proof: { url, accepts: SHOP_V2_PROOF_KINDS.spark },
+        hint: 'Send exactly this amount to the Spark address of the URI, then send the transfer ID as tx to the proof URL.',
+      };
+    }
+    return {
+      ...common,
+      amount: decimalAmount(BigInt(offer.amountIn), offer.decimals),
+      minFee: Number(offer.minFee),
+      uri: offerUri(offer),
+      proof: { url, accepts: SHOP_V2_PROOF_KINDS.evm },
+      hint: 'Pay the URI, then send the transaction hash as tx, the signed raw transaction as hex, or the user-operation hash as userOp to the proof URL.',
+    };
+  }
+
+  /**
+   * What the stored rows decide about a callback: an error, the details that
+   * are still valid, or `null` when new ones may be issued.
+   *
+   * @param tx - Transaction.
+   * @param payment - The payment as read in this transaction.
+   * @param choice - Method and asset, or `null` when never offered.
+   * @param nowMs - Clock.
+   * @returns The outcome, or `null`.
+   */
+  async #stored(
+    tx: ShopTx,
+    payment: ShopPayment | null,
+    choice: ShopV2Choice | null,
+    nowMs: number,
+  ): Promise<DetailsResult | null> {
+    if (
+      payment === null ||
+      payment.status !== 'open' ||
+      payment.windowEndsAt.getTime() <= nowMs
+    ) {
+      return { kind: 'error', code: 'PAYMENT_NOT_PENDING' };
+    }
+    if (await paymentSeen(tx, payment.id)) {
+      return {
+        kind: 'error',
+        code: 'TEMPORARILY_UNAVAILABLE',
+        retryAfter: CONFIRMING_RETRY_SECONDS,
+      };
+    }
+    if (choice === null) {
+      return { kind: 'error', code: 'METHOD_UNAVAILABLE' };
+    }
+    const details = (await tx.detailsOf(payment.id)).find(
+      (row) =>
+        row.closedAt === null &&
+        row.method === choice.method &&
+        row.asset === choice.asset &&
+        row.expiresAt.getTime() > nowMs,
+    );
+    if (details === undefined) {
+      return null;
+    }
+    const [offer] = await tx.offersOf(details.id);
+    return { kind: 'details', payment, details, offer: offer ?? null };
+  }
+
+  /**
+   * Repeat the valid details of a choice or issue new ones. The Orchestra
+   * quote is requested between two short transactions; the second one decides
+   * under the payment row lock, so two containers issue one set of details.
+   *
+   * @param account - Shop account.
+   * @param username - Its username.
+   * @param paymentId - Payment id.
+   * @param choice - Method and asset, or `null` when never offered.
+   * @returns The details or an error.
+   */
+  async #issue(
+    account: Account,
+    username: string,
+    paymentId: string,
+    choice: ShopV2Choice | null,
+  ): Promise<DetailsResult> {
+    const { now } = this.shop.deps;
+    const startMs = now();
+    const first = await this.shop.store.transaction(async (tx) => {
+      const payment = await tx.getPayment(paymentId);
+      const evm =
+        payment === null
+          ? 0
+          : (await tx.detailsOf(paymentId)).filter((row) =>
+              SHOP_METHODS.some((method) => method.method === row.method),
+            ).length;
+      return { payment, evm, stored: await this.#stored(tx, payment, choice, startMs) };
+    });
+    const { payment } = first;
+    if (first.stored?.kind === 'error') {
+      return first.stored;
+    }
+    /* v8 ignore next 3 -- both are an error of the stored rows */
+    if (payment === null || choice === null) {
+      return { kind: 'error', code: 'PAYMENT_NOT_PENDING' };
+    }
+    // Details of a replaced wallet are not repeated either: nobody pays it any more.
+    if (first.stored !== null && (choice.kind !== 'spark' || payment.walletPubkey === account.sparkPubkey)) {
+      return first.stored;
+    }
+    const windowLeftMs = payment.windowEndsAt.getTime() - startMs;
+    if (windowLeftMs < SHOP_V2_MIN_VALIDITY_MS) {
+      return { kind: 'error', code: 'PAYMENT_NOT_PENDING' };
+    }
+    if (!(await this.#available(account, username, payment, choice))) {
+      return { kind: 'error', code: 'METHOD_UNAVAILABLE' };
+    }
+    let offer: ShopOffer | null = null;
+    let expiresAt = payment.windowEndsAt;
+    if (choice.kind === 'evm') {
+      if (first.evm >= SHOP_V2_MAX_EVM_DETAILS) {
+        return {
+          kind: 'error',
+          code: 'RATE_LIMITED',
+          retryAfter: Math.ceil(windowLeftMs / 1000),
+        };
+      }
+      offer = await this.shop.offerForPair(
+        payment,
+        choice.method,
+        choice.asset,
+        startMs + SHOP_V2_CALLBACK_BUDGET_MS,
+      );
+      if (offer === null) {
+        return { kind: 'error', code: 'METHOD_UNAVAILABLE' };
+      }
+      expiresAt = quoteExpiration(payment.windowEndsAt, [offer]);
+    } else if (choice.kind === 'lightning') {
+      expiresAt = new Date(
+        Math.min(payment.windowEndsAt.getTime(), payment.bolt11ExpiresAt.getTime()),
+      );
+    }
+    try {
+      return await this.#insert(payment.id, choice, offer, expiresAt);
+    } catch (error) {
+      if (!(error instanceof SharedDepositError)) {
+        throw error;
+      }
+      logEvent('shop.alert.shared_deposit_address', {
+        paymentId,
+        method: choice.method,
+        asset: choice.asset,
+      });
+      return { kind: 'error', code: 'METHOD_UNAVAILABLE' };
+    }
+  }
+
+  /**
+   * Store new details under the payment row lock, or answer what another
+   * callback stored meanwhile.
+   *
+   * @param paymentId - Payment id.
+   * @param choice - Method and asset.
+   * @param offer - The Orchestra offer of an EVM method.
+   * @param expiresAt - `expiryDate`.
+   * @returns The details or an error.
+   * @throws SharedDepositError when the deposit address is already used.
+   */
+  #insert(
+    paymentId: string,
+    choice: ShopV2Choice,
+    offer: ShopOffer | null,
+    expiresAt: Date,
+  ): Promise<DetailsResult> {
+    return this.shop.store.transaction(async (tx): Promise<DetailsResult> => {
+      const payment = await tx.lockPayment(paymentId);
+      const nowMs = this.shop.deps.now();
+      const stored = await this.#stored(tx, payment, choice, nowMs);
+      if (stored !== null || payment === null) {
+        return stored ?? { kind: 'error', code: 'PAYMENT_NOT_PENDING' };
+      }
+      if (expiresAt.getTime() - nowMs < SHOP_V2_MIN_VALIDITY_MS) {
+        return {
+          kind: 'error',
+          code:
+            payment.windowEndsAt.getTime() - nowMs < SHOP_V2_MIN_VALIDITY_MS
+              ? 'PAYMENT_NOT_PENDING'
+              : 'METHOD_UNAVAILABLE',
+        };
+      }
+      for (const row of await tx.detailsOf(paymentId)) {
+        if (row.closedAt === null && row.method === choice.method && row.asset === choice.asset) {
+          await tx.closeDetails(row.id, nowMs);
+        }
+      }
+      const details: ShopDetails = {
+        id: this.shop.newId(),
+        paymentId,
+        method: choice.method,
+        asset: choice.asset,
+        expiresAt,
+        createdAt: new Date(nowMs),
+        closedAt: null,
+      };
+      /* v8 ignore next 3 -- the payment row is locked and its open details were just closed */
+      if (!(await tx.insertDetails(details))) {
+        throw new Error('shop details insert lost under the payment lock');
+      }
+      if (offer === null) {
+        logEvent('shop.details.issued', { paymentId, quoteId: details.id, method: choice.method });
+        return { kind: 'details', payment, details, offer: null };
+      }
+      const [inserted] = await tx.insertOffers([
+        { ...offer, quoteId: details.id, detailIssuedAt: new Date(nowMs) },
+      ]);
+      if (inserted === undefined) {
+        throw new SharedDepositError();
+      }
+      if (payment.nextHistoryAt === null) {
+        await tx.updatePayment(
+          paymentId,
+          {},
+          { nextHistoryAt: new Date(nowMs + SHOP_HISTORY_INTERVAL_MS) },
+        );
+      }
+      logEvent('shop.details.issued', {
+        paymentId,
+        quoteId: details.id,
+        offerId: inserted.id,
+        providerRef: inserted.providerRef,
+        method: choice.method,
+        asset: choice.asset,
+      });
+      return { kind: 'details', payment, details, offer: inserted };
+    });
+  }
+}

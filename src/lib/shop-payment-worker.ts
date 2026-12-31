@@ -34,6 +34,8 @@ import {
   type ShopProofPatch,
   type ShopTx,
 } from '@/lib/shop-payment-store';
+import type { ShopPaymentsV2 } from '@/lib/shop-payment-v2';
+import { rereadShopSparkProofs } from '@/lib/shop-proof-v2';
 import {
   applyProofOrder,
   readProofReceipt,
@@ -414,6 +416,9 @@ async function readOrders(shop: ShopPayments, nowMs: number): Promise<void> {
     const offers: ShopOffer[] = [];
     for (const quote of await tx.quotesOf(payment.id)) {
       offers.push(...(await tx.offersOf(quote.id)));
+    }
+    for (const details of await tx.detailsOf(payment.id)) {
+      offers.push(...(await tx.offersOf(details.id)));
     }
     return { payment, offers };
   });
@@ -979,14 +984,20 @@ async function readStatuses(shop: ShopPayments, nowMs: number): Promise<void> {
 /**
  * Run the eight watcher duties once, in order: end lapsed windows,
  * settlement, orders (odd ticks), lookups, receipts, submits, stuck proofs,
- * order status (even ticks).
+ * order status (even ticks); then report settlements whose notice is missing,
+ * and read the undecided Spark proofs of OpenCryptoPay v2 that are due.
  *
  * @param shop - Service.
  * @param tick - Tick number; odd ticks read history, even ticks read order status.
+ * @param v2 - OpenCryptoPay v2 over the same service; omitted, no Spark proof is read.
  * @returns Resolves when every duty ran.
  * @throws Propagates store failures.
  */
-export async function runShopPaymentTick(shop: ShopPayments, tick: number): Promise<void> {
+export async function runShopPaymentTick(
+  shop: ShopPayments,
+  tick: number,
+  v2?: ShopPaymentsV2,
+): Promise<void> {
   const now = (): number => shop.deps.now();
   await endLapsedWindows(shop, now());
   await settle(shop, now());
@@ -1000,6 +1011,10 @@ export async function runShopPaymentTick(shop: ShopPayments, tick: number): Prom
   if (tick % 2 === 0) {
     await readStatuses(shop, now());
   }
+  shop.reportMissedNotices(now());
+  if (v2 !== undefined) {
+    await rereadShopSparkProofs(v2);
+  }
 }
 
 /**
@@ -1009,11 +1024,13 @@ export async function runShopPaymentTick(shop: ShopPayments, tick: number): Prom
  *
  * @param shop - Service.
  * @param intervalMs - Tick period (default {@link SHOP_WORKER_INTERVAL_MS}).
+ * @param v2 - OpenCryptoPay v2 over the same service.
  * @returns Stop handle.
  */
 export function startShopPaymentWorker(
   shop: ShopPayments,
   intervalMs: number = SHOP_WORKER_INTERVAL_MS,
+  v2?: ShopPaymentsV2,
 ): { stop: () => void } {
   let running = false;
   let count = 0;
@@ -1023,7 +1040,7 @@ export function startShopPaymentWorker(
     }
     running = true;
     count += 1;
-    void runShopPaymentTick(shop, count)
+    void runShopPaymentTick(shop, count, v2)
       .catch((error: unknown) => {
         logEvent('shop.worker.tick.failed', errorLogFields(error));
       })

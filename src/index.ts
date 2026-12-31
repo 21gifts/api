@@ -60,9 +60,13 @@ import {
   resolveShopPaymentConfig,
 } from './lib/config';
 import { resolveRecoveryShareRequiredFrom } from './lib/funding';
+import { errorLogFields, logEvent } from './lib/log';
 import { OrchestraClient } from './lib/orchestra';
 import { ShopPayments } from './lib/shop-payment';
 import { InMemoryShopPaymentStore, PostgresShopPaymentStore } from './lib/shop-payment-store';
+import { ShopPaymentsV2 } from './lib/shop-payment-v2';
+import { shopSparkTransferSeen } from './lib/shop-proof-v2';
+import { NO_SHOP_SPARK, viewerShopSpark, type ShopSpark } from './lib/shop-spark';
 import { InMemorySparkInvoiceStore } from './lib/spark-invoice-store';
 import { startMemberSparkInvoicePrune, startSparkInvoiceWorker } from './lib/spark-worker';
 import { startPosPaidWorker } from './lib/pos-paid-worker';
@@ -290,6 +294,18 @@ if (import.meta.main) {
           fetchImpl: globalThis.fetch,
           now: Date.now,
         });
+  const shopSpark: ShopSpark =
+    walletTransferStore === undefined || sparkViewer === undefined
+      ? NO_SHOP_SPARK
+      : viewerShopSpark({
+          viewer: sparkViewer,
+          previousWalletViewer: previousWalletSparkViewer,
+          transfers: walletTransferStore,
+          now: Date.now,
+        });
+  // The workers' own instance: it holds no state the routes' one needs.
+  const shopPaymentsV2 =
+    shopPayments === undefined ? undefined : new ShopPaymentsV2(shopPayments, shopSpark);
   const welcomeSweep: WelcomeSweepSwitch = { enabled: false };
   // Started before the app serves, so a signed payment notice can read the receiving wallet at once.
   const walletTransferWorker =
@@ -313,11 +329,20 @@ if (import.meta.main) {
             roster: rosterStore,
             fxSpot: fxSpotStore,
           },
+          ...(shopPaymentsV2 === undefined
+            ? {}
+            : {
+                onTransfer: (transferId: string) => {
+                  shopSparkTransferSeen(shopPaymentsV2, transferId).catch((error: unknown) => {
+                    logEvent('shop.spark.read_failed', errorLogFields(error));
+                  });
+                },
+              }),
           now: Date.now,
         });
   const app = createApp({
     welcomeSweep,
-    ...(shopPayments === undefined ? {} : { shopPayments }),
+    ...(shopPayments === undefined ? {} : { shopPayments, shopSpark }),
     authStore,
     btcUsdRates,
     fiatRates,
@@ -483,6 +508,7 @@ if (import.meta.main) {
       fetchImpl: globalThis.fetch,
       now: Date.now,
       ...(shopPayments === undefined ? {} : { shop: shopPayments }),
+      ...(shopPaymentsV2 === undefined ? {} : { shopV2: shopPaymentsV2 }),
     });
     if (payoutSigner === 'fond') {
       startFondPaidWorker({
