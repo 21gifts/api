@@ -4,6 +4,7 @@ import { InMemoryAuthStore, type PasskeyRenewAttemptInput } from '@/lib/auth/sto
 import { InMemoryMessageStore } from '@/lib/message-store';
 import { WRONG_ACCOUNT_ERROR } from '@/lib/auth/wrong-account';
 import { RECOVERY_SETTLE_AFTER_MS } from '@/lib/auth/recovery';
+import { resolveTrustedProxies } from '@/lib/client-address';
 import { CHALLENGE_TTL_MS } from '@/lib/config';
 import type { FetchFn } from '@/lib/lnurlp';
 import { LOGINS_CLOSED_CODE, LOGINS_CLOSED_ERROR, LoginGate } from '@/lib/login-gate';
@@ -23,6 +24,7 @@ import { LNURL_SERVER } from '@/__tests__/helpers/wallet-lnurl';
 import { meRoutes } from '@/routes/me';
 
 const now = (): number => 1_000_000;
+const TRUSTED = resolveTrustedProxies({});
 const ORIGIN = 'http://localhost:3000';
 const REFUSED_ID = '00000000-0000-4000-8000-0000000000ff';
 
@@ -31,6 +33,7 @@ function mount(store: InMemoryAuthStore, webAuthnRpId: string | undefined = 'loc
     '/auth',
     authRoutes({
       store,
+      trustedProxies: TRUSTED,
       now,
       allowedOrigins: [ORIGIN],
       webAuthnRpId,
@@ -56,6 +59,7 @@ describe('auth routes', () => {
       '/auth',
       authRoutes({
         store,
+        trustedProxies: TRUSTED,
         now,
         allowedOrigins: [ORIGIN],
         webAuthnRpId: 'localhost',
@@ -1911,6 +1915,7 @@ describe('social recovery routes', () => {
       '/auth',
       authRoutes({
         store,
+        trustedProxies: TRUSTED,
         now: options.clock ?? (() => T0),
         allowedOrigins: [ORIGIN],
         webAuthnRpId: options.rpId ?? 'localhost',

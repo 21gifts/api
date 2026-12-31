@@ -27,11 +27,11 @@ describe('IpRateLimiter', () => {
     expect(limiter.allow('2.2.2.2', t0 + 1)).toBe(false);
   });
 
-  it('always allows a null client address and never counts it', () => {
+  it('limits all requests without a known client in one bucket of their own', () => {
     const limiter = new IpRateLimiter(1);
     const t0 = 1_000_000;
     expect(limiter.allow(null, t0)).toBe(true);
-    expect(limiter.allow(null, t0 + 1)).toBe(true);
+    expect(limiter.allow(null, t0 + 1)).toBe(false);
     expect(limiter.allow('1.1.1.1', t0)).toBe(true);
     expect(limiter.allow('1.1.1.1', t0 + 1)).toBe(false);
   });

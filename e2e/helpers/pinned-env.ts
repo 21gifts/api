@@ -30,6 +30,8 @@ export const PINNED_OFF = {
   APP_BUILD_REQUIRED: '',
   RECOVERY_SHARE_REQUIRED_FROM: '',
   LNURL_WEBHOOK_SECRET: '',
+  // Blank keeps the default: the loopback peer may name the client address.
+  TRUSTED_PROXY_CIDRS: '',
   // Refused port: GET /fx/spot stays the empty result, independent of the network.
   BTC_FIAT_SPOT_URL: 'http://127.0.0.1:9/',
   // The operator login with SSH keys stays off unless a boot sets both.
