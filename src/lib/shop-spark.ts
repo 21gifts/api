@@ -215,21 +215,21 @@ function walletStreams(
       });
       return true;
     };
+    let broke = true;
     try {
-      return await Promise.race([ended, silent, read()]);
+      broke = await Promise.race([ended, silent, read()]);
     } catch (error) {
       const denied = (error as { code?: unknown } | null)?.code === GRPC_PERMISSION_DENIED;
       logEvent('shop.spark.watch_failed', { ...errorLogFields(error), denied });
       if (denied) {
         onDenied(stream.accountId, walletPubkey);
       }
-      return true;
-    } finally {
-      clearTimeout(renewal);
-      clearTimeout(silence);
-      end.abort();
-      stream.connected = false;
     }
+    clearTimeout(renewal);
+    clearTimeout(silence);
+    end.abort();
+    stream.connected = false;
+    return broke;
   };
   const run = async (walletPubkey: string, stream: WalletStream): Promise<void> => {
     let breaks = 0;

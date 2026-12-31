@@ -18,6 +18,7 @@ Source: [src/lib/shop-payment-store.ts](../../../src/lib/shop-payment-store.ts)
 | `asset`            | Free text          | `text`                     | Yes      | –       | –                                      |
 | `closed_at`        | Date/time          | `timestamp with time zone` | Yes      | –       | –                                      |
 | `scan_id`          | UUID               | `uuid`                     | Yes      | –       | –                                      |
+| `client_ref`       | Free text          | `text`                     | Yes      | –       | –                                      |
 
 ## Indexes
 

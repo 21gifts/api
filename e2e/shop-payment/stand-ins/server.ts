@@ -1296,7 +1296,8 @@ async function front(req: Request): Promise<Response> {
 
 const tls = selfSignedPair();
 const servers = [
-  Bun.serve({ hostname: HOST, port: FRONT_PORT, tls, fetch: front }),
+  // Longer than the 25 s hold of the api: Bun's default would cut a held request after 10 s.
+  Bun.serve({ hostname: HOST, port: FRONT_PORT, tls, idleTimeout: 60, fetch: front }),
   Bun.serve({ hostname: HOST, port: ORCHESTRA_PORT, tls, fetch: orchestra }),
   ...Object.entries(RPC_PORTS).map(([chainId, port]) =>
     Bun.serve({ hostname: HOST, port, tls, fetch: rpc(Number(chainId)) }),
