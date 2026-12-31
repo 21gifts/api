@@ -6,19 +6,20 @@ Source: [src/lib/shop-payment-store.ts](../../../src/lib/shop-payment-store.ts)
 
 ## Columns
 
-| Column        | Kind               | Database type              | Nullable | Default | References                             |
-| ------------- | ------------------ | -------------------------- | -------- | ------- | -------------------------------------- |
-| `id`          | UUID (primary key) | `uuid`                     | No       | –       | –                                      |
-| `payment_id`  | UUID (foreign key) | `uuid`                     | No       | –       | [`shop_payment`.`id`](shop_payment.md) |
-| `quote_id`    | UUID (foreign key) | `uuid`                     | No       | –       | [`shop_quote`.`id`](shop_quote.md)     |
-| `transfer_id` | Free text          | `text`                     | No       | –       | –                                      |
-| `status`      | ENUM               | `text`                     | No       | –       | –                                      |
-| `reason`      | ENUM               | `text`                     | Yes      | –       | –                                      |
-| `next_try_at` | Date/time          | `timestamp with time zone` | Yes      | –       | –                                      |
-| `give_up_at`  | Date/time          | `timestamp with time zone` | No       | –       | –                                      |
-| `resolved_at` | Date/time          | `timestamp with time zone` | Yes      | –       | –                                      |
-| `created_at`  | Date/time          | `timestamp with time zone` | No       | –       | –                                      |
-| `client_ref`  | Free text          | `text`                     | Yes      | –       | –                                      |
+| Column                | Kind               | Database type              | Nullable | Default | References                             |
+| --------------------- | ------------------ | -------------------------- | -------- | ------- | -------------------------------------- |
+| `id`                  | UUID (primary key) | `uuid`                     | No       | –       | –                                      |
+| `payment_id`          | UUID (foreign key) | `uuid`                     | No       | –       | [`shop_payment`.`id`](shop_payment.md) |
+| `quote_id`            | UUID (foreign key) | `uuid`                     | No       | –       | [`shop_quote`.`id`](shop_quote.md)     |
+| `transfer_id`         | Free text          | `text`                     | No       | –       | –                                      |
+| `status`              | ENUM               | `text`                     | No       | –       | –                                      |
+| `reason`              | ENUM               | `text`                     | Yes      | –       | –                                      |
+| `next_try_at`         | Date/time          | `timestamp with time zone` | Yes      | –       | –                                      |
+| `give_up_at`          | Date/time          | `timestamp with time zone` | No       | –       | –                                      |
+| `resolved_at`         | Date/time          | `timestamp with time zone` | Yes      | –       | –                                      |
+| `created_at`          | Date/time          | `timestamp with time zone` | No       | –       | –                                      |
+| `client_ref`          | Free text          | `text`                     | Yes      | –       | –                                      |
+| `transfer_expires_at` | Date/time          | `timestamp with time zone` | Yes      | –       | –                                      |
 
 ## Indexes
 
