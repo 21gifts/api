@@ -330,16 +330,20 @@ describe('requestLog', () => {
 
   it('logs and stores all validated client metadata', async () => {
     const store = new InMemoryApiLogStore();
-    await appWithRequestLog(store).request('/info', {
-      headers: {
-        'cf-connecting-ip': '192.0.2.1',
-        'cf-ipcountry': 't1',
-        'cf-ray': '0123456789aBCDef-ZrH',
-        'user-agent': 'Test Agent',
-        'accept-language': 'de-CH',
-        origin: 'https://21.gifts',
+    await appWithRequestLog(store).request(
+      '/info',
+      {
+        headers: {
+          'cf-connecting-ip': '192.0.2.1',
+          'cf-ipcountry': 't1',
+          'cf-ray': '0123456789aBCDef-ZrH',
+          'user-agent': 'Test Agent',
+          'accept-language': 'de-CH',
+          origin: 'https://21.gifts',
+        },
       },
-    }, proxy);
+      proxy,
+    );
     const line = parsedEvents(warn).find((event) => event['event'] === 'http.request');
     expect(line).toMatchObject({
       clientIp: '192.0.2.1',
@@ -361,9 +365,11 @@ describe('requestLog', () => {
 
   it('stores invalid clientIp as null and omits it from the log line', async () => {
     const store = new InMemoryApiLogStore();
-    await appWithRequestLog(store).request('/info', {
-      headers: { 'cf-connecting-ip': 'not-an-ip' },
-    }, proxy);
+    await appWithRequestLog(store).request(
+      '/info',
+      { headers: { 'cf-connecting-ip': 'not-an-ip' } },
+      proxy,
+    );
     const line = parsedEvents(warn).find((event) => event['event'] === 'http.request');
     expect(line).not.toHaveProperty('clientIp');
     expect((await store.listLatest(10))[0]?.clientIp).toBeNull();
@@ -384,9 +390,11 @@ describe('requestLog', () => {
   });
 
   it('adds request clientIp to logEvent inside the request', async () => {
-    await appWithRequestLog().request('/probe', {
-      headers: { 'cf-connecting-ip': '192.0.2.1' },
-    }, proxy);
+    await appWithRequestLog().request(
+      '/probe',
+      { headers: { 'cf-connecting-ip': '192.0.2.1' } },
+      proxy,
+    );
     const probe = parsedEvents(warn).find((event) => event['event'] === 'probe');
     expect(probe?.['clientIp']).toBe('192.0.2.1');
   });
@@ -400,9 +408,11 @@ describe('requestLog', () => {
   });
 
   it('lets explicit logEvent fields override request client metadata', async () => {
-    await appWithRequestLog().request('/probe-explicit', {
-      headers: { 'cf-connecting-ip': '192.0.2.1' },
-    }, proxy);
+    await appWithRequestLog().request(
+      '/probe-explicit',
+      { headers: { 'cf-connecting-ip': '192.0.2.1' } },
+      proxy,
+    );
     const probe = parsedEvents(warn).find((event) => event['event'] === 'probe');
     expect(probe?.['clientIp']).toBe('kept');
   });
