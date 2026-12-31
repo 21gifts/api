@@ -21,6 +21,7 @@ import {
 import { serializeOwnerAccountWithPosts } from '@/lib/auth/account-json';
 import { resolveSession } from '@/lib/auth/service';
 import { WRONG_ACCOUNT_ERROR } from '@/lib/auth/wrong-account';
+import { clientRateLimitKey, type TrustedProxies } from '@/lib/client-address';
 import { InMemoryFundingStore, type FundingStore } from '@/lib/funding-store';
 import { IpRateLimiter } from '@/lib/ip-rate-limit';
 import type { AuthStore } from '@/lib/auth/store';
@@ -39,7 +40,6 @@ import type { FetchFn } from '@/lib/lnurlp';
 import { LNURL_UNAVAILABLE_ERROR } from '@/lib/lnurl-server';
 import type { MessageStore } from '@/lib/message-store';
 import type { NostrKeygen } from '@/lib/nostr/keys';
-import { readClientRequestMeta } from '@/lib/request-meta';
 import { normalizeSparkPubkey } from '@/lib/spark-pubkey';
 import { normalizeUsername } from '@/lib/username';
 import { bearerToken } from '@/routes/me';
@@ -56,6 +56,8 @@ export interface AuthRouteDeps {
   messages: Pick<MessageStore, 'accountHasLivePost' | 'getById'>;
   /** Clock returning epoch milliseconds (injected for testability). */
   now: () => number;
+  /** Peers whose client address header the social recovery limiters believe. */
+  trustedProxies: TrustedProxies;
   /** Browser origins CORS already allows; passkey finish filters these by RP ID. */
   allowedOrigins: string[];
   /** Raw `WEBAUTHN_RP_ID`; `undefined` if unset (passkey routes 500). */
@@ -408,7 +410,7 @@ function loginsClosed(c: Context): Response {
 /**
  * Build the `/auth` route group.
  *
- * @param deps - Shared store, message store, clock, passkey collaborators, and
+ * @param deps - Shared store, message store, clock, trusted proxies, passkey collaborators, and
  *   the LNURL server config and `fetch` of the social recovery lookup.
  * @returns A Hono app exposing passkey register, authenticate, replace, seed,
  *   and social recovery routes.
@@ -651,8 +653,8 @@ export function authRoutes(deps: AuthRouteDeps): Hono {
         );
         return c.json({ error: LNURL_UNAVAILABLE_ERROR }, 503);
       }
-      const clientIp = readClientRequestMeta(c.req.raw.headers).clientIp;
-      if (!recoveryBeginLimiter.allow(clientIp, deps.now())) {
+      const clientKey = clientRateLimitKey(c, deps.trustedProxies);
+      if (!recoveryBeginLimiter.allow(clientKey, deps.now())) {
         return c.json({ error: TOO_MANY_REQUESTS }, 429);
       }
       const read = await readJsonBody(c.req);
@@ -746,8 +748,8 @@ export function authRoutes(deps: AuthRouteDeps): Hono {
         );
         return c.json({ error: SERVER_AUTH_UNCONFIGURED }, 500);
       }
-      const clientIp = readClientRequestMeta(c.req.raw.headers).clientIp;
-      if (!recoveryFinishLimiter.allow(clientIp, deps.now())) {
+      const clientKey = clientRateLimitKey(c, deps.trustedProxies);
+      if (!recoveryFinishLimiter.allow(clientKey, deps.now())) {
         return c.json({ error: TOO_MANY_REQUESTS }, 429);
       }
       const read = await readRecoveryFinish(c.req);

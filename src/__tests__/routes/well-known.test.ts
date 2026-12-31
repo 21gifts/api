@@ -2,6 +2,7 @@ import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { Hono } from 'hono';
 import { createApp } from '@/server';
 import { InMemoryAuthStore } from '@/lib/auth/store';
+import { resolveTrustedProxies } from '@/lib/client-address';
 import type { LnurlServerConfig } from '@/lib/config';
 import { LNURL_PAY_REQUEST_TIMEOUT_MS } from '@/lib/lnurl-server';
 import type { FetchFn } from '@/lib/lnurlp';
@@ -27,6 +28,7 @@ const LNURL_CONFIG: LnurlServerConfig = {
   host: 'example.test',
 };
 const NOW = 1_000_000;
+const TRUSTED = resolveTrustedProxies({});
 
 function parsedEvents(warn: ReturnType<typeof vi.spyOn>): Array<Record<string, unknown>> {
   return warn.mock.calls
@@ -234,6 +236,7 @@ describe('GET /.well-known/lnurlp/:username', () => {
       const app = new Hono().route(
         '/.well-known',
         wellKnownRoutes({
+          trustedProxies: TRUSTED,
           auth,
           fetchImpl,
           now: () => NOW,
@@ -278,6 +281,7 @@ describe('GET /.well-known/lnurlp/:username', () => {
       const app = new Hono().route(
         '/.well-known',
         wellKnownRoutes({
+          trustedProxies: TRUSTED,
           auth,
           fetchImpl,
           posStore,
@@ -296,6 +300,7 @@ describe('GET /.well-known/lnurlp/:username', () => {
       const app = new Hono().route(
         '/.well-known',
         wellKnownRoutes({
+          trustedProxies: TRUSTED,
           auth,
           fetchImpl: async () => new Response('', { status: 404 }),
           lnurlServer: LNURL_CONFIG,
@@ -319,7 +324,7 @@ describe('GET /.well-known/lnurlp/:username', () => {
       for (const fetchImpl of cases) {
         const app = new Hono().route(
           '/.well-known',
-          wellKnownRoutes({ auth, fetchImpl, lnurlServer: LNURL_CONFIG }),
+          wellKnownRoutes({ trustedProxies: TRUSTED, auth, fetchImpl, lnurlServer: LNURL_CONFIG }),
         );
         const res = await app.request('/.well-known/lnurlp/ada');
         expect(res.status).toBe(503);
@@ -340,6 +345,7 @@ describe('GET /.well-known/lnurlp/:username', () => {
       const app = new Hono().route(
         '/.well-known',
         wellKnownRoutes({
+          trustedProxies: TRUSTED,
           auth,
           fetchImpl: async () =>
             new Response(JSON.stringify(walletPayDoc({ tag: 'withdrawRequest' })), {
@@ -363,6 +369,7 @@ describe('GET /.well-known/lnurlp/:username', () => {
       const app = new Hono().route(
         '/.well-known',
         wellKnownRoutes({
+          trustedProxies: TRUSTED,
           auth,
           fetchImpl,
           now: () => NOW,
@@ -390,6 +397,7 @@ describe('GET /.well-known/lnurlp/:username', () => {
       const app = new Hono().route(
         '/.well-known',
         wellKnownRoutes({
+          trustedProxies: TRUSTED,
           auth: new InMemoryAuthStore(),
           fetchImpl: async () => {
             throw new Error('fetch must not be called');
@@ -420,7 +428,7 @@ describe('GET /.well-known/lnurlp/:username', () => {
       const fetchImpl = vi.fn<FetchFn>();
       const app = new Hono().route(
         '/.well-known',
-        wellKnownRoutes({ auth, fetchImpl, lnurlServer: LNURL_CONFIG }),
+        wellKnownRoutes({ trustedProxies: TRUSTED, auth, fetchImpl, lnurlServer: LNURL_CONFIG }),
       );
       const res = await app.request('/.well-known/lnurlp/ada');
       expect(res.status).toBe(404);
@@ -435,7 +443,7 @@ describe('GET /.well-known/lnurlp/:username', () => {
       const auth = new InMemoryAuthStore();
       await seedVerifiedWallet(auth);
       const fetchImpl = vi.fn<FetchFn>();
-      const app = new Hono().route('/.well-known', wellKnownRoutes({ auth, fetchImpl }));
+      const app = new Hono().route('/.well-known', wellKnownRoutes({ trustedProxies: TRUSTED, auth, fetchImpl }));
       const res = await app.request('/.well-known/lnurlp/ada');
       expect(res.status).toBe(404);
       expect(fetchImpl).not.toHaveBeenCalled();
@@ -473,6 +481,7 @@ describe('GET /.well-known/lnurlp/:username with shop payments', () => {
     return new Hono().route(
       '/.well-known',
       wellKnownRoutes({
+        trustedProxies: TRUSTED,
         auth,
         fetchImpl: async () => new Response(JSON.stringify(walletPayDoc()), { status: 200 }),
         posStore,
@@ -519,6 +528,7 @@ describe('GET /.well-known/lnurlp/:username with shop payments', () => {
     const app = new Hono().route(
       '/.well-known',
       wellKnownRoutes({
+        trustedProxies: TRUSTED,
         auth,
         fetchImpl: async () => {
           clock += 3_000;
@@ -592,6 +602,7 @@ describe('GET /.well-known/lnurlp/:username with shop payments', () => {
       return new Hono().route(
         '/.well-known',
         wellKnownRoutes({
+          trustedProxies: TRUSTED,
           auth,
           fetchImpl: async () => new Response(JSON.stringify(walletPayDoc()), { status: 200 }),
           posStore,

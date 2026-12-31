@@ -1,0 +1,192 @@
+import { Hono } from 'hono';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
+import { clientRateLimitKey, resolveTrustedProxies } from '@/lib/client-address';
+import { DEBUG_AUTH_LOGINS_PER_MINUTE } from '@/routes/debug-auth';
+import { createApp } from '@/server';
+import { TestKeyring, signerLine } from '@/__tests__/helpers/ssh-operator-keys';
+
+/** The server object Bun passes to the app, answering with one fixed transport peer. */
+function serverWithPeer(address: string): object {
+  return { requestIP: () => ({ address, family: address.includes(':') ? 'IPv6' : 'IPv4', port: 1 }) };
+}
+
+/** The limiter key of a request from `peer` that carries `header` as `cf-connecting-ip`. */
+async function keyOf(
+  peer: string | null,
+  header?: string,
+  env: Record<string, string | undefined> = {},
+): Promise<string | null> {
+  const trustedProxies = resolveTrustedProxies(env);
+  const app = new Hono().get('/', (c) => c.json(clientRateLimitKey(c, trustedProxies)));
+  const res = await app.request(
+    '/',
+    header === undefined ? {} : { headers: { 'cf-connecting-ip': header } },
+    peer === null ? undefined : serverWithPeer(peer),
+  );
+  return (await res.json()) as string | null;
+}
+
+describe('clientRateLimitKey', () => {
+  it('counts the client a proxy on loopback or a private network names', async () => {
+    for (const peer of [
+      '127.0.0.1',
+      '::1',
+      '10.1.2.3',
+      '172.16.0.1',
+      '172.31.255.254',
+      '192.168.1.1',
+      'fd00::5',
+      '::ffff:172.18.0.5',
+    ]) {
+      expect([peer, await keyOf(peer, '203.0.113.9')]).toEqual([peer, 'ip:203.0.113.9']);
+    }
+  });
+
+  it('ignores the header of a public peer', async () => {
+    for (const peer of ['198.51.100.4', '172.15.255.255', '172.32.0.1', '11.0.0.1']) {
+      expect(await keyOf(peer, '203.0.113.9')).toBe(`peer:${peer}`);
+    }
+    expect(await keyOf('2001:db8:1:2::9', '203.0.113.9')).toBe('peer:2001:db8:1:2::/64');
+  });
+
+  it('falls back to the peer when a trusted proxy names no valid client', async () => {
+    expect(await keyOf('172.18.0.5')).toBe('peer:172.18.0.5');
+    expect(await keyOf('172.18.0.5', 'not-an-ip')).toBe('peer:172.18.0.5');
+  });
+
+  it('keeps a client named by a proxy apart from a direct peer of the same address', async () => {
+    expect(await keyOf('172.18.0.5', '198.51.100.4')).toBe('ip:198.51.100.4');
+    expect(await keyOf('198.51.100.4')).toBe('peer:198.51.100.4');
+  });
+
+  it('counts an IPv6 client by its /64 in every spelling', async () => {
+    for (const client of [
+      '2001:db8:1:2::1',
+      '2001:DB8:1:2:ffff:ffff:ffff:ffff',
+      '2001:0db8:0001:0002:0:0:0:5',
+    ]) {
+      expect(await keyOf('172.18.0.5', client)).toBe('ip:2001:db8:1:2::/64');
+    }
+    expect(await keyOf('172.18.0.5', '2001:db8:1:3::1')).toBe('ip:2001:db8:1:3::/64');
+    expect(await keyOf('172.18.0.5', '2001:db8::1')).toBe('ip:2001:db8:0:0::/64');
+    expect(await keyOf('172.18.0.5', '::ffff:203.0.113.9')).toBe('ip:203.0.113.9');
+  });
+
+  it('reads a link-local peer without its zone id', async () => {
+    expect(await keyOf('fe80::1%eth0', '203.0.113.9')).toBe('peer:fe80:0:0:0::/64');
+  });
+
+  it('has no key, and reads no header, when the peer is unknown', async () => {
+    expect(await keyOf(null, '203.0.113.9')).toBeNull();
+    expect(await keyOf('unknown', '203.0.113.9')).toBeNull();
+    const app = new Hono().get('/', (c) =>
+      c.json(clientRateLimitKey(c, resolveTrustedProxies({}))),
+    );
+    const res = await app.request('/', {}, { requestIP: () => null });
+    expect(await res.json()).toBeNull();
+  });
+});
+
+describe('resolveTrustedProxies', () => {
+  it('replaces the default with the configured ranges', async () => {
+    const env = { TRUSTED_PROXY_CIDRS: ' 198.51.100.0/24 , 2001:db8:ff::/48 ' };
+    expect(await keyOf('198.51.100.200', '203.0.113.9', env)).toBe('ip:203.0.113.9');
+    expect(await keyOf('2001:db8:ff:1::1', '203.0.113.9', env)).toBe('ip:203.0.113.9');
+    expect(await keyOf('198.51.101.1', '203.0.113.9', env)).toBe('peer:198.51.101.1');
+    expect(await keyOf('172.18.0.5', '203.0.113.9', env)).toBe('peer:172.18.0.5');
+  });
+
+  it('uses the default for a blank value', () => {
+    expect(resolveTrustedProxies({ TRUSTED_PROXY_CIDRS: '  ' })).toEqual(resolveTrustedProxies({}));
+  });
+
+  it('trusts no peer with none', async () => {
+    const env = { TRUSTED_PROXY_CIDRS: 'none' };
+    expect(await keyOf('127.0.0.1', '203.0.113.9', env)).toBe('peer:127.0.0.1');
+  });
+
+  it('refuses anything that is no CIDR range, and a whole address family', () => {
+    for (const value of [
+      '10.0.0.0',
+      '10.0.0.0/33',
+      '10.0.0.0/08',
+      '0.0.0.0/0',
+      '::/0',
+      '::1/129',
+      '::ffff:10.0.0.0/104',
+      '10.0.0/8',
+      '10.0.0.0/8,',
+      '10.0.0.0/8,none',
+      'proxy/8',
+    ]) {
+      expect(() => resolveTrustedProxies({ TRUSTED_PROXY_CIDRS: value }), value).toThrow(
+        'Invalid TRUSTED_PROXY_CIDRS',
+      );
+    }
+  });
+});
+
+describe('abuse limits in the app', () => {
+  const ring = new TestKeyring();
+  const signersDir = ring.signersDir({
+    read: [signerLine('reader', ring.key('reader'))],
+    write: [],
+    admin: [],
+  });
+  let warn: MockInstance<(...args: unknown[]) => void>;
+
+  beforeEach(() => {
+    warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    warn.mockRestore();
+  });
+
+  afterAll(() => {
+    ring.dispose();
+  });
+
+  /** An app with the operator login on, and a login attempt naming `client` through `peer`. */
+  function app(cidrs?: string): (peer: string, client: string) => Promise<number> {
+    const created = createApp({
+      env: {
+        DEBUG_ALLOWED_SIGNERS_DIR: signersDir,
+        DEBUG_SIGNING_NAMESPACE: '21gifts-debug-dev',
+        TRUSTED_PROXY_CIDRS: cidrs,
+      },
+      now: () => 1_000_000,
+    });
+    return async (peer, client) => {
+      const init = { method: 'POST', headers: { 'cf-connecting-ip': client }, body: '{}' };
+      return (await created.request('/debug/auth', init, serverWithPeer(peer))).status;
+    };
+  }
+
+  it('stops a public peer that names a new client on every request', async () => {
+    const attempt = app();
+    for (let i = 0; i < DEBUG_AUTH_LOGINS_PER_MINUTE; i += 1) {
+      expect(await attempt('198.51.100.4', `203.0.113.${i}`)).toBe(400);
+    }
+    expect(await attempt('198.51.100.4', '203.0.113.200')).toBe(429);
+    expect(await attempt('198.51.100.5', '203.0.113.200')).toBe(400);
+  });
+
+  it('gives every client behind the proxy a bucket of its own', async () => {
+    const attempt = app();
+    for (let i = 0; i < DEBUG_AUTH_LOGINS_PER_MINUTE; i += 1) {
+      expect(await attempt('172.18.0.5', '203.0.113.1')).toBe(400);
+    }
+    expect(await attempt('172.18.0.5', '203.0.113.1')).toBe(429);
+    expect(await attempt('172.18.0.5', '203.0.113.2')).toBe(400);
+  });
+
+  it('reads TRUSTED_PROXY_CIDRS from the env of the app', async () => {
+    const attempt = app('none');
+    for (let i = 0; i < DEBUG_AUTH_LOGINS_PER_MINUTE; i += 1) {
+      expect(await attempt('172.18.0.5', `203.0.113.${i}`)).toBe(400);
+    }
+    expect(await attempt('172.18.0.5', '203.0.113.200')).toBe(429);
+    expect(() => app('everyone')).toThrow('Invalid TRUSTED_PROXY_CIDRS');
+  });
+});
