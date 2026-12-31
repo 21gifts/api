@@ -959,7 +959,11 @@ export class ShopPaymentsV2 {
     clientRef: string,
   ): Promise<DetailsResult> {
     const startMs = this.shop.deps.now();
-    const read = () =>
+    const read = (): Promise<{
+      payment: ShopPayment | null;
+      issued: ShopDetails[];
+      stored: DetailsResult | null;
+    }> =>
       this.shop.store.transaction(async (tx) => {
         const payment = await tx.getPayment(paymentId);
         return {
