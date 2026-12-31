@@ -23,7 +23,7 @@ import {
 } from '@/lib/payment-hash-claim';
 import { InMemoryPosStore, PostgresPosStore, type PosStore } from '@/lib/pos-store';
 import { postgresTextArrayLiteral } from '@/lib/postgres-text-array';
-import { SHOP_CHANGE_CHANNEL, shopChangePayloads, ShopSignal } from '@/lib/shop-signal';
+import { SHOP_CHANGE_CHANNEL, ShopSignal } from '@/lib/shop-signal';
 import { UUID_PATTERN } from '@/lib/uuid';
 
 /** `shop_payment.status`. */
@@ -3075,7 +3075,7 @@ export class PostgresShopPaymentStore implements ShopPaymentStore {
       const shopTx = new PostgresShopTx(tx);
       changed = shopTx.changed;
       const value = await run(shopTx);
-      for (const payload of shopChangePayloads(changed)) {
+      for (const payload of ShopSignal.payloads(changed)) {
         await tx.query('SELECT pg_notify($1, $2)', [SHOP_CHANGE_CHANNEL, payload]);
       }
       return value;

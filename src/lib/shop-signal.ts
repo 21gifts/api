@@ -16,21 +16,6 @@ export const SHOP_CHANGE_CHANNEL = 'shop_payment_changed';
 /** Most ids in one notification; Postgres takes payloads below 8000 bytes. */
 const IDS_PER_NOTIFICATION = 100;
 
-/**
- * Notification payloads of the changed ids: ids separated by a space.
- *
- * @param keys - Payment ids and account ids of one transaction.
- * @returns The payloads; none without a changed id.
- */
-export function shopChangePayloads(keys: Iterable<string>): string[] {
-  const ids = [...keys];
-  const payloads: string[] = [];
-  for (let start = 0; start < ids.length; start += IDS_PER_NOTIFICATION) {
-    payloads.push(ids.slice(start, start + IDS_PER_NOTIFICATION).join(' '));
-  }
-  return payloads;
-}
-
 /** One subscription of a held request. */
 export interface ShopSignalSubscription {
   /**
@@ -106,9 +91,24 @@ export class ShopSignal {
   }
 
   /**
+   * Notification payloads of the changed ids: ids separated by a space.
+   *
+   * @param keys - Payment ids and account ids of one transaction.
+   * @returns The payloads; none without a changed id.
+   */
+  static payloads(keys: Iterable<string>): string[] {
+    const ids = [...keys];
+    const payloads: string[] = [];
+    for (let start = 0; start < ids.length; start += IDS_PER_NOTIFICATION) {
+      payloads.push(ids.slice(start, start + IDS_PER_NOTIFICATION).join(' '));
+    }
+    return payloads;
+  }
+
+  /**
    * Take a database notification: wake the subscribers of its ids.
    *
-   * @param payload - One of the {@link shopChangePayloads}.
+   * @param payload - One of the {@link ShopSignal.payloads}.
    */
   receive(payload: string): void {
     this.raise(payload.split(' '));

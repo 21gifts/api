@@ -5732,14 +5732,7 @@ The change is one conditional update on `result = 'stuck'` under the payment row
 
 A change made by the other container of a deploy arrives as a Postgres notification on the channel `shop_payment_changed`. Each time the listening connection opens, `raiseAll()` makes every held request read again, because Postgres does not repeat a notification. The request's last read, at the end of its hold, is the safety net.
 
-## Function: shopChangePayloads
-
-- **Purpose:** Turn the ids one transaction changed into payloads of the notification `shop_payment_changed`.
-- **Inputs:** Payment ids and account ids.
-- **Returns / side effects:** The ids separated by a space, at most 100 per payload, because Postgres refuses payloads of 8000 bytes or more; an empty list without a changed id. No side effect.
-- **Used by:** `PostgresShopPaymentStore.transaction`, as the last statement before the commit.
-
-The payload names ids only, never a status or an amount. The receiver reads the payment itself.
+`ShopSignal.payloads(keys)` makes the payloads of that notification: the ids separated by a space, at most 100 each, because Postgres refuses payloads of 8000 bytes or more. They never name a status or an amount; the receiver reads the payment itself.
 
 ## Function: ShopPaymentsV2
 
