@@ -5,6 +5,7 @@ import {
   MEMBER_EVENT_BATCH_MAX,
   MEMBER_EVENT_NAMES,
   MEMBER_EVENT_PROPS_MAX,
+  memberEventId,
   parseMemberEventBatch,
 } from '@/lib/member-event';
 
@@ -55,6 +56,15 @@ describe('MEMBER_EVENT_NAMES', () => {
         'recovery_done',
       ].sort(),
     );
+  });
+});
+
+describe('memberEventId', () => {
+  it('ignores the order of the props and differs by account', () => {
+    const base = { name: 'login', at: new Date(AT_MS), path: '/' };
+    const id = memberEventId('account-a', { ...base, props: { a: 1, b: 2 } });
+    expect(memberEventId('account-a', { ...base, props: { b: 2, a: 1 } })).toBe(id);
+    expect(memberEventId('account-b', { ...base, props: { a: 1, b: 2 } })).not.toBe(id);
   });
 });
 

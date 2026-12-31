@@ -3,7 +3,7 @@ import type { MemberEventPropValue } from '@/lib/member-event';
 
 /** Persisted member interaction-log row. */
 export interface MemberEvent {
-  /** Opaque unique row id. */
+  /** Unique row id; the same event has the same id, except in rows stored before ids were derived. */
   id: string;
   /** Owning account id. */
   accountId: string;
@@ -24,7 +24,8 @@ export interface MemberEvent {
  */
 export interface MemberEventStore {
   /**
-   * Insert all rows atomically (one statement). An empty array is a no-op.
+   * Insert all rows atomically (one statement). An empty array is a no-op. A
+   * row whose id is already stored, or came earlier in `rows`, is skipped.
    *
    * @param rows - Fully formed rows.
    */
@@ -133,16 +134,18 @@ function mapMemberEventRow(row: {
 
 /** Newest-first in-process store. Callers receive copies and cannot mutate storage. */
 export class InMemoryMemberEventStore implements MemberEventStore {
-  private readonly rows: MemberEvent[] = [];
+  private readonly rows = new Map<string, MemberEvent>();
 
   /**
-   * Insert copies of `rows`. Empty input is a no-op.
+   * Insert copies of `rows`; a row whose id is already stored is skipped. Empty input is a no-op.
    *
    * @param rows - Rows to store.
    */
   async appendMany(rows: readonly MemberEvent[]): Promise<void> {
     for (const row of rows) {
-      this.rows.push(copyRow(row));
+      if (!this.rows.has(row.id)) {
+        this.rows.set(row.id, copyRow(row));
+      }
     }
   }
 
@@ -154,7 +157,7 @@ export class InMemoryMemberEventStore implements MemberEventStore {
    * @returns A new array of row copies.
    */
   async listForAccount(accountId: string, limit: number): Promise<MemberEvent[]> {
-    return this.rows
+    return [...this.rows.values()]
       .filter((row) => row.accountId === accountId)
       .sort((a, b) => {
         const byTime = b.at.getTime() - a.at.getTime();
@@ -176,7 +179,8 @@ export class PostgresMemberEventStore implements MemberEventStore {
   constructor(private readonly sql: SqlClient) {}
 
   /**
-   * Insert `rows` in one multi-row statement. Empty input is a no-op.
+   * Insert `rows` in one multi-row statement; a row whose id is already stored is skipped.
+   * Empty input is a no-op.
    *
    * @param rows - Fully formed rows.
    */
@@ -187,7 +191,8 @@ export class PostgresMemberEventStore implements MemberEventStore {
     const values: string[] = [];
     const params: unknown[] = [];
     let index = 0;
-    for (const row of rows) {
+    // One order for every statement: two overlapping batches cannot wait for each other's ids.
+    for (const row of [...rows].sort((a, b) => a.id.localeCompare(b.id))) {
       const base = index * 7;
       index += 1;
       values.push(
@@ -204,7 +209,7 @@ export class PostgresMemberEventStore implements MemberEventStore {
       );
     }
     await this.sql.execute(
-      `INSERT INTO member_event (id, account_id, name, at, path, props, received_at) VALUES ${values.join(', ')}`,
+      `INSERT INTO member_event (id, account_id, name, at, path, props, received_at) VALUES ${values.join(', ')} ON CONFLICT (id) DO NOTHING`,
       params,
     );
   }

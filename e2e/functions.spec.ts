@@ -4471,6 +4471,19 @@ test('Function: parseMemberEventBatch — 51 events is 400 Invalid events', asyn
   expect(await res.json()).toEqual({ error: 'Invalid events' });
 });
 
+test('Function: memberEventId — the same event twice in one batch is 200 accepted 2', async ({
+  request,
+}) => {
+  const auth = await memberSession(request);
+  const event = { name: 'login', at: new Date().toISOString() };
+  const res = await request.post('/me/events', {
+    headers: auth,
+    data: { events: [event, event] },
+  });
+  expect(res.status()).toBe(200);
+  expect(await res.json()).toEqual({ accepted: 2, dropped: 0 });
+});
+
 test('Function: memberEventRoutes — no bearer is 401', async ({ request }) => {
   const res = await request.post('/me/events');
   expect(res.status()).toBe(401);
@@ -4484,6 +4497,18 @@ test('Function: InMemoryMemberEventStore — valid event is 200 accepted 1', asy
   });
   expect(res.status()).toBe(200);
   expect(await res.json()).toEqual({ accepted: 1, dropped: 0 });
+});
+
+test('Function: deterministicUuidFromHex — a resent event gets the same 200 answer', async ({
+  request,
+}) => {
+  const auth = await memberSession(request);
+  const data = { events: [{ name: 'login', at: new Date().toISOString() }] };
+  for (let i = 0; i < 2; i += 1) {
+    const res = await request.post('/me/events', { headers: auth, data });
+    expect(res.status()).toBe(200);
+    expect(await res.json()).toEqual({ accepted: 1, dropped: 0 });
+  }
 });
 
 test('Function: PostgresMemberEventStore — needs DATABASE_URL; default boot stores in memory (200)', async ({
