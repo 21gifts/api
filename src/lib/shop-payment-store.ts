@@ -23,6 +23,7 @@ import {
 } from '@/lib/payment-hash-claim';
 import { InMemoryPosStore, PostgresPosStore, type PosStore } from '@/lib/pos-store';
 import { postgresTextArrayLiteral } from '@/lib/postgres-text-array';
+import { ShopSignal } from '@/lib/shop-signal';
 import { UUID_PATTERN } from '@/lib/uuid';
 
 /** `shop_payment.status`. */
@@ -98,6 +99,92 @@ export interface ShopPayment {
   endedAt: Date | null;
   /** When the final settlement read found the BOLT11 unpaid (only on `ended`). */
   closedAt: Date | null;
+  /**
+   * The LNURL server's `metadata` string the BOLT11 was minted for, or `null`
+   * for a payment opened before the column existed.
+   */
+  metadata: string | null;
+  /** The shop's Spark identity key when the BOLT11 was minted, or `null` as above. */
+  walletPubkey: string | null;
+  /**
+   * The payment's OpenCryptoPay v2 scan quote (`quote.id` of the v2 pay
+   * request; it expires at {@link ShopPayment.windowEndsAt}), or `null` until
+   * the first v2 scan of a payment that was opened without one.
+   */
+  v2QuoteId: string | null;
+  /** How a `paid` payment was paid, or `null` (not paid, or paid before the column existed). */
+  paidBy: ShopPaidBy | null;
+}
+
+/** `shop_payment.paid_by` and `shop_second_receipt.kind`. */
+export type ShopPaidBy = 'lightning' | 'spark';
+
+/**
+ * Transaction details issued to an OpenCryptoPay v2 callback: a `shop_quote`
+ * row with `version` 2. Its parent is the payment's one scan quote
+ * ({@link ShopPayment.v2QuoteId}). An EVM row owns one `shop_offer`.
+ */
+export interface ShopDetails {
+  /** UUID; `quote` of the details. */
+  id: string;
+  /** Owning payment. */
+  paymentId: string;
+  /** Method name as the registry writes it. */
+  method: string;
+  /** Asset name. */
+  asset: string;
+  /** `expiryDate`. */
+  expiresAt: Date;
+  /** Issue instant. */
+  createdAt: Date;
+  /** When the details were used up (rejected proof) or replaced after their expiry, or `null`. */
+  closedAt: Date | null;
+}
+
+/** `shop_spark_proof.status`. */
+export type ShopSparkProofStatus = 'reported' | 'settling' | 'accepted' | 'rejected';
+
+/** `shop_spark_proof.reason` of a rejected row. */
+export type ShopSparkRejection = 'returned' | 'mismatch' | 'amount' | 'time' | 'used';
+
+/** One row of `shop_spark_proof`: one Spark transfer ID reported for one details quote. */
+export interface ShopSparkProof {
+  /** UUID. */
+  id: string;
+  /** The details' payment. */
+  paymentId: string;
+  /** The details the wallet named. */
+  quoteId: string;
+  /** Spark transfer ID, lowercase. */
+  transferId: string;
+  /** `reported` (not seen yet), `settling` (seen, not final), `accepted`, or `rejected`. */
+  status: ShopSparkProofStatus;
+  /** Why it was rejected, or `null`. */
+  reason: ShopSparkRejection | null;
+  /** Next safety-net read, or `null` once decided. */
+  nextTryAt: Date | null;
+  /** End of the proof window (`expiryDate` plus 15 minutes). */
+  giveUpAt: Date;
+  /** When it was accepted or rejected, or `null`. */
+  resolvedAt: Date | null;
+  /** Creation instant. */
+  createdAt: Date;
+}
+
+/** One row of `shop_second_receipt`: sats that reached the shop for a payment that did not need them. */
+export interface ShopSecondReceipt {
+  /** UUID. */
+  id: string;
+  /** The payment. */
+  paymentId: string;
+  /** `lightning` (its BOLT11) or `spark` (a transfer). */
+  kind: ShopPaidBy;
+  /** Payment hash or Spark transfer ID. */
+  ref: string;
+  /** Received sats. */
+  amountSats: number;
+  /** When the api recorded it. */
+  createdAt: Date;
 }
 
 /** One `transferAmounts` entry as served on the pay request. */
@@ -276,7 +363,14 @@ export type ShopPaymentPatch = Partial<
     | 'paidAt'
     | 'endedAt'
     | 'closedAt'
+    | 'v2QuoteId'
+    | 'paidBy'
   >
+>;
+
+/** Columns a Spark proof update may change. */
+export type ShopSparkProofPatch = Partial<
+  Pick<ShopSparkProof, 'status' | 'reason' | 'nextTryAt' | 'resolvedAt'>
 >;
 
 /** Conditions of a conditional proof update. */
@@ -433,7 +527,7 @@ export interface ShopTx {
   ): Promise<ShopQuote | null>;
   /** One quote, or `null`. */
   getQuote(id: string): Promise<ShopQuote | null>;
-  /** Quotes of a payment, oldest first. */
+  /** v1 quotes of a payment, oldest first; v2 details are never among them. */
   quotesOf(paymentId: string): Promise<ShopQuote[]>;
 
   /**
@@ -498,10 +592,64 @@ export interface ShopTx {
   updateLookup(id: string, patch: ShopProofLookupPatch): Promise<ShopProofLookup | null>;
   /** Lookup rows due at `nowMs`, at most `limit`. */
   dueLookups(nowMs: number, limit: number): Promise<ShopProofLookup[]>;
+
+  /** The payment of a v2 scan quote, or `null`. */
+  paymentForV2Quote(quoteId: string): Promise<ShopPayment | null>;
+  /**
+   * Insert v2 transaction details.
+   *
+   * @returns `false` when the payment already has details for the method and
+   *   asset that are not closed; nothing is written then.
+   */
+  insertDetails(row: ShopDetails): Promise<boolean>;
+  /** One details row, or `null` (also for a v1 quote). */
+  getDetails(id: string): Promise<ShopDetails | null>;
+  /** Every details row of a payment, closed ones included, oldest first. */
+  detailsOf(paymentId: string): Promise<ShopDetails[]>;
+  /** Close details that are still open. */
+  closeDetails(id: string, atMs: number): Promise<void>;
+
+  /**
+   * Insert a Spark proof.
+   *
+   * @returns `false` when the details already have a row for the transfer ID.
+   */
+  insertSparkProof(row: ShopSparkProof): Promise<boolean>;
+  /** Spark proofs of a payment, oldest first. */
+  sparkProofsOf(paymentId: string): Promise<ShopSparkProof[]>;
+  /** Spark proofs of a transfer ID over every payment, oldest first. */
+  sparkProofsFor(transferId: string): Promise<ShopSparkProof[]>;
+  /**
+   * Update one Spark proof.
+   *
+   * @returns The updated row, `null` when it does not exist, or `'conflict'`
+   *   when another row already holds the transfer ID as `settling` or
+   *   `accepted` (nothing changed).
+   */
+  updateSparkProof(
+    id: string,
+    patch: ShopSparkProofPatch,
+  ): Promise<ShopSparkProof | null | 'conflict'>;
+  /** Undecided Spark proofs whose next read is due at `nowMs`, at most `limit`. */
+  dueSparkProofs(nowMs: number, limit: number): Promise<ShopSparkProof[]>;
+
+  /**
+   * Record a second receipt once.
+   *
+   * @returns `false` when the payment already has it.
+   */
+  insertSecondReceipt(row: ShopSecondReceipt): Promise<boolean>;
+  /** Second receipts of a payment, oldest first. */
+  secondReceiptsOf(paymentId: string): Promise<ShopSecondReceipt[]>;
 }
 
 /** Persistence port for shop payments. */
 export interface ShopPaymentStore {
+  /**
+   * Raised after the commit of every transaction that opened or changed a
+   * payment, with the payment's id and its account's id.
+   */
+  readonly signal: ShopSignal;
   /**
    * Run `run` in one transaction. A rejection rolls back every shop-table
    * write. Charge rows on an in-memory point-of-sale store are not undone.
@@ -645,6 +793,52 @@ export const SHOP_PAYMENT_SCHEMA_SQL: readonly string[] = [
 )`,
   `CREATE INDEX IF NOT EXISTS shop_proof_lookup_due_idx
   ON shop_proof_lookup (next_try_at) WHERE done_at IS NULL`,
+  `ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS metadata text`,
+  `ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS wallet_pubkey text`,
+  `ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS v2_quote_id uuid`,
+  `ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS paid_by text
+  CHECK (paid_by IN ('lightning', 'spark'))`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS shop_payment_v2_quote_idx
+  ON shop_payment (v2_quote_id) WHERE v2_quote_id IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS shop_payment_settle_due_idx
+  ON shop_payment (next_settle_at) WHERE next_settle_at IS NOT NULL AND closed_at IS NULL`,
+  `ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS version smallint NOT NULL DEFAULT 1
+  CHECK (version IN (1, 2))`,
+  `ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS method text`,
+  `ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS asset text`,
+  `ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS closed_at timestamptz`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS shop_quote_details_idx
+  ON shop_quote (payment_id, method, asset) WHERE version = 2 AND closed_at IS NULL`,
+  `CREATE TABLE IF NOT EXISTS shop_spark_proof (
+  id           uuid PRIMARY KEY,
+  payment_id   uuid NOT NULL REFERENCES shop_payment (id),
+  quote_id     uuid NOT NULL REFERENCES shop_quote (id),
+  transfer_id  text NOT NULL,
+  status       text NOT NULL CHECK (status IN ('reported', 'settling', 'accepted', 'rejected')),
+  reason       text CHECK (reason IN ('returned', 'mismatch', 'amount', 'time', 'used')),
+  next_try_at  timestamptz,
+  give_up_at   timestamptz NOT NULL,
+  resolved_at  timestamptz,
+  created_at   timestamptz NOT NULL,
+  CHECK ((status = 'rejected') = (reason IS NOT NULL)),
+  CHECK ((status IN ('accepted', 'rejected')) = (resolved_at IS NOT NULL)),
+  UNIQUE (quote_id, transfer_id)
+)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS shop_spark_proof_transfer_idx
+  ON shop_spark_proof (transfer_id) WHERE status IN ('settling', 'accepted')`,
+  `CREATE INDEX IF NOT EXISTS shop_spark_proof_payment_idx
+  ON shop_spark_proof (payment_id, created_at)`,
+  `CREATE INDEX IF NOT EXISTS shop_spark_proof_due_idx
+  ON shop_spark_proof (next_try_at) WHERE next_try_at IS NOT NULL`,
+  `CREATE TABLE IF NOT EXISTS shop_second_receipt (
+  id           uuid PRIMARY KEY,
+  payment_id   uuid NOT NULL REFERENCES shop_payment (id),
+  kind         text NOT NULL CHECK (kind IN ('lightning', 'spark')),
+  ref          text NOT NULL,
+  amount_sats  bigint NOT NULL CHECK (amount_sats > 0),
+  created_at   timestamptz NOT NULL,
+  UNIQUE (payment_id, kind, ref)
+)`,
 ];
 
 /**
@@ -759,7 +953,6 @@ const PAYMENT_DUTY: Readonly<
 > = {
   settle: {
     due: (row, nowMs, nextReads) =>
-      row.status !== 'paid' &&
       row.closedAt === null &&
       ms(row.nextSettleAt) <= nowMs &&
       (nextReads.get(row.id) ?? nowMs) <= nowMs,
@@ -826,13 +1019,27 @@ const PROOF_DUTY: Readonly<
   },
 };
 
-/** The five in-memory tables, each in insertion order. */
+/** The in-memory tables, each in insertion order; v1 quotes and v2 details are kept apart. */
 interface ShopTables {
   payments: ShopPayment[];
   quotes: ShopQuote[];
   offers: ShopOffer[];
   proofs: ShopProof[];
   lookups: ShopProofLookup[];
+  details: ShopDetails[];
+  sparkProofs: ShopSparkProof[];
+  secondReceipts: ShopSecondReceipt[];
+}
+
+/** True when a Spark proof row holds its transfer ID for its payment. */
+function holdsTransfer(row: ShopSparkProof): boolean {
+  return row.status === 'settling' || row.status === 'accepted';
+}
+
+/** Keys of the signal a changed payment raises: its id and its account's id. */
+function noteChange(changed: Set<string>, row: Pick<ShopPayment, 'id' | 'accountId'>): void {
+  changed.add(row.id);
+  changed.add(row.accountId);
 }
 
 /** {@link ShopTx} over the in-memory tables; charge calls go to a {@link PosStore}. */
@@ -842,6 +1049,8 @@ class InMemoryShopTx implements ShopTx {
   readonly #claims: PaymentHashClaims;
   /** Hashes whose shop side this transaction claimed; released again on rollback. */
   readonly claimed: string[] = [];
+  /** Ids of the payments this transaction changed and of their accounts. */
+  readonly changed = new Set<string>();
 
   /**
    * Bind the transaction view to the store's tables, the charge store, and
@@ -984,6 +1193,7 @@ class InMemoryShopTx implements ShopTx {
     this.#t.payments.push(structuredClone(row));
     this.#claims.claimShop(row.paymentHash, row.id, row.posChargeId);
     this.claimed.push(row.paymentHash);
+    noteChange(this.changed, row);
     return true;
   }
 
@@ -1007,6 +1217,7 @@ class InMemoryShopTx implements ShopTx {
       throw uniqueViolation('shop_payment_account_open_idx');
     }
     applyPatch(row, patch);
+    noteChange(this.changed, row);
     return structuredClone(row);
   }
 
@@ -1018,6 +1229,7 @@ class InMemoryShopTx implements ShopTx {
         row.status = 'ended';
         row.endReason = 'window';
         row.endedAt = new Date(nowMs);
+        noteChange(this.changed, row);
         ended.push(structuredClone(row));
       }
     }
@@ -1077,10 +1289,22 @@ class InMemoryShopTx implements ShopTx {
     return structuredClone(row);
   }
 
-  /** A copy of the quote, or `null`. */
+  /** A copy of the quote (v2 details as a quote without served amounts), or `null`. */
   async getQuote(id: string): Promise<ShopQuote | null> {
     const row = this.#t.quotes.find((candidate) => candidate.id === id);
-    return row === undefined ? null : structuredClone(row);
+    if (row !== undefined) {
+      return structuredClone(row);
+    }
+    const details = await this.getDetails(id);
+    return details === null
+      ? null
+      : {
+          id: details.id,
+          paymentId: details.paymentId,
+          expiresAt: details.expiresAt,
+          transferAmounts: [],
+          createdAt: details.createdAt,
+        };
   }
 
   /** Copies of the payment's quotes, oldest first. */
@@ -1267,6 +1491,130 @@ class InMemoryShopTx implements ShopTx {
         .slice(0, limit),
     );
   }
+
+  /** A copy of the scan quote's payment, or `null`. */
+  async paymentForV2Quote(quoteId: string): Promise<ShopPayment | null> {
+    return this.#payment((row) => row.v2QuoteId === quoteId);
+  }
+
+  /** Store a copy unless open details of the payment, method, and asset exist. */
+  async insertDetails(row: ShopDetails): Promise<boolean> {
+    if (
+      this.#t.details.some(
+        (other) =>
+          other.closedAt === null &&
+          other.paymentId === row.paymentId &&
+          other.method === row.method &&
+          other.asset === row.asset,
+      )
+    ) {
+      return false;
+    }
+    this.#t.details.push(structuredClone(row));
+    return true;
+  }
+
+  /** A copy of the details, or `null`. */
+  async getDetails(id: string): Promise<ShopDetails | null> {
+    const row = this.#t.details.find((candidate) => candidate.id === id);
+    return row === undefined ? null : structuredClone(row);
+  }
+
+  /** Copies of the payment's details, oldest first. */
+  async detailsOf(paymentId: string): Promise<ShopDetails[]> {
+    return structuredClone(
+      this.#t.details.filter((row) => row.paymentId === paymentId).sort(byCreated),
+    );
+  }
+
+  /** Set `closedAt` when still null. */
+  async closeDetails(id: string, atMs: number): Promise<void> {
+    const row = this.#t.details.find((candidate) => candidate.id === id);
+    if (row !== undefined && row.closedAt === null) {
+      row.closedAt = new Date(atMs);
+    }
+  }
+
+  /** Store a copy unless the details already have the transfer ID. */
+  async insertSparkProof(row: ShopSparkProof): Promise<boolean> {
+    if (
+      this.#t.sparkProofs.some(
+        (other) => other.quoteId === row.quoteId && other.transferId === row.transferId,
+      )
+    ) {
+      return false;
+    }
+    this.#t.sparkProofs.push(structuredClone(row));
+    return true;
+  }
+
+  /** Copies of the payment's Spark proofs, oldest first. */
+  async sparkProofsOf(paymentId: string): Promise<ShopSparkProof[]> {
+    return structuredClone(
+      this.#t.sparkProofs.filter((row) => row.paymentId === paymentId).sort(byCreated),
+    );
+  }
+
+  /** Copies of the transfer's Spark proofs, oldest first. */
+  async sparkProofsFor(transferId: string): Promise<ShopSparkProof[]> {
+    return structuredClone(
+      this.#t.sparkProofs.filter((row) => row.transferId === transferId).sort(byCreated),
+    );
+  }
+
+  /** Patch the Spark proof; `'conflict'` when another row holds its transfer ID. */
+  async updateSparkProof(
+    id: string,
+    patch: ShopSparkProofPatch,
+  ): Promise<ShopSparkProof | null | 'conflict'> {
+    const row = this.#t.sparkProofs.find((candidate) => candidate.id === id);
+    if (row === undefined) {
+      return null;
+    }
+    const next = structuredClone(row);
+    applyPatch(next, patch);
+    if (
+      holdsTransfer(next) &&
+      this.#t.sparkProofs.some(
+        (other) => other !== row && holdsTransfer(other) && other.transferId === next.transferId,
+      )
+    ) {
+      return 'conflict';
+    }
+    applyPatch(row, patch);
+    return next;
+  }
+
+  /** Copies of the due Spark proofs, by `nextTryAt`, then `id`. */
+  async dueSparkProofs(nowMs: number, limit: number): Promise<ShopSparkProof[]> {
+    return structuredClone(
+      this.#t.sparkProofs
+        .filter((row) => ms(row.nextTryAt) <= nowMs)
+        .sort(byTimeThenId((row) => ms(row.nextTryAt)))
+        .slice(0, limit),
+    );
+  }
+
+  /** Store a copy unless the payment already has the receipt. */
+  async insertSecondReceipt(row: ShopSecondReceipt): Promise<boolean> {
+    if (
+      this.#t.secondReceipts.some(
+        (other) =>
+          other.paymentId === row.paymentId && other.kind === row.kind && other.ref === row.ref,
+      )
+    ) {
+      return false;
+    }
+    this.#t.secondReceipts.push(structuredClone(row));
+    return true;
+  }
+
+  /** Copies of the payment's second receipts, oldest first. */
+  async secondReceiptsOf(paymentId: string): Promise<ShopSecondReceipt[]> {
+    return structuredClone(
+      this.#t.secondReceipts.filter((row) => row.paymentId === paymentId).sort(byCreated),
+    );
+  }
 }
 
 /**
@@ -1280,7 +1628,17 @@ class InMemoryShopTx implements ShopTx {
  * `transaction` from inside a transaction waits forever.
  */
 export class InMemoryShopPaymentStore implements ShopPaymentStore {
-  readonly #tables: ShopTables = { payments: [], quotes: [], offers: [], proofs: [], lookups: [] };
+  readonly signal = new ShopSignal();
+  readonly #tables: ShopTables = {
+    payments: [],
+    quotes: [],
+    offers: [],
+    proofs: [],
+    lookups: [],
+    details: [],
+    sparkProofs: [],
+    secondReceipts: [],
+  };
   readonly #pos: PosStore;
   readonly #claims: PaymentHashClaims;
   #tail: Promise<void> = Promise.resolve();
@@ -1326,13 +1684,18 @@ export class InMemoryShopPaymentStore implements ShopPaymentStore {
     const snapshot = structuredClone(this.#tables);
     const tx = new InMemoryShopTx(this.#tables, this.#pos, this.#claims);
     try {
-      return await run(tx);
+      const result = await run(tx);
+      this.signal.raise(tx.changed);
+      return result;
     } catch (error) {
       this.#tables.payments.splice(0, Infinity, ...snapshot.payments);
       this.#tables.quotes.splice(0, Infinity, ...snapshot.quotes);
       this.#tables.offers.splice(0, Infinity, ...snapshot.offers);
       this.#tables.proofs.splice(0, Infinity, ...snapshot.proofs);
       this.#tables.lookups.splice(0, Infinity, ...snapshot.lookups);
+      this.#tables.details.splice(0, Infinity, ...snapshot.details);
+      this.#tables.sparkProofs.splice(0, Infinity, ...snapshot.sparkProofs);
+      this.#tables.secondReceipts.splice(0, Infinity, ...snapshot.secondReceipts);
       for (const paymentHash of tx.claimed) {
         this.#claims.release(paymentHash, 'shop');
       }
@@ -1368,6 +1731,45 @@ interface PaymentSqlRow {
   paid_at: SqlTime | null;
   ended_at: SqlTime | null;
   closed_at: SqlTime | null;
+  metadata: string | null;
+  wallet_pubkey: string | null;
+  v2_quote_id: string | null;
+  paid_by: string | null;
+}
+
+/** Row shape selected from `shop_quote` for v2 details. */
+interface DetailsSqlRow {
+  id: string;
+  payment_id: string;
+  method: string;
+  asset: string;
+  expires_at: SqlTime;
+  created_at: SqlTime;
+  closed_at: SqlTime | null;
+}
+
+/** Row shape selected from `shop_spark_proof`. */
+interface SparkProofSqlRow {
+  id: string;
+  payment_id: string;
+  quote_id: string;
+  transfer_id: string;
+  status: string;
+  reason: string | null;
+  next_try_at: SqlTime | null;
+  give_up_at: SqlTime;
+  resolved_at: SqlTime | null;
+  created_at: SqlTime;
+}
+
+/** Row shape selected from `shop_second_receipt`. */
+interface SecondReceiptSqlRow {
+  id: string;
+  payment_id: string;
+  kind: string;
+  ref: string;
+  amount_sats: SqlInt;
+  created_at: SqlTime;
 }
 
 /** Row shape selected from `shop_quote`. */
@@ -1449,7 +1851,16 @@ interface LookupSqlRow {
 const PAYMENT_COLUMNS =
   'id, account_id, amount_sats, pos_charge_id, bolt11, payment_hash, bolt11_expires_at, status, ' +
   'end_reason, window_ends_at, replacements, next_settle_at, next_history_at, history_offset, ' +
-  'successor_wait_until, created_at, accepted_at, paid_at, ended_at, closed_at';
+  'successor_wait_until, created_at, accepted_at, paid_at, ended_at, closed_at, metadata, ' +
+  'wallet_pubkey, v2_quote_id, paid_by';
+/** Columns of `shop_quote` for v2 details (`version` is 2). */
+const DETAILS_COLUMNS = 'id, payment_id, method, asset, expires_at, created_at, closed_at';
+/** Columns of `shop_spark_proof`. */
+const SPARK_PROOF_COLUMNS =
+  'id, payment_id, quote_id, transfer_id, status, reason, next_try_at, give_up_at, ' +
+  'resolved_at, created_at';
+/** Columns of `shop_second_receipt`. */
+const SECOND_RECEIPT_COLUMNS = 'id, payment_id, kind, ref, amount_sats, created_at';
 /** Columns of `shop_quote`. */
 const QUOTE_COLUMNS = 'id, payment_id, expires_at, transfer_amounts, created_at';
 /** Columns of `shop_offer`. */
@@ -1480,6 +1891,16 @@ const PAYMENT_PATCH_COLUMNS: Readonly<Record<keyof ShopPaymentPatch, string>> = 
   paidAt: 'paid_at',
   endedAt: 'ended_at',
   closedAt: 'closed_at',
+  v2QuoteId: 'v2_quote_id',
+  paidBy: 'paid_by',
+};
+
+/** Patch key to column of `shop_spark_proof`. */
+const SPARK_PROOF_PATCH_COLUMNS: Readonly<Record<keyof ShopSparkProofPatch, string>> = {
+  status: 'status',
+  reason: 'reason',
+  nextTryAt: 'next_try_at',
+  resolvedAt: 'resolved_at',
 };
 
 /** Patch key to column of `shop_proof`. */
@@ -1520,7 +1941,7 @@ const LOOKUP_PATCH_COLUMNS: Readonly<Record<keyof ShopProofLookupPatch, string>>
  * times; null when it has none).
  */
 const PAYMENT_DUTY_SQL: Readonly<Record<ShopPaymentDuty, string>> = {
-  settle: `status <> 'paid' AND closed_at IS NULL AND next_settle_at <= $1
+  settle: `closed_at IS NULL AND next_settle_at <= $1
   AND (next_read.at IS NULL OR next_read.at <= $1)
 ORDER BY (status = 'accepted') DESC, (pos_charge_id IS NOT NULL) DESC, COALESCE(next_read.at, next_settle_at), id`,
   history: `next_history_at <= $1
@@ -1600,6 +2021,51 @@ function mapPayment(row: PaymentSqlRow): ShopPayment {
     paidAt: asMaybeDate(row.paid_at),
     endedAt: asMaybeDate(row.ended_at),
     closedAt: asMaybeDate(row.closed_at),
+    metadata: row.metadata,
+    walletPubkey: row.wallet_pubkey,
+    v2QuoteId: row.v2_quote_id,
+    paidBy: row.paid_by as ShopPaidBy | null,
+  };
+}
+
+/** Map a `shop_quote` row with `version` 2. */
+function mapDetails(row: DetailsSqlRow): ShopDetails {
+  return {
+    id: row.id,
+    paymentId: row.payment_id,
+    method: row.method,
+    asset: row.asset,
+    expiresAt: asDate(row.expires_at),
+    createdAt: asDate(row.created_at),
+    closedAt: asMaybeDate(row.closed_at),
+  };
+}
+
+/** Map a `shop_spark_proof` row. */
+function mapSparkProof(row: SparkProofSqlRow): ShopSparkProof {
+  return {
+    id: row.id,
+    paymentId: row.payment_id,
+    quoteId: row.quote_id,
+    transferId: row.transfer_id,
+    status: row.status as ShopSparkProofStatus,
+    reason: row.reason as ShopSparkRejection | null,
+    nextTryAt: asMaybeDate(row.next_try_at),
+    giveUpAt: asDate(row.give_up_at),
+    resolvedAt: asMaybeDate(row.resolved_at),
+    createdAt: asDate(row.created_at),
+  };
+}
+
+/** Map a `shop_second_receipt` row. */
+function mapSecondReceipt(row: SecondReceiptSqlRow): ShopSecondReceipt {
+  return {
+    id: row.id,
+    paymentId: row.payment_id,
+    kind: row.kind as ShopPaidBy,
+    ref: row.ref,
+    amountSats: Number(row.amount_sats),
+    createdAt: asDate(row.created_at),
   };
 }
 
@@ -1714,6 +2180,8 @@ function setList(
 class PostgresShopTx implements ShopTx {
   readonly #tx: MergeTx;
   readonly #pos: PostgresPosStore;
+  /** Ids of the payments this transaction changed and of their accounts. */
+  readonly changed = new Set<string>();
 
   /**
    * Bind the statements to one reserved transaction connection, with a
@@ -1911,6 +2379,10 @@ class PostgresShopTx implements ShopTx {
       row.paidAt,
       row.endedAt,
       row.closedAt,
+      row.metadata,
+      row.walletPubkey,
+      row.v2QuoteId,
+      row.paidBy,
     ];
     const rows = await this.#tx.query<{ id: string }>(
       `INSERT INTO shop_payment (${PAYMENT_COLUMNS})
@@ -1919,7 +2391,11 @@ ON CONFLICT DO NOTHING
 RETURNING id`,
       values.map(bind),
     );
-    return rows.length > 0;
+    if (rows.length === 0) {
+      return false;
+    }
+    noteChange(this.changed, row);
+    return true;
   }
 
   /** One conditional `UPDATE … RETURNING`. */
@@ -1956,8 +2432,16 @@ WHERE ${conditions.join(' AND ')}
 RETURNING ${PAYMENT_COLUMNS}`,
       params,
     );
-    const row = rows[0];
-    return row === undefined ? null : mapPayment(row);
+    return this.#changedPayments(rows)[0] ?? null;
+  }
+
+  /** Map updated payment rows and note them for the signal. */
+  #changedPayments(rows: readonly PaymentSqlRow[]): ShopPayment[] {
+    const payments = rows.map(mapPayment);
+    for (const payment of payments) {
+      noteChange(this.changed, payment);
+    }
+    return payments;
   }
 
   /**
@@ -1980,7 +2464,7 @@ WHERE id IN (SELECT id FROM due) AND status = 'open' AND window_ends_at <= $1
 RETURNING ${PAYMENT_COLUMNS}`,
       [new Date(nowMs).toISOString()],
     );
-    return rows.map(mapPayment);
+    return this.#changedPayments(rows);
   }
 
   /** Payments due for `duty` (see {@link PAYMENT_DUTY_SQL} and {@link ShopTx.duePayments}). */
@@ -2072,13 +2556,14 @@ RETURNING ${QUOTE_COLUMNS}`,
     return this.#oneQuote('', id);
   }
 
-  /** The payment's quotes by `created_at`, then `id`. */
+  /** The payment's v1 quotes by `created_at`, then `id`. */
   async quotesOf(paymentId: string): Promise<ShopQuote[]> {
     if (!UUID_PATTERN.test(paymentId)) {
       return [];
     }
     const rows = await this.#tx.query<QuoteSqlRow>(
-      `SELECT ${QUOTE_COLUMNS} FROM shop_quote WHERE payment_id = $1 ORDER BY created_at, id`,
+      `SELECT ${QUOTE_COLUMNS} FROM shop_quote WHERE payment_id = $1 AND version = 1
+ORDER BY created_at, id`,
       [paymentId],
     );
     return rows.map(mapQuote);
@@ -2375,6 +2860,159 @@ LIMIT $2`,
     );
     return rows.map(mapLookup);
   }
+
+  /** The scan quote's payment, or `null`; a malformed id runs no query. */
+  async paymentForV2Quote(quoteId: string): Promise<ShopPayment | null> {
+    return UUID_PATTERN.test(quoteId) ? this.#onePayment('v2_quote_id = $1', quoteId) : null;
+  }
+
+  /** `INSERT … ON CONFLICT DO NOTHING RETURNING id` with `version` 2 and no served amounts. */
+  async insertDetails(row: ShopDetails): Promise<boolean> {
+    const rows = await this.#tx.query<{ id: string }>(
+      `INSERT INTO shop_quote (${DETAILS_COLUMNS}, transfer_amounts, version)
+VALUES ($1, $2, $3, $4, $5, $6, $7, '[]'::jsonb, 2)
+ON CONFLICT (payment_id, method, asset) WHERE version = 2 AND closed_at IS NULL DO NOTHING
+RETURNING id`,
+      [
+        row.id,
+        row.paymentId,
+        row.method,
+        row.asset,
+        row.expiresAt,
+        row.createdAt,
+        row.closedAt,
+      ].map(bind),
+    );
+    return rows.length > 0;
+  }
+
+  /** One `version` 2 quote row, or `null`. */
+  async getDetails(id: string): Promise<ShopDetails | null> {
+    if (!UUID_PATTERN.test(id)) {
+      return null;
+    }
+    const rows = await this.#tx.query<DetailsSqlRow>(
+      `SELECT ${DETAILS_COLUMNS} FROM shop_quote WHERE id = $1 AND version = 2`,
+      [id],
+    );
+    const row = rows[0];
+    return row === undefined ? null : mapDetails(row);
+  }
+
+  /** The payment's `version` 2 quote rows by `created_at`, then `id`. */
+  async detailsOf(paymentId: string): Promise<ShopDetails[]> {
+    const rows = await this.#tx.query<DetailsSqlRow>(
+      `SELECT ${DETAILS_COLUMNS} FROM shop_quote WHERE payment_id = $1 AND version = 2
+ORDER BY created_at, id`,
+      [paymentId],
+    );
+    return rows.map(mapDetails);
+  }
+
+  /** `UPDATE … WHERE closed_at IS NULL`. */
+  async closeDetails(id: string, atMs: number): Promise<void> {
+    await this.#tx.query(
+      `UPDATE shop_quote SET closed_at = $2 WHERE id = $1 AND version = 2 AND closed_at IS NULL`,
+      [id, new Date(atMs).toISOString()],
+    );
+  }
+
+  /** `INSERT … ON CONFLICT DO NOTHING RETURNING id`. */
+  async insertSparkProof(row: ShopSparkProof): Promise<boolean> {
+    const values = [
+      row.id,
+      row.paymentId,
+      row.quoteId,
+      row.transferId,
+      row.status,
+      row.reason,
+      row.nextTryAt,
+      row.giveUpAt,
+      row.resolvedAt,
+      row.createdAt,
+    ];
+    const rows = await this.#tx.query<{ id: string }>(
+      `INSERT INTO shop_spark_proof (${SPARK_PROOF_COLUMNS})
+VALUES (${placeholders(values.length)})
+ON CONFLICT DO NOTHING
+RETURNING id`,
+      values.map(bind),
+    );
+    return rows.length > 0;
+  }
+
+  /** Spark proofs matching `condition` (`$1` = `value`), oldest first. */
+  async #sparkProofs(condition: string, value: string): Promise<ShopSparkProof[]> {
+    const rows = await this.#tx.query<SparkProofSqlRow>(
+      `SELECT ${SPARK_PROOF_COLUMNS} FROM shop_spark_proof WHERE ${condition} ORDER BY created_at, id`,
+      [value],
+    );
+    return rows.map(mapSparkProof);
+  }
+
+  /** The payment's Spark proofs, oldest first. */
+  sparkProofsOf(paymentId: string): Promise<ShopSparkProof[]> {
+    return this.#sparkProofs('payment_id = $1', paymentId);
+  }
+
+  /** The transfer's Spark proofs, oldest first. */
+  sparkProofsFor(transferId: string): Promise<ShopSparkProof[]> {
+    return this.#sparkProofs('transfer_id = $1', transferId);
+  }
+
+  /** `UPDATE … RETURNING` under a savepoint. */
+  async updateSparkProof(
+    id: string,
+    patch: ShopSparkProofPatch,
+  ): Promise<ShopSparkProof | null | 'conflict'> {
+    const params: unknown[] = [id];
+    const sets = setList(SPARK_PROOF_PATCH_COLUMNS, patch, params);
+    const rows = await this.#guard(() =>
+      this.#tx.query<SparkProofSqlRow>(
+        `UPDATE shop_spark_proof SET ${sets} WHERE id = $1 RETURNING ${SPARK_PROOF_COLUMNS}`,
+        params,
+      ),
+    );
+    if (rows === CONFLICT) {
+      return 'conflict';
+    }
+    const row = rows[0];
+    return row === undefined ? null : mapSparkProof(row);
+  }
+
+  /** Due Spark proofs by `next_try_at`, then `id`. */
+  async dueSparkProofs(nowMs: number, limit: number): Promise<ShopSparkProof[]> {
+    const rows = await this.#tx.query<SparkProofSqlRow>(
+      `SELECT ${SPARK_PROOF_COLUMNS} FROM shop_spark_proof
+WHERE next_try_at <= $1
+ORDER BY next_try_at, id
+LIMIT $2`,
+      [new Date(nowMs).toISOString(), limit],
+    );
+    return rows.map(mapSparkProof);
+  }
+
+  /** `INSERT … ON CONFLICT DO NOTHING RETURNING id`. */
+  async insertSecondReceipt(row: ShopSecondReceipt): Promise<boolean> {
+    const rows = await this.#tx.query<{ id: string }>(
+      `INSERT INTO shop_second_receipt (${SECOND_RECEIPT_COLUMNS})
+VALUES ($1, $2, $3, $4, $5, $6)
+ON CONFLICT DO NOTHING
+RETURNING id`,
+      [row.id, row.paymentId, row.kind, row.ref, row.amountSats, row.createdAt].map(bind),
+    );
+    return rows.length > 0;
+  }
+
+  /** The payment's second receipts, oldest first. */
+  async secondReceiptsOf(paymentId: string): Promise<ShopSecondReceipt[]> {
+    const rows = await this.#tx.query<SecondReceiptSqlRow>(
+      `SELECT ${SECOND_RECEIPT_COLUMNS} FROM shop_second_receipt WHERE payment_id = $1
+ORDER BY created_at, id`,
+      [paymentId],
+    );
+    return rows.map(mapSecondReceipt);
+  }
 }
 
 /**
@@ -2386,6 +3024,7 @@ LIMIT $2`,
  * a savepoint, so a lost race never aborts the transaction.
  */
 export class PostgresShopPaymentStore implements ShopPaymentStore {
+  readonly signal = new ShopSignal();
   readonly #db: MergeDb;
 
   /**
@@ -2406,7 +3045,14 @@ export class PostgresShopPaymentStore implements ShopPaymentStore {
    * @param run - Callback receiving the transaction.
    * @returns The callback result; a rejection rolls the transaction back.
    */
-  transaction<T>(run: (tx: ShopTx) => Promise<T>): Promise<T> {
-    return this.#db.begin((tx) => run(new PostgresShopTx(tx)));
+  async transaction<T>(run: (tx: ShopTx) => Promise<T>): Promise<T> {
+    let changed: ReadonlySet<string> = new Set();
+    const result = await this.#db.begin((tx) => {
+      const shopTx = new PostgresShopTx(tx);
+      changed = shopTx.changed;
+      return run(shopTx);
+    });
+    this.signal.raise(changed);
+    return result;
   }
 }
