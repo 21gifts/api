@@ -1840,7 +1840,7 @@ was returned, and nobody that it expired (`processTransferNotification` in
 `b06c4056`, as every file of it named here). Two other triggers take the place
 of that event for the shop:
 
-- *A request.* A request that meets a payment with a settling transfer has
+- _A request._ A request that meets a payment with a settling transfer has
   the transfer compared with the Spark network then (`compareSettlingSpark`),
   whoever the payer is:
 
@@ -1858,7 +1858,7 @@ of that event for the shop:
   settles for one payment only (`shop_spark_proof_transfer_idx`). A request
   that arrives in the pause waits for the next read within its time.
 
-- *The expiry.* A transfer may name its expiry (`Transfer.expiry_time`). It is
+- _The expiry._ A transfer may name its expiry (`Transfer.expiry_time`). It is
   stored in `transfer_expires_at`, and the transfer is read at that instant
   and 75 s later. The second read is there because the operator returns expired
   transfers with a job that runs every minute (`cancel_expired_transfers` in
