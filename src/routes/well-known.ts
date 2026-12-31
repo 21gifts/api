@@ -137,10 +137,11 @@ export function wellKnownRoutes(deps: WellKnownRouteDeps): Hono {
           if (account === undefined || typeof account.sparkPubkeyVerifiedAt !== 'number') {
             return shopV2Error('UNKNOWN_LINK');
           }
-          if (!walletPayLimiter.allow(clientRateLimitKey(c, deps.trustedProxies), arrivedMs)) {
+          const clientKey = clientRateLimitKey(c, deps.trustedProxies);
+          if (!walletPayLimiter.allow(clientKey, arrivedMs)) {
             return shopV2Error('RATE_LIMITED', { retryAfter: SHOP_V2_RETRY_SECONDS });
           }
-          return await v2.scan(account, username, c.req.queries(), arrivedMs);
+          return await v2.scan(account, username, c.req.queries(), arrivedMs, clientKey);
         } catch (error) {
           logEvent('lnurlp.failed', { username, ...errorLogFields(error) });
           return shopV2Error('INTERNAL_ERROR');

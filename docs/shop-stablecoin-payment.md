@@ -1657,9 +1657,23 @@ containers decide under the payment row lock, and `shop_quote_details_idx`
 allows one open row per scan, method, and asset, so the second one
 returns what the first stored; its own Orchestra quote is never shown.
 `PROOF_REJECTED` closes the details, and the next callback issues new ones
-at once. A payment gets at most 10 sets of EVM details and 100 sets for
-Lightning and Spark together, over all its scans; after that the answer is
-`RATE_LIMITED` until the window ends.
+at once.
+
+A payment has two limits for the details issued over all its scans; used-up
+and expired ones count:
+
+| Methods             | One client | All clients |
+| ------------------- | ---------- | ----------- |
+| The six EVM methods | 6          | 30          |
+| Lightning and Spark | 30         | 300         |
+
+Over either one the answer is `RATE_LIMITED` until the window ends. The
+client is a hash of its rate limit key under the payment's `v2_quote_key`
+(`shop_quote.client_ref`), so no address is stored. The limit per client
+keeps one client from using up the places of the others; the total bounds
+the Orchestra quotes and the rows. The limits are checked before the
+Orchestra quote is requested, with the details the container is still
+issuing, and again under the payment row lock.
 
 No details are handed out, new or repeated, while another payment of the
 same amount can still complete: an EVM transfer that was verified, lies
@@ -2084,6 +2098,9 @@ CREATE TABLE IF NOT EXISTS shop_second_receipt (
 ALTER TABLE shop_spark_proof ADD COLUMN IF NOT EXISTS client_ref text;
 CREATE INDEX IF NOT EXISTS shop_spark_proof_transfer_lookup_idx
   ON shop_spark_proof (transfer_id);
+
+-- The client that got the details, as the same keyed hash.
+ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS client_ref text;
 ```
 
 A `detected` proof stores the order's `sourceTxHash` with `log_index`

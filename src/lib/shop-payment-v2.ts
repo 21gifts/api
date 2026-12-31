@@ -42,10 +42,15 @@ export const SHOP_V2_MAX_WAIT_SECONDS = 25;
 export const SHOP_V2_CALLBACK_BUDGET_MS = 8_000;
 /** New details are valid for at least this long. */
 export const SHOP_V2_MIN_VALIDITY_MS = 30_000;
-/** EVM details one payment may get. */
-export const SHOP_V2_MAX_EVM_DETAILS = 10;
-/** Lightning and Spark details one payment may get, over all its scans. */
-export const SHOP_V2_MAX_LOCAL_DETAILS = 100;
+/**
+ * Details one payment may get, over all its scans: per client, so that none
+ * takes the others' place, and in total, which bounds the Orchestra quotes and
+ * the rows. `local` is Lightning and Spark.
+ */
+export const SHOP_V2_MAX_DETAILS = {
+  evm: { client: 6, total: 30 },
+  local: { client: 30, total: 300 },
+} as const;
 /** `retryAfter` of a refused client, in seconds (the limiter's window). */
 export const SHOP_V2_RETRY_SECONDS = 60;
 /** `retryAfter` while another payment for the same amount is being confirmed. */
@@ -274,6 +279,54 @@ type DetailsResult =
   | { kind: 'details'; payment: ShopPayment; details: ShopDetails; offer: ShopOffer | null }
   | { kind: 'error'; code: ShopV2Code; retryAfter?: number };
 
+/** Details that are being issued and are not stored yet; they count against the limits. */
+interface PendingDetails {
+  paymentId: string;
+  method: string;
+  clientRef: string;
+}
+
+/**
+ * The limit a method counts against.
+ *
+ * @param method - Method name as the registry writes it.
+ * @returns The key of {@link SHOP_V2_MAX_DETAILS}.
+ */
+function limitOf(method: string): keyof typeof SHOP_V2_MAX_DETAILS {
+  return SHOP_METHODS.some((row) => row.method === method) ? 'evm' : 'local';
+}
+
+/**
+ * Whether a payment has no place left for one more set of details.
+ *
+ * @param issued - Its details, stored and being issued.
+ * @param method - The method asked for.
+ * @param clientRef - The client that asks.
+ * @returns `true` when the client's limit or the payment's is reached.
+ */
+function detailsLimitReached(
+  issued: readonly Pick<ShopDetails, 'method' | 'clientRef'>[],
+  method: string,
+  clientRef: string,
+): boolean {
+  const counted = issued.filter((row) => limitOf(row.method) === limitOf(method));
+  const own = counted.filter((row) => row.clientRef === clientRef);
+  const { client, total } = SHOP_V2_MAX_DETAILS[limitOf(method)];
+  return counted.length >= total || own.length >= client;
+}
+
+/**
+ * `RATE_LIMITED` until the payment's window ends: nothing frees a place earlier.
+ *
+ * @param payment - The payment.
+ * @param nowMs - Clock.
+ * @returns The error.
+ */
+function detailsLimited(payment: ShopPayment, nowMs: number): DetailsResult {
+  const retryAfter = Math.ceil((payment.windowEndsAt.getTime() - nowMs) / 1000);
+  return { kind: 'error', code: 'RATE_LIMITED', retryAfter };
+}
+
 /** Thrown out of the insert when the deposit address belongs to another offer. */
 class SharedDepositError extends Error {}
 
@@ -318,6 +371,8 @@ export class ShopPaymentsV2 {
   readonly spark: ShopSpark;
   /** Details being issued, by payment, scan, method, and asset; a second callback joins. */
   readonly #issuing = new Map<string, Promise<DetailsResult>>();
+  /** Details on their way to the store, counted so that parallel callbacks keep the limits. */
+  readonly #pending = new Set<PendingDetails>();
 
   /**
    * Bind the v2 surface to a service.
@@ -361,6 +416,7 @@ export class ShopPaymentsV2 {
    * @param username - Its username.
    * @param query - All query values.
    * @param arrivedMs - When the request arrived.
+   * @param clientKey - `clientRateLimitKey` of the request.
    * @returns The response.
    */
   async scan(
@@ -368,6 +424,7 @@ export class ShopPaymentsV2 {
     username: string,
     query: ShopV2Query,
     arrivedMs: number,
+    clientKey: string | null,
   ): Promise<Response> {
     const choice =
       query['method'] === undefined && query['asset'] === undefined
@@ -395,7 +452,8 @@ export class ShopPaymentsV2 {
     }
     if (choice !== null) {
       // A repeat gets the same details, so the simplified flow is one scan.
-      return this.#answer(account, username, payment, payment.id, choice.found, true);
+      const clientRef = this.clientRef(payment, clientKey);
+      return this.#answer(account, username, payment, payment.id, choice.found, clientRef, true);
     }
     return shopResponse(await this.#payRequest(account, username, payment), 200);
   }
@@ -406,9 +464,15 @@ export class ShopPaymentsV2 {
    * @param account - Shop account.
    * @param username - Its username.
    * @param query - All query values.
+   * @param clientKey - `clientRateLimitKey` of the request.
    * @returns The transaction details or an error.
    */
-  async callback(account: Account, username: string, query: ShopV2Query): Promise<Response> {
+  async callback(
+    account: Account,
+    username: string,
+    query: ShopV2Query,
+    clientKey: string | null,
+  ): Promise<Response> {
     const choice = this.#choiceOf(query, ['quote']);
     if (choice instanceof Response) {
       return choice;
@@ -427,7 +491,8 @@ export class ShopPaymentsV2 {
     ) {
       return shopV2Error('QUOTE_EXPIRED');
     }
-    return this.#answer(account, username, payment, quote.scanId, choice.found, false);
+    const clientRef = this.clientRef(payment, clientKey);
+    return this.#answer(account, username, payment, quote.scanId, choice.found, clientRef, false);
   }
 
   /**
@@ -715,6 +780,7 @@ export class ShopPaymentsV2 {
    * @param payment - The payment the quote belongs to.
    * @param scanId - The scan the details belong to.
    * @param choice - Method and asset, or `null` when never offered.
+   * @param clientRef - The client that asks.
    * @param simplified - Whether the simplified flow asked (it adds
    *   `displayName` and `metadata`).
    * @returns The response.
@@ -725,12 +791,13 @@ export class ShopPaymentsV2 {
     payment: ShopPayment,
     scanId: string,
     choice: ShopV2Choice | null,
+    clientRef: string,
     simplified: boolean,
   ): Promise<Response> {
     const key = `${payment.id}|${scanId}|${choice?.method ?? ''}|${choice?.asset ?? ''}`;
     let run = this.#issuing.get(key);
     if (run === undefined) {
-      run = this.#issue(account, username, payment.id, scanId, choice).finally(() => {
+      run = this.#issue(account, username, payment.id, scanId, choice, clientRef).finally(() => {
         this.#issuing.delete(key);
       });
       this.#issuing.set(key, run);
@@ -849,13 +916,16 @@ export class ShopPaymentsV2 {
   /**
    * Repeat the valid details of a choice or issue new ones. The Orchestra
    * quote is requested between two short transactions; the second one decides
-   * under the payment row lock, so two containers issue one set of details.
+   * under the payment row lock, so two containers issue one set of details and
+   * keep the limits. The check before it, with the details this container is
+   * issuing, keeps a refused callback away from Orchestra.
    *
    * @param account - Shop account.
    * @param username - Its username.
    * @param paymentId - Payment id.
    * @param scanId - The scan the details belong to.
    * @param choice - Method and asset, or `null` when never offered.
+   * @param clientRef - The client that asks.
    * @returns The details or an error.
    */
   async #issue(
@@ -864,16 +934,16 @@ export class ShopPaymentsV2 {
     paymentId: string,
     scanId: string,
     choice: ShopV2Choice | null,
+    clientRef: string,
   ): Promise<DetailsResult> {
-    const { now } = this.shop.deps;
-    const startMs = now();
+    const startMs = this.shop.deps.now();
     const first = await this.shop.store.transaction(async (tx) => {
       const payment = await tx.getPayment(paymentId);
-      const evm = (method: string): boolean => SHOP_METHODS.some((row) => row.method === method);
-      const issued = (await tx.detailsOf(paymentId)).filter(
-        (row) => evm(row.method) === (choice?.kind === 'evm'),
-      ).length;
-      return { payment, issued, stored: await this.#stored(tx, payment, scanId, choice, startMs) };
+      return {
+        payment,
+        issued: await tx.detailsOf(paymentId),
+        stored: await this.#stored(tx, payment, scanId, choice, startMs),
+      };
     });
     const { payment } = first;
     if (first.stored?.kind === 'error') {
@@ -897,11 +967,36 @@ export class ShopPaymentsV2 {
     if (!(await this.#available(account, username, payment, choice))) {
       return { kind: 'error', code: 'METHOD_UNAVAILABLE' };
     }
-    if (
-      first.issued >= (choice.kind === 'evm' ? SHOP_V2_MAX_EVM_DETAILS : SHOP_V2_MAX_LOCAL_DETAILS)
-    ) {
-      return { kind: 'error', code: 'RATE_LIMITED', retryAfter: Math.ceil(windowLeftMs / 1000) };
+    const pending = [...this.#pending].filter((row) => row.paymentId === paymentId);
+    if (detailsLimitReached([...first.issued, ...pending], choice.method, clientRef)) {
+      return detailsLimited(payment, startMs);
     }
+    const place: PendingDetails = { paymentId, method: choice.method, clientRef };
+    this.#pending.add(place);
+    try {
+      return await this.#request(payment, scanId, choice, clientRef, startMs);
+    } finally {
+      this.#pending.delete(place);
+    }
+  }
+
+  /**
+   * Request what new details need and store them.
+   *
+   * @param payment - The payment.
+   * @param scanId - The scan the details belong to.
+   * @param choice - Method and asset.
+   * @param clientRef - The client that asks.
+   * @param startMs - When the callback started; its budget counts from here.
+   * @returns The details or an error.
+   */
+  async #request(
+    payment: ShopPayment,
+    scanId: string,
+    choice: ShopV2Choice,
+    clientRef: string,
+    startMs: number,
+  ): Promise<DetailsResult> {
     let offer: ShopOffer | null = null;
     let expiresAt = payment.windowEndsAt;
     if (choice.kind === 'evm') {
@@ -921,13 +1016,13 @@ export class ShopPaymentsV2 {
       );
     }
     try {
-      return await this.#insert(payment.id, scanId, choice, offer, expiresAt);
+      return await this.#insert(payment.id, scanId, choice, clientRef, offer, expiresAt);
     } catch (error) {
       if (!(error instanceof SharedDepositError)) {
         throw error;
       }
       logEvent('shop.alert.shared_deposit_address', {
-        paymentId,
+        paymentId: payment.id,
         method: choice.method,
         asset: choice.asset,
       });
@@ -942,6 +1037,7 @@ export class ShopPaymentsV2 {
    * @param paymentId - Payment id.
    * @param scanId - The scan the details belong to.
    * @param choice - Method and asset.
+   * @param clientRef - The client that asks.
    * @param offer - The Orchestra offer of an EVM method.
    * @param expiresAt - `expiryDate`.
    * @returns The details or an error.
@@ -951,6 +1047,7 @@ export class ShopPaymentsV2 {
     paymentId: string,
     scanId: string,
     choice: ShopV2Choice,
+    clientRef: string,
     offer: ShopOffer | null,
     expiresAt: Date,
   ): Promise<DetailsResult> {
@@ -974,7 +1071,11 @@ export class ShopPaymentsV2 {
               : 'METHOD_UNAVAILABLE',
         };
       }
-      for (const row of await tx.detailsOf(paymentId)) {
+      const issued = await tx.detailsOf(paymentId);
+      if (detailsLimitReached(issued, choice.method, clientRef)) {
+        return detailsLimited(payment, nowMs);
+      }
+      for (const row of issued) {
         if (
           row.closedAt === null &&
           row.scanId === scanId &&
@@ -993,6 +1094,7 @@ export class ShopPaymentsV2 {
         expiresAt,
         createdAt: new Date(nowMs),
         closedAt: null,
+        clientRef,
       };
       /* v8 ignore next 3 -- the payment row is locked and its open details were just closed */
       if (!(await tx.insertDetails(details))) {

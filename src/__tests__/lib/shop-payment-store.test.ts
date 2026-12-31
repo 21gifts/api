@@ -168,6 +168,7 @@ function details(partial: Partial<ShopDetails> = {}): ShopDetails {
     expiresAt: new Date(T0 + 300_000),
     createdAt: new Date(T0),
     closedAt: null,
+    clientRef: 'client-1',
     ...partial,
   };
 }
@@ -2068,6 +2069,7 @@ describe('PostgresShopPaymentStore', () => {
       created_at: ISO(0),
       closed_at: null,
       scan_id: uid(0x5a1),
+      client_ref: 'client-1',
     };
     tx.respond = () => [row];
     await store.transaction(async (t) => {
@@ -2086,7 +2088,7 @@ describe('PostgresShopPaymentStore', () => {
     });
     expect(tx.calls).toHaveLength(7);
     expect(tx.calls[0]?.text).toMatch(
-      /VALUES \(\$1, \$2, \$3, \$4, \$5, \$6, \$7, \$8, '\[\]'::jsonb, 2\)\nON CONFLICT \(payment_id, scan_id, method, asset\) WHERE version = 2 AND closed_at IS NULL DO NOTHING\nRETURNING id$/,
+      /VALUES \(\$1, \$2, \$3, \$4, \$5, \$6, \$7, \$8, \$9, '\[\]'::jsonb, 2\)\nON CONFLICT \(payment_id, scan_id, method, asset\) WHERE version = 2 AND closed_at IS NULL DO NOTHING\nRETURNING id$/,
     );
     expect(tx.calls[0]?.params).toEqual([
       uid(0x601),
@@ -2097,6 +2099,7 @@ describe('PostgresShopPaymentStore', () => {
       ISO(0),
       null,
       uid(0x5a1),
+      'client-1',
     ]);
     expect(tx.calls[1]?.text).toMatch(/WHERE id = \$1 AND version = 2$/);
     expect(tx.calls[2]?.text).toMatch(

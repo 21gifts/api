@@ -196,3 +196,6 @@ CREATE TABLE IF NOT EXISTS shop_second_receipt (
 ALTER TABLE shop_spark_proof ADD COLUMN IF NOT EXISTS client_ref text;
 CREATE INDEX IF NOT EXISTS shop_spark_proof_transfer_lookup_idx
   ON shop_spark_proof (transfer_id);
+
+-- The client that got the details, as the same keyed hash.
+ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS client_ref text;

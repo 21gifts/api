@@ -143,6 +143,11 @@ export interface ShopDetails {
   createdAt: Date;
   /** When the details were used up (rejected proof) or replaced after their expiry, or `null`. */
   closedAt: Date | null;
+  /**
+   * The client they were issued to, as a keyed hash of its rate limit key, or
+   * `null` for a row an earlier version stored.
+   */
+  clientRef: string | null;
 }
 
 /** `shop_spark_proof.status`. */
@@ -854,6 +859,7 @@ export const SHOP_PAYMENT_SCHEMA_SQL: readonly string[] = [
   `ALTER TABLE shop_spark_proof ADD COLUMN IF NOT EXISTS client_ref text`,
   `CREATE INDEX IF NOT EXISTS shop_spark_proof_transfer_lookup_idx
   ON shop_spark_proof (transfer_id)`,
+  `ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS client_ref text`,
 ];
 
 /**
@@ -1759,6 +1765,7 @@ interface DetailsSqlRow {
   created_at: SqlTime;
   closed_at: SqlTime | null;
   scan_id: string;
+  client_ref: string | null;
 }
 
 /** Row shape selected from `shop_spark_proof`. */
@@ -1868,7 +1875,8 @@ const PAYMENT_COLUMNS =
   'successor_wait_until, created_at, accepted_at, paid_at, ended_at, closed_at, metadata, ' +
   'wallet_pubkey, v2_quote_key, paid_by';
 /** Columns of `shop_quote` for v2 details (`version` is 2). */
-const DETAILS_COLUMNS = 'id, payment_id, method, asset, expires_at, created_at, closed_at, scan_id';
+const DETAILS_COLUMNS =
+  'id, payment_id, method, asset, expires_at, created_at, closed_at, scan_id, client_ref';
 /** Columns of `shop_spark_proof`. */
 const SPARK_PROOF_COLUMNS =
   'id, payment_id, quote_id, transfer_id, status, reason, next_try_at, give_up_at, ' +
@@ -2053,6 +2061,7 @@ function mapDetails(row: DetailsSqlRow): ShopDetails {
     expiresAt: asDate(row.expires_at),
     createdAt: asDate(row.created_at),
     closedAt: asMaybeDate(row.closed_at),
+    clientRef: row.client_ref,
   };
 }
 
@@ -2881,7 +2890,7 @@ LIMIT $2`,
   async insertDetails(row: ShopDetails): Promise<boolean> {
     const rows = await this.#tx.query<{ id: string }>(
       `INSERT INTO shop_quote (${DETAILS_COLUMNS}, transfer_amounts, version)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '[]'::jsonb, 2)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, '[]'::jsonb, 2)
 ON CONFLICT (payment_id, scan_id, method, asset) WHERE version = 2 AND closed_at IS NULL DO NOTHING
 RETURNING id`,
       [
@@ -2893,6 +2902,7 @@ RETURNING id`,
         row.createdAt,
         row.closedAt,
         row.scanId,
+        row.clientRef,
       ].map(bind),
     );
     return rows.length > 0;

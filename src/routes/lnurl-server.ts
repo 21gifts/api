@@ -720,7 +720,7 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
           return isV2 ? shopV2Error('UNKNOWN_LINK') : shopError(404, 'Not found');
         }
         if (isV2) {
-          return await v2.callback(found.account, found.username, c.req.queries());
+          return await v2.callback(found.account, found.username, c.req.queries(), clientKey);
         }
         return await shop.callback(found.account, found.username, {
           amount: c.req.query('amount') ?? null,

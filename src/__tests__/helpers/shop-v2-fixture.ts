@@ -167,10 +167,10 @@ export function v2Harness(options: { config?: boolean; orchestra?: boolean } = {
     const transfer = transfers.get(String(args[1]));
     return transfer === undefined ? { kind: 'not_found' } : { kind: 'found', transfer };
   });
-  const findAll = vi.fn<ShopSpark['findAll']>(async (walletPubkey, ids, createdAfter, deadlineMs) => {
+  const findAll = vi.fn<ShopSpark['findAll']>(async (walletPubkey, ids, ...bounds) => {
     const found = new Map<string, ShopSparkLookup>();
     for (const id of ids) {
-      found.set(id, await find(walletPubkey, id, createdAfter, deadlineMs));
+      found.set(id, await find(walletPubkey, id, ...bounds));
     }
     return found;
   });
@@ -235,14 +235,17 @@ export async function read(response: Response): Promise<V2Answer> {
  * @param h - Harness.
  * @param values - Query besides `version`.
  * @param account - Shop account.
+ * @param client - Rate limit key of the client.
  * @returns The answer.
  */
 export async function scan(
   h: V2Harness,
   values: Record<string, string | string[]> = {},
   account: Account = SHOP,
+  client: string | null = CLIENT,
 ): Promise<V2Answer> {
-  return read(await h.v2.scan(account, USER, query({ version: '2', ...values }), h.clock.now));
+  const asked = query({ version: '2', ...values });
+  return read(await h.v2.scan(account, USER, asked, h.clock.now, client));
 }
 
 /**
@@ -253,6 +256,7 @@ export async function scan(
  * @param asset - Asset.
  * @param values - Overrides of the query.
  * @param account - Shop account.
+ * @param client - Rate limit key of the client.
  * @returns The answer.
  */
 export async function callback(
@@ -261,12 +265,14 @@ export async function callback(
   asset: string,
   values: Record<string, string | string[]> = {},
   account: Account = SHOP,
+  client: string | null = CLIENT,
 ): Promise<V2Answer> {
   return read(
     await h.v2.callback(
       account,
       USER,
       query({ version: '2', quote: SCAN_QUOTE, method, asset, ...values }),
+      client,
     ),
   );
 }

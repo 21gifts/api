@@ -10,8 +10,7 @@ import {
 } from '@/lib/shop-payment';
 import type { ShopSparkProof } from '@/lib/shop-payment-store';
 import {
-  SHOP_V2_MAX_EVM_DETAILS,
-  SHOP_V2_MAX_LOCAL_DETAILS,
+  SHOP_V2_MAX_DETAILS,
   ShopPaymentsV2,
   isShopV2,
   paymentSeen,
@@ -35,7 +34,9 @@ import {
   uid,
 } from '@/__tests__/helpers/shop-proof-fixture';
 import {
+  CLIENT,
   METADATA,
+  OTHER_CLIENT,
   OTHER_SCAN_QUOTE,
   QUOTE_KEY,
   SCAN_QUOTE,
@@ -52,6 +53,7 @@ import {
   scanQuote,
   stored,
   v2Harness,
+  type V2Answer,
   type V2Harness,
 } from '@/__tests__/helpers/shop-v2-fixture';
 import { LNURL_SERVER, WALLET_PUBKEY } from '@/__tests__/helpers/wallet-lnurl';
@@ -330,7 +332,7 @@ describe('scan', () => {
   it('answers NO_PENDING_PAYMENT for a username that never gets OpenCryptoPay', async () => {
     const h = v2Harness();
     await open(h);
-    const answer = await read(await h.v2.scan(SHOP, 'cb', query({ version: '2' }), T0));
+    const answer = await read(await h.v2.scan(SHOP, 'cb', query({ version: '2' }), T0, CLIENT));
     expect(answer).toMatchObject({ status: 404, body: { code: 'NO_PENDING_PAYMENT', id: 'cb' } });
   });
 
@@ -794,41 +796,99 @@ describe('callback', () => {
     expect(await h.store.transaction((tx) => tx.detailsOf(PAYMENT_ID))).toEqual([]);
   });
 
-  it('limits the EVM details of one payment, not Lightning, Spark, or repeats', async () => {
+  const LIMITED = { status: 503, body: { code: 'RATE_LIMITED', retryAfter: 300 } };
+  const quoteOf = (n: number): { quote: string } => ({ quote: scanQuote(uid(0x2000 + n)) });
+
+  it('limits the EVM details of one client, not its repeats, other methods, or other clients', async () => {
     const h = v2Harness();
     await open(h);
-    let last = '';
-    for (let n = 0; n < SHOP_V2_MAX_EVM_DETAILS; n += 1) {
-      const { status, body } = await callback(h, 'Polygon', 'USDT');
-      expect(status).toBe(200);
-      last = String(body['quote']);
-      if (n < SHOP_V2_MAX_EVM_DETAILS - 1) {
-        await h.store.transaction((tx) => tx.closeDetails(last, T0));
-      }
+    const { client } = SHOP_V2_MAX_DETAILS.evm;
+    for (let n = 0; n < client; n += 1) {
+      expect((await callback(h, 'Polygon', 'USDT', quoteOf(n))).status).toBe(200);
     }
-    expect((await callback(h, 'Polygon', 'USDT')).body['quote']).toBe(last);
-    expect(await callback(h, 'Polygon', 'USDC')).toMatchObject({
-      status: 503,
-      body: { code: 'RATE_LIMITED', retryAfter: 300 },
-    });
+    const last = await callback(h, 'Polygon', 'USDT', quoteOf(client - 1));
+    expect(last.status).toBe(200);
+    expect(await callback(h, 'Polygon', 'USDC', quoteOf(client))).toMatchObject(LIMITED);
+    // The refused callback never reached Orchestra.
+    expect(h.quote).toHaveBeenCalledTimes(client);
     expect((await callback(h, 'Lightning', 'BTC')).status).toBe(200);
     expect((await callback(h, 'Spark', 'BTC')).status).toBe(200);
+    expect((await callback(h, 'Polygon', 'USDC', {}, SHOP, OTHER_CLIENT)).status).toBe(200);
+    const rows = await h.store.transaction((tx) => tx.detailsOf(PAYMENT_ID));
+    expect(new Set(rows.map((row) => row.clientRef)).size).toBe(2);
+    expect(JSON.stringify(rows)).not.toContain(CLIENT);
   });
 
-  it('limits the Lightning and Spark details of one payment over all scans', async () => {
+  it('counts used-up details, so a rejected proof gives no place back', async () => {
     const h = v2Harness();
     await open(h);
-    const quote = (n: number): string => scanQuote(uid(0x2000 + n));
-    for (let n = 0; n < SHOP_V2_MAX_LOCAL_DETAILS; n += 1) {
-      const method = n % 2 === 0 ? 'Lightning' : 'Spark';
-      expect((await callback(h, method, 'BTC', { quote: quote(n) })).status).toBe(200);
+    for (let n = 0; n < SHOP_V2_MAX_DETAILS.evm.client; n += 1) {
+      const { status, body } = await callback(h, 'Polygon', 'USDT');
+      expect(status).toBe(200);
+      await h.store.transaction((tx) => tx.closeDetails(String(body['quote']), T0));
     }
-    expect(await callback(h, 'Lightning', 'BTC')).toMatchObject({
-      status: 503,
-      body: { code: 'RATE_LIMITED', retryAfter: 300 },
-    });
-    expect((await callback(h, 'Lightning', 'BTC', { quote: quote(0) })).status).toBe(200);
+    expect(await callback(h, 'Polygon', 'USDT')).toMatchObject(LIMITED);
+  });
+
+  it('limits the EVM details of one payment over all clients', async () => {
+    const h = v2Harness();
+    await open(h);
+    const { client, total } = SHOP_V2_MAX_DETAILS.evm;
+    const asked = (n: number): Promise<V2Answer> =>
+      callback(h, 'Polygon', 'USDT', quoteOf(n), SHOP, `ip:${Math.floor(n / client)}`);
+    for (let n = 0; n < total; n += 1) {
+      expect((await asked(n)).status).toBe(200);
+    }
+    expect(await asked(total)).toMatchObject(LIMITED);
+    expect(h.quote).toHaveBeenCalledTimes(total);
+  });
+
+  it('limits the Lightning and Spark details of one client over all scans', async () => {
+    const h = v2Harness();
+    await open(h);
+    for (let n = 0; n < SHOP_V2_MAX_DETAILS.local.client; n += 1) {
+      const method = n % 2 === 0 ? 'Lightning' : 'Spark';
+      expect((await callback(h, method, 'BTC', quoteOf(n))).status).toBe(200);
+    }
+    expect(await callback(h, 'Lightning', 'BTC')).toMatchObject(LIMITED);
+    expect((await callback(h, 'Lightning', 'BTC', quoteOf(0))).status).toBe(200);
     expect((await callback(h, 'Polygon', 'USDT')).status).toBe(200);
+    expect((await callback(h, 'Lightning', 'BTC', {}, SHOP, OTHER_CLIENT)).status).toBe(200);
+  });
+
+  it('keeps the limit for parallel callbacks of one client, and frees the place of a failed one', async () => {
+    const h = v2Harness();
+    await open(h);
+    const { client } = SHOP_V2_MAX_DETAILS.evm;
+    h.quote.mockResolvedValueOnce({ ok: false, reason: 'http', sent: true });
+    expect((await callback(h, 'Polygon', 'USDT')).body).toMatchObject({
+      code: 'METHOD_UNAVAILABLE',
+    });
+    h.quote.mockClear();
+    const answers = await Promise.all(
+      Array.from({ length: client + 4 }, (_, n) => callback(h, 'Polygon', 'USDT', quoteOf(n))),
+    );
+    expect(answers.filter((answer) => answer.status === 200)).toHaveLength(client);
+    expect(answers.filter((answer) => answer.status === 503)).toHaveLength(4);
+    expect(h.quote).toHaveBeenCalledTimes(client);
+  });
+
+  it('checks the limit again under the lock for a callback in another container', async () => {
+    const h = v2Harness();
+    await open(h);
+    const other = { ...h, v2: new ShopPaymentsV2(h.shop, h.v2.spark) };
+    for (let n = 1; n < SHOP_V2_MAX_DETAILS.evm.client; n += 1) {
+      expect((await callback(h, 'Polygon', 'USDT', quoteOf(n))).status).toBe(200);
+    }
+    const answers = await Promise.all([
+      callback(h, 'Polygon', 'USDT', quoteOf(100)),
+      callback(other, 'Polygon', 'USDT', quoteOf(101)),
+    ]);
+    expect(answers.map((answer) => answer.status).sort()).toEqual([200, 503]);
+    expect(answers.find((answer) => answer.status === 503)).toMatchObject(LIMITED);
+    expect(await h.store.transaction((tx) => tx.detailsOf(PAYMENT_ID))).toHaveLength(
+      SHOP_V2_MAX_DETAILS.evm.client,
+    );
   });
 
   it('hands out no details, new or repeated, while another payment is being confirmed', async () => {

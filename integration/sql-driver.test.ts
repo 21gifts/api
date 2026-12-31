@@ -10248,6 +10248,7 @@ describe('PostgresShopPaymentStore', () => {
       expiresAt: payment.windowEndsAt,
       createdAt: new Date(now - 1_000),
       closedAt: null,
+      clientRef: 'd'.repeat(32),
     };
     await store.transaction(async (tx) => {
       expect(await tx.insertPayment(payment)).toBe(true);
@@ -10417,7 +10418,13 @@ describe('PostgresShopPaymentStore', () => {
 
       const username = account.username ?? '';
       const scan = (): Promise<Response> =>
-        v2Container(client, mergeDb, pos).scan(account, username, { version: ['2'] }, Date.now());
+        v2Container(client, mergeDb, pos).scan(
+          account,
+          username,
+          { version: ['2'] },
+          Date.now(),
+          null,
+        );
       const answers = await bothBehindPaymentLock(client, store, id, [scan, scan]);
       expect(answers.map((answer) => answer.status)).toEqual([200, 200]);
       const [first, second] = (await Promise.all(answers.map((answer) => answer.json()))) as [
@@ -10460,16 +10467,17 @@ describe('PostgresShopPaymentStore', () => {
           account.username ?? '',
           { version: ['2'] },
           Date.now(),
+          null,
         )
       ).json()) as { quote: { id: string } };
       const quote = scanned.quote.id;
       const callback = (): Promise<Response> =>
-        v2Container(client, mergeDb, pos).callback(account, account.username ?? '', {
-          version: ['2'],
-          quote: [quote],
-          method: ['Lightning'],
-          asset: ['BTC'],
-        });
+        v2Container(client, mergeDb, pos).callback(
+          account,
+          account.username ?? '',
+          { version: ['2'], quote: [quote], method: ['Lightning'], asset: ['BTC'] },
+          null,
+        );
       const answers = await bothBehindPaymentLock(client, store, payment.id, [callback, callback]);
       expect(answers.map((answer) => answer.status)).toEqual([200, 200]);
       const [first, second] = await Promise.all(answers.map((answer) => answer.json()));

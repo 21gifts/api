@@ -170,6 +170,7 @@ async function moreDetails(h: V2Harness, over: Partial<ShopDetails> = {}): Promi
     expiresAt: new Date(T0 + 300_000),
     createdAt: new Date(T0),
     closedAt: new Date(T0 + 1),
+    clientRef: null,
     ...over,
   };
   await h.store.transaction((tx) => tx.insertDetails(row));
