@@ -767,12 +767,9 @@ export class ShopPaymentsV2 {
     const startMs = now();
     const first = await this.shop.store.transaction(async (tx) => {
       const payment = await tx.getPayment(paymentId);
-      const evm =
-        payment === null
-          ? 0
-          : (await tx.detailsOf(paymentId)).filter((row) =>
-              SHOP_METHODS.some((method) => method.method === row.method),
-            ).length;
+      const evm = (await tx.detailsOf(paymentId)).filter((row) =>
+        SHOP_METHODS.some((method) => method.method === row.method),
+      ).length;
       return { payment, evm, stored: await this.#stored(tx, payment, choice, startMs) };
     });
     const { payment } = first;
@@ -858,8 +855,12 @@ export class ShopPaymentsV2 {
       const payment = await tx.lockPayment(paymentId);
       const nowMs = this.shop.deps.now();
       const stored = await this.#stored(tx, payment, choice, nowMs);
-      if (stored !== null || payment === null) {
-        return stored ?? { kind: 'error', code: 'PAYMENT_NOT_PENDING' };
+      if (stored !== null) {
+        return stored;
+      }
+      /* v8 ignore next 3 -- a missing payment is an error of the stored rows */
+      if (payment === null) {
+        return { kind: 'error', code: 'PAYMENT_NOT_PENDING' };
       }
       if (expiresAt.getTime() - nowMs < SHOP_V2_MIN_VALIDITY_MS) {
         return {

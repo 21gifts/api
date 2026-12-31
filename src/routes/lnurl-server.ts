@@ -44,7 +44,7 @@ import {
   shopV2Error,
 } from '@/lib/shop-payment-v2';
 import { handleShopProof } from '@/lib/shop-proof';
-import { handleShopProofV2 } from '@/lib/shop-proof-v2';
+import { SHOP_V2_PROOF_RETRY_SECONDS, handleShopProofV2 } from '@/lib/shop-proof-v2';
 import { NO_SHOP_SPARK } from '@/lib/shop-spark';
 import { normalizeSparkPubkey } from '@/lib/spark-pubkey';
 import { normalizeUsername } from '@/lib/username';
@@ -766,7 +766,7 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
         // A 5xx, so the wallet repeats the proof, as it does after any 5xx. The
         // v2 body holds every v1 field: the failed store cannot tell the version.
         shopRouteFailed('proof', error, 'Payment is being confirmed');
-        return shopV2Error('PROOF_PENDING');
+        return shopV2Error('PROOF_PENDING', { retryAfter: SHOP_V2_PROOF_RETRY_SECONDS });
       }
     })
     .get('/lnurlp/status/:payment', async (c) => {

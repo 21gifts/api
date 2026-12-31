@@ -66,7 +66,7 @@ const LOOKUP_LIFETIME_MS = 60 * 60_000;
 /** The transfer list is read from this long before the first Spark details. */
 const SPARK_LOOKBACK_MS = 60 * 60_000;
 /** `retryAfter` of an undecided proof, in seconds. */
-const PROOF_RETRY_SECONDS = 5;
+export const SHOP_V2_PROOF_RETRY_SECONDS = 5;
 
 /** Keys of a proof request that may appear once. */
 const PROOF_KEYS = ['quote', 'method', 'asset', 'tx', 'hex', 'userOp', 'sender'] as const;
@@ -103,7 +103,7 @@ async function answer(v2: ShopPaymentsV2, quoteId: string, verdict: Verdict): Pr
     case 'accepted':
       return shopResponse({ version: 2, txId: verdict.txId }, 200);
     case 'pending':
-      return shopV2Error('PROOF_PENDING', { retryAfter: PROOF_RETRY_SECONDS });
+      return shopV2Error('PROOF_PENDING', { retryAfter: SHOP_V2_PROOF_RETRY_SECONDS });
     case 'rejected':
       await v2.shop.store.transaction((tx) => tx.closeDetails(quoteId, v2.shop.deps.now()));
       return shopV2Error('PROOF_REJECTED');
