@@ -695,10 +695,12 @@ describe('Spark proof', () => {
       nextSettleAt: new Date(T0 + 5_000),
     });
     expect(await storedCharge(h)).toMatchObject({ status: 'paid' });
-    // Repeats come from the record, also over the limit and after the window.
-    h.clock.now = T0 + 86_400_000;
+    // Repeats come from the record, also over the limit, until the window ends.
+    h.clock.now = T0 + 600_000;
     expect(await prove(h, spark(quote))).toEqual(accepted(TRANSFER));
     expect(await prove(h, spark(quote), true)).toEqual(accepted(TRANSFER));
+    h.clock.now = T0 + 86_400_000;
+    expect(await prove(h, spark(quote))).toMatchObject({ body: { code: 'QUOTE_EXPIRED' } });
     expect(h.find).toHaveBeenCalledTimes(1);
     expect(events().filter((event) => event === 'shop.payment.paid')).toHaveLength(1);
     expect(await receipts(h)).toEqual([]);

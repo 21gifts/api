@@ -24,8 +24,8 @@ import {
   paymentRow,
   seed,
   txHash,
-  uid,
 } from '@/__tests__/helpers/shop-proof-fixture';
+import { QUOTE_KEY, SCAN_QUOTE } from '@/__tests__/helpers/shop-v2-fixture';
 import {
   PINNED,
   PINNED_PRIVATE_KEYS,
@@ -2129,7 +2129,7 @@ describe('shop payment routes', () => {
       const h = harness();
       await h.store.transaction((tx) =>
         tx.insertPayment(
-          paymentRow({ accountId: ACCOUNT_ID, v2QuoteKey: uid(0x501), metadata: '[]' }),
+          paymentRow({ accountId: ACCOUNT_ID, v2QuoteKey: QUOTE_KEY, metadata: '[]' }),
         ),
       );
       const { app } = await shopApp(h.shop);
@@ -2138,7 +2138,7 @@ describe('shop payment routes', () => {
 
     it('answers a version=2 callback, its proof, and the status', async () => {
       const { app } = await v2App();
-      const scan = `quote=${uid(0x501)}.${uid(0x5a1)}&method=Lightning&asset=BTC`;
+      const scan = `quote=${SCAN_QUOTE}&method=Lightning&asset=BTC`;
       const details = await app.request(`/lnurlp/cb/Ada?version=2&${scan}`);
       expect(details.status).toBe(200);
       expect(details.headers.get('Access-Control-Allow-Origin')).toBe('*');
@@ -2192,10 +2192,7 @@ describe('shop payment routes', () => {
       const { app, h } = await v2App();
       vi.spyOn(h.store, 'transaction').mockRejectedValue(storeError());
       for (const [path, route] of [
-        [
-          `/lnurlp/cb/ada?version=2&quote=${uid(0x501)}.${uid(0x5a1)}&method=Spark&asset=BTC`,
-          'callback',
-        ],
+        [`/lnurlp/cb/ada?version=2&quote=${SCAN_QUOTE}&method=Spark&asset=BTC`, 'callback'],
         [`/lnurlp/status/${PAYMENT_ID}`, 'status'],
       ]) {
         const res = await app.request(path!);

@@ -2470,7 +2470,8 @@ limits, `resolveLnurlServerConfig`, `startPosPaidWorker`, the LUD-21
   case that needs something this shop does not have (a fiat price, a native
   coin, Bitcoin on chain, Binance Pay, payer data) is excluded there by name
   with its reason, and the test fails when a case is neither run nor
-  excluded.
+  excluded. `V2-STATUS-005` reads the status after the final settlement
+  read, until which a cancelled payment is `Pending` (section 12).
 - The PostgreSQL tests in `integration/` cover the new statements, the
   unique indexes that decide between two containers, and the rows an earlier
   version of the api inserts.

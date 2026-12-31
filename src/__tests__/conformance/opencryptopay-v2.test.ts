@@ -36,6 +36,12 @@ const MISSING_HOOKS: Record<string, string> = {
     'the limit per payment counts new details; the case repeats a request, which returns the same details',
   'V2-SIMPLE-003': 'the callback always has the origin of the pay URL',
 };
+/**
+ * The case reads the status right after the register cancels. Section 12 lets
+ * `Pending` last until the final settlement read, because the BOLT11 can still
+ * be paid; here the case reads the status after that read.
+ */
+const FINAL_STATUS_CASE = 'V2-STATUS-005';
 /** The one SHOULD this api does not meet: a payment has one BOLT11 for every scan. */
 const WARNINGS: Record<string, RegExp> = { 'PAR-006': /"pr".* notEqual / };
 
@@ -67,6 +73,7 @@ describe('OpenCryptoPay v2 conformance set', () => {
     expect(set.version).toBe('0.6.2');
     const ids = new Set(cases.map((row) => row.id));
     expect(Object.keys({ ...MISSING_HOOKS, ...WARNINGS }).filter((id) => !ids.has(id))).toEqual([]);
+    expect(ids).toContain(FINAL_STATUS_CASE);
     expect(Object.keys(MISSING_FIXTURES).filter((name) => !(name in set.fixtures))).toEqual([]);
   });
 
@@ -85,7 +92,11 @@ describe('OpenCryptoPay v2 conformance set', () => {
         continue;
       }
       it(`${row.id} ${row.title}`, async () => {
-        const warnings = await runCase(set, row, await openWorld(pair));
+        const warnings = await runCase(
+          set,
+          row,
+          await openWorld(pair, row.id === FINAL_STATUS_CASE),
+        );
         const known = WARNINGS[row.id];
         expect(warnings).toEqual(known === undefined ? [] : [expect.stringMatching(known)]);
       });

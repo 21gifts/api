@@ -251,9 +251,10 @@ class FakeOrchestra {
  * Build the world of one case with a pending till charge at `payUrl`.
  *
  * @param pair - The EVM pair of the run.
+ * @param cancelIsFinal - Whether a cancelled payment is final before the next step.
  * @returns The world.
  */
-export async function openWorld(pair: EvmPair): Promise<CaseWorld> {
+export async function openWorld(pair: EvmPair, cancelIsFinal = false): Promise<CaseWorld> {
   vi.setSystemTime(T0);
   const now = (): number => Date.now();
   const method = SHOP_METHODS.find((row) => row.method === pair.method)!;
@@ -368,6 +369,10 @@ export async function openWorld(pair: EvmPair): Promise<CaseWorld> {
     return (await store.transaction((tx) => tx.openPayment(SHOP_ID)))!;
   }
 
+  async function isClosed(id: string): Promise<boolean> {
+    return (await store.transaction((tx) => tx.getPayment(id)))!.closedAt !== null;
+  }
+
   const request = async (url: string): Promise<{ status: number; text: string }> =>
     drive(
       (async () => {
@@ -417,7 +422,12 @@ export async function openWorld(pair: EvmPair): Promise<CaseWorld> {
       return {};
     },
     'cancel-payment': async () => {
+      const { id } = await openPayment();
       await shop.cancelCharge(SHOP_ID, now());
+      // The status stays `Pending` until the watcher's final settlement read.
+      while (cancelIsFinal && !(await isClosed(id))) {
+        await sleep(60_000);
+      }
       return {};
     },
     // The payment ends with its window: let the time before it pass.
