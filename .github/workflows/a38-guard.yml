@@ -14,8 +14,9 @@ on:
       - Database change notice
     types: [completed]
 
-  pull_request_target:
-    types: [opened, reopened, synchronize, edited, ready_for_review]
+  # Never pull_request_target: GitHub blocks it by default in public repositories
+  # since 2026-12-02, and every such run ends as startup_failure. The completed
+  # runs above bring a pull request's pushes, the schedule everything else.
   issue_comment:
     types: [created, edited, deleted]
   schedule:

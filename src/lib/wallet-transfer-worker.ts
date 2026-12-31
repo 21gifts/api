@@ -58,12 +58,20 @@ export interface WalletTransferWorkerDeps {
   funding: Pick<FundingStore, 'getByAccountId'>;
   gifts?: Pick<GiftStore, 'listOutbound'>;
   ping: TodayMediaPingDeps;
-  /**
-   * Told of every transfer this worker stored or changed (its Spark transfer
-   * ID). It must not throw, and the pass does not wait for it.
-   */
-  onTransfer?: (transferId: string) => void;
   now: () => number;
+  /**
+   * Hears of every transfer of an account a read inserted or updated, as soon
+   * as it is stored and before the read goes on; `isPass` is `true` for the
+   * periodic pass and `false` for a requested read. It must not throw, and
+   * the read does not wait for it.
+   */
+  onTransfer?: (accountId: string, transferId: string, isPass: boolean) => void;
+}
+
+/** What one wallet read changed. */
+interface WalletReadChanges {
+  inserted: number;
+  updated: number;
 }
 
 function transferType(value: number): WalletTransferType {
@@ -403,7 +411,9 @@ async function viewerOf(
 async function syncWallet(
   deps: WalletTransferWorkerDeps,
   wallet: WalletTransferWallet,
-): Promise<{ inserted: number; updated: number }> {
+  isPass: boolean,
+  changes: WalletReadChanges,
+): Promise<void> {
   const { viewer, reader } = await viewerOf(deps, wallet);
   // Any transfer, token transaction, or balance above 0 this read returned.
   let sawData = false;
@@ -413,8 +423,6 @@ async function syncWallet(
     state.lastFullSyncAt === null || utcDayKey(state.lastFullSyncAt.getTime()) !== today;
   const createdAfter = fullScan ? undefined : createdAfterOf(state);
   let offset = 0;
-  let inserted = 0;
-  let updated = 0;
   const yesterday = addUtcDays(today, -1);
   const seenOffsets = new Set<number>([0]);
   for (;;) {
@@ -432,9 +440,12 @@ async function syncWallet(
       const row = normalizedTransfer(wallet, transfer, seenAt);
       if (row === null) continue;
       const outcome = await deps.transfers.upsertTransfer(row);
-      if (outcome.inserted) inserted += 1;
-      if (outcome.updated) updated += 1;
-      if (outcome.inserted || outcome.updated) deps.onTransfer?.(transfer.id);
+      if (outcome.inserted) changes.inserted += 1;
+      if (outcome.updated) changes.updated += 1;
+      if (outcome.inserted || outcome.updated) {
+        // At once: the pages, token reads, and balance read that follow can take seconds or fail.
+        deps.onTransfer?.(wallet.accountId, row.transferId, isPass);
+      }
     }
     if (shouldStopTransferPaging(page)) break;
     if (seenOffsets.has(page.offset)) {
@@ -572,7 +583,7 @@ async function syncWallet(
     !sawData &&
     (wallet.previous === true || viewer !== deps.viewer)
   ) {
-    if (!fullScan) return { inserted, updated };
+    if (!fullScan) return;
     reader.forget(wallet.sparkAddress);
     throw walletUnreadable(wallet);
   }
@@ -588,7 +599,6 @@ async function syncWallet(
   if (fullScan && !unresolvedTokenInputs) {
     await deps.transfers.markFullSync(wallet.accountId, wallet.sparkPubkey, observedAt);
   }
-  return { inserted, updated };
 }
 
 /**
@@ -596,16 +606,23 @@ async function syncWallet(
  *
  * @param deps - Worker collaborators.
  * @param wallet - Wallet to read.
+ * @param isPass - `true` for the periodic pass, `false` for a requested read.
  * @returns `false` when the read failed (logged as `wallet_transfer.failed`).
  */
 async function syncAndLog(
   deps: WalletTransferWorkerDeps,
   wallet: WalletTransferWallet,
+  isPass: boolean,
 ): Promise<boolean> {
+  const changes: WalletReadChanges = { inserted: 0, updated: 0 };
   try {
-    const changed = await syncWallet(deps, wallet);
-    if (changed.inserted > 0 || changed.updated > 0) {
-      logEvent('wallet_transfer.synced', { accountId: wallet.accountId, ...changed });
+    await syncWallet(deps, wallet, isPass, changes);
+    if (changes.inserted + changes.updated > 0) {
+      logEvent('wallet_transfer.synced', {
+        accountId: wallet.accountId,
+        inserted: changes.inserted,
+        updated: changes.updated,
+      });
     }
     return true;
   } catch (error) {
@@ -638,7 +655,7 @@ export async function runWalletTransferTick(
           failed.set(key, false);
           return;
         }
-        if (!(await syncAndLog(deps, wallet))) failed.set(key, true);
+        if (!(await syncAndLog(deps, wallet, true))) failed.set(key, true);
       }),
     );
   }
@@ -658,6 +675,16 @@ export interface WalletTransferWorkerHandle {
    * read logs `wallet_transfer.failed` like a pass.
    */
   readNow: (walletPubkey: string) => void;
+  /**
+   * Compare one wallet with the source now and wait for the result. One
+   * comparison runs per wallet; callers that come while it runs share one more
+   * after it, so every answer comes from a read that started after the call.
+   * Never rejects.
+   *
+   * @returns `true` when the wallet was read completely; `false` when a read
+   *   failed, the key is no wallet, or after `stop`.
+   */
+  compareNow: (walletPubkey: string) => Promise<boolean>;
 }
 
 /**
@@ -687,6 +714,22 @@ export function startWalletTransferWorker(
       reading.delete(key);
       if (again.delete(key)) readNow(key);
     });
+  };
+  const comparisons = new Map<
+    string,
+    { running: Promise<boolean>; next?: Promise<boolean> | undefined }
+  >();
+  const compare = (key: string): Promise<boolean> => {
+    const running = stopped ? Promise.resolve(false) : readWallets(deps, key);
+    comparisons.set(key, { running });
+    // Runs before the follower of this comparison starts and enters itself.
+    return running.finally(() => comparisons.delete(key));
+  };
+  const compareNow = (walletPubkey: string): Promise<boolean> => {
+    const key = walletPubkey.toLowerCase();
+    const comparison = comparisons.get(key);
+    if (comparison === undefined) return compare(key);
+    return (comparison.next ??= comparison.running.then(() => compare(key)));
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
   const attempts = new Map<string, number>();
@@ -727,6 +770,7 @@ export function startWalletTransferWorker(
       if (timer !== undefined) clearTimeout(timer);
     },
     readNow,
+    compareNow,
   };
 }
 
@@ -735,9 +779,9 @@ export function startWalletTransferWorker(
  *
  * @param deps - Worker collaborators.
  * @param walletPubkey - Lower-case wallet identity key.
- * @returns Resolves when the reads end; never rejects.
+ * @returns `true` when there is such a wallet and every read succeeded; never rejects.
  */
-async function readWallets(deps: WalletTransferWorkerDeps, walletPubkey: string): Promise<void> {
+async function readWallets(deps: WalletTransferWorkerDeps, walletPubkey: string): Promise<boolean> {
   let wallets: WalletTransferWallet[];
   try {
     wallets = (await deps.transfers.listWallets()).filter(
@@ -748,12 +792,15 @@ async function readWallets(deps: WalletTransferWorkerDeps, walletPubkey: string)
       accountId: 'all',
       reason: error instanceof Error ? error.name : 'unknown',
     });
-    return;
+    return false;
   }
+  let ok = wallets.length > 0;
   for (const wallet of wallets) {
-    await syncAndLog(deps, wallet);
+    if (!(await syncAndLog(deps, wallet, false))) ok = false;
   }
+  return ok;
 }
+
 function outboundCounterpartiesOf(
   receivers: ReadonlyArray<{ id: string; key: string | null }>,
   leaves: ReadonlyArray<{ receiverId: string }>,

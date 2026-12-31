@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { Hono } from 'hono';
 import { RECOVERY_SETTLE_AFTER_MS } from '@/lib/auth/recovery';
 import { InMemoryAuthStore } from '@/lib/auth/store';
+import { resolveTrustedProxies } from '@/lib/client-address';
 import { CHALLENGE_TTL_MS } from '@/lib/config';
 import { InMemoryPushStore } from '@/lib/push-store';
 import { encodeSparkAddress } from '@/lib/spark-address';
@@ -46,6 +47,11 @@ const CONFIG: LnurlServerConfig = {
   host: 'example.test',
 };
 const NOW = 1_000_000;
+const TRUSTED = resolveTrustedProxies({});
+/** The server object Bun passes to the app; its peer is the proxy in front of the api. */
+const BEHIND_PROXY = {
+  requestIP: () => ({ address: '172.18.0.5', family: 'IPv4', port: 1 }),
+};
 /** BOLT11 for 250_000 sats. */
 const TILL_PR =
   'lnbc2500u1pvjluezpp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqdq5xysxxatsyp3k7enxv4jsxqzpuaztrnwngzn3kdzw5hydlzf03qdgm2hdq27cqv3agm2awhz5se903vruatfhq77w3ls4evs3ch9zw97j25emudupq63nyw24cg27h2rspfj9srp';
@@ -112,7 +118,14 @@ function mount(
 ): Hono {
   return new Hono().route(
     '/',
-    lnurlServerRoutes({ auth: store, config: CONFIG, fetchImpl, now: clock, posStore }),
+    lnurlServerRoutes({
+      auth: store,
+      config: CONFIG,
+      fetchImpl,
+      now: clock,
+      trustedProxies: TRUSTED,
+      posStore,
+    }),
   );
 }
 
@@ -626,35 +639,26 @@ describe('lnurlServerRoutes', () => {
       let t = NOW;
       const { fetchImpl, calls } = recordingFetch(async () => new Response('ok', { status: 200 }));
       const app = mount(store, fetchImpl, () => t);
+      const register = async (client: string): Promise<Response> =>
+        app.request(
+          `/lnurlpay/${PUBKEY}`,
+          {
+            method: 'POST',
+            headers: { 'cf-connecting-ip': client },
+            body: JSON.stringify({ username: 'ada' }),
+          },
+          BEHIND_PROXY,
+        );
       for (let i = 0; i < 30; i += 1) {
-        const res = await app.request(`/lnurlpay/${PUBKEY}`, {
-          method: 'POST',
-          headers: { 'cf-connecting-ip': '203.0.113.10' },
-          body: JSON.stringify({ username: 'ada' }),
-        });
-        expect(res.status).toBe(200);
+        expect((await register('203.0.113.10')).status).toBe(200);
       }
-      const limited = await app.request(`/lnurlpay/${PUBKEY}`, {
-        method: 'POST',
-        headers: { 'cf-connecting-ip': '203.0.113.10' },
-        body: JSON.stringify({ username: 'ada' }),
-      });
+      const limited = await register('203.0.113.10');
       expect(limited.status).toBe(429);
       expect(await limited.json()).toEqual({ error: 'Too many requests' });
       expect(calls).toHaveLength(30);
-      const other = await app.request(`/lnurlpay/${PUBKEY}`, {
-        method: 'POST',
-        headers: { 'cf-connecting-ip': '203.0.113.11' },
-        body: JSON.stringify({ username: 'ada' }),
-      });
-      expect(other.status).toBe(200);
+      expect((await register('203.0.113.11')).status).toBe(200);
       t += 60_001;
-      const after = await app.request(`/lnurlpay/${PUBKEY}`, {
-        method: 'POST',
-        headers: { 'cf-connecting-ip': '203.0.113.10' },
-        body: JSON.stringify({ username: 'ada' }),
-      });
-      expect(after.status).toBe(200);
+      expect((await register('203.0.113.10')).status).toBe(200);
     });
 
     it('returns 503 when the store throws', async () => {
@@ -1630,15 +1634,18 @@ describe('lnurlServerRoutes', () => {
       ).toBe(true);
     });
 
-    it('does not count requests without a client address toward the per-address limit', async () => {
+    it('limits requests without a known client in one shared bucket', async () => {
       const store = new InMemoryAuthStore();
       await seedWallet(store, { id: 'acc', username: 'ada', verified: true });
       const { fetchImpl, calls } = recordingFetch(async () => new Response('ok', { status: 200 }));
       const app = mount(store, fetchImpl);
-      for (let i = 0; i < 21; i += 1) {
-        expect((await app.request('/lnurlp/ada/invoice')).status).toBe(200);
+      for (let i = 0; i < 20; i += 1) {
+        // Nothing says who sends the header, so a new address in it starts no new count.
+        const headers = { 'cf-connecting-ip': `203.0.113.${i}` };
+        expect((await app.request('/lnurlp/ada/invoice', { headers })).status).toBe(200);
       }
-      expect(calls).toHaveLength(21);
+      expect((await app.request('/lnurlp/ada/invoice')).status).toBe(429);
+      expect(calls).toHaveLength(20);
     });
 
     it('returns 429 after the per-client limit', async () => {
@@ -1716,6 +1723,7 @@ describe('lnurlServerRoutes', () => {
 
     it('returns 503 when the handler throws before the upstream call', async () => {
       const broken = lnurlServerRoutes({
+        trustedProxies: TRUSTED,
         auth: new InMemoryAuthStore(),
         config: CONFIG,
         fetchImpl: async () => new Response('no'),
@@ -1851,6 +1859,7 @@ describe('shop payment routes', () => {
     const app = new Hono().route(
       '/',
       lnurlServerRoutes({
+        trustedProxies: TRUSTED,
         auth: store,
         config: CONFIG,
         fetchImpl,

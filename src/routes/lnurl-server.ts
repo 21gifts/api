@@ -3,7 +3,7 @@
  *
  * Mounted at `/` only when `LNURL_SERVER_URL` and `PUBLIC_BASE_URL` resolve.
  * Every gate is a store lookup (the wallet carries no session of this api).
- * Rate-limited per client IP; never logs a query string, body, signature header,
+ * Rate-limited per client address; never logs a query string, body, signature header,
  * comment, or zap request. A BOLT11 minted for a shop at the amount of its
  * open point-of-sale charge is recorded against that charge. The address
  * transfer and the lookup of a pending social recovery's new key are the
@@ -15,6 +15,7 @@ import { settleAfterLookup } from '@/lib/auth/recovery';
 import type { Account, AuthStore } from '@/lib/auth/store';
 import { readCappedText } from '@/lib/capped-body';
 import { decodeBolt11 } from '@/lib/bolt11';
+import { clientRateLimitKey, type TrustedProxies } from '@/lib/client-address';
 import type { LnurlServerConfig } from '@/lib/config';
 import { IpRateLimiter } from '@/lib/ip-rate-limit';
 import { errorLogFields, logEvent } from '@/lib/log';
@@ -35,7 +36,6 @@ import {
   lnurlTransferToMessage,
   verifyLnurlDerSignature,
 } from '@/lib/recovery-signature';
-import { readClientRequestMeta } from '@/lib/request-meta';
 import { shopError, shopResponse, type ShopPayments } from '@/lib/shop-payment';
 import {
   SHOP_V2_RETRY_SECONDS,
@@ -60,6 +60,8 @@ export interface LnurlServerRouteDeps {
   fetchImpl: FetchFn;
   /** Clock in epoch milliseconds. */
   now: () => number;
+  /** Peers whose client address header the rate limiters believe. */
+  trustedProxies: TrustedProxies;
   /** Point-of-sale charges; a minted BOLT11 at the open charge amount is recorded. */
   posStore: PosStore;
   /** Shop payments in USDT and USDC (callback, proof, and wait routes); omitted → not mounted. */
@@ -395,8 +397,8 @@ async function shopAccount(
  * 2xx; the recover lookup also passes a pending recovery's new key and settles
  * a forwarded recovery afterwards (`settleAfterLookup`).
  *
- * @param deps - Auth store, LNURL config, fetch, clock, POS store, and the
- *   optional shop payment service.
+ * @param deps - Auth store, LNURL config, fetch, clock, trusted proxies, POS
+ *   store, and the optional shop payment service.
  * @returns A Hono app with the six forwarded routes and the shop routes.
  */
 export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
@@ -414,8 +416,8 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
     .post('/lnurlpay/:pubkey', async (c) => {
       const route: LnurlServerRouteName = 'register';
       try {
-        const clientIp = readClientRequestMeta(c.req.raw.headers).clientIp;
-        if (!registerLimiter.allow(clientIp, deps.now())) {
+        const clientKey = clientRateLimitKey(c, deps.trustedProxies);
+        if (!registerLimiter.allow(clientKey, deps.now())) {
           return c.json(TOO_MANY, 429);
         }
         const pubkey = normalizeSparkPubkey(c.req.param('pubkey'));
@@ -498,8 +500,8 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
       const route: LnurlServerRouteName = 'transfer';
       try {
         const now = deps.now();
-        const clientIp = readClientRequestMeta(c.req.raw.headers).clientIp;
-        if (!transferLimiter.allow(clientIp, now)) {
+        const clientKey = clientRateLimitKey(c, deps.trustedProxies);
+        if (!transferLimiter.allow(clientKey, now)) {
           return c.json(TOO_MANY, 429);
         }
         const toPubkey = normalizeSparkPubkey(c.req.param('pubkey'));
@@ -559,8 +561,8 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
       const route: LnurlServerRouteName = 'recover';
       try {
         const now = deps.now();
-        const clientIp = readClientRequestMeta(c.req.raw.headers).clientIp;
-        if (!recoverLimiter.allow(clientIp, now)) {
+        const clientKey = clientRateLimitKey(c, deps.trustedProxies);
+        if (!recoverLimiter.allow(clientKey, now)) {
           return c.json(TOO_MANY, 429);
         }
         const pubkey = normalizeSparkPubkey(c.req.param('pubkey'));
@@ -602,8 +604,8 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
       }
       const route: LnurlServerRouteName = 'metadata';
       try {
-        const clientIp = readClientRequestMeta(c.req.raw.headers).clientIp;
-        if (!metadataLimiter.allow(clientIp, deps.now())) {
+        const clientKey = clientRateLimitKey(c, deps.trustedProxies);
+        if (!metadataLimiter.allow(clientKey, deps.now())) {
           return c.json(TOO_MANY, 429);
         }
         const pubkey = normalizeSparkPubkey(c.req.param('pubkey'));
@@ -633,8 +635,8 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
       }
       const route: LnurlServerRouteName = 'invoice';
       try {
-        const clientIp = readClientRequestMeta(c.req.raw.headers).clientIp;
-        if (!invoiceLimiter.allow(clientIp, deps.now())) {
+        const clientKey = clientRateLimitKey(c, deps.trustedProxies);
+        if (!invoiceLimiter.allow(clientKey, deps.now())) {
           return c.json(TOO_MANY, 429);
         }
         const username = normalizeUsername(c.req.param('username'));
@@ -676,8 +678,8 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
       }
       const route: LnurlServerRouteName = 'verify';
       try {
-        const clientIp = readClientRequestMeta(c.req.raw.headers).clientIp;
-        if (!verifyLimiter.allow(clientIp, deps.now())) {
+        const clientKey = clientRateLimitKey(c, deps.trustedProxies);
+        if (!verifyLimiter.allow(clientKey, deps.now())) {
           return c.json(TOO_MANY, 429);
         }
         const paymentHash = c.req.param('paymentHash');
@@ -707,8 +709,8 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
       }
       const isV2 = isShopV2(c.req.queries());
       try {
-        const clientIp = readClientRequestMeta(c.req.raw.headers).clientIp;
-        if (!callbackLimiter.allow(clientIp, deps.now())) {
+        const clientKey = clientRateLimitKey(c, deps.trustedProxies);
+        if (!callbackLimiter.allow(clientKey, deps.now())) {
           return isV2
             ? shopV2Error('RATE_LIMITED', { retryAfter: SHOP_V2_RETRY_SECONDS })
             : shopError(503, 'Too many requests');
@@ -737,8 +739,8 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
         return c.notFound();
       }
       try {
-        const clientIp = readClientRequestMeta(c.req.raw.headers).clientIp;
-        const overLimit = !proofLimiter.allow(clientIp, deps.now());
+        const clientKey = clientRateLimitKey(c, deps.trustedProxies);
+        const overLimit = !proofLimiter.allow(clientKey, deps.now());
         const found = await shopAccount(deps, c.req.param('username'));
         if (found === null) {
           return overLimit
@@ -777,8 +779,8 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
         return c.notFound();
       }
       try {
-        const clientIp = readClientRequestMeta(c.req.raw.headers).clientIp;
-        if (!waitLimiter.allow(clientIp, deps.now())) {
+        const clientKey = clientRateLimitKey(c, deps.trustedProxies);
+        if (!waitLimiter.allow(clientKey, deps.now())) {
           return shopV2Error('RATE_LIMITED', { retryAfter: SHOP_V2_RETRY_SECONDS });
         }
         return await v2.status(c.req.param('payment'), c.req.queries());
@@ -792,8 +794,8 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
         return c.notFound();
       }
       try {
-        const clientIp = readClientRequestMeta(c.req.raw.headers).clientIp;
-        if (!waitLimiter.allow(clientIp, deps.now())) {
+        const clientKey = clientRateLimitKey(c, deps.trustedProxies);
+        if (!waitLimiter.allow(clientKey, deps.now())) {
           return shopError(429, 'Too many requests');
         }
         const paymentId = normalizeUuid(c.req.param('payment'));

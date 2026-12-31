@@ -1,9 +1,9 @@
 import { Hono } from 'hono';
 import { readCappedText } from '@/lib/capped-body';
+import { clientRateLimitKey, type TrustedProxies } from '@/lib/client-address';
 import { IpRateLimiter } from '@/lib/ip-rate-limit';
 import { logEvent } from '@/lib/log';
 import { OPERATOR_SIGNATURE_MAX_BYTES, type OperatorLogin } from '@/lib/operator-login';
-import { readClientRequestMeta } from '@/lib/request-meta';
 
 /** Largest accepted `POST /debug/auth` body, in bytes. */
 export const DEBUG_AUTH_BODY_LIMIT_BYTES = 4096;
@@ -20,6 +20,8 @@ export interface DebugAuthRouteDeps {
   operatorLogin: OperatorLogin;
   /** Clock (epoch milliseconds) for the rate limiters. */
   now: () => number;
+  /** Peers whose client address header the rate limiters believe. */
+  trustedProxies: TrustedProxies;
   /** Optional injected challenge limiter. */
   challengeLimiter?: IpRateLimiter;
   /** Optional injected login limiter. */
@@ -54,7 +56,7 @@ function loginBody(value: unknown): { challenge: string; signature: string } | n
  * reason `not_configured`, `rate_limited`, `body_too_large`, or
  * `invalid_body`; later refusals are logged by `OperatorLogin.login`.
  *
- * @param deps - Login service, clock, and optional limiters.
+ * @param deps - Login service, clock, trusted proxies, and optional limiters.
  * @returns A Hono app serving `GET /challenge` and `POST /`.
  */
 export function debugAuthRoutes(deps: DebugAuthRouteDeps): Hono {
@@ -76,7 +78,7 @@ export function debugAuthRoutes(deps: DebugAuthRouteDeps): Hono {
       if (!login.configured) {
         return c.json({ error: 'Operator login is not configured' }, 503);
       }
-      if (!challengeLimiter.allow(readClientRequestMeta(c.req.raw.headers).clientIp, deps.now())) {
+      if (!challengeLimiter.allow(clientRateLimitKey(c, deps.trustedProxies), deps.now())) {
         return c.json({ error: 'Too many requests' }, 429);
       }
       const issued = await login.issueChallenge();
@@ -90,7 +92,7 @@ export function debugAuthRoutes(deps: DebugAuthRouteDeps): Hono {
         refused('not_configured');
         return c.json({ error: 'Operator login is not configured' }, 503);
       }
-      if (!loginLimiter.allow(readClientRequestMeta(c.req.raw.headers).clientIp, deps.now())) {
+      if (!loginLimiter.allow(clientRateLimitKey(c, deps.trustedProxies), deps.now())) {
         refused('rate_limited');
         return c.json({ error: 'Too many requests' }, 429);
       }
