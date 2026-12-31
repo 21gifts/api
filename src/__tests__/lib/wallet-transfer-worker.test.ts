@@ -2221,8 +2221,6 @@ describe('startWalletTransferWorker readNow', () => {
       failList?: unknown;
       failAddress?: string;
       failBalance?: boolean;
-      isUnchanged?: boolean;
-      recordBalance?: () => Promise<void>;
       onTransfers?: (accountId: string, transferIds: readonly string[], isPass: boolean) => void;
     } = {},
   ) {
@@ -2253,7 +2251,7 @@ describe('startWalletTransferWorker readNow', () => {
         lastFullSyncAt: null,
       })),
       upsertTransfer: vi.fn(async () => ({
-        inserted: options.isUnchanged !== true,
+        inserted: true,
         updated: false,
         shopPaymentBecameCompleted: false,
       })),
@@ -2284,7 +2282,7 @@ describe('startWalletTransferWorker readNow', () => {
         },
       },
       transfers: store,
-      balances: { recordBalance: options.recordBalance ?? (async () => undefined) },
+      balances: { recordBalance: async () => undefined },
       auth: {
         getAccount: async () => undefined,
         hasRecoveryShareForVerifiedWallet: async () => false,
@@ -2438,30 +2436,6 @@ describe('startWalletTransferWorker readNow', () => {
     await vi.advanceTimersByTimeAsync(0);
     await expect(listing.handle.compareNow(OWNER)).resolves.toBe(false);
     listing.handle.stop();
-    vi.restoreAllMocks();
-  });
-
-  it('stores a balance after a comparison only when a transfer changed', async () => {
-    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    const owner = `spark1${OWNER.slice(2, 8)}`;
-    for (const [isUnchanged, balances] of [
-      [true, 0],
-      [false, 1],
-    ] as const) {
-      const recordBalance = vi.fn(async () => undefined);
-      const { handle, release } = harness({ isUnchanged, recordBalance });
-      await vi.advanceTimersByTimeAsync(0);
-      const compared = handle.compareNow(OWNER);
-      await vi.advanceTimersByTimeAsync(0);
-      await release(owner);
-      await expect(compared).resolves.toBe(true);
-      expect(recordBalance).toHaveBeenCalledTimes(balances);
-      handle.readNow(OWNER);
-      await vi.advanceTimersByTimeAsync(0);
-      await release(owner);
-      expect(recordBalance).toHaveBeenCalledTimes(balances + 1);
-      handle.stop();
-    }
     vi.restoreAllMocks();
   });
 

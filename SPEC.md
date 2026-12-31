@@ -7482,6 +7482,29 @@ missing or cannot sign Fond payouts; `onchainAddress` is `null` when none is
 registered); a store throw or an unsafe sat total
 is **503** `{ "error": "Fond summary is unavailable" }`.
 
+`GET /fond/payments` and `GET /fond/payments/events` are public too and send
+`Cache-Control: no-store`. `GET /fond/payments?before=<cursor>` returns
+`{ "payments": [{ id, direction, amountSats, paidAt, counterparty, storedFiat }], "next" }`:
+the Fond account's completed payments, newest first, at most 50, with `next`
+as the cursor of the following page or `null`. `direction` is `in` or `out`,
+`counterparty` is `{ accountId, username, name }` for a direct transfer
+between a member and the Fond and `null` otherwise, and `storedFiat` is
+`{ "currency": "USD", "amount" }` for a paid grant payout and `null`
+otherwise. The list is empty when that account is missing or cannot sign Fond
+payouts. A cursor that is malformed or matches no payment is **400**
+`{ "error": "Invalid cursor" }`.
+
+`GET /fond/payments/events` is a `text/event-stream`. `event: payments`
+(`data: {}`) says that the list changed. Every connection starts a comparison
+of the Fond's wallet with its source; `event: compared`
+(`data: { "ok": boolean }`) says that it ended, with `false` when it could not
+be made. The client reads the list again after both. `HEAD` opens no stream.
+At most 1000 connections are open at a time; one more is **503**.
+
+Both answer **503** `{ "error": "Fond payments are unavailable" }` without a
+`SPEND_API_TOKEN`, which keys the public ids, and the list also on a store
+throw.
+
 `GET /fond/payouts` and `POST /fond/payouts/:id/invoice` need the Fond
 account's session: no or invalid Bearer → **401** `{ "error": "Unauthorized" }`;
 any other account → **403** `{ "error": "Fond only" }`. A store throw is
