@@ -61,6 +61,7 @@ function admittedStore(accountId = 'acc-alice'): InMemoryFundingStore {
 
 function fakeWalletTransferStore(shopPayment = true): WalletTransferStore {
   return {
+    hasStoredTransfer: async () => false,
     listWallets: async () => [],
     syncState: async () => ({
       newestCreatedAt: null,

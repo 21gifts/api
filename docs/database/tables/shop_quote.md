@@ -13,13 +13,18 @@ Source: [src/lib/shop-payment-store.ts](../../../src/lib/shop-payment-store.ts)
 | `expires_at`       | Date/time          | `timestamp with time zone` | No       | –       | –                                      |
 | `transfer_amounts` | JSON               | `jsonb`                    | No       | –       | –                                      |
 | `created_at`       | Date/time          | `timestamp with time zone` | No       | –       | –                                      |
+| `version`          | Integer            | `smallint`                 | No       | `1`     | –                                      |
+| `method`           | Free text          | `text`                     | Yes      | –       | –                                      |
+| `asset`            | Free text          | `text`                     | Yes      | –       | –                                      |
+| `closed_at`        | Date/time          | `timestamp with time zone` | Yes      | –       | –                                      |
 
 ## Indexes
 
-| Columns                    | Unique | Where | Definition                                                                                      |
-| -------------------------- | ------ | ----- | ----------------------------------------------------------------------------------------------- |
-| `id`                       | Yes    | –     | `CREATE UNIQUE INDEX shop_quote_pkey ON public.shop_quote USING btree (id)`                     |
-| `payment_id`, `created_at` | No     | –     | `CREATE INDEX shop_quote_payment_idx ON public.shop_quote USING btree (payment_id, created_at)` |
+| Columns                         | Unique | Where                                     | Definition                                                                                                                                              |
+| ------------------------------- | ------ | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `id`                            | Yes    | –                                         | `CREATE UNIQUE INDEX shop_quote_pkey ON public.shop_quote USING btree (id)`                                                                             |
+| `payment_id`, `created_at`      | No     | –                                         | `CREATE INDEX shop_quote_payment_idx ON public.shop_quote USING btree (payment_id, created_at)`                                                         |
+| `payment_id`, `method`, `asset` | Yes    | `((version = 2) AND (closed_at IS NULL))` | `CREATE UNIQUE INDEX shop_quote_details_idx ON public.shop_quote USING btree (payment_id, method, asset) WHERE ((version = 2) AND (closed_at IS NULL))` |
 
 ## Referenced by
 
@@ -27,6 +32,7 @@ Source: [src/lib/shop-payment-store.ts](../../../src/lib/shop-payment-store.ts)
 | ------------------- | ---------- | --------- |
 | `shop_offer`        | `quote_id` | `id`      |
 | `shop_proof_lookup` | `quote_id` | `id`      |
+| `shop_spark_proof`  | `quote_id` | `id`      |
 
 ## Relations
 
@@ -35,4 +41,5 @@ erDiagram
     "shop_offer" }o..|| "shop_quote" : "quote_id"
     "shop_proof_lookup" }o..|| "shop_quote" : "quote_id"
     "shop_quote" }o..|| "shop_payment" : "payment_id"
+    "shop_spark_proof" }o..|| "shop_quote" : "quote_id"
 ```

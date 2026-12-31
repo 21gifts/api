@@ -1811,9 +1811,7 @@ export class ShopPayments {
    * @returns `false` when a limit refuses it.
    */
   #countCreation(accountId: string, nowMs: number): boolean {
-    return (
-      this.#apiCreations.allow('api', nowMs) && this.#accountCreations.allow(accountId, nowMs)
-    );
+    return this.#apiCreations.allow('api', nowMs) && this.#accountCreations.allow(accountId, nowMs);
   }
 
   /**

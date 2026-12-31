@@ -143,7 +143,7 @@ export function wellKnownRoutes(deps: WellKnownRouteDeps): Hono {
           }
           return await v2.scan(account, username, c.req.queries(), arrivedMs);
         } catch (error) {
-          logEvent('lnurlp.failed', { username, ...errorLogFields(error) });
+          logEvent('lnurlp.failed', { username: username ?? '', ...errorLogFields(error) });
           return shopV2Error('INTERNAL_ERROR');
         }
       }

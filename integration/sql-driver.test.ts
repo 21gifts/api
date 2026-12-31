@@ -8305,6 +8305,10 @@ describe('PostgresShopPaymentStore', () => {
       paidAt: null,
       endedAt: null,
       closedAt: null,
+      metadata: null,
+      walletPubkey: null,
+      v2QuoteId: null,
+      paidBy: null,
       ...partial,
     };
   }
@@ -10050,6 +10054,10 @@ describe('mergeAccounts and the shop payment rows', () => {
         paidAt: null,
         endedAt: null,
         closedAt: null,
+        metadata: null,
+        walletPubkey: null,
+        v2QuoteId: null,
+        paidBy: null,
       };
       expect(await shop.transaction((tx) => tx.insertPayment(open))).toBe(true);
       expect(await mergeAccounts(mergeDb, { from, into, verify: 'into' })).toEqual({
@@ -10107,6 +10115,10 @@ describe('mergeAccounts and the shop payment rows', () => {
         paidAt: null,
         endedAt: null,
         closedAt: null,
+        metadata: null,
+        walletPubkey: null,
+        v2QuoteId: null,
+        paidBy: null,
       };
       expect(await shop.transaction((tx) => tx.insertPayment(open))).toBe(true);
       expect((await mergeAccounts(mergeDb, { from, into, verify: 'into' })).ok).toBe(true);
@@ -10156,6 +10168,10 @@ describe('mergeAccounts and the shop payment rows', () => {
         paidAt: new Date(now),
         endedAt: null,
         closedAt: null,
+        metadata: null,
+        walletPubkey: null,
+        v2QuoteId: null,
+        paidBy: null,
       };
       expect(await shop.transaction((tx) => tx.insertPayment(paid))).toBe(true);
 
@@ -10255,6 +10271,10 @@ describe('mergeAccounts and the shop payment rows', () => {
         paidAt: null,
         endedAt: null,
         closedAt: null,
+        metadata: null,
+        walletPubkey: null,
+        v2QuoteId: null,
+        paidBy: null,
       };
       expect(await shop.transaction((tx) => tx.insertPayment(open))).toBe(true);
       expect(await mergeAccounts(mergeDb, { from, into, verify: 'into' })).toEqual({

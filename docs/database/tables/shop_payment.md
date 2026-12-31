@@ -28,24 +28,32 @@ Source: [src/lib/shop-payment-store.ts](../../../src/lib/shop-payment-store.ts)
 | `paid_at`              | Date/time          | `timestamp with time zone` | Yes      | –       | –                                  |
 | `ended_at`             | Date/time          | `timestamp with time zone` | Yes      | –       | –                                  |
 | `closed_at`            | Date/time          | `timestamp with time zone` | Yes      | –       | –                                  |
+| `metadata`             | Free text          | `text`                     | Yes      | –       | –                                  |
+| `wallet_pubkey`        | Free text          | `text`                     | Yes      | –       | –                                  |
+| `v2_quote_id`          | UUID               | `uuid`                     | Yes      | –       | –                                  |
+| `paid_by`              | ENUM               | `text`                     | Yes      | –       | –                                  |
 
 ## Indexes
 
-| Columns           | Unique | Where                                                | Definition                                                                                                                                          |
-| ----------------- | ------ | ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `account_id`      | Yes    | `(status = 'open'::text)`                            | `CREATE UNIQUE INDEX shop_payment_account_open_idx ON public.shop_payment USING btree (account_id) WHERE (status = 'open'::text)`                   |
-| `id`              | Yes    | –                                                    | `CREATE UNIQUE INDEX shop_payment_pkey ON public.shop_payment USING btree (id)`                                                                     |
-| `next_history_at` | No     | `(next_history_at IS NOT NULL)`                      | `CREATE INDEX shop_payment_history_idx ON public.shop_payment USING btree (next_history_at) WHERE (next_history_at IS NOT NULL)`                    |
-| `next_settle_at`  | No     | `((status <> 'paid'::text) AND (closed_at IS NULL))` | `CREATE INDEX shop_payment_settle_idx ON public.shop_payment USING btree (next_settle_at) WHERE ((status <> 'paid'::text) AND (closed_at IS NULL))` |
-| `payment_hash`    | Yes    | –                                                    | `CREATE UNIQUE INDEX shop_payment_payment_hash_key ON public.shop_payment USING btree (payment_hash)`                                               |
-| `pos_charge_id`   | Yes    | –                                                    | `CREATE UNIQUE INDEX shop_payment_pos_charge_id_key ON public.shop_payment USING btree (pos_charge_id)`                                             |
+| Columns           | Unique | Where                                                    | Definition                                                                                                                                                  |
+| ----------------- | ------ | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `account_id`      | Yes    | `(status = 'open'::text)`                                | `CREATE UNIQUE INDEX shop_payment_account_open_idx ON public.shop_payment USING btree (account_id) WHERE (status = 'open'::text)`                           |
+| `id`              | Yes    | –                                                        | `CREATE UNIQUE INDEX shop_payment_pkey ON public.shop_payment USING btree (id)`                                                                             |
+| `next_history_at` | No     | `(next_history_at IS NOT NULL)`                          | `CREATE INDEX shop_payment_history_idx ON public.shop_payment USING btree (next_history_at) WHERE (next_history_at IS NOT NULL)`                            |
+| `next_settle_at`  | No     | `((next_settle_at IS NOT NULL) AND (closed_at IS NULL))` | `CREATE INDEX shop_payment_settle_due_idx ON public.shop_payment USING btree (next_settle_at) WHERE ((next_settle_at IS NOT NULL) AND (closed_at IS NULL))` |
+| `next_settle_at`  | No     | `((status <> 'paid'::text) AND (closed_at IS NULL))`     | `CREATE INDEX shop_payment_settle_idx ON public.shop_payment USING btree (next_settle_at) WHERE ((status <> 'paid'::text) AND (closed_at IS NULL))`         |
+| `payment_hash`    | Yes    | –                                                        | `CREATE UNIQUE INDEX shop_payment_payment_hash_key ON public.shop_payment USING btree (payment_hash)`                                                       |
+| `pos_charge_id`   | Yes    | –                                                        | `CREATE UNIQUE INDEX shop_payment_pos_charge_id_key ON public.shop_payment USING btree (pos_charge_id)`                                                     |
+| `v2_quote_id`     | Yes    | `(v2_quote_id IS NOT NULL)`                              | `CREATE UNIQUE INDEX shop_payment_v2_quote_idx ON public.shop_payment USING btree (v2_quote_id) WHERE (v2_quote_id IS NOT NULL)`                            |
 
 ## Referenced by
 
-| Table        | Column       | Points to |
-| ------------ | ------------ | --------- |
-| `shop_proof` | `payment_id` | `id`      |
-| `shop_quote` | `payment_id` | `id`      |
+| Table                 | Column       | Points to |
+| --------------------- | ------------ | --------- |
+| `shop_proof`          | `payment_id` | `id`      |
+| `shop_quote`          | `payment_id` | `id`      |
+| `shop_second_receipt` | `payment_id` | `id`      |
+| `shop_spark_proof`    | `payment_id` | `id`      |
 
 ## Relations
 
@@ -55,4 +63,6 @@ erDiagram
     "shop_payment" }o..|| "account" : "account_id"
     "shop_proof" }o..|| "shop_payment" : "payment_id"
     "shop_quote" }o..|| "shop_payment" : "payment_id"
+    "shop_second_receipt" }o..|| "shop_payment" : "payment_id"
+    "shop_spark_proof" }o..|| "shop_payment" : "payment_id"
 ```

@@ -74,8 +74,7 @@ const PROOF_KEYS = ['quote', 'method', 'asset', 'tx', 'hex', 'userOp', 'sender']
 const PROOF_KINDS = ['tx', 'hex', 'userOp', 'sender'] as const;
 
 /** The decision about a proof. */
-type Verdict =
-  { kind: 'accepted'; txId: string } | { kind: 'pending' } | { kind: 'rejected' };
+type Verdict = { kind: 'accepted'; txId: string } | { kind: 'pending' } | { kind: 'rejected' };
 
 /**
  * The verdict of a stored EVM proof.
@@ -313,15 +312,7 @@ async function evmProof(
     await recordHash(v2, context, details, method.chainId, form.hash, false);
     return answer(v2, details.id, { kind: 'pending' });
   }
-  const outcome = await newEvmProof(
-    shop,
-    context,
-    method,
-    details.asset,
-    form,
-    url,
-    deadlineMs,
-  );
+  const outcome = await newEvmProof(shop, context, method, details.asset, form, url, deadlineMs);
   switch (outcome.kind) {
     case 'proof': {
       const verdict = evmVerdict(outcome.proof);
@@ -444,11 +435,7 @@ function applySparkLookup(
       lookup.kind === 'found' && lookup.transfer.createdAt !== null
         ? { ...lookup.transfer, createdAt: lookup.transfer.createdAt }
         : null;
-    if (
-      known === undefined &&
-      transfer === null &&
-      ofQuote.length >= SHOP_V2_MAX_SPARK_REPORTS
-    ) {
+    if (known === undefined && transfer === null && ofQuote.length >= SHOP_V2_MAX_SPARK_REPORTS) {
       return null;
     }
     const giveUpAt = new Date(details.expiresAt.getTime() + SHOP_V2_PROOF_WINDOW_MS);
@@ -473,15 +460,10 @@ function applySparkLookup(
       (other) => other.method === 'Spark',
     );
     const rejection =
-      transfer === null
-        ? null
-        : used
-          ? 'used'
-          : sparkRejection(payment, sparkDetails, transfer);
+      transfer === null ? null : used ? 'used' : sparkRejection(payment, sparkDetails, transfer);
     if (transfer === null || transfer.state === 'settling') {
       // Seen, not final: only a transfer that would be accepted holds back other details.
-      const settling =
-        row.status === 'settling' || (transfer !== null && rejection === null);
+      const settling = row.status === 'settling' || (transfer !== null && rejection === null);
       const nextTryAt = nextSparkRead(row.giveUpAt, settling, nowMs);
       if (nextTryAt === null) {
         logEvent(settling ? 'shop.alert.spark_unresolved' : 'shop.spark.unseen', {
@@ -589,9 +571,9 @@ async function readSpark(
   transferId: string,
   deadlineMs: number,
 ): Promise<ShopSparkProof | null> {
-  const [first] = (
-    await v2.shop.store.transaction((tx) => tx.detailsOf(payment.id))
-  ).filter((row) => row.method === 'Spark');
+  const [first] = (await v2.shop.store.transaction((tx) => tx.detailsOf(payment.id))).filter(
+    (row) => row.method === 'Spark',
+  );
   const from = first ?? details;
   const lookup = await v2.spark.find(
     payment.walletPubkey!,

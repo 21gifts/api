@@ -297,6 +297,10 @@ class HookedStore implements ShopPaymentStore {
   readonly hooks: Partial<Record<keyof ShopTx, TxHook>> = {};
   constructor(readonly inner: InMemoryShopPaymentStore) {}
 
+  get signal(): InMemoryShopPaymentStore['signal'] {
+    return this.inner.signal;
+  }
+
   transaction<T>(run: (tx: ShopTx) => Promise<T>): Promise<T> {
     return this.inner.transaction((tx) =>
       run(
@@ -483,6 +487,10 @@ function paymentRow(over: Partial<ShopPayment> = {}): ShopPayment {
     paidAt: null,
     endedAt: null,
     closedAt: null,
+    metadata: null,
+    walletPubkey: null,
+    v2QuoteId: null,
+    paidBy: null,
     ...over,
   };
 }

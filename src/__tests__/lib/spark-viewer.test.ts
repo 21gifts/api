@@ -468,6 +468,7 @@ describe('previousWalletSparkViewer', () => {
       },
     ];
     const transfers: WalletTransferStore = {
+      hasStoredTransfer: async () => false,
       listWallets: async () => wallets,
       syncState: async () => ({
         newestCreatedAt: null,
@@ -698,6 +699,7 @@ describe('previousWalletSparkViewer', () => {
       { accountId: 'other', sparkPubkey: `03${'08'.repeat(32)}`, sparkAddress: 'spark1empty' },
     ];
     const transfers: WalletTransferStore = {
+      hasStoredTransfer: async () => false,
       listWallets: async () => wallets,
       syncState: async () => ({
         newestCreatedAt: null,
@@ -1836,6 +1838,7 @@ describe('Spark viewer SDK value mapping', () => {
     }));
     const fullSync = new Set<string>();
     const transfers: WalletTransferStore = {
+      hasStoredTransfer: async () => false,
       listWallets: async () => wallets,
       syncState: async (accountId, walletPubkey) => ({
         newestCreatedAt: null,

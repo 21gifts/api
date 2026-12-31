@@ -89,7 +89,7 @@ export const NO_SHOP_SPARK: ShopSpark = {
  *   expired or returned transfer, otherwise `settling` (an unknown status
  *   included).
  */
-export function sparkTransferState(transfer: Pick<SparkViewerTransfer, 'status'>): SparkTransferState {
+function sparkTransferState(transfer: Pick<SparkViewerTransfer, 'status'>): SparkTransferState {
   if (RETURNED_STATUSES.has(transfer.status)) {
     return 'returned';
   }
@@ -103,7 +103,10 @@ export function sparkTransferState(transfer: Pick<SparkViewerTransfer, 'status'>
  * @returns The Spark reader of the shop payment.
  */
 export function viewerShopSpark(deps: ViewerShopSparkDeps): ShopSpark {
-  const viewerOf = async (sparkAddress: string, walletPubkey: string): Promise<SparkViewer | null> => {
+  const viewerOf = async (
+    sparkAddress: string,
+    walletPubkey: string,
+  ): Promise<SparkViewer | null> => {
     const reader = deps.previousWalletViewer;
     if (reader === undefined || !('viewerFor' in reader) || !reader.hasRetiredViewers) {
       return deps.viewer;

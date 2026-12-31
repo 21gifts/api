@@ -104,7 +104,7 @@ export type ShopV2Query = Readonly<Record<string, readonly string[] | undefined>
  * @param fields - Text, field at fault, and retry time.
  * @returns The body.
  */
-export function shopV2ErrorBody(
+function shopV2ErrorBody(
   code: ShopV2Code,
   fields: ShopV2ErrorFields = {},
 ): Record<string, unknown> {
@@ -158,7 +158,7 @@ export function repeatedShopV2Key(query: ShopV2Query, keys: readonly string[]): 
 }
 
 /** A method and asset a v2 request named, in registry spelling. */
-export type ShopV2Choice =
+type ShopV2Choice =
   | { kind: 'lightning'; method: 'Lightning'; asset: 'BTC' }
   | { kind: 'spark'; method: 'Spark'; asset: 'BTC' }
   | { kind: 'evm'; method: string; asset: string; row: ShopMethod };
@@ -168,9 +168,7 @@ const CHOICES: readonly ShopV2Choice[] = [
   { kind: 'lightning', method: 'Lightning', asset: 'BTC' },
   { kind: 'spark', method: 'Spark', asset: 'BTC' },
   ...SHOP_METHODS.flatMap((row) =>
-    SHOP_ASSETS.map(
-      (asset): ShopV2Choice => ({ kind: 'evm', method: row.method, asset, row }),
-    ),
+    SHOP_ASSETS.map((asset): ShopV2Choice => ({ kind: 'evm', method: row.method, asset, row })),
   ),
 ];
 
@@ -181,7 +179,7 @@ const CHOICES: readonly ShopV2Choice[] = [
  * @param asset - `asset` of a request.
  * @returns The choice, or `null` when this api never offers it.
  */
-export function shopV2Choice(method: string, asset: string): ShopV2Choice | null {
+function shopV2Choice(method: string, asset: string): ShopV2Choice | null {
   return (
     CHOICES.find(
       (row) =>
@@ -192,7 +190,7 @@ export function shopV2Choice(method: string, asset: string): ShopV2Choice | null
 }
 
 /** Proof kinds per choice (`methods[].proofKinds` and `proof.accepts`). */
-export const SHOP_V2_PROOF_KINDS: Readonly<Record<ShopV2Choice['kind'], readonly string[]>> = {
+const SHOP_V2_PROOF_KINDS: Readonly<Record<ShopV2Choice['kind'], readonly string[]>> = {
   lightning: [],
   spark: ['tx'],
   evm: ['tx', 'hex', 'userOp'],
@@ -357,10 +355,15 @@ export class ShopPaymentsV2 {
     if (paymentId === null) {
       return shopV2Error('UNKNOWN_LINK');
     }
-    const status = await this.#held(paymentId, Number(wait) * 1000, async () => {
-      const payment = await this.shop.store.transaction((tx) => tx.getPayment(paymentId));
-      return payment === null ? 'unknown' : dfxPaymentStatus(payment);
-    }, (value) => value !== 'Pending');
+    const status = await this.#held(
+      paymentId,
+      Number(wait) * 1000,
+      async () => {
+        const payment = await this.shop.store.transaction((tx) => tx.getPayment(paymentId));
+        return payment === null ? 'unknown' : dfxPaymentStatus(payment);
+      },
+      (value) => value !== 'Pending',
+    );
     return status === 'unknown'
       ? shopV2Error('UNKNOWN_LINK')
       : shopResponse({ version: 2, status }, 200);
@@ -716,11 +719,7 @@ export class ShopPaymentsV2 {
     choice: ShopV2Choice | null,
     nowMs: number,
   ): Promise<DetailsResult | null> {
-    if (
-      payment === null ||
-      payment.status !== 'open' ||
-      payment.windowEndsAt.getTime() <= nowMs
-    ) {
+    if (payment === null || payment.status !== 'open' || payment.windowEndsAt.getTime() <= nowMs) {
       return { kind: 'error', code: 'PAYMENT_NOT_PENDING' };
     }
     if (await paymentSeen(tx, payment.id)) {
@@ -785,7 +784,10 @@ export class ShopPaymentsV2 {
       return { kind: 'error', code: 'PAYMENT_NOT_PENDING' };
     }
     // Details of a replaced wallet are not repeated either: nobody pays it any more.
-    if (first.stored !== null && (choice.kind !== 'spark' || payment.walletPubkey === account.sparkPubkey)) {
+    if (
+      first.stored !== null &&
+      (choice.kind !== 'spark' || payment.walletPubkey === account.sparkPubkey)
+    ) {
       return first.stored;
     }
     const windowLeftMs = payment.windowEndsAt.getTime() - startMs;

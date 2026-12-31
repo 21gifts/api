@@ -57,6 +57,10 @@ function payment(partial: Partial<ShopPayment> = {}): ShopPayment {
     paidAt: null,
     endedAt: null,
     closedAt: null,
+    metadata: null,
+    walletPubkey: null,
+    v2QuoteId: null,
+    paidBy: null,
     ...partial,
   };
 }
