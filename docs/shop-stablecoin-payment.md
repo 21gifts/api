@@ -1589,7 +1589,9 @@ seconds.
 
 `GET /.well-known/lnurlp/:username?version=2` is answered from the database
 alone. It calls no LNURL server, no Orchestra, no RPC endpoint, no Spark
-operator, and no price source. A test counts these calls. The database
+operator, and no price source. A test counts these calls. Only when a Spark
+transfer of the payment is settling does the scan start a comparison that
+runs outside the request ([Spark](#spark)); the answer never waits for it. The database
 statements are a few reads by key, and the endpoint keeps the bound of its
 v1 case in `docs/response-times.csv`; the text asks for 100 ms.
 
@@ -1679,7 +1681,8 @@ No details are handed out, new or repeated, while another payment of the
 same amount can still complete: an EVM transfer that was verified, lies
 inside the amount bounds, and has no final loss, a signed transaction the api
 took for broadcast, or a Spark transfer the api saw and that is still
-settling. The answer is `TEMPORARILY_UNAVAILABLE`. A
+settling. The answer is `TEMPORARILY_UNAVAILABLE`, for a Spark transfer only
+after it was compared with the Spark network ([Spark](#spark)). A
 reported hash nobody verified and a dust deposit do not count. An
 `accepted`, `paid`, or `ended` payment is `PAYMENT_NOT_PENDING`.
 
@@ -1831,16 +1834,74 @@ the rules above.
   undecided transfers again.
 - A transfer the wallet transfer worker stores is decided then too.
 
-A safety net reads an undecided transfer every 60 s until the end of its
-proof window, and one that was seen settling for 24 h more. When it, or the
-periodic pass of the wallet transfer worker, decides one, it logs
-`shop.defect.spark_proof_missed`. One read of the wallet decides every due
+**A returned transfer.** The operator tells only the sender that a transfer
+expired or was returned (`spark/so/stream/event_handler.go` of
+`buildonspark/spark`). Two other triggers take the place of that event for
+the shop:
+
+- *A request.* A request that meets a payment with a settling transfer has
+  the transfer compared with the Spark network then (`compareSettlingSpark`),
+  whoever the payer is:
+
+  | Request                                  | Comparison                                                                                                       |
+  | ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+  | v2 callback, simplified flow, `hex` proof | Before the answer, for at most 4 s. The 8 s of a callback count from its start.                                  |
+  | Spark proof repeated                     | Before the answer, within the 13 s of the proof.                                                                 |
+  | Status without `wait`                    | Before the answer, for at most 4 s.                                                                              |
+  | Status with `wait`                       | Once, when the hold begins. The result wakes the request.                                                        |
+  | v2 scan                                  | Outside the request. The scan answers from the database; the result raises the signal and is there for the next. |
+
+  All requests share one read per payment, and the next read starts 2 s after
+  the last one ended, so nobody can flood the operator through the api. One
+  read covers every settling transfer of the payment, and one transfer
+  settles for one payment only (`shop_spark_proof_transfer_idx`). A request
+  that arrives in the pause waits for the next read within its time.
+
+- *The expiry.* A transfer may name its expiry (`Transfer.expiry_time`). It is
+  stored in `transfer_expires_at`, and the transfer is read at that instant
+  and 75 s later. The second read is there because the operator returns expired
+  transfers with a job that runs every minute (`cancel_expired_transfers` in
+  `spark/so/task/task.go`), so at the expiry itself most still read as
+  settling. The first run of the watcher after a start plans these reads
+  again from the stored time.
+
+A passed expiry alone never counts as returned. The operator also completes
+transfers whose sender coordinator had already begun, whatever their expiry
+(`resume_send_transfer`, same file). Only the status it reports ends a
+transfer; otherwise a second payment could be let in beside one that still
+arrives.
+
+**The safety net.** An undecided transfer is read every 60 s until the end of
+its proof window, and one that was seen settling for 24 h more; near a planned
+read it comes a minute after that one. Nobody's answer waits for it. When it,
+or the periodic pass of the wallet transfer worker, decides a transfer, it
+logs `shop.defect.spark_proof_missed`. One read of the wallet decides every due
 report of a payment, so invented IDs do not delay a real one there either.
 
-**What no event tells.** The operator reports an expired or returned transfer
-to its sender only. A settling transfer that is returned is therefore
-rejected by the next periodic read, up to 60 s later, or at once when the
-payer asks again. Until then other details of the payment are held back.
+**What a person can still see late.** A payer who wants to pay another way
+while a transfer settles gets `TEMPORARILY_UNAVAILABLE` with `retryAfter` 5:
+
+- For as long as the operator itself reports the transfer as settling. After
+  its expiry that is up to about a minute, until the operator's job has run.
+  A plain wallet transfer names no expiry (the SDK sends none in
+  `start_transfer_v2`, and the operator stores the epoch); it settles until its
+  sender completes or cancels it. The api cannot learn this earlier from any
+  source, and letting the payer pay would risk a second payment.
+- After the operator returned it, only until the payer's wallet asks again,
+  after the 5 s of `retryAfter`: that request finds the return and gets its
+  details. One within 2 s of the last read waits for the next read inside its
+  own time.
+- While the Spark operator does not answer. The read runs on for up to 5 s, and
+  every later request starts the next one.
+
+### v2 known limits
+
+- One EVM quote has four places for hashes that no chain node knows yet
+  (`shop_proof_lookup`). All payers of the simplified flow share a quote, so a
+  stranger can fill the four places with invented hashes. The payer's own
+  repeats are still verified and accepted; only the api's own later search for
+  the payer's hash is lost, and Orchestra still detects the deposit.
+- Clients behind one IP address share their places for details and reports.
 
 ### v2 status
 
@@ -1853,7 +1914,8 @@ open for 40 s, longer than any held request.
 
 The hold of the status route and of the scan's `timeout` reads no row at
 intervals. The store raises an in-process signal after the commit of every
-transaction that changed a payment or opened one. A waiting request
+transaction that changed a payment, opened one, or decided a Spark transfer
+of one. A waiting request
 subscribes before its first read, so it misses no change. The same
 transaction sends the ids of the payment and its account as a Postgres
 notification (`pg_notify`, channel `shop_payment_changed`), so a change that
@@ -1877,6 +1939,7 @@ records each one once in `shop_second_receipt`, logs
 | A quote used after its proof window                         | `QUOTE_EXPIRED`, also when a result is recorded. Orchestra's own detection still stores an EVM order.                                     |
 | Two signed `hex` transactions at the same time              | One is stored and sent. The other is `PROOF_REJECTED` and never broadcast.                                                                |
 | A signed `hex` transaction the chain never mines            | `PROOF_PENDING`, and other details are held back until the window ends. The till can open a new charge at any time.                       |
+| A settling Spark transfer the operator returned             | The next request of any payer finds it; its own callback already gets details.                                                            |
 | A wrong Spark amount                                        | `PROOF_REJECTED` (`amount`); the sats stay in the shop's wallet.                                                                          |
 | A wrong EVM amount                                          | `PROOF_PENDING` until Orchestra fills, refunds, or refuses it. It holds back no other details.                                            |
 | Spark accepted while an EVM order is `accepted`             | The payment becomes `paid` by Spark. The order is followed on; when it pays the BOLT11, that is a second receipt.                         |
@@ -2149,6 +2212,9 @@ CREATE INDEX IF NOT EXISTS shop_spark_proof_transfer_lookup_idx
 
 -- The client that got the details, as the same keyed hash.
 ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS client_ref text;
+
+-- The expiry a settling Spark transfer names; the api reads the transfer then.
+ALTER TABLE shop_spark_proof ADD COLUMN IF NOT EXISTS transfer_expires_at timestamptz;
 ```
 
 A `detected` proof stores the order's `sourceTxHash` with `log_index`

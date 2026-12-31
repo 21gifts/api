@@ -27,6 +27,8 @@ import { V2Wallet, type V2Details, type V2PayRequest } from './v2-client';
 const SPARK_SETTLING = 0;
 /** `TransferStatus` of the Spark SDK once the sender cannot. */
 const SPARK_FINAL = 2;
+/** `TransferStatus` of the Spark SDK once the sender has the sats back. */
+const SPARK_RETURNED = 7;
 /** Orchestra quotes of the v1 offers: four chains with an RPC, USDT and USDC. */
 const V1_QUOTES = 8;
 
@@ -480,10 +482,38 @@ test('Function: rereadShopSparkProofs — a transfer no event told of is still d
   });
   expect((await scene.wallet.prove(details, { tx: sent.id })).status).toBe(503);
   await scene.control.setSparkStatus(sparkAddress, SPARK_FINAL);
-  // The safety net reads it a minute after the report.
+  // The safety net reads it a minute after the report. A v2 request would have
+  // the transfer compared itself, so the v1 status, which reads rows only, looks.
   await expect
-    .poll(async () => (await scene.wallet.status(details, 25)).body, { timeout: 120_000 })
-    .toEqual({ version: 2, status: 'Completed' });
+    .poll(async () => (await paymentStatus(request, scene.payment)).paymentStatus, {
+      timeout: 120_000,
+      intervals: [1_000],
+    })
+    .toBe('paid');
+  expect((await scene.wallet.status(details)).body).toEqual({ version: 2, status: 'Completed' });
+});
+
+test('Function: compareSettlingSpark — a returned transfer no event tells of lets the next payer in at once', async ({
+  request,
+}) => {
+  const scene = await scanned(request, 'v2back', 2_255);
+  const details = await detailsOf(scene, 'Spark', 'BTC');
+  const { sparkAddress } = scene;
+  const sent = await scene.control.sparkTransfer({
+    sparkAddress,
+    amountSats: 2_255,
+    status: SPARK_SETTLING,
+  });
+  expect((await scene.wallet.prove(details, { tx: sent.id })).status).toBe(503);
+  const held = await scene.wallet.details(scene.request, 'Polygon', 'USDT');
+  expect(held.body).toMatchObject({ code: 'TEMPORARILY_UNAVAILABLE', retryAfter: 5 });
+  await scene.control.setSparkStatus(sparkAddress, SPARK_RETURNED);
+  const askedMs = Date.now();
+  await detailsOf(scene, 'Polygon', 'USDT');
+  expect(Date.now() - askedMs).toBeLessThan(5_000);
+  expect((await scene.wallet.prove(details, { tx: sent.id })).body).toMatchObject({
+    code: 'PROOF_REJECTED',
+  });
 });
 
 test('Function: lockPaymentAndCharge — a Spark payment pays the open charge of the till', async ({

@@ -322,6 +322,7 @@ export function sendSpark(h: V2Harness, over: Partial<ShopSparkTransfer> = {}): 
     amountSats: 2100,
     createdAt: new Date(T0 + 10_000),
     state: 'final',
+    expiresAt: null,
     ...over,
   };
   h.transfers.set(transfer.id, transfer);

@@ -33,6 +33,11 @@ export interface SparkViewerTransfer {
   totalValue: number;
   createdTime: Date | undefined;
   updatedTime: Date | undefined;
+  /**
+   * When the operator may end a transfer whose sender did not complete it. A
+   * transfer without such a time carries 1970-01-01.
+   */
+  expiryTime?: Date | undefined;
   type: number;
   sparkInvoice: string;
   senders: Array<{ id: string; identityPublicKey: Uint8Array }>;
@@ -378,6 +383,7 @@ function transferOf(value: unknown): SparkViewerTransfer | null {
   }
   const createdTime = row['createdTime'];
   const updatedTime = row['updatedTime'];
+  const expiryTime = row['expiryTime'];
   return {
     id: row['id'],
     senderIdentityPublicKey:
@@ -392,6 +398,7 @@ function transferOf(value: unknown): SparkViewerTransfer | null {
     totalValue: row['totalValue'],
     createdTime: createdTime instanceof Date ? new Date(createdTime.getTime()) : undefined,
     updatedTime: updatedTime instanceof Date ? new Date(updatedTime.getTime()) : undefined,
+    expiryTime: expiryTime instanceof Date ? new Date(expiryTime.getTime()) : undefined,
     type: row['type'],
     sparkInvoice: typeof row['sparkInvoice'] === 'string' ? row['sparkInvoice'] : '',
     senders: Array.isArray(row['senders'])

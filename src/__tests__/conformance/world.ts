@@ -410,7 +410,14 @@ export async function openWorld(pair: EvmPair, cancelIsFinal = false): Promise<C
 
   function sendSpark(amountSats: number, state: ShopSparkTransfer['state']): string {
     const id = `0198c2f4-7a1b-7c3d-9e2f-${String(transfers.size + 1).padStart(12, '0')}`;
-    transfers.set(id, { id, incoming: true, amountSats, createdAt: new Date(now()), state });
+    transfers.set(id, {
+      id,
+      incoming: true,
+      amountSats,
+      createdAt: new Date(now()),
+      state,
+      expiresAt: null,
+    });
     return id;
   }
 

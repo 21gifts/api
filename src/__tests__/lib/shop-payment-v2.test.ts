@@ -99,6 +99,7 @@ function sparkProof(over: Partial<ShopSparkProof> = {}): ShopSparkProof {
     resolvedAt: null,
     createdAt: new Date(T0),
     clientRef: null,
+    transferExpiresAt: null,
     ...over,
   };
 }
@@ -1054,9 +1055,10 @@ describe('status', () => {
     const reads = vi.spyOn(h.store, 'transaction');
     const answer = status(h, { wait });
     await vi.advanceTimersByTimeAsync(24_999);
-    expect(reads).toHaveBeenCalledTimes(1);
+    // The payment and its Spark proofs, once each.
+    expect(reads).toHaveBeenCalledTimes(2);
     await vi.advanceTimersByTimeAsync(1);
     expect(await answer).toEqual({ status: 200, body: { version: 2, status: 'Pending' } });
-    expect(reads).toHaveBeenCalledTimes(2);
+    expect(reads).toHaveBeenCalledTimes(3);
   });
 });

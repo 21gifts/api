@@ -2197,10 +2197,27 @@ payment not read yet):
    status.
 
 After these duties a tick logs the missing settlement notices and reads at
-most 4 undecided Spark proofs that are due, each every 60 s until the end
-of its proof window (one seen settling for 24 h more). One decided this way
-logs `shop.defect.spark_proof_missed`, because the wallet's own request
-should have decided it.
+undecided Spark proofs that are due, of at most 4 payments, each every 60 s
+until the end of its proof window (one seen settling for 24 h more). This is
+a safety net: one decided this way logs `shop.defect.spark_proof_missed`,
+because an event, a request, or a planned read should have decided it.
+
+A settling Spark transfer is read without that net as follows. The event
+stream of the shop's wallet tells when it became final. That it was returned
+the operator tells the sender only, so every v2 callback, `hex` or repeated
+Spark proof, status request, and scan that meets the payment compares the
+transfer with the Spark network: the scan outside its request, a held status
+once at its start, the others before they answer (at most 4 s, a Spark proof
+within its 13 s). These requests share one read per payment, and the next
+starts 2 s after the last ended. A transfer that names its expiry is read at
+that instant and 75 s later (`shop_spark_proof.transfer_expires_at`, planned
+again after a start); the passed expiry itself decides nothing.
+
+A payer can therefore still get `TEMPORARILY_UNAVAILABLE` (`retryAfter` 5)
+while the operator itself reports the transfer as settling, which after an
+expiry lasts up to about a minute, until the operator's own job has run, or
+while the operator does not answer. The first request after the return gets
+its details. See [Spark](docs/shop-stablecoin-payment.md#spark).
 
 A rejecting tick logs `shop.worker.tick.failed`.
 

@@ -187,6 +187,11 @@ export interface ShopSparkProof {
    * `null` for a row an earlier version stored.
    */
   clientRef: string | null;
+  /**
+   * When the operator may end a `settling` transfer, as the transfer itself
+   * says, or `null` when it names no such time.
+   */
+  transferExpiresAt: Date | null;
 }
 
 /** One row of `shop_second_receipt`: sats that reached the shop for a payment that did not need them. */
@@ -388,7 +393,7 @@ export type ShopPaymentPatch = Partial<
 
 /** Columns a Spark proof update may change. */
 export type ShopSparkProofPatch = Partial<
-  Pick<ShopSparkProof, 'status' | 'reason' | 'nextTryAt' | 'resolvedAt'>
+  Pick<ShopSparkProof, 'status' | 'reason' | 'nextTryAt' | 'resolvedAt' | 'transferExpiresAt'>
 >;
 
 /** Conditions of a conditional proof update. */
@@ -636,7 +641,7 @@ export interface ShopTx {
   /** Spark proofs of a transfer ID over every payment, oldest first. */
   sparkProofsFor(transferId: string): Promise<ShopSparkProof[]>;
   /**
-   * Update one Spark proof.
+   * Update one Spark proof. A decided one raises the signal of its payment.
    *
    * @returns The updated row, `null` when it does not exist, or `'conflict'`
    *   when another row already holds the transfer ID as `settling`,
@@ -663,7 +668,8 @@ export interface ShopTx {
 export interface ShopPaymentStore {
   /**
    * Raised after the commit of every transaction that opened or changed a
-   * payment, with the payment's id and its account's id.
+   * payment, with the payment's id and its account's id, or that decided a
+   * Spark proof, with the payment's id.
    */
   readonly signal: ShopSignal;
   /**
@@ -860,6 +866,7 @@ export const SHOP_PAYMENT_SCHEMA_SQL: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS shop_spark_proof_transfer_lookup_idx
   ON shop_spark_proof (transfer_id)`,
   `ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS client_ref text`,
+  `ALTER TABLE shop_spark_proof ADD COLUMN IF NOT EXISTS transfer_expires_at timestamptz`,
 ];
 
 /**
@@ -1600,6 +1607,9 @@ class InMemoryShopTx implements ShopTx {
       return 'conflict';
     }
     applyPatch(row, patch);
+    if (next.resolvedAt !== null) {
+      this.changed.add(next.paymentId);
+    }
     return next;
   }
 
@@ -1781,6 +1791,7 @@ interface SparkProofSqlRow {
   resolved_at: SqlTime | null;
   created_at: SqlTime;
   client_ref: string | null;
+  transfer_expires_at: SqlTime | null;
 }
 
 /** Row shape selected from `shop_second_receipt`. */
@@ -1880,7 +1891,7 @@ const DETAILS_COLUMNS =
 /** Columns of `shop_spark_proof`. */
 const SPARK_PROOF_COLUMNS =
   'id, payment_id, quote_id, transfer_id, status, reason, next_try_at, give_up_at, ' +
-  'resolved_at, created_at, client_ref';
+  'resolved_at, created_at, client_ref, transfer_expires_at';
 /** Columns of `shop_second_receipt`. */
 const SECOND_RECEIPT_COLUMNS = 'id, payment_id, kind, ref, amount_sats, created_at';
 /** Columns of `shop_quote`. */
@@ -1923,6 +1934,7 @@ const SPARK_PROOF_PATCH_COLUMNS: Readonly<Record<keyof ShopSparkProofPatch, stri
   reason: 'reason',
   nextTryAt: 'next_try_at',
   resolvedAt: 'resolved_at',
+  transferExpiresAt: 'transfer_expires_at',
 };
 
 /** Patch key to column of `shop_proof`. */
@@ -2079,6 +2091,7 @@ function mapSparkProof(row: SparkProofSqlRow): ShopSparkProof {
     resolvedAt: asMaybeDate(row.resolved_at),
     createdAt: asDate(row.created_at),
     clientRef: row.client_ref,
+    transferExpiresAt: asMaybeDate(row.transfer_expires_at),
   };
 }
 
@@ -2953,6 +2966,7 @@ ORDER BY created_at, id`,
       row.resolvedAt,
       row.createdAt,
       row.clientRef,
+      row.transferExpiresAt,
     ];
     const rows = await this.#tx.query<{ id: string }>(
       `INSERT INTO shop_spark_proof (${SPARK_PROOF_COLUMNS})
@@ -3000,7 +3014,14 @@ RETURNING id`,
       return 'conflict';
     }
     const row = rows[0];
-    return row === undefined ? null : mapSparkProof(row);
+    if (row === undefined) {
+      return null;
+    }
+    const proof = mapSparkProof(row);
+    if (proof.resolvedAt !== null) {
+      this.changed.add(proof.paymentId);
+    }
+    return proof;
   }
 
   /** Due Spark proofs by `next_try_at`, then `id`. */

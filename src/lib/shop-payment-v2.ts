@@ -5,8 +5,10 @@
  * `shop-payment.ts` and shares no answer with v1. The proof is in
  * `shop-proof-v2.ts`.
  *
- * The scan reads the database only. An Orchestra quote is requested only for
- * the pair a callback names, outside every lock and transaction.
+ * The scan answers from the database only; the comparison of a settling Spark
+ * transfer that it starts runs outside the request. An Orchestra quote is
+ * requested only for the pair a callback names, outside every lock and
+ * transaction.
  */
 
 import { createHmac, timingSafeEqual } from 'node:crypto';
@@ -32,6 +34,7 @@ import {
   type ShopPayments,
 } from '@/lib/shop-payment';
 import type { ShopDetails, ShopOffer, ShopPayment, ShopTx } from '@/lib/shop-payment-store';
+import { compareSettlingSpark } from '@/lib/shop-proof-v2';
 import type { ShopSpark } from '@/lib/shop-spark';
 import { encodeSparkAddress } from '@/lib/spark-address';
 import { normalizeUuid } from '@/lib/uuid';
@@ -40,6 +43,12 @@ import { normalizeUuid } from '@/lib/uuid';
 export const SHOP_V2_MAX_WAIT_SECONDS = 25;
 /** Budget of the outside calls of one callback, so that it answers below 10 s. */
 export const SHOP_V2_CALLBACK_BUDGET_MS = 8_000;
+/**
+ * How long a callback, a `hex` proof, or a status request without `wait`
+ * waits for the comparison of a settling Spark transfer; within the budget of
+ * the callback, which leaves the rest for its quote.
+ */
+export const SHOP_V2_COMPARE_WAIT_MS = 4_000;
 /** New details are valid for at least this long. */
 export const SHOP_V2_MIN_VALIDITY_MS = 30_000;
 /**
@@ -455,6 +464,8 @@ export class ShopPaymentsV2 {
       const clientRef = this.clientRef(payment, clientKey);
       return this.#answer(account, username, payment, payment.id, choice.found, clientRef, true);
     }
+    // Outside this request: the answer below waits for no Spark call.
+    void compareSettlingSpark(this, payment.id, 0);
     return shopResponse(await this.#payRequest(account, username, payment), 200);
   }
 
@@ -499,6 +510,9 @@ export class ShopPaymentsV2 {
    * `GET /lnurlp/status/:payment`: the payment's status, held up to `wait`
    * seconds (at most 25) while it is `Pending`. A committed change of any container wakes
    * the request; the read at the end of the wait covers a lost notification.
+   * Once per request, a settling Spark transfer is compared with the Spark
+   * network: before the answer without `wait`, else during the hold, which its
+   * result wakes.
    *
    * @param rawPayment - Path parameter.
    * @param query - All query values.
@@ -514,9 +528,15 @@ export class ShopPaymentsV2 {
     if (paymentId === null) {
       return shopV2Error('UNKNOWN_LINK');
     }
+    const waitMs = Math.min(Number(wait), SHOP_V2_MAX_WAIT_SECONDS) * 1000;
+    if (waitMs === 0) {
+      await compareSettlingSpark(this, paymentId, SHOP_V2_COMPARE_WAIT_MS);
+    } else {
+      void compareSettlingSpark(this, paymentId, 0);
+    }
     const status = await this.#held(
       paymentId,
-      Math.min(Number(wait), SHOP_V2_MAX_WAIT_SECONDS) * 1000,
+      waitMs,
       async () => {
         const payment = await this.shop.store.transaction((tx) => tx.getPayment(paymentId));
         return payment === null ? 'unknown' : dfxPaymentStatus(payment);
@@ -918,7 +938,9 @@ export class ShopPaymentsV2 {
    * quote is requested between two short transactions; the second one decides
    * under the payment row lock, so two containers issue one set of details and
    * keep the limits. The check before it, with the details this container is
-   * issuing, keeps a refused callback away from Orchestra.
+   * issuing, keeps a refused callback away from Orchestra. When a settling
+   * Spark transfer holds the details back, it is compared with the Spark
+   * network first, and the rows are read once more.
    *
    * @param account - Shop account.
    * @param username - Its username.
@@ -937,14 +959,20 @@ export class ShopPaymentsV2 {
     clientRef: string,
   ): Promise<DetailsResult> {
     const startMs = this.shop.deps.now();
-    const first = await this.shop.store.transaction(async (tx) => {
-      const payment = await tx.getPayment(paymentId);
-      return {
-        payment,
-        issued: await tx.detailsOf(paymentId),
-        stored: await this.#stored(tx, payment, scanId, choice, startMs),
-      };
-    });
+    const read = () =>
+      this.shop.store.transaction(async (tx) => {
+        const payment = await tx.getPayment(paymentId);
+        return {
+          payment,
+          issued: await tx.detailsOf(paymentId),
+          stored: await this.#stored(tx, payment, scanId, choice, this.shop.deps.now()),
+        };
+      });
+    let first = await read();
+    if (first.stored?.kind === 'error' && first.stored.code === 'TEMPORARILY_UNAVAILABLE') {
+      await compareSettlingSpark(this, paymentId, SHOP_V2_COMPARE_WAIT_MS);
+      first = await read();
+    }
     const { payment } = first;
     if (first.stored?.kind === 'error') {
       return first.stored;

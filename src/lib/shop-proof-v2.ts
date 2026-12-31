@@ -28,6 +28,7 @@ import type {
   ShopTx,
 } from '@/lib/shop-payment-store';
 import {
+  SHOP_V2_COMPARE_WAIT_MS,
   SHOP_V2_RETRY_SECONDS,
   paymentSeen,
   shopV2Error,
@@ -58,8 +59,18 @@ export const SHOP_V2_SPARK_REREAD_MS = 60_000;
 const SPARK_READS_PER_RUN = 4;
 /** Reports one safety-net run takes. */
 const SPARK_ROWS_PER_RUN = 100;
-/** Deadline of one safety-net read. */
+/** Reports the first run after a start takes, to follow and plan them again. */
+const SPARK_ROWS_AT_START = 10_000;
+/** Deadline of one read that no proof request waits for. */
 const SPARK_READ_TIMEOUT_MS = 5_000;
+/** Pause between two reads that requests cause for one payment. */
+export const SHOP_V2_SPARK_REST_MS = 2_000;
+/**
+ * When a settling transfer that names an expiry is read, after that instant:
+ * at once, and when the operator's job that returns expired transfers, which
+ * runs every minute, has run once more.
+ */
+const SPARK_EXPIRY_READS_MS = [0, 75_000] as const;
 /** A transfer that was seen and still settles is read for this long after the proof window. */
 const SPARK_SETTLING_LIMIT_MS = 24 * 60 * 60_000;
 /** A lookup row the watcher closed after this age expired; it decided nothing. */
@@ -317,6 +328,8 @@ async function evmProof(
     return shopV2Error('RATE_LIMITED', { retryAfter: SHOP_V2_RETRY_SECONDS });
   }
   if (form.kind === 'hex') {
+    // A Spark transfer that was returned meanwhile must not refuse this one.
+    await compareSettlingSpark(v2, context.payment.id, SHOP_V2_COMPARE_WAIT_MS);
     const other = await shop.store.transaction(async (tx) => {
       const status = (await tx.getPayment(context.payment.id))?.status;
       return {
@@ -431,16 +444,45 @@ function sparkReadEndMs(giveUpAt: Date, settling: boolean): number {
 }
 
 /**
- * When the safety net reads an undecided transfer next.
+ * The next read planned around the expiry a settling transfer names.
+ *
+ * @param transferExpiresAt - Its expiry, or `null` when it names none.
+ * @param nowMs - Clock.
+ * @returns The instant in epoch milliseconds, or `null` when none is left.
+ */
+function plannedSparkRead(transferExpiresAt: Date | null, nowMs: number): number | null {
+  if (transferExpiresAt === null) {
+    return null;
+  }
+  const reads = SPARK_EXPIRY_READS_MS.map((afterMs) => transferExpiresAt.getTime() + afterMs);
+  return reads.find((atMs) => atMs > nowMs) ?? null;
+}
+
+/**
+ * When the safety net reads an undecided transfer next: a minute from now, or
+ * a minute after a planned read that comes soon, so that it never finds first
+ * what that read is there for.
  *
  * @param giveUpAt - End of the proof window.
  * @param settling - Whether the transfer was seen.
+ * @param transferExpiresAt - Expiry a settling transfer names, or `null`.
  * @param nowMs - Clock.
  * @returns The instant, or `null` when it is no longer read.
  */
-function nextSparkRead(giveUpAt: Date, settling: boolean, nowMs: number): Date | null {
+function nextSparkRead(
+  giveUpAt: Date,
+  settling: boolean,
+  transferExpiresAt: Date | null,
+  nowMs: number,
+): Date | null {
   const endMs = sparkReadEndMs(giveUpAt, settling);
-  return nowMs >= endMs ? null : new Date(Math.min(nowMs + SHOP_V2_SPARK_REREAD_MS, endMs));
+  if (nowMs >= endMs) {
+    return null;
+  }
+  const planned = plannedSparkRead(transferExpiresAt, nowMs);
+  const fromMs =
+    planned !== null && planned - nowMs <= 2 * SHOP_V2_SPARK_REREAD_MS ? planned : nowMs;
+  return new Date(Math.min(fromMs + SHOP_V2_SPARK_REREAD_MS, endMs));
 }
 
 /**
@@ -502,11 +544,12 @@ function applySparkLookup(
       transferId,
       status: 'reported',
       reason: null,
-      nextTryAt: nextSparkRead(giveUpAt, false, nowMs),
+      nextTryAt: nextSparkRead(giveUpAt, false, null, nowMs),
       giveUpAt,
       resolvedAt: null,
       createdAt: new Date(nowMs),
       clientRef,
+      transferExpiresAt: null,
     };
     if (known === undefined) {
       await tx.insertSparkProof(row);
@@ -524,7 +567,10 @@ function applySparkLookup(
       const held = others.some((other) => other.status === 'settling');
       const settling =
         row.status === 'settling' || (transfer !== null && rejection === null && !held);
-      const nextTryAt = nextSparkRead(row.giveUpAt, settling, nowMs);
+      // Its expiry only plans a read: the api never takes a transfer for
+      // returned before the operator says so.
+      const transferExpiresAt = settling ? (transfer?.expiresAt ?? row.transferExpiresAt) : null;
+      const nextTryAt = nextSparkRead(row.giveUpAt, settling, transferExpiresAt, nowMs);
       if (nextTryAt === null) {
         logEvent(settling ? 'shop.alert.spark_unresolved' : 'shop.spark.unseen', {
           paymentId: payment.id,
@@ -535,6 +581,7 @@ function applySparkLookup(
         await tx.updateSparkProof(row.id, {
           status: settling ? 'settling' : 'reported',
           nextTryAt,
+          transferExpiresAt,
         }),
         { ...row, nextTryAt },
       );
@@ -624,7 +671,8 @@ function sparkReadStart(issued: readonly ShopDetails[]): Date {
 
 /**
  * A proof of the Spark method (section 11.4). The wallet's request is the
- * event: the transfer is read at once.
+ * event: the transfer is read at once. A repeat for a transfer that was seen
+ * settling takes part in the shared read of {@link compareSettlingSpark}.
  *
  * @param v2 - Service.
  * @param context - Quote context.
@@ -644,17 +692,21 @@ async function sparkProof(
 ): Promise<Response> {
   const { payment } = context;
   const transferId = normalizeUuid(rawTransferId)!;
-  const { known, issued } = await v2.shop.store.transaction(async (tx) => ({
-    known: (await tx.sparkProofsOf(payment.id)).find(
-      (row) => row.quoteId === details.id && row.transferId === transferId,
-    ),
+  const { reports, issued } = await v2.shop.store.transaction(async (tx) => ({
+    reports: (await tx.sparkProofsOf(payment.id)).filter((row) => row.transferId === transferId),
     issued: await tx.detailsOf(payment.id),
   }));
+  const known = reports.find((row) => row.quoteId === details.id);
   if (known !== undefined && known.resolvedAt !== null) {
     return answer(v2, details.id, sparkVerdict(known));
   }
   if (deadlineMs === null) {
     return shopV2Error('RATE_LIMITED', { retryAfter: SHOP_V2_RETRY_SECONDS });
+  }
+  if (known !== undefined && reports.some(isSettling)) {
+    await compareSettlingSpark(v2, payment.id, deadlineMs - v2.shop.deps.now());
+    const rows = await v2.shop.store.transaction((tx) => tx.sparkProofsOf(payment.id));
+    return answer(v2, details.id, sparkVerdict(rows.find((row) => row.id === known.id)!));
   }
   const lookup = await v2.spark.find(
     payment.walletPubkey!,
@@ -671,7 +723,7 @@ async function sparkProof(
     known === undefined
   ) {
     // The open stream may have told of it after the read and before the row was stored.
-    inBackground(shopSparkTransferSeen(v2, transferId));
+    void inBackground(shopSparkTransferSeen(v2, transferId));
   }
   return answer(v2, details.id, sparkVerdict(proof));
 }
@@ -681,9 +733,10 @@ async function sparkProof(
  * net reads the transfer again.
  *
  * @param work - The work.
+ * @returns Resolves when the work ended, also when it failed.
  */
-function inBackground(work: Promise<void>): void {
-  work.catch((error: unknown) => {
+function inBackground(work: Promise<void>): Promise<void> {
+  return work.catch((error: unknown) => {
     logEvent('shop.spark.read_failed', errorLogFields(error));
   });
 }
@@ -702,9 +755,147 @@ async function openSparkProofs(v2: ShopPaymentsV2, paymentId: string): Promise<S
 }
 
 /**
+ * Whether a proof holds back the other details of its payment and is read.
+ *
+ * @param row - Spark proof.
+ * @returns `true` while its transfer was seen and is not final.
+ */
+function isSettling(row: ShopSparkProof): boolean {
+  return row.status === 'settling' && row.nextTryAt !== null;
+}
+
+/** What this process keeps per service about its reads of settling transfers. */
+interface SettlingReads {
+  /** The read of a payment that requests share, running or waiting for its rest. */
+  running: Map<string, Promise<void>>;
+  /** The pause after the last read of a payment. */
+  resting: Map<string, Promise<void>>;
+  /** The timer of the next read planned around a transfer's expiry, by transfer ID. */
+  planned: Map<string, ReturnType<typeof setTimeout>>;
+}
+
+const settlingReads = new WeakMap<ShopPaymentsV2, SettlingReads>();
+
+/**
+ * The reads of a service.
+ *
+ * @param v2 - Service.
+ * @returns Its state, made on first use.
+ */
+function settlingReadsOf(v2: ShopPaymentsV2): SettlingReads {
+  const known = settlingReads.get(v2);
+  if (known !== undefined) {
+    return known;
+  }
+  const made = { running: new Map(), resting: new Map(), planned: new Map() };
+  settlingReads.set(v2, made);
+  return made;
+}
+
+/**
+ * Read the settling transfers of a payment for every request that asks
+ * meanwhile: at most one read runs, and the next one starts
+ * {@link SHOP_V2_SPARK_REST_MS} after it ended, so requests cannot flood the
+ * operators.
+ *
+ * @param v2 - Service.
+ * @param paymentId - The payment.
+ * @returns The shared read; it rejects when the read fails.
+ */
+function sharedSettlingRead(v2: ShopPaymentsV2, paymentId: string): Promise<void> {
+  const { running, resting } = settlingReadsOf(v2);
+  const known = running.get(paymentId);
+  if (known !== undefined) {
+    return known;
+  }
+  const read = async (): Promise<void> => {
+    await resting.get(paymentId);
+    try {
+      const open = await openSparkProofs(v2, paymentId);
+      const ids = new Set(open.filter(isSettling).map((row) => row.transferId));
+      await rereadSpark(
+        v2,
+        open.filter((row) => ids.has(row.transferId)),
+        1,
+      );
+    } finally {
+      running.delete(paymentId);
+      const rest = new Promise<void>((resolve) => setTimeout(resolve, SHOP_V2_SPARK_REST_MS));
+      resting.set(
+        paymentId,
+        rest.then(() => void resting.delete(paymentId)),
+      );
+    }
+  };
+  const started = read();
+  running.set(paymentId, started);
+  return started;
+}
+
+/**
+ * A request met this payment: when a settling Spark transfer holds back its
+ * other details, compare that transfer with the Spark network now. The
+ * operator tells only the sender that a transfer was returned, so the request
+ * is the event. The stored state decides nothing here; without a settling
+ * transfer nothing is read.
+ *
+ * @param v2 - Service.
+ * @param paymentId - The payment.
+ * @param waitMs - How long the request waits for the result. The read runs on
+ *   after it and raises the payment's signal when it decides the transfer.
+ * @returns Resolves with the read or after `waitMs`. A failure is logged as
+ *   `shop.spark.read_failed`; the request then answers from the store.
+ */
+export async function compareSettlingSpark(
+  v2: ShopPaymentsV2,
+  paymentId: string,
+  waitMs: number,
+): Promise<void> {
+  const compare = async (): Promise<void> => {
+    if ((await openSparkProofs(v2, paymentId)).some(isSettling)) {
+      await sharedSettlingRead(v2, paymentId);
+    }
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    inBackground(compare()),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, waitMs);
+    }),
+  ]);
+  clearTimeout(timer);
+}
+
+/**
+ * Plan the next read of every settling transfer that names its expiry: a read
+ * at a known instant, not at intervals. The expiry is stored with the proof,
+ * so the first run after a start plans it again.
+ *
+ * @param v2 - Service.
+ * @param rows - Undecided proofs.
+ */
+function planExpiryReads(v2: ShopPaymentsV2, rows: readonly ShopSparkProof[]): void {
+  const { planned } = settlingReadsOf(v2);
+  const nowMs = v2.shop.deps.now();
+  for (const { transferId, transferExpiresAt } of rows.filter(isSettling)) {
+    clearTimeout(planned.get(transferId));
+    planned.delete(transferId);
+    const atMs = plannedSparkRead(transferExpiresAt, nowMs);
+    if (atMs !== null && atMs - nowMs <= SPARK_SETTLING_LIMIT_MS) {
+      const read = (): void => {
+        planned.delete(transferId);
+        void inBackground(shopSparkTransferSeen(v2, transferId));
+      };
+      planned.set(transferId, setTimeout(read, atMs - nowMs));
+    }
+  }
+}
+
+/**
  * Follow the transfers of a payment's wallet while proofs of it are
  * undecided. Each time the event stream opens, all of them are read once,
- * because it repeats no missed event.
+ * because it repeats no missed event. What no event tells, the return of an
+ * expired transfer, is read at the time the transfer names.
  *
  * @param v2 - Service.
  * @param payment - The payment.
@@ -724,14 +915,15 @@ function watchSpark(
     }
     await rereadSpark(v2, open, 1);
   };
+  planExpiryReads(v2, rows);
   const ends = rows.map((row) => sparkReadEndMs(row.giveUpAt, row.status === 'settling'));
   return v2.spark.watch({
     accountId: payment.accountId,
     walletPubkey,
     paymentId: payment.id,
     untilMs: Math.max(...ends),
-    onConnected: () => inBackground(catchUp()),
-    onTransfer: (transferId) => inBackground(shopSparkTransferSeen(v2, transferId)),
+    onConnected: () => void inBackground(catchUp()),
+    onTransfer: (transferId) => void inBackground(shopSparkTransferSeen(v2, transferId)),
   });
 }
 
@@ -825,11 +1017,12 @@ const resumed = new WeakSet<ShopPaymentsV2>();
 
 /**
  * Safety net: read Spark transfers again that a wallet reported and that are
- * still undecided. The event stream of the wallet, or the payer's repeat,
- * should have brought the result; a transfer decided here logs
- * `shop.defect.spark_proof_missed`. The first run after a start follows the
- * wallets of all undecided proofs again, and what it decides itself is the
- * catch-up of the time the api was down, not a defect.
+ * still undecided. The event stream of the wallet, a request, or the read
+ * planned at the transfer's expiry should have brought the result; a transfer
+ * decided here logs `shop.defect.spark_proof_missed`. The first run after a
+ * start follows the wallets of all undecided proofs and plans their expiry
+ * reads again, and what it decides itself is the catch-up of the time the api
+ * was down, not a defect.
  *
  * @param v2 - Service.
  * @returns Resolves when the due proofs were read.
@@ -839,7 +1032,9 @@ export async function rereadShopSparkProofs(v2: ShopPaymentsV2): Promise<void> {
   const nowMs = v2.shop.deps.now();
   const isFirst = !resumed.has(v2);
   const rows = await v2.shop.store.transaction((tx) =>
-    tx.dueSparkProofs(isFirst ? nowMs + SHOP_V2_SPARK_REREAD_MS : nowMs, SPARK_ROWS_PER_RUN),
+    isFirst
+      ? tx.dueSparkProofs(nowMs + SPARK_SETTLING_LIMIT_MS, SPARK_ROWS_AT_START)
+      : tx.dueSparkProofs(nowMs, SPARK_ROWS_PER_RUN),
   );
   if (isFirst) {
     for (const paymentId of new Set(rows.map((row) => row.paymentId))) {

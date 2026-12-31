@@ -1165,6 +1165,7 @@ describe('Spark viewer SDK value mapping', () => {
     const receiverKey = new Uint8Array([3, 4]);
     const createdTime = new Date('2025-01-02T03:04:05.000Z');
     const updatedTime = new Date('2025-01-02T04:05:06.000Z');
+    const expiryTime = new Date('2025-01-02T05:06:07.000Z');
 
     getTransfers.mockResolvedValueOnce({
       transfers: [
@@ -1174,6 +1175,7 @@ describe('Spark viewer SDK value mapping', () => {
           receiverIdentityPublicKey: receiverKey,
           createdTime,
           updatedTime,
+          expiryTime,
           sparkInvoice: 'spark:invoice',
           senders: [{ id: 'sender', identityPublicKey: senderKey }],
           receivers: [
@@ -1209,6 +1211,7 @@ describe('Spark viewer SDK value mapping', () => {
       receiverIdentityPublicKey: receiverKey,
       createdTime,
       updatedTime,
+      expiryTime,
       sparkInvoice: 'spark:invoice',
       senders: [{ id: 'sender', identityPublicKey: senderKey }],
       receivers: [{ id: 'receiver', identityPublicKey: receiverKey, status: 1 }],

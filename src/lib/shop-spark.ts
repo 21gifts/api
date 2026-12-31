@@ -55,6 +55,11 @@ export interface ShopSparkTransfer {
   createdAt: Date | null;
   /** Whether the sender can still take it back. */
   state: SparkTransferState;
+  /**
+   * From when on the operator may end it while it settles, or `null` when it
+   * names no such time. The time alone returns no sats: only `state` does.
+   */
+  expiresAt: Date | null;
 }
 
 /** Result of {@link ShopSpark.find}. */
@@ -374,6 +379,7 @@ export function viewerShopSpark(deps: ViewerShopSparkDeps): ShopSpark {
                   amountSats: row.amountSats,
                   createdAt: row.transferCreatedAt,
                   state: sparkTransferState(raw),
+                  expiresAt: (raw.expiryTime?.getTime() ?? 0) > 0 ? raw.expiryTime! : null,
                 },
               },
         );
