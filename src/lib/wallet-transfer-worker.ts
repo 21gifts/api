@@ -602,6 +602,7 @@ async function syncAndLog(
   isPass: boolean,
 ): Promise<boolean> {
   const changes: WalletReadChanges = { inserted: 0, updated: 0, transferIds: [] };
+  let isRead = false;
   try {
     await syncWallet(deps, wallet, changes);
     if (changes.transferIds.length > 0) {
@@ -611,18 +612,18 @@ async function syncAndLog(
         updated: changes.updated,
       });
     }
-    return true;
+    isRead = true;
   } catch (error) {
     logEvent('wallet_transfer.failed', {
       accountId: wallet.accountId,
       reason: error instanceof Error ? error.name : 'unknown',
     });
-    return false;
-  } finally {
-    if (changes.transferIds.length > 0) {
-      deps.onTransfers?.(wallet.accountId, changes.transferIds, isPass);
-    }
   }
+  // A read that failed on the way may have stored transfers before.
+  if (changes.transferIds.length > 0) {
+    deps.onTransfers?.(wallet.accountId, changes.transferIds, isPass);
+  }
+  return isRead;
 }
 
 /**
@@ -712,11 +713,9 @@ export function startWalletTransferWorker(
   >();
   const compare = (key: string): Promise<boolean> => {
     const running = stopped ? Promise.resolve(false) : readWallets(deps, key);
-    const comparison = { running };
-    comparisons.set(key, comparison);
-    return running.finally(() => {
-      if (comparisons.get(key) === comparison) comparisons.delete(key);
-    });
+    comparisons.set(key, { running });
+    // Runs before the follower of this comparison starts and enters itself.
+    return running.finally(() => comparisons.delete(key));
   };
   const compareNow = (walletPubkey: string): Promise<boolean> => {
     const key = walletPubkey.toLowerCase();
