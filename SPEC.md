@@ -562,7 +562,10 @@ returned only when `walletPayRequest` accepts it with callback
 `<PUBLIC_BASE_URL>/lnurlp/<username>/invoice`. There is no pass-through to
 any other provider. The LNURL server is asked first on every request, also
 when the answer below is the OpenCryptoPay pay request of a shop payment;
-its `metadata` is the metadata of that pay request.
+its `metadata` is the metadata of that pay request. Exactly one query key
+`version` with the value `2` selects [OpenCryptoPay v2](#opencryptopay-v2),
+which never asks the LNURL server; the rest of this section is the answer
+without it, also for any other or a repeated `version`.
 
 CORS origin and methods match `/.well-known/nostr.json`
 (`Access-Control-Allow-Origin: *`, methods `GET` / `OPTIONS`).
@@ -721,8 +724,8 @@ unpinned one (or, with `timeout` or `method`, the 404 for no pending
 payment).
 
 **Waiting for a pending charge.** A pending charge with no shop payment
-starts or joins the creation procedure when stablecoin rows are on for the
-username, but the fetch does not wait for it. The arrival is taken as the
+starts or joins the creation procedure, also when no stablecoin is
+configured, but the fetch does not wait for it. The arrival is taken as the
 route's first statement. It answers at once with today's Lightning request
 pinned to the charge amount; the creation goes on in the background and a
 later scan finds the payment. A charge has at most one creation in flight,
@@ -1359,7 +1362,8 @@ never holds USDT or USDC.
 
 The routes `POST /pay/:username/payment` (answers 404 otherwise),
 `GET /lnurlp/cb/:username`, `GET /lnurlp/tx/:username`,
-`GET /lnurlp/wait/:payment`, and `POST /debug/shop-proofs/:id/retry` are
+`GET /lnurlp/wait/:payment`, `GET /lnurlp/status/:payment`, and
+`POST /debug/shop-proofs/:id/retry` are
 mounted, and the shop payment cases of `GET /.well-known/lnurlp/:username`
 and `/pos` apply, only when `LNURL_SERVER_URL` and `PUBLIC_BASE_URL`
 resolve. Stablecoin rows are offered only when `resolveShopPaymentConfig`
@@ -1369,13 +1373,13 @@ without path, query, or user info), `ORCHESTRA_API_KEY` (a server key
 object from decimal chain id to an absolute `https` URL), and
 `SHOP_REFUND_ADDRESS` (`0x` and 40 hexadecimal characters). An invalid
 value turns the stablecoin rows off and the process still boots. Without
-them no shop payment is created, so the pay link answers today's pay
-request (or, with `timeout` and nothing waiting, the 404 for no pending
-payment), and `POST /pay/:username/payment` answers 503
+them a till charge still opens a shop payment, which offers Lightning only
+(and Spark in v2), and `POST /pay/:username/payment` answers 503
 `stablecoin_unavailable`.
-Rows live in `shop_payment`, `shop_quote`, `shop_offer`, `shop_proof`, and
-`shop_proof_lookup` (`docs/schema/shop_payment.sql`) when `DATABASE_URL` is
-set, and in memory otherwise.
+Rows live in `shop_payment`, `shop_quote`, `shop_offer`, `shop_proof`,
+`shop_proof_lookup`, `shop_spark_proof`, and `shop_second_receipt`
+(`docs/schema/shop_payment.sql`) when `DATABASE_URL` is set, and in memory
+otherwise.
 
 **Methods.** `Ethereum` (1), `Arbitrum` (42161), `Optimism` (10),
 `Polygon` (137), `Base` (8453), and `BinanceSmartChain` (56), each with
@@ -1407,18 +1411,15 @@ local sections and then re-reads:
    then the charge row lock for a charge, or for a payer the account's
    overdue pending charges, which it expires, and only then ends the lapsed
    payment, the order the settlement step and the charge watch take.
-2. Stop unless stablecoin rows are on for the username, unless the
-   account's 60 s no-pair wait has passed, and unless the api-wide counter
-   (60 creations per minute) and then the account counter (10 per minute)
-   allow it. The wait is checked for both routes; a charge creation or the
-   payer's offers fill after its insert starts it, never the payer creation
-   itself. The counters are per process.
-3. For a charge, read the route list and select the candidate pairs. A
-   failed route-list fetch, or one the route-list budget refuses → stop (no
-   stablecoin until a fetch succeeds; the next creation fetches again). No
-   candidate pair → stop and start the account's 60 s no-pair wait. A payer
-   skips this step here; its offers fill reads the route list after step 8.
-4. Mint one BOLT11 for the sats with one 4 s deadline for both LNURL calls.
+2. Stop for the usernames `invoice`, `cb`, and any that ends in `.`. A
+   payer also stops when stablecoin rows are off or while the account's 60 s
+   no-pair wait runs; a charge goes on in both cases. Stop unless the
+   api-wide counter (60 creations per minute) and then the account counter
+   (10 per minute) allow it. The counters are per process.
+3. Mint one BOLT11 for the sats with one 4 s deadline for both LNURL calls.
+   The `metadata` string of the wallet's pay request and the wallet's public
+   key are kept with it. A description hash that is not SHA-256 of that
+   string logs `shop.alert.description_hash` and stops nothing.
    A failed mint or a BOLT11 of another amount stops the procedure as a
    failed mint. A payment hash that another charge's or a payer's shop
    payment already holds stops it the same way and logs
@@ -1435,44 +1436,7 @@ local sections and then re-reads:
    records against a charge; it reads `findChargeForPayment({ paymentHash })`
    instead: a hit stops as a failed mint with the alert, and an error writes
    nothing and answers order 9.
-5. For a charge, gas prices and Orchestra quotes share a 3 s external-call
-   deadline that starts when the quote step starts and also covers its
-   stored-spot read. Read `eth_gasPrice` per chain and request one Orchestra
-   exact-out quote per candidate pair in parallel, for as many pairs as the
-   quote budget (240 per minute) allows. A retry runs only while that
-   deadline has time left. Each quote pays the BOLT11, is tagged with the
-   payment id, and sends `SHOP_REFUND_ADDRESS`. Without a stored spot quote
-   whose USD rate has an `asOf` younger than 10 minutes (the creation never
-   waits for a spot fetch), no gas price or quote is requested and each of
-   those pairs logs `shop.offer.rejected` with `check` `price`.
-6. For a charge, keep each quote that passes the offer checks: `targetAmountOut` equals
-   the sats; `amountIn` is a positive integer within `requiredAmountIn` and
-   `maxAcceptedAmountIn` when present; the transaction's chain id and token
-   contract equal the table; its value is zero; its data is exactly the
-   ERC-20 `transfer(depositAddress, amountIn)`; the deposit address is not
-   used by another offer of the batch; `expiresAt` minus 30 s is at least
-   45 s ahead; the BOLT11 expires at least 600 s after `expiresAt`; and
-   the stored BTC spot quote has a USD rate with an `asOf` younger than 10
-   minutes, and `amountIn` in USD is at most 5 % above the sats' value at
-   it: the rate is parsed with `parseUsdPerBtc` (USD per BTC times 10^8),
-   and the check runs in BigInt with no rounding,
-   `amountIn × 10^16 × 100 ≤ sats × rate × 10^decimals × 105`. Without a
-   fresh rate the check fails. A quote whose chain's gas price
-   could not be read is not kept either. A failed check logs
-   `shop.offer.rejected` with the check name. A quote that failed logs it
-   too: `check` `body` for an HTTP 200 whose body does not parse, `http`
-   for a request sent without an HTTP 200 answer (another 2xx included),
-   and `budget` when no request could be sent.
-7. For a charge, none kept → stop and start the 60 s no-pair wait. While a charge is pending, the
-   pay link stays pinned and `POST /pay/:username/payment` answers order 4 after the account lookup
-   or at the creation-lock recheck before the no-pair wait, counters, mint, and insert; inside the
-   insert transaction, its locks come first, the 16 s or client-abort exit answers order 9, and
-   only a transaction that passes that exit can then answer order 4 for a pending charge. Order 7
-   applies during the
-   wait only when no charge is pending. For a payer, none kept is not an
-   error: the payment is already open Lightning-only, and the offers fill
-   inserts no second quote.
-8. In one transaction that first takes the payment hash claim
+4. In one transaction that first takes the payment hash claim
    (`SELECT pg_advisory_xact_lock($1, $2)`: a fixed namespace and the first
    32 bits of the hash as a signed integer; an in-process map shared with
    the charge store on a memory boot), then the account row lock
@@ -1497,31 +1461,64 @@ local sections and then re-reads:
    ends as a failed mint, so nothing else is written and an `open` payment
    stays `open`. Otherwise an `open` payment of the account ends (`window`
    when its window passed, else `superseded` for a charge or `replaced` for
-   a payer), then the payment is inserted with its first quote and offers.
-   A payer's first quote is Lightning-only: its `transferAmounts` has only
-   the Lightning entry and its expiry is `window_ends_at`; it inserts no
-   offers. The window ends at the charge's `expiresAt`, or five minutes
-   after creation for a payer. An offer whose deposit address another offer
-   holds is dropped (`shop.alert.shared_deposit_address`) and the quote
-   holds only the inserted offers. A lost insert on the payment hash that
+   a payer), then the payment is inserted with its first quote and the id of
+   its v2 scan quote. The first quote is Lightning-only: its
+   `transferAmounts` has only the Lightning entry and its expiry is
+   `window_ends_at`; it inserts no offers. The window ends at the charge's
+   `expiresAt`, or five minutes after creation for a payer. A lost insert on the payment hash that
    the charge's own payment holds uses that payment; a holder that appeared
    after the check rolls back as above, including the end of the `open`
    payment.
 
-For a charge, the route list's 1 s starts at the recheck, so that lock
-wait shortens the fetch. The mint's 4 s and the quotes' 3 s start with
-their own steps. Those three are external-call budgets, 8 s in all. The
-insert's account lock, store, and transaction waits come on top. Step 8's
-16 s cutoff is the hard limit on an insert. For a payer, the mint's 4 s
-is the only external-call budget before the insert. The same insert waits
-and the same 16 s cutoff apply. The offers fill runs after the insert.
+While a charge is pending, `POST /pay/:username/payment` answers order 4
+after the account lookup, at the recheck, or inside the insert
+transaction, there only after the 16 s or client-abort exit (order 9).
+Order 7 applies during the no-pair wait only when no charge is pending.
+
+The mint's 4 s is the only external-call budget before the insert. The
+insert's account lock, store, and transaction waits come on top. Step 5's
+16 s cutoff is the hard limit on an insert. The offers fill runs after the
+insert.
 
 Every external call runs outside a database transaction. The quote expiry
 (`quote.expiration`) is the earliest of `window_ends_at` and every offer's
 `expiresAt` minus 30 s; a Lightning-only quote ends at `window_ends_at`.
 
-**Offers fill for a payer.** After a payer's payment opened
-Lightning-only, the api runs an offers fill in the background. The route
+**Offers of a quote.** The offers fill and a replacement request the v1
+offers. They read `eth_gasPrice` per chain and request one Orchestra
+exact-out quote per candidate pair in parallel, for as many pairs as the
+quote budget (240 per minute) allows. A retry runs only while the step's
+deadline has time left. Each quote pays the BOLT11, is tagged with the
+payment id, and sends `SHOP_REFUND_ADDRESS`. Without a stored spot quote
+whose USD rate has an `asOf` younger than 10 minutes (no request waits for
+a spot fetch), no gas price or quote is requested and each of those pairs
+logs `shop.offer.rejected` with `check` `price`. A quote is kept when it
+passes the offer checks: `targetAmountOut` equals
+the sats; `amountIn` is a positive integer within `requiredAmountIn` and
+`maxAcceptedAmountIn` when present; the transaction's chain id and token
+contract equal the table; its value is zero; its data is exactly the
+ERC-20 `transfer(depositAddress, amountIn)`; the deposit address is not
+used by another offer of the batch; `expiresAt` minus 30 s is at least
+45 s ahead; the BOLT11 expires at least 600 s after `expiresAt`; and
+the stored BTC spot quote has a USD rate with an `asOf` younger than 10
+minutes, and `amountIn` in USD is at most 5 % above the sats' value at
+it: the rate is parsed with `parseUsdPerBtc` (USD per BTC times 10^8),
+and the check runs in BigInt with no rounding,
+`amountIn × 10^16 × 100 ≤ sats × rate × 10^decimals × 105`. Without a
+fresh rate the check fails. A quote whose chain's gas price
+could not be read is not kept either. A failed check logs
+`shop.offer.rejected` with the check name. A quote that failed logs it
+too: `check` `body` for an HTTP 200 whose body does not parse, `http`
+for a request sent without an HTTP 200 answer (another 2xx included),
+and `budget` when no request could be sent. An offer whose deposit address
+another stored offer holds is dropped
+(`shop.alert.shared_deposit_address`), and the quote holds only the
+inserted offers.
+
+**Offers fill.** After a payment opened Lightning-only, for a charge or a
+payer, the api runs an offers fill in the background, unless stablecoin
+rows are off for the username, the account's no-pair wait runs, or less
+than 45 s remain in the window. The route
 list has a 1 s external-call budget. Gas prices and Orchestra quotes have
 a 3 s external-call deadline that starts when the offers-fill quote step
 starts and also covers its stored-spot read. Candidate pairs and offer
@@ -1547,21 +1544,30 @@ window ends, `POST /pos` supersedes it, a new payer amount replaces it, the
 charge is cancelled, or the charge is paid by another invoice
 (`charge_paid`). `open` or `ended` (not closed) → `accepted` when one of
 its proofs is accepted. `open`, `ended`, or `accepted` (not closed) →
-`paid` when its BOLT11 settles. `accepted` → `ended` when the accepted
+`paid` when its BOLT11 settles or a Spark transfer to the shop's wallet is
+accepted as its v2 proof (`paid_by` `lightning` or `spark`). `accepted` → `ended` when the accepted
 proof is refunded, fails, or is refused without another proof taking its
 place (`orchestra_refunded`, `orchestra_failed`, `proof_refused`), or when
 the final settlement read finds the BOLT11 unpaid (`expired_unpaid`). The
 final settlement read, 10 minutes after the BOLT11 expiry, sets
 `closed_at` on a payment that is not paid; a paid or closed payment never
-changes again. A settlement read before the final one that finds the
+changes again. The BOLT11 of a payment paid by Spark is read until the same
+final read, and one that settles is recorded once in `shop_second_receipt`
+with `shop.alert.second_payment`. A settlement read before the final one that finds the
 BOLT11 unpaid, and any failed read, writes nothing: the watcher keeps the
 time of the next read in process
 memory, and `next_settle_at` holds only the first read until the payment is
 paid or closed (a restart reads every open payment once, then follows the
 cadence again).
 
-**Error body.** Every error on the callback, the proof, and the wait route,
-and every error on the pay link, is:
+**Settlement notice.** `POST /webhooks/lnurl` carries the payment hash.
+The api settles the shop payment that holds it, and its till charge, before
+it answers. The settlement reads of the watcher are the safety net; one
+that pays a payment without a notice within 30 s logs
+`shop.defect.notice_missed`.
+
+**Error body.** Every v1 error on the callback, the proof, and the wait
+route, and every v1 error on the pay link, is:
 
 ```json
 {
@@ -1574,6 +1580,112 @@ and every error on the pay link, is:
 ```
 
 `POST /pay/:username/payment` uses `{ "error", "code" }` instead.
+
+### OpenCryptoPay v2
+
+The api serves the OpenCryptoPay v2 draft next to v1. The pinned text, the
+rules this api adds, the races, and the readings of open points are in
+[docs/shop-stablecoin-payment.md](docs/shop-stablecoin-payment.md#opencryptopay-v2).
+A request selects v2 with exactly one `version=2`; the proof takes the
+version from its quote, and the status route is always v2. All four routes
+have CORS `*`, methods `GET, OPTIONS`, and `Cache-Control: no-store`, and
+share the client limits of their v1 forms.
+
+**Scan** `GET /.well-known/lnurlp/:username?version=2[&timeout=0..10]`.
+Answered from the database alone, without any outside call.
+**Response** `200` with the pay request; `methods` lists Lightning, Spark,
+and the six EVM methods, shortened here:
+
+```json
+{
+  "version": 2,
+  "id": "<username>",
+  "tag": "payRequest",
+  "callback": "<PUBLIC_BASE_URL>/lnurlp/cb/<username>",
+  "minSendable": 1000000,
+  "maxSendable": 1000000,
+  "metadata": "<the string the BOLT11 commits to>",
+  "displayName": "<shop name>",
+  "standard": "OpenCryptoPay",
+  "possibleStandards": ["OpenCryptoPay"],
+  "recipient": { "name": "<shop name>" },
+  "quote": {
+    "id": "<scan quote id>",
+    "expiration": "<window end>",
+    "payment": "<shop payment id>"
+  },
+  "requestedAmount": { "asset": "BTC", "amount": "0.00001" },
+  "methods": [
+    {
+      "method": "Lightning",
+      "available": true,
+      "proofKinds": [],
+      "assets": [{ "asset": "BTC", "amount": "0.00001" }]
+    },
+    {
+      "method": "Spark",
+      "available": true,
+      "proofKinds": ["tx"],
+      "assets": [{ "asset": "BTC", "amount": "0.00001" }]
+    },
+    {
+      "method": "Polygon",
+      "available": true,
+      "proofKinds": ["tx", "hex", "userOp"],
+      "assets": [{ "asset": "USDT" }, { "asset": "USDC" }]
+    }
+  ]
+}
+```
+
+Spark is available only when a stored transfer of the shop's current wallet
+proves that the viewer reads it. An EVM method is available when
+stablecoins are configured and `SHOP_EVM_RPC` has an endpoint for its chain.
+An unavailable method has `available` false and no assets.
+
+**Transaction details**
+`GET /lnurlp/cb/:username?version=2&quote=<scan quote>&method=&asset=`, or
+the scan with `method` and `asset`, which adds `displayName` and
+`metadata`. **Response** `200`: `version`, `quote` (the id of these
+details), `method`, `asset`, `expiryDate`, `statusUrl`, `amount`,
+`minFee`, and
+
+- for Lightning `pr` with the BOLT11 and `proof` null;
+- for Spark `uri` `spark:<address>?amount=<BTC>`, `proof`
+  `{ "url", "accepts": ["tx"] }`, and `hint`;
+- for an EVM method `uri` as in v1, from exactly one Orchestra quote
+  requested for this pair, `proof` with `accepts` `["tx", "hex", "userOp"]`,
+  and `hint`.
+
+A repeat returns the same details until `expiryDate`, or new ones after
+`PROOF_REJECTED`.
+
+**Proof** `GET /lnurlp/tx/:username?quote=<details>&method=&asset=` with
+exactly one of `tx`, `hex`, and `userOp`. **Response** `200`
+`{ "version": 2, "txId": "<id>" }`. A Spark transfer ID is checked against
+the transfers of the shop's wallet, and an accepted one pays the payment.
+
+**Status** `GET /lnurlp/status/:payment?wait=0..25`. **Response** `200`
+`{ "version": 2, "status": "Pending" | "Completed" | "Cancelled" | "Expired" }`.
+With `wait` it is held while the status is `Pending` and woken by the
+commit of a change.
+
+**Errors** carry `version` 2, `code`, the five fields of the v1 error body,
+`field` where one parameter is meant, and `retryAfter` (seconds) with a 503:
+
+| `code`                    | Status  | When                                                                                            |
+| ------------------------- | ------- | ----------------------------------------------------------------------------------------------- |
+| `INVALID_REQUEST`         | **400** | A parameter is missing, repeated, or malformed.                                                 |
+| `METHOD_UNAVAILABLE`      | **400** | The pair is not available, or its Orchestra quote, route, or gas price failed.                  |
+| `PROOF_REJECTED`          | **400** | The proof does not pay these details, and that is final.                                        |
+| `UNKNOWN_LINK`            | **404** | Unknown username or payment, or no verified wallet.                                             |
+| `NO_PENDING_PAYMENT`      | **404** | Nothing is open; the body adds the link's fields.                                               |
+| `QUOTE_EXPIRED`           | **404** | Unknown, foreign, or v1 quote; an expired one; a proof more than 15 minutes after `expiryDate`. |
+| `PAYMENT_NOT_PENDING`     | **404** | The payment is accepted, paid, or ended, or less than 30 s remain.                              |
+| `INTERNAL_ERROR`          | **500** | A store failed (logs `lnurl_server.failed`).                                                    |
+| `PROOF_PENDING`           | **503** | The proof is not decided yet, also when a store failed at the proof.                            |
+| `RATE_LIMITED`            | **503** | Over the client limit, or 10 sets of EVM details were issued for the payment.                   |
+| `TEMPORARILY_UNAVAILABLE` | **503** | Another payment of the amount is being confirmed.                                               |
 
 ### `GET /lnurlp/cb/:username`
 
@@ -1983,7 +2095,8 @@ payment not read yet):
    end with `window`.
 2. **Settlement:** the LUD-21 `GET /verify/<paymentHash>` read of the
    charge watch (`verifyLightningPayment`) for payments that are neither
-   paid nor closed, `accepted` and charge-backed payments first, every 5 s
+   paid nor closed, and for payments paid by Spark until their final read,
+   `accepted` and charge-backed payments first, every 5 s
    for 15 minutes after creation, then every 30 s, and a final read 10
    minutes after the BOLT11 expiry. Each read is applied under the lock of
    locks of a charge-backed payment: the account row, then the
@@ -2062,6 +2175,12 @@ payment not read yet):
    it (a status in progress or another final one), re-evaluates the
    proof, or restarts the reads, as the same-offer merge keeps a final
    status.
+
+After these duties a tick logs the missing settlement notices and reads at
+most 4 undecided Spark proofs that are due, each every 60 s until the end
+of its proof window (one seen settling for 24 h more). One decided this way
+logs `shop.defect.spark_proof_missed`, because the wallet's own request
+should have decided it.
 
 A rejecting tick logs `shop.worker.tick.failed`.
 
@@ -2270,9 +2389,9 @@ inserted, and the account's `open` shop payment ended (`end_reason`
 `superseded`, or `window` when its window already passed), in one
 transaction that first locks the account row (`SELECT … FOR UPDATE`).
 It does not wait for the in-process creation lock. After that transaction,
-when stablecoin rows are on for the username, the creation procedure of
+the creation procedure of
 [Shop payment in USDT and USDC](#shop-payment-in-usdt-and-usdc) starts in
-the background for the charge; its failure logs `shop.creation.failed` and
+the background for the charge, also when no stablecoin is configured; its failure logs `shop.creation.failed` and
 never changes the response. A shop payment never makes this route answer 409.
 
 **Response** `400`: `{ "error": "Expected a JSON body with an integer \"amountSats\"" }`,

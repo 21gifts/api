@@ -2343,6 +2343,22 @@ The implementing change adds:
   export, CONTRIBUTING's test section and e2e exception list for the new
   Playwright project, and a `CONCEPT.md` decisions-log row.
 
+OpenCryptoPay v2 adds:
+
+- `src/lib/shop-payment-v2.ts` (scan, callback, simplified flow, status, and
+  error body), `src/lib/shop-proof-v2.ts` (proof), `src/lib/shop-spark.ts`
+  (the Spark transfer read), and `src/lib/shop-signal.ts` (the in-process
+  signal);
+- the route `GET /lnurlp/status/:payment`, and the v2 cases of
+  `GET /.well-known/lnurlp/:username`, `GET /lnurlp/cb/:username`, and
+  `GET /lnurlp/tx/:username`;
+- the tables `shop_spark_proof` and `shop_second_receipt`, and the v2
+  columns of `shop_payment` and `shop_quote`;
+- the settlement in `POST /webhooks/lnurl`, and the transfer event of the
+  wallet transfer worker.
+
+The v2 modules import from the v1 ones only what stays when v1 is removed.
+
 It reuses `requestGiftInvoice`, `posStore.recordInvoice`, `markPaid`,
 `decodeBolt11`, `inspectBolt11`, `IpRateLimiter` for the per-address
 limits, `resolveLnurlServerConfig`, `startPosPaidWorker`, the LUD-21
@@ -2381,6 +2397,18 @@ limits, `resolveLnurlServerConfig`, `startPosPaidWorker`, the LUD-21
   payment `accepted` through the watcher, a second completed order must
   move acceptance to it, and a dust transfer to the deposit address must
   not take acceptance from the payer.
+- `v2-client.ts` in the same project is a client of the v2 text. It runs
+  scan, choice, callback, payment, proof, and status for Lightning, for
+  Spark, for USDC on `Arbitrum` (6 decimals), and for USDT on
+  `BinanceSmartChain` (18 decimals). The stand-ins gain an RPC endpoint for
+  `BinanceSmartChain`, and a preloaded module replaces the Spark transfer
+  reads. The run proves that a scan adds no LNURL-server request and that
+  the callback asks Orchestra for the chosen pair only.
+- A Vitest test replaces `fetch` and the Spark reads and proves that the v2
+  scan makes no outside call at all.
+- The PostgreSQL tests in `integration/` cover the new statements, the
+  unique indexes that decide between two containers, and the rows an earlier
+  version of the api inserts.
 
 ## Release checks
 
