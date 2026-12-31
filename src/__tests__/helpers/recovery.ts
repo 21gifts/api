@@ -117,21 +117,27 @@ export const STAGED_CHALLENGE_ID = 'c'.repeat(64);
  *
  * @param store - Auth store.
  * @param input - Time of begin and finish, and the optional forward time (epoch ms).
+ * @param holder - Account with the pinned old key; default the pinned account.
  * @returns The stored pending recovery as the store holds it now.
  * @throws Error when a store step refuses.
  */
 export async function stagePendingRecovery(
   store: AuthStore,
   input: { createdAt: number; forwardedAt?: number },
-): Promise<PendingRecovery> {
-  const started = await store.startRecoveryChallenge({
+  holder: { accountId: string; username: string } = {
     accountId: PINNED.accountId,
+    username: RECOVERY_USERNAME,
+  },
+): Promise<PendingRecovery> {
+  const { accountId, username } = holder;
+  const started = await store.startRecoveryChallenge({
+    accountId,
     oldSparkPubkey: PINNED.oldSparkPubkey,
     challenge: {
       id: STAGED_CHALLENGE_ID,
       type: 'recovery',
       challenge: PINNED.challenge,
-      accountId: PINNED.accountId,
+      accountId,
       consumed: false,
       createdAt: input.createdAt,
     },
@@ -140,7 +146,7 @@ export async function stagePendingRecovery(
   const stored = await store.storePendingRecovery({
     challengeId: STAGED_CHALLENGE_ID,
     pending: {
-      accountId: PINNED.accountId,
+      accountId,
       oldSparkPubkey: PINNED.oldSparkPubkey,
       newSparkPubkey: PINNED.newSparkPubkey,
       credentialId: PINNED.credentialId,
@@ -155,18 +161,45 @@ export async function stagePendingRecovery(
     throw new Error(`pending recovery not staged: ${started}, ${stored}`);
   }
   if (input.forwardedAt === undefined) {
-    return (await store.getPendingRecovery(PINNED.accountId, input.createdAt)) as PendingRecovery;
+    return (await store.getPendingRecovery(accountId, input.createdAt)) as PendingRecovery;
   }
   const forwarded = await store.markRecoveryForwarded({
     newSparkPubkey: PINNED.newSparkPubkey,
     oldSparkPubkey: PINNED.oldSparkPubkey,
-    username: RECOVERY_USERNAME,
+    username,
     now: input.forwardedAt,
   });
   if (forwarded === undefined) {
     throw new Error('pending recovery not forwarded');
   }
   return forwarded;
+}
+
+/**
+ * Replace a wallet with the pinned old key by the pinned new key at `now`
+ * through the store's own recovery steps; the old key becomes a previous
+ * wallet replaced at `now`. The account must exist with the old key verified.
+ *
+ * @param store - Auth store.
+ * @param now - Time of the replacement (epoch ms).
+ * @param holder - Account with the pinned old key; default the pinned account.
+ * @returns Resolves when committed.
+ * @throws Error when a store step refuses.
+ */
+export async function replacePinnedWallet(
+  store: AuthStore,
+  now: number,
+  holder?: { accountId: string; username: string },
+): Promise<void> {
+  await stagePendingRecovery(store, { createdAt: now, forwardedAt: now }, holder);
+  const committed = await store.commitRecovery({
+    accountId: holder?.accountId ?? PINNED.accountId,
+    newSparkPubkey: PINNED.newSparkPubkey,
+    now,
+  });
+  if (committed !== 'committed') {
+    throw new Error(`wallet not replaced: ${committed}`);
+  }
 }
 
 /**

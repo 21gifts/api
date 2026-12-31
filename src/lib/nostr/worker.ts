@@ -77,7 +77,7 @@ import {
 } from '@/lib/shop-identity';
 import { publicShop, shopDescription, shopListingFingerprint } from '@/lib/shop-place';
 import type { PostRateLimiter } from '@/lib/nostr/rate-limit';
-import { indexOpenZapReceipts, ingestZapReceipt } from '@/lib/nostr/zap-index';
+import { indexOpenZapReceipts, ingestZapReceipt, type WorkerReceipt } from '@/lib/nostr/zap-index';
 import { receivingAddress } from '@/lib/receiving-address';
 import type { PushStore } from '@/lib/push-store';
 import type { SpendPing } from '@/lib/spend-ping';
@@ -389,20 +389,21 @@ function indexOpenZapReceiptsArgs(
  * Receipt ingest for one event with the worker's collaborators.
  *
  * Runs {@link ingestZapReceipt} with the same arguments as the relay ingest
- * passes (zap read relays from `deps.env`). Used by the Spark invoice worker.
+ * passes (zap read relays from `deps.env`). Used by the Spark invoice worker,
+ * which also passes the facts of the `spark_invoice` row it built the receipt from.
  *
  * @param deps - The worker collaborators the ingest uses.
- * @returns A function that ingests one kind 9735 event and resolves `true`
- *   when that receipt is credited.
+ * @returns A function that ingests one kind 9735 event, with the optional facts
+ *   of the Spark invoice worker, and resolves `true` when that receipt is credited.
  * @throws {@link Error}
  * When `RECOVERY_SHARE_REQUIRED_FROM` in `deps.env` is set to anything but an
  * ISO date; `createApp` refuses the same value at boot, before a worker starts.
  */
 export function zapReceiptIngest(
   deps: ZapIngestDeps,
-): (event: NostrEventFrame) => Promise<boolean> {
+): (event: NostrEventFrame, workerReceipt?: WorkerReceipt) => Promise<boolean> {
   const args = indexOpenZapReceiptsArgs(deps, resolveZapRelays(deps.env));
-  return (event) => ingestZapReceipt(event, args);
+  return (event, workerReceipt) => ingestZapReceipt(event, args, workerReceipt);
 }
 
 /**

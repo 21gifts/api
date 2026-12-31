@@ -21,11 +21,18 @@ import {
 import {
   MEMBER_SPARK_INVOICE_PRUNE_INTERVAL_MS,
   SPARK_INVOICE_WINDOW_MS,
+  SPARK_RECEIPT_MAX_DELAY_MS,
+  SPARK_RECEIPT_MAX_REFUSALS,
+  SPARK_RECOVERY_INTERVAL_MS,
+  SPARK_RECOVERY_MAX_AGE_MS,
+  SPARK_RECOVERY_PAGE,
+  SPARK_RECOVERY_PAUSE_MS,
   SPARK_WORKER_INTERVAL_MS,
   runSparkInvoiceTick,
   startMemberSparkInvoicePrune,
   startSparkInvoiceWorker,
   type SparkWorkerDeps,
+  type SparkWorkerState,
 } from '@/lib/spark-worker';
 
 const NOW = Date.parse('2026-10-01T12:00:00.000Z');
@@ -489,6 +496,228 @@ describe('runSparkInvoiceTick', () => {
   });
 });
 
+function freshState(): SparkWorkerState {
+  return { refusals: new Map(), recovery: { pass: 0, after: null, dueAt: 0 } };
+}
+
+describe('runSparkInvoiceTick refused receipts', () => {
+  it('hands the ingest the row the receipt was built from and the time of the stored transfer', async () => {
+    const paidAt = new Date(NOW - 500);
+    const store = new InMemorySparkInvoiceStore(new Map([['spark1inv1', paidAt]]));
+    await store.issue(row(1));
+    await store.issue(row(2));
+    const ingest = vi.fn<SparkWorkerDeps['ingest']>(async () => false);
+    const d = deps(
+      store,
+      operator(
+        new Map([
+          ['spark1inv1', { status: 2 }],
+          ['spark1inv2', { status: 2 }],
+        ]),
+      ),
+      { ingest },
+    );
+    await runSparkInvoiceTick(d);
+    expect(ingest.mock.calls.map((call) => call[1])).toEqual([
+      { paymentHash: row(1).paymentHash, receiverPubkey: OWNER, paidAt },
+      { paymentHash: row(2).paymentHash, receiverPubkey: OWNER, paidAt: null },
+    ]);
+  });
+
+  it('tries a refused receipt again with growing delays and gives up, logged once', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const store = new InMemorySparkInvoiceStore();
+    await store.issue(row(1));
+    let clock = NOW;
+    const tries: number[] = [];
+    const d = deps(store, operator(new Map([['spark1inv1', { status: 2 }]])), {
+      now: () => clock,
+      ingest: async () => {
+        tries.push(clock);
+        return false;
+      },
+    });
+    const state = freshState();
+    // Two hours of ticks; the row stays in the window as if it were handed out again.
+    for (; clock < NOW + 2 * SPARK_INVOICE_WINDOW_MS; clock += SPARK_WORKER_INTERVAL_MS) {
+      await store.issue(row(1, { createdAt: new Date(clock) }));
+      await runSparkInvoiceTick(d, state);
+    }
+    expect(tries).toHaveLength(SPARK_RECEIPT_MAX_REFUSALS);
+    const gaps = tries.slice(1).map((at, i) => at - (tries[i] ?? 0));
+    expect(gaps.slice(0, 4)).toEqual([2_000, 4_000, 8_000, 16_000]);
+    expect(Math.max(...gaps)).toBe(SPARK_RECEIPT_MAX_DELAY_MS);
+    expect((tries.at(-1) ?? 0) - NOW).toBeGreaterThan(SPARK_INVOICE_WINDOW_MS);
+    const logged = events(warn).map((e) => e['event']);
+    expect(logged.filter((e) => e === 'spark.receipt.not_credited')).toHaveLength(
+      SPARK_RECEIPT_MAX_REFUSALS,
+    );
+    expect(events(warn).filter((e) => e['event'] === 'spark.receipt.given_up')).toEqual([
+      expect.objectContaining({
+        paymentHash: row(1).paymentHash,
+        refusals: SPARK_RECEIPT_MAX_REFUSALS,
+      }),
+    ]);
+    expect(await store.listOpen(new Date(0))).toHaveLength(1);
+  });
+
+  it('counts a receipt that cannot be built and forgets the refusals of a settled row', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const store = new InMemorySparkInvoiceStore();
+    await store.issue(row(1, { zapRequest: '{' }));
+    await store.issue(row(2));
+    const state = freshState();
+    state.refusals.set(row(2).paymentHash, { count: 3, retryAt: NOW, pass: 0 });
+    const d = deps(
+      store,
+      operator(
+        new Map([
+          ['spark1inv1', { status: 2 }],
+          ['spark1inv2', { status: 2 }],
+        ]),
+      ),
+    );
+    await runSparkInvoiceTick(d, state);
+    expect([...state.refusals]).toEqual([
+      [row(1).paymentHash, { count: 1, retryAt: NOW + SPARK_WORKER_INTERVAL_MS, pass: 0 }],
+    ]);
+    expect(await store.listOpen(new Date(0))).toHaveLength(1);
+  });
+
+  it('drops the refusals of rows neither the window nor a whole recovery pass reads', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const old = NOW - 2 * SPARK_INVOICE_WINDOW_MS;
+    const store = new InMemorySparkInvoiceStore(new Map([['spark1inv2', new Date(old)]]));
+    // In the window, in the recovery pass, and past the window without a stored transfer.
+    await store.issue(row(1, { createdAt: new Date(NOW) }));
+    await store.issue(row(2, { createdAt: new Date(old) }));
+    await store.issue(row(3, { createdAt: new Date(old) }));
+    let clock = NOW;
+    const d = deps(store, operator(new Map()), { now: () => clock });
+    const state = freshState();
+    const refusal = { count: SPARK_RECEIPT_MAX_REFUSALS, retryAt: Number.POSITIVE_INFINITY };
+    for (const n of [1, 2, 3, 4]) {
+      state.refusals.set(row(n).paymentHash, { ...refusal, pass: 0 });
+    }
+
+    // Noted during the pass that ends here, so every entry is kept once more.
+    await runSparkInvoiceTick(d, state);
+    expect(state.recovery.pass).toBe(1);
+    expect(state.refusals.size).toBe(4);
+
+    clock = NOW + SPARK_RECOVERY_PAUSE_MS;
+    await runSparkInvoiceTick(d, state);
+    expect(state.recovery.pass).toBe(2);
+    expect([...state.refusals.keys()]).toEqual([row(1).paymentHash, row(2).paymentHash]);
+    // A row that is still read keeps its count, so a given-up receipt is not tried again.
+    expect(state.refusals.get(row(2).paymentHash)).toEqual({ ...refusal, pass: 1 });
+  });
+});
+
+describe('runSparkInvoiceTick recovery', () => {
+  const OLD = NOW - 72 * 60 * 60_000;
+
+  it('settles an old paid row once, however often it runs', async () => {
+    const paidAt = new Date(OLD + 60_000);
+    const store = new InMemorySparkInvoiceStore(new Map([['spark1inv1', paidAt]]));
+    await store.issue(row(1, { createdAt: new Date(OLD) }));
+    // Never paid by a stored transfer: the coordinator is not asked about it.
+    await store.issue(row(2, { createdAt: new Date(OLD) }));
+    const fetchImpl = operator(
+      new Map([
+        ['spark1inv1', { status: 2 }],
+        ['spark1inv2', { status: 2 }],
+      ]),
+    );
+    const d = deps(store, fetchImpl);
+    await runSparkInvoiceTick(d);
+    await runSparkInvoiceTick(d);
+    expect(d.ingested).toHaveLength(1);
+    expect(d.publisher.calls).toHaveLength(1);
+    expect(fetchImpl.batches).toEqual([['spark1inv1']]);
+    expect((await store.listOpen(new Date(0))).map((r) => r.invoice)).toEqual(['spark1inv2']);
+  });
+
+  it('credits nothing while the coordinator does not report the invoice finalized', async () => {
+    const store = new InMemorySparkInvoiceStore(new Map([['spark1inv1', new Date(OLD)]]));
+    await store.issue(row(1, { createdAt: new Date(OLD) }));
+    const d = deps(store, operator(new Map([['spark1inv1', { status: 1 }]])));
+    await runSparkInvoiceTick(d);
+    expect(d.ingested).toEqual([]);
+    expect(await store.listOpen(new Date(0))).toHaveLength(1);
+  });
+
+  it('reads one bounded page per interval and pauses after the last one', async () => {
+    const store = new InMemorySparkInvoiceStore();
+    for (let n = 1; n <= SPARK_RECOVERY_PAGE + 1; n += 1) {
+      await store.issue(row(n, { createdAt: new Date(OLD + n) }));
+    }
+    const list = vi.spyOn(store, 'listSentBefore');
+    let clock = NOW;
+    const d = deps(store, operator(new Map()), { now: () => clock });
+    const state = freshState();
+    const since = (at: number): Date => new Date(at - SPARK_RECOVERY_MAX_AGE_MS);
+    const before = (at: number): Date => new Date(at - SPARK_INVOICE_WINDOW_MS);
+
+    await runSparkInvoiceTick(d, state);
+    clock = NOW + SPARK_RECOVERY_INTERVAL_MS - 1;
+    await runSparkInvoiceTick(d, state);
+    expect(list.mock.calls).toEqual([[since(NOW), before(NOW), null, SPARK_RECOVERY_PAGE]]);
+
+    clock = NOW + SPARK_RECOVERY_INTERVAL_MS;
+    await runSparkInvoiceTick(d, state);
+    expect(list.mock.calls[1]).toEqual([
+      since(clock),
+      before(clock),
+      {
+        createdAt: new Date(OLD + SPARK_RECOVERY_PAGE),
+        paymentHash: row(SPARK_RECOVERY_PAGE).paymentHash,
+      },
+      SPARK_RECOVERY_PAGE,
+    ]);
+
+    const lastPage = clock;
+    clock = lastPage + SPARK_RECOVERY_PAUSE_MS - 1;
+    await runSparkInvoiceTick(d, state);
+    expect(list).toHaveBeenCalledTimes(2);
+    clock = lastPage + SPARK_RECOVERY_PAUSE_MS;
+    await runSparkInvoiceTick(d, state);
+    expect(list.mock.calls[2]?.[2]).toBeNull();
+  });
+
+  it('leaves out a paid row issued more than 90 days ago', async () => {
+    const oldest = NOW - SPARK_RECOVERY_MAX_AGE_MS;
+    const store = new InMemorySparkInvoiceStore(
+      new Map([
+        ['spark1inv1', new Date(OLD)],
+        ['spark1inv2', new Date(OLD)],
+      ]),
+    );
+    await store.issue(row(1, { createdAt: new Date(oldest - 1) }));
+    await store.issue(row(2, { createdAt: new Date(oldest + 1) }));
+    const fetchImpl = operator(
+      new Map([
+        ['spark1inv1', { status: 2 }],
+        ['spark1inv2', { status: 2 }],
+      ]),
+    );
+    const d = deps(store, fetchImpl);
+    await runSparkInvoiceTick(d);
+    expect(fetchImpl.batches).toEqual([['spark1inv2']]);
+    expect((await store.listOpen(new Date(0))).map((r) => r.invoice)).toEqual(['spark1inv1']);
+  });
+
+  it('logs a failed recovery read without failing the tick', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const store = new InMemorySparkInvoiceStore();
+    vi.spyOn(store, 'listSentBefore').mockRejectedValue(new Error('db down'));
+    await expect(runSparkInvoiceTick(deps(store, operator(new Map())))).resolves.toBeUndefined();
+    expect(events(warn)).toContainEqual(
+      expect.objectContaining({ event: 'spark.recovery.failed', name: 'Error' }),
+    );
+  });
+});
+
 describe('runSparkInvoiceTick member invoices', () => {
   const MEMBER_ID = '00000000-0000-4000-8000-000000000001';
 
@@ -844,6 +1073,9 @@ describe('startSparkInvoiceWorker', () => {
     const store: SparkInvoiceStore = {
       issue: vi.fn(),
       listOpen,
+      listByPaymentHashes: vi.fn(),
+      listSentBefore: vi.fn(async () => ({ rows: [], next: null })),
+      sentAt: vi.fn(),
       markSettled: vi.fn(),
       issueMember: vi.fn(),
       listOpenMember: vi.fn(async () => []),
@@ -873,6 +1105,9 @@ describe('startSparkInvoiceWorker', () => {
     const store: SparkInvoiceStore = {
       issue: vi.fn(),
       listOpen,
+      listByPaymentHashes: vi.fn(),
+      listSentBefore: vi.fn(async () => ({ rows: [], next: null })),
+      sentAt: vi.fn(),
       markSettled: vi.fn(),
       issueMember: vi.fn(),
       listOpenMember: vi.fn(),

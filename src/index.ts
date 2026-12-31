@@ -259,6 +259,8 @@ if (import.meta.main) {
     lnurlServer !== undefined && freePayments !== null
       ? (boot.sparkInvoiceStore ?? new InMemorySparkInvoiceStore())
       : undefined;
+  // With free in-app payments off the repayment routes still look up the stored rows.
+  const appSparkInvoiceStore = sparkInvoiceStore ?? boot.sparkInvoiceStore;
   const appGiftStore = giftStore ?? new InMemoryGiftStore();
   const appFundingStore = fundingStore ?? new InMemoryFundingStore();
   const appInvoiceStore = new InMemoryInvoiceStore();
@@ -374,7 +376,7 @@ if (import.meta.main) {
     postLimiter,
     replyLimiter,
     bannerStore: banners,
-    ...(sparkInvoiceStore === undefined ? {} : { sparkInvoiceStore }),
+    ...(appSparkInvoiceStore === undefined ? {} : { sparkInvoiceStore: appSparkInvoiceStore }),
   });
   Bun.serve({ fetch: app.fetch, hostname: host, port });
   console.warn(`21gifts-api listening on ${host}:${port}`);
