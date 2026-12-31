@@ -1113,6 +1113,7 @@ function sparkTransfer(request: SparkTransferRequest): SparkTransferRow {
     amountSats: request.amountSats,
     status: request.status ?? 2,
     stored: request.stored === true,
+    silent: request.silent === true,
     createdAt: new Date().toISOString(),
   };
   sparkTransfers.set(request.sparkAddress, [

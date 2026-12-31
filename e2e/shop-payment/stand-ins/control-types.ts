@@ -72,6 +72,8 @@ export interface SparkTransferRequest {
    * read the wallet.
    */
   stored?: boolean;
+  /** The wallet's event stream does not tell of this transfer. */
+  silent?: boolean;
 }
 
 /** One Spark transfer as `GET /__control/spark/:sparkAddress` lists it. */
@@ -81,6 +83,7 @@ export interface SparkTransferRow {
   amountSats: number;
   status: number;
   stored: boolean;
+  silent: boolean;
   /** ISO time. */
   createdAt: string;
 }

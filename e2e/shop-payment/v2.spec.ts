@@ -446,7 +446,27 @@ test('Function: paymentSeen — no details are handed out while a Spark transfer
   });
 });
 
-test('Function: rereadShopSparkProofs — a reported transfer is decided although the wallet never asks again', async ({
+test('Function: shopSparkTransferSeen — the event of the wallet decides a reported transfer within seconds', async ({
+  request,
+}) => {
+  const scene = await scanned(request, 'v2event', 2_245);
+  const details = await detailsOf(scene, 'Spark', 'BTC');
+  const { sparkAddress } = scene;
+  const sent = await scene.control.sparkTransfer({
+    sparkAddress,
+    amountSats: 2_245,
+    status: SPARK_SETTLING,
+  });
+  expect((await scene.wallet.prove(details, { tx: sent.id })).status).toBe(503);
+  // The payer never asks again: the held status request gets the result.
+  const held = scene.wallet.status(details, 25);
+  const finalMs = Date.now();
+  await scene.control.setSparkStatus(sparkAddress, SPARK_FINAL);
+  expect((await held).body).toEqual({ version: 2, status: 'Completed' });
+  expect(Date.now() - finalMs).toBeLessThan(5_000);
+});
+
+test('Function: rereadShopSparkProofs — a transfer no event told of is still decided', async ({
   request,
 }) => {
   const scene = await scanned(request, 'v2gone', 2_250);
@@ -456,6 +476,7 @@ test('Function: rereadShopSparkProofs — a reported transfer is decided althoug
     sparkAddress,
     amountSats: 2_250,
     status: SPARK_SETTLING,
+    silent: true,
   });
   expect((await scene.wallet.prove(details, { tx: sent.id })).status).toBe(503);
   await scene.control.setSparkStatus(sparkAddress, SPARK_FINAL);

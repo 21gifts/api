@@ -11,7 +11,7 @@
  */
 
 import type { Account } from '@/lib/auth/store';
-import { logEvent } from '@/lib/log';
+import { errorLogFields, logEvent } from '@/lib/log';
 import {
   lockPaymentAndCharge,
   markPaymentPaid,
@@ -420,6 +420,17 @@ function sparkVerdict(proof: ShopSparkProof | null): Verdict {
 }
 
 /**
+ * Until when an undecided transfer is followed.
+ *
+ * @param giveUpAt - End of the proof window.
+ * @param settling - Whether the transfer was seen.
+ * @returns The instant in epoch milliseconds.
+ */
+function sparkReadEndMs(giveUpAt: Date, settling: boolean): number {
+  return giveUpAt.getTime() + (settling ? SPARK_SETTLING_LIMIT_MS : 0);
+}
+
+/**
  * When the safety net reads an undecided transfer next.
  *
  * @param giveUpAt - End of the proof window.
@@ -428,7 +439,7 @@ function sparkVerdict(proof: ShopSparkProof | null): Verdict {
  * @returns The instant, or `null` when it is no longer read.
  */
 function nextSparkRead(giveUpAt: Date, settling: boolean, nowMs: number): Date | null {
-  const endMs = giveUpAt.getTime() + (settling ? SPARK_SETTLING_LIMIT_MS : 0);
+  const endMs = sparkReadEndMs(giveUpAt, settling);
   return nowMs >= endMs ? null : new Date(Math.min(nowMs + SHOP_V2_SPARK_REREAD_MS, endMs));
 }
 
@@ -652,16 +663,80 @@ async function sparkProof(
     deadlineMs,
   );
   const clientRef = v2.clientRef(payment, clientKey);
-  return answer(
-    v2,
-    details.id,
-    sparkVerdict(await applySparkLookup(v2, details, transferId, lookup, clientRef)),
-  );
+  const proof = await applySparkLookup(v2, details, transferId, lookup, clientRef);
+  if (
+    proof !== null &&
+    proof.nextTryAt !== null &&
+    watchSpark(v2, payment, [proof]) &&
+    known === undefined
+  ) {
+    // The open stream may have told of it after the read and before the row was stored.
+    inBackground(shopSparkTransferSeen(v2, transferId));
+  }
+  return answer(v2, details.id, sparkVerdict(proof));
+}
+
+/**
+ * Let work that an event started run on; a failure is logged, and the safety
+ * net reads the transfer again.
+ *
+ * @param work - The work.
+ */
+function inBackground(work: Promise<void>): void {
+  work.catch((error: unknown) => {
+    logEvent('shop.spark.read_failed', errorLogFields(error));
+  });
+}
+
+/**
+ * The Spark proofs of a payment that are still read: undecided, and inside
+ * their time.
+ *
+ * @param v2 - Service.
+ * @param paymentId - The payment.
+ * @returns The proofs.
+ */
+async function openSparkProofs(v2: ShopPaymentsV2, paymentId: string): Promise<ShopSparkProof[]> {
+  const rows = await v2.shop.store.transaction((tx) => tx.sparkProofsOf(paymentId));
+  return rows.filter((row) => row.nextTryAt !== null);
+}
+
+/**
+ * Follow the transfers of a payment's wallet while proofs of it are
+ * undecided. Each time the event stream opens, all of them are read once,
+ * because it repeats no missed event.
+ *
+ * @param v2 - Service.
+ * @param payment - The payment.
+ * @param rows - Its undecided proofs, at least one.
+ * @returns `true` when the stream is open already.
+ */
+function watchSpark(
+  v2: ShopPaymentsV2,
+  payment: ShopPayment,
+  rows: readonly ShopSparkProof[],
+): boolean {
+  const walletPubkey = payment.walletPubkey!;
+  const catchUp = async (): Promise<void> => {
+    const open = await openSparkProofs(v2, payment.id);
+    if (open.length === 0) {
+      v2.spark.unwatch(walletPubkey, payment.id);
+    }
+    await rereadSpark(v2, open, 1);
+  };
+  return v2.spark.watch({
+    accountId: payment.accountId,
+    walletPubkey,
+    paymentId: payment.id,
+    untilMs: Math.max(...rows.map((row) => sparkReadEndMs(row.giveUpAt, row.status === 'settling'))),
+    onConnected: () => inBackground(catchUp()),
+    onTransfer: (transferId) => inBackground(shopSparkTransferSeen(v2, transferId)),
+  });
 }
 
 /**
  * Read undecided Spark proofs again, all those of one payment with one read
- * of its wallet.
+ * of its wallet, and follow the wallet on while any stays undecided.
  *
  * @param v2 - Service.
  * @param rows - The proofs.
@@ -694,44 +769,91 @@ async function rereadSpark(
         decided.push(after);
       }
     }
+    const open = await openSparkProofs(v2, paymentId);
+    if (open.length === 0) {
+      v2.spark.unwatch(payment!.walletPubkey!, paymentId);
+    } else {
+      watchSpark(v2, payment!, open);
+    }
   }
   return decided;
 }
 
 /**
- * The wallet transfer worker stored a transfer: when it is one a wallet
- * reported and that is still undecided, decide it now.
+ * A transfer the events should have decided was decided by a periodic read.
  *
- * @param v2 - Service.
- * @param transferId - Transfer ID.
- * @returns Resolves when every undecided proof of it was read.
+ * @param decided - The proofs that read decided.
  */
-export async function shopSparkTransferSeen(v2: ShopPaymentsV2, transferId: string): Promise<void> {
-  const id = transferId.toLowerCase();
-  const rows = await v2.shop.store.transaction((tx) => tx.sparkProofsFor(id));
-  const undecided = rows.filter((proof) => proof.resolvedAt === null);
-  await rereadSpark(v2, undecided, undecided.length);
+function logMissed(decided: readonly ShopSparkProof[]): void {
+  for (const proof of decided) {
+    logEvent('shop.defect.spark_proof_missed', {
+      paymentId: proof.paymentId,
+      sparkProofId: proof.id,
+      status: proof.status,
+    });
+  }
 }
 
 /**
+ * A transfer was seen, by the wallet's event stream or by the wallet transfer
+ * worker: when it is one a wallet reported and that is still undecided,
+ * decide it now.
+ *
+ * @param v2 - Service.
+ * @param transferId - Transfer ID.
+ * @param isPass - `true` when the periodic pass of the worker found it; a
+ *   transfer decided then logs `shop.defect.spark_proof_missed`.
+ * @returns Resolves when every undecided proof of it was read.
+ */
+export async function shopSparkTransferSeen(
+  v2: ShopPaymentsV2,
+  transferId: string,
+  isPass = false,
+): Promise<void> {
+  const id = transferId.toLowerCase();
+  const rows = await v2.shop.store.transaction((tx) => tx.sparkProofsFor(id));
+  const undecided = rows.filter((proof) => proof.resolvedAt === null);
+  const decided = await rereadSpark(v2, undecided, undecided.length);
+  if (isPass) {
+    logMissed(decided);
+  }
+}
+
+/** Services whose undecided proofs of an earlier process are followed again. */
+const resumed = new WeakSet<ShopPaymentsV2>();
+
+/**
  * Safety net: read Spark transfers again that a wallet reported and that are
- * still undecided. The wallet's own repeat, or the stored transfer, should
- * have brought the result; a transfer decided here logs
- * `shop.defect.spark_proof_missed`.
+ * still undecided. The event stream of the wallet, or the payer's repeat,
+ * should have brought the result; a transfer decided here logs
+ * `shop.defect.spark_proof_missed`. The first run after a start follows the
+ * wallets of all undecided proofs again, and what it decides itself is the
+ * catch-up of the time the api was down, not a defect.
  *
  * @param v2 - Service.
  * @returns Resolves when the due proofs were read.
  * @throws Propagates store failures.
  */
 export async function rereadShopSparkProofs(v2: ShopPaymentsV2): Promise<void> {
-  const due = await v2.shop.store.transaction((tx) =>
-    tx.dueSparkProofs(v2.shop.deps.now(), SPARK_ROWS_PER_RUN),
+  const nowMs = v2.shop.deps.now();
+  const isFirst = !resumed.has(v2);
+  const rows = await v2.shop.store.transaction((tx) =>
+    tx.dueSparkProofs(isFirst ? nowMs + SHOP_V2_SPARK_REREAD_MS : nowMs, SPARK_ROWS_PER_RUN),
   );
-  for (const proof of await rereadSpark(v2, due, SPARK_READS_PER_RUN)) {
-    logEvent('shop.defect.spark_proof_missed', {
-      paymentId: proof.paymentId,
-      sparkProofId: proof.id,
-      status: proof.status,
-    });
+  if (isFirst) {
+    for (const paymentId of new Set(rows.map((row) => row.paymentId))) {
+      const payment = await v2.shop.store.transaction((tx) => tx.getPayment(paymentId));
+      watchSpark(
+        v2,
+        payment!,
+        rows.filter((row) => row.paymentId === paymentId),
+      );
+    }
+    resumed.add(v2);
+  }
+  const due = rows.filter((row) => row.nextTryAt!.getTime() <= nowMs);
+  const decided = await rereadSpark(v2, due, SPARK_READS_PER_RUN);
+  if (!isFirst) {
+    logMissed(decided);
   }
 }

@@ -50,6 +50,26 @@ const viewer: SparkViewer = {
   tokenTransactions: () =>
     Promise.resolve({ transactions: [], hasNextPage: false, nextCursor: null, rawCount: 0 }),
   balance: () => Promise.resolve(0),
+  // The control endpoint has no stream, so this side of the stand-in looks
+  // for the transfers that became final and tells of each once.
+  async watchTransfers({ walletPubkey, signal, onEvent }) {
+    const final = async (): Promise<SparkTransferRow[]> =>
+      (await transfersOf(encodeSparkAddress(walletPubkey))).filter(
+        (row) => row.status === 2 && !row.silent,
+      );
+    // As at the operator, what was final before the stream opened is not told.
+    const told = new Set((await final()).map((row) => row.id));
+    onEvent({ kind: 'connected' });
+    while (!signal.aborted) {
+      for (const row of await final()) {
+        if (!told.has(row.id)) {
+          told.add(row.id);
+          onEvent({ kind: 'transfer', transferId: row.id });
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  },
 };
 
 const spark = viewerShopSpark({ viewer, now: Date.now });

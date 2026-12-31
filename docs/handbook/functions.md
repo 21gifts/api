@@ -5784,23 +5784,23 @@ A change made by the other container of a deploy raises no signal here. The requ
 
 ## Function: shopSparkTransferSeen
 
-- **Purpose:** Decide a Spark transfer at once when the wallet transfer worker stored it and a wallet had reported it before.
-- **Inputs:** `ShopPaymentsV2` and the transfer ID.
-- **Returns / side effects:** Resolves when every undecided proof of that transfer was read again and decided as in `handleShopProofV2`. Without one it only reads the store.
-- **Used by:** `src/index.ts`, from `onTransfer` of the wallet transfer worker; a failure logs `shop.spark.read_failed`.
+- **Purpose:** Decide a Spark transfer at once when the event stream of the shop's wallet told of it, or the wallet transfer worker stored it, and a payer had reported it before.
+- **Inputs:** `ShopPaymentsV2`, the transfer ID, and `isPass` (default `false`), which marks the worker's periodic pass.
+- **Returns / side effects:** Resolves when every undecided proof of that transfer was read again and decided as in `handleShopProofV2`. Without one it only reads the store. With `isPass`, a decided transfer logs `shop.defect.spark_proof_missed`, because its event was missed.
+- **Used by:** `handleShopProofV2` for the event stream, and `src/index.ts` from `onTransfer` of the wallet transfer worker; a failure logs `shop.spark.read_failed`.
 
 ## Function: rereadShopSparkProofs
 
 - **Purpose:** Safety net of the Spark proofs: read reported transfers that are still undecided again, every 60 s until their proof window ends, and for 24 h more when the transfer was seen settling.
 - **Inputs:** `ShopPaymentsV2`.
-- **Returns / side effects:** Resolves when the due proofs of at most four payments per run were read, all proofs of a payment with one read of its wallet. A transfer decided here logs `shop.defect.spark_proof_missed`, because the wallet's repeat or the stored transfer should have brought it. Store failures propagate.
+- **Returns / side effects:** Resolves when the due proofs of at most four payments per run were read, all proofs of a payment with one read of its wallet. A transfer decided here logs `shop.defect.spark_proof_missed`, because the event stream or the payer's repeat should have brought it. The first run after a start follows the wallets of all undecided proofs again, and what it decides itself is no defect. Store failures propagate.
 - **Used by:** `runShopPaymentTick`.
 
 ## Function: viewerShopSpark
 
 - **Purpose:** The Spark reads of the shop payment over the deployment viewer.
 - **Inputs:** The current viewer, optionally the reader that chooses a viewer per wallet while retired viewers exist, and a clock.
-- **Returns / side effects:** `readable(walletPubkey)`: whether a read of this wallet returned data in the last 10 minutes, without an outside call. `walletRead(accountId, walletPubkey, hasData)` takes the result of each read of the wallet transfer worker; the first empty read after one with data ends the evidence and logs `shop.alert.spark_unreadable`, because the viewer grant ended. `find(walletPubkey, transferId, createdAfter, deadlineMs)`: `found` with direction, sats, creation time, and `settling`, `final`, or `returned`; `not_found`; or `unavailable` on a failure or timeout. `findAll` does the same for several transfer IDs with one read. At most five pages of 100 transfers.
+- **Returns / side effects:** `readable(walletPubkey)`: whether a read of this wallet returned data in the last 10 minutes, without an outside call. `walletRead(accountId, walletPubkey, hasData)` takes the result of each read of the wallet transfer worker; the first empty read after one with data ends the evidence and logs `shop.alert.spark_unreadable`, because the viewer grant ended. `find(walletPubkey, transferId, createdAfter, deadlineMs)`: `found` with direction, sats, creation time, and `settling`, `final`, or `returned`; `not_found`; or `unavailable` on a failure or timeout. `findAll` does the same for several transfer IDs with one read. At most five pages of 100 transfers. `watch(watch)` follows the wallet of a payment on the operator's event stream, one stream per wallet, reopened after a break and renewed every five minutes, until `unwatch` or `untilMs`; it calls `onConnected` each time the stream opens and `onTransfer` for each incoming transfer that became final, and returns whether the stream was open already. A refusal of the viewer ends the evidence of `readable`.
 - **Used by:** `src/index.ts` when a Spark viewer is configured; otherwise `NO_SHOP_SPARK` never offers Spark.
 
 ## Function: runShopPaymentTick

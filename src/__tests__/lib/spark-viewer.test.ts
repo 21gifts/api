@@ -10,15 +10,19 @@ const sdk = vi.hoisted(() => {
   const getTransfers = vi.fn();
   const getTokenTransactions = vi.fn();
   const getOwnedBalance = vi.fn();
+  const createSparkStreamClient = vi.fn();
   return {
     publicBytes,
     getTransfers,
     getTokenTransactions,
     getOwnedBalance,
+    createSparkStreamClient,
     createWithViewerKey: vi.fn(async () => ({
       getTransfers,
       getTokenTransactions,
       getOwnedBalance,
+      config: { getCoordinatorAddress: () => 'https://operator.test' },
+      connectionManager: { createSparkStreamClient },
     })),
     deriveViewerIdentityPublicKey: vi.fn<() => Promise<unknown>>(async () => publicBytes),
   };
@@ -28,6 +32,7 @@ const {
   getTransfers,
   getTokenTransactions,
   getOwnedBalance,
+  createSparkStreamClient,
   createWithViewerKey,
   deriveViewerIdentityPublicKey,
 } = sdk;
@@ -1056,6 +1061,36 @@ describe('ensureSparkViewer', () => {
     const sql: SqlClient = { query: async () => [], execute: async () => {} };
     await expect(ensureSparkViewer(sql, undefined)).rejects.toThrow('custody');
     await expect(ensureSparkViewer(sql, KEK)).rejects.toThrow('custody');
+  });
+
+  it('subscribes to the events of the wallet, not of its own key', async () => {
+    const subscribe = vi.fn(async function* () {
+      yield { event: { $case: 'connected', connected: {} } };
+      yield { event: { $case: 'heartbeat', heartbeat: {} } };
+      yield { event: undefined };
+      yield { event: { $case: 'senderTransfer', senderTransfer: { transfer: { id: 'sent' } } } };
+      yield { event: { $case: 'receiverTransfer', receiverTransfer: {} } };
+      yield { event: { $case: 'receiverTransfer', receiverTransfer: { transfer: { id: 'in' } } } };
+    });
+    createSparkStreamClient.mockResolvedValueOnce({ subscribe_to_events: subscribe });
+    const { viewer } = await ensureSparkViewer(undefined, undefined);
+    const walletPubkey = `03${'08'.repeat(32)}`;
+    const { signal } = new AbortController();
+    const onEvent = vi.fn();
+    await viewer.watchTransfers!({ walletPubkey, signal, onEvent });
+    expect(createSparkStreamClient).toHaveBeenCalledWith('https://operator.test');
+    expect(subscribe).toHaveBeenCalledWith(
+      { identityPublicKey: new Uint8Array([3, ...Array<number>(32).fill(8)]) },
+      { signal },
+    );
+    expect(onEvent.mock.calls).toEqual([
+      [{ kind: 'connected' }],
+      [{ kind: 'transfer', transferId: 'in' }],
+    ]);
+    createSparkStreamClient.mockRejectedValueOnce(new Error('refused'));
+    await expect(viewer.watchTransfers!({ walletPubkey, signal, onEvent })).rejects.toThrow(
+      'refused',
+    );
   });
 
   it('rejects an invalid balance from the SDK', async () => {

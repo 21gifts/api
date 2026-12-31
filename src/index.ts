@@ -352,7 +352,7 @@ if (import.meta.main) {
               );
             }
             if (shopPaymentsV2 !== undefined) {
-              shopSparkTransferSeen(shopPaymentsV2, transferId).catch((error: unknown) => {
+              shopSparkTransferSeen(shopPaymentsV2, transferId, isPass).catch((error: unknown) => {
                 logEvent('shop.spark.read_failed', errorLogFields(error));
               });
             }

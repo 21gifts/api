@@ -4,13 +4,23 @@
  * that wallet by its ID, read through the existing Spark viewer.
  */
 
-import { logEvent } from '@/lib/log';
+import { errorLogFields, logEvent } from '@/lib/log';
 import { encodeSparkAddress } from '@/lib/spark-address';
 import type { PreviousWalletReader, SparkViewer, SparkViewerTransfer } from '@/lib/spark-viewer';
 import { normalizedTransfer } from '@/lib/wallet-transfer-worker';
 
 /** Data a read returned proves for this long that the viewer reads the wallet (one pass a minute). */
 const EVIDENCE_MAX_AGE_MS = 10 * 60_000;
+/** An event stream is opened again after this time: the operator sends no sign of life. */
+const WATCH_RENEW_MS = 5 * 60_000;
+/** A stream that held this long counts as good: the pauses after a break start small again. */
+const WATCH_STABLE_MS = 30_000;
+/** Longest pause before a broken stream is opened again (the first one is 1 s). */
+const WATCH_MAX_PAUSE_MS = 60_000;
+/** Wallets followed at once; the streams share one HTTP/2 connection. */
+const WATCH_MAX_WALLETS = 50;
+/** gRPC status of a viewer the wallet does not (or no longer) grant. */
+const GRPC_PERMISSION_DENIED = 7;
 
 /** Transfers per page of one lookup. */
 const PAGE_SIZE = 100;
@@ -84,6 +94,32 @@ export interface ShopSpark {
     createdAfter: Date,
     deadlineMs: number,
   ): Promise<ReadonlyMap<string, ShopSparkLookup>>;
+  /**
+   * Follow the wallet of a payment with an undecided transfer: one event
+   * stream per wallet, opened again after a break and renewed every five
+   * minutes, until the last payment is unwatched or its time has passed. A
+   * repeated call for a payment only extends its time.
+   *
+   * @param watch - The payment, its wallet, and what to do on an event.
+   * @returns `true` when the stream is already open, so no `onConnected`
+   *   follows for this call.
+   */
+  watch(watch: ShopSparkWatch): boolean;
+  /** The payment has no undecided transfer any more. */
+  unwatch(walletPubkey: string, paymentId: string): void;
+}
+
+/** One payment {@link ShopSpark.watch} follows. */
+export interface ShopSparkWatch {
+  accountId: string;
+  walletPubkey: string;
+  paymentId: string;
+  /** The payment is followed until then. */
+  untilMs: number;
+  /** The stream opened: read what may have been missed. */
+  onConnected: () => void;
+  /** A transfer to the wallet became final. */
+  onTransfer: (transferId: string) => void;
 }
 
 /** Collaborators of {@link viewerShopSpark}. */
@@ -105,7 +141,137 @@ export const NO_SHOP_SPARK: ShopSpark = {
     Promise.resolve(
       new Map<string, ShopSparkLookup>(transferIds.map((id) => [id, { kind: 'unavailable' }])),
     ),
+  watch: () => false,
+  unwatch: () => undefined,
 };
+
+/** The event stream of one wallet. */
+interface WalletStream {
+  /** Wallet owner, for the log. */
+  accountId: string;
+  /** The payments it serves, by payment id. */
+  payments: Map<string, ShopSparkWatch>;
+  connected: boolean;
+  /** End the running stream, or the pause before the next one. */
+  stop: () => void;
+}
+
+/**
+ * The event streams of {@link ShopSpark.watch}.
+ *
+ * @param now - Clock in epoch milliseconds.
+ * @param viewerOf - Chooses the viewer that reads a wallet.
+ * @param onDenied - The operator refused the viewer: its grant ended.
+ * @returns `watch` and `unwatch`.
+ */
+function walletStreams(
+  now: () => number,
+  viewerOf: (sparkAddress: string, walletPubkey: string) => Promise<SparkViewer | null>,
+  onDenied: (accountId: string, walletPubkey: string) => void,
+): Pick<ShopSpark, 'watch' | 'unwatch'> {
+  const streams = new Map<string, WalletStream>();
+  /** One stream until it breaks, is renewed, or is stopped; `true` when it broke. */
+  const follow = async (walletPubkey: string, stream: WalletStream): Promise<boolean> => {
+    const end = new AbortController();
+    const ended = new Promise<false>((resolve) => {
+      end.signal.addEventListener('abort', () => resolve(false));
+    });
+    stream.stop = () => end.abort();
+    const renewal = setTimeout(stream.stop, WATCH_RENEW_MS);
+    const read = async (): Promise<true> => {
+      const viewer = await viewerOf(encodeSparkAddress(walletPubkey), walletPubkey);
+      if (viewer?.watchTransfers === undefined) {
+        throw new Error('No Spark viewer follows this wallet');
+      }
+      await viewer.watchTransfers({
+        walletPubkey,
+        signal: end.signal,
+        onEvent: (event) => {
+          if (end.signal.aborted) {
+            return;
+          }
+          const payments = [...stream.payments.values()];
+          if (event.kind === 'connected') {
+            stream.connected = true;
+            payments.forEach((payment) => payment.onConnected());
+          } else {
+            // One of them is enough: it looks the transfer up by its ID alone.
+            payments[0]!.onTransfer(event.transferId);
+          }
+        },
+      });
+      return true;
+    };
+    try {
+      return await Promise.race([ended, read()]);
+    } catch (error) {
+      const denied = (error as { code?: unknown } | null)?.code === GRPC_PERMISSION_DENIED;
+      logEvent('shop.spark.watch_failed', { ...errorLogFields(error), denied });
+      if (denied) {
+        onDenied(stream.accountId, walletPubkey);
+      }
+      return true;
+    } finally {
+      clearTimeout(renewal);
+      stream.connected = false;
+    }
+  };
+  const run = async (walletPubkey: string, stream: WalletStream): Promise<void> => {
+    let breaks = 0;
+    for (;;) {
+      for (const [paymentId, payment] of stream.payments) {
+        if (payment.untilMs <= now()) {
+          stream.payments.delete(paymentId);
+        }
+      }
+      if (stream.payments.size === 0) {
+        streams.delete(walletPubkey);
+        return;
+      }
+      const startMs = now();
+      if (await follow(walletPubkey, stream)) {
+        breaks = now() - startMs >= WATCH_STABLE_MS ? 1 : breaks + 1;
+        await new Promise<void>((resolve) => {
+          const pause = setTimeout(resolve, Math.min(WATCH_MAX_PAUSE_MS, 500 * 2 ** breaks));
+          stream.stop = () => {
+            clearTimeout(pause);
+            resolve();
+          };
+        });
+      }
+    }
+  };
+  return {
+    watch: (watch) => {
+      const { walletPubkey, paymentId } = watch;
+      const known = streams.get(walletPubkey);
+      if (known !== undefined) {
+        const untilMs = Math.max(watch.untilMs, known.payments.get(paymentId)?.untilMs ?? 0);
+        known.payments.set(paymentId, { ...watch, untilMs });
+        return known.connected;
+      }
+      if (streams.size >= WATCH_MAX_WALLETS) {
+        logEvent('shop.defect.spark_watch_full', { paymentId });
+        return false;
+      }
+      const stream: WalletStream = {
+        accountId: watch.accountId,
+        payments: new Map([[paymentId, watch]]),
+        connected: false,
+        stop: () => undefined,
+      };
+      streams.set(walletPubkey, stream);
+      void run(walletPubkey, stream);
+      return false;
+    },
+    unwatch: (walletPubkey, paymentId) => {
+      const stream = streams.get(walletPubkey);
+      if (stream?.payments.delete(paymentId) === true && stream.payments.size === 0) {
+        stream.stop();
+      }
+    },
+  };
+}
 
 /**
  * Whether the sender of a transfer can still take it back.
@@ -131,6 +297,14 @@ function sparkTransferState(transfer: Pick<SparkViewerTransfer, 'status'>): Spar
 export function viewerShopSpark(deps: ViewerShopSparkDeps): ShopSpark {
   /** When a read last returned data, by wallet key. */
   const lastData = new Map<string, number>();
+  const walletRead: ShopSpark['walletRead'] = (accountId, walletPubkey, hasData) => {
+    if (hasData) {
+      lastData.set(walletPubkey, deps.now());
+    } else if (lastData.delete(walletPubkey)) {
+      // The wallet had data and shows none: its viewer grant ended.
+      logEvent('shop.alert.spark_unreadable', { accountId });
+    }
+  };
   const viewerOf = async (
     sparkAddress: string,
     walletPubkey: string,
@@ -220,16 +394,12 @@ export function viewerShopSpark(deps: ViewerShopSparkDeps): ShopSpark {
     return new Map(transferIds.map((id) => [id, found.get(id) ?? others]));
   };
   return {
+    ...walletStreams(deps.now, viewerOf, (accountId, walletPubkey) =>
+      walletRead(accountId, walletPubkey, false),
+    ),
     readable: (walletPubkey) =>
       Promise.resolve(deps.now() - (lastData.get(walletPubkey) ?? -Infinity) < EVIDENCE_MAX_AGE_MS),
-    walletRead: (accountId, walletPubkey, hasData) => {
-      if (hasData) {
-        lastData.set(walletPubkey, deps.now());
-      } else if (lastData.delete(walletPubkey)) {
-        // The wallet had data and shows none: its viewer grant ended.
-        logEvent('shop.alert.spark_unreadable', { accountId });
-      }
-    },
+    walletRead,
     find: async (walletPubkey, transferId, createdAfter, deadlineMs) =>
       (await findAll(walletPubkey, [transferId], createdAfter, deadlineMs)).get(transferId)!,
     findAll,

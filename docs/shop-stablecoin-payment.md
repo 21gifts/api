@@ -1807,13 +1807,38 @@ and marks the till charge paid. The till's list of receipts leaves out the
 wallet transfer of a Spark proof that paid a charge, so a sale is not
 counted twice.
 
-**Events.** The wallet's own request is the event, and the transfer is read
-at once. When the wallet transfer worker stores a transfer whose ID is
-undecided, it is decided then. A safety net reads an undecided transfer
-every 60 s until the end of its proof window, and one that was seen settling
-for 24 h more; when it decides one, it logs
+**Events.** The payer's own request is the first event, and the transfer is
+read at once. While a reported transfer is undecided, the api follows the
+shop's wallet on the event stream of the Spark operator
+(`subscribe_to_events`). The operator lets every viewer the wallet granted
+subscribe, and several listeners per wallet at once, so the shop's own app
+keeps its stream. It tells of an incoming transfer when the transfer becomes
+final. The event is only the trigger: the api reads the transfer and applies
+the rules above.
+
+- One stream serves all payments of a wallet. It ends when none of them has
+  an undecided transfer any more, or when their time has passed. At most 50
+  wallets are followed at once (`shop.defect.spark_watch_full`).
+- The operator repeats no missed event. Each time a stream opens, all
+  undecided transfers of its payments are therefore read once.
+- A broken stream opens again after 1 s, then after growing pauses of up to
+  60 s (`shop.spark.watch_failed`). An open one is renewed every 5 minutes,
+  because the operator sends no sign of life. A refusal
+  (`PERMISSION_DENIED`) means the viewer grant ended.
+- After a start, the first run of the watcher follows the wallets of all
+  undecided transfers again.
+- A transfer the wallet transfer worker stores is decided then too.
+
+A safety net reads an undecided transfer every 60 s until the end of its
+proof window, and one that was seen settling for 24 h more. When it, or the
+periodic pass of the wallet transfer worker, decides one, it logs
 `shop.defect.spark_proof_missed`. One read of the wallet decides every due
 report of a payment, so invented IDs do not delay a real one there either.
+
+**What no event tells.** The operator reports an expired or returned transfer
+to its sender only. A settling transfer that is returned is therefore
+rejected by the next periodic read, up to 60 s later, or at once when the
+payer asks again. Until then other details of the payment are held back.
 
 ### v2 status
 
@@ -2385,10 +2410,13 @@ api never logs a key, an RPC URL, raw `hex`, or a BOLT11.
 - `shop.orchestra.error`, `shop.orchestra.rate_limited`,
   `shop.orchestra.budget_exhausted`
 - `shop.details.issued`, `shop.spark.accepted`, `shop.spark.rejected`
-  (with its `reason`), `shop.spark.unseen`, `shop.spark.read_failed`
+  (with its `reason`), `shop.spark.unseen`, `shop.spark.read_failed`,
+  `shop.spark.watch_failed` (the event stream of a wallet broke; `denied`
+  when the operator refused the viewer)
 - `shop.defect.notice_missed` (a settlement read paid a payment whose notice
-  did not come) and `shop.defect.spark_proof_missed` (the safety net decided
-  a Spark transfer that an event should have decided)
+  did not come), `shop.defect.spark_proof_missed` (a periodic read decided
+  a Spark transfer that an event should have decided), and
+  `shop.defect.spark_watch_full` (a wallet is not followed, because 50 are)
 - `shop.alert.orchestra_request`, `shop.alert.order_failed`,
   `shop.alert.order_stuck`, `shop.alert.late_deposit`,
   `shop.alert.proof_stuck`, `shop.alert.detected_mismatch`,
@@ -2399,7 +2427,9 @@ api never logs a key, an RPC URL, raw `hex`, or a BOLT11.
   `shop.alert.description_hash` (an invoice does not commit to the served
   metadata), `shop.alert.second_payment` (one row of `shop_second_receipt`
   was written), `shop.alert.spark_unresolved` (a seen Spark transfer still
-  settles 24 h after its proof window), `shop.alert.closed_settled`, and
+  settles 24 h after its proof window), `shop.alert.spark_unreadable` (a
+  wallet that had data reads empty, so its viewer grant ended),
+  `shop.alert.closed_settled`, and
   `shop.alert.accepted_long` (a payment `accepted` for more than one
   hour)
 

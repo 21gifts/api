@@ -1137,6 +1137,111 @@ describe('Spark transfers that arrive without a request', () => {
     expect(events()).not.toContain('shop.defect.spark_proof_missed');
   });
 
+  it('decides a transfer when the event stream of its wallet tells of it', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    expect(await prove(h, spark(quote))).toMatchObject(PENDING);
+    expect(h.watch).toHaveBeenCalledTimes(1);
+    const watch = h.watch.mock.calls[0]![0];
+    expect(watch).toMatchObject({
+      accountId: ACCOUNT_ID,
+      walletPubkey: WALLET_PUBKEY,
+      paymentId: PAYMENT_ID,
+      untilMs: T0 + 300_000 + SHOP_V2_PROOF_WINDOW_MS,
+    });
+    sendSpark(h);
+    watch.onTransfer(TRANSFER_2);
+    watch.onTransfer(TRANSFER);
+    await vi.waitFor(async () => expect((await stored(h)).status).toBe('paid'));
+    await vi.waitFor(() => expect(h.unwatch).toHaveBeenCalledWith(WALLET_PUBKEY, PAYMENT_ID));
+    expect(events()).not.toContain('shop.defect.spark_proof_missed');
+  });
+
+  it('reads every undecided transfer each time the stream opens, then lets it go', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    await prove(h, spark(quote, TRANSFER_2));
+    await prove(h, spark(quote));
+    sendSpark(h);
+    const watch = h.watch.mock.calls[0]![0];
+    h.watch.mockClear();
+    watch.onConnected();
+    await vi.waitFor(() => expect(h.watch).toHaveBeenCalledTimes(1));
+    expect(h.findAll).toHaveBeenCalledTimes(1);
+    expect([...h.findAll.mock.calls[0]![1]].sort()).toEqual([TRANSFER, TRANSFER_2]);
+    expect(await stored(h)).toMatchObject({ status: 'paid', paidBy: 'spark' });
+    // The other report stays undecided until a double payment under it is seen.
+    expect(h.unwatch).not.toHaveBeenCalled();
+    sendSpark(h, { id: TRANSFER_2 });
+    watch.onConnected();
+    await vi.waitFor(() => expect(h.unwatch).toHaveBeenCalledTimes(1));
+    watch.onConnected();
+    await vi.waitFor(() => expect(h.unwatch).toHaveBeenCalledTimes(2));
+    expect(h.findAll).toHaveBeenCalledTimes(2);
+  });
+
+  it('reads a new report again when the stream was already open', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    h.watch.mockReturnValue(true);
+    // The transfer becomes final after the read and before the report is stored.
+    h.find.mockImplementationOnce(async () => {
+      sendSpark(h);
+      return { kind: 'not_found' };
+    });
+    expect(await prove(h, spark(quote))).toMatchObject(PENDING);
+    await vi.waitFor(async () => expect((await stored(h)).status).toBe('paid'));
+  });
+
+  it('does not read a repeated report twice, and logs a failed event read', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    await prove(h, spark(quote));
+    h.watch.mockReturnValue(true);
+    await prove(h, spark(quote));
+    expect(h.findAll).not.toHaveBeenCalled();
+    h.findAll.mockRejectedValueOnce(new Error('down'));
+    h.watch.mock.calls[0]![0].onTransfer(TRANSFER);
+    await vi.waitFor(() => expect(events()).toContain('shop.spark.read_failed'));
+  });
+
+  it('follows a settling transfer for a day longer', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    sendSpark(h, { state: 'settling' });
+    await prove(h, spark(quote));
+    expect(h.watch.mock.calls[0]![0].untilMs).toBe(
+      T0 + 300_000 + SHOP_V2_PROOF_WINDOW_MS + 86_400_000,
+    );
+  });
+
+  it('follows the undecided transfers of an earlier process again after a start', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    await prove(h, spark(quote));
+    await prove(h, spark(quote, TRANSFER_2));
+    h.watch.mockClear();
+    // Not due yet: they are followed, not read.
+    await rereadShopSparkProofs(h.v2);
+    expect(h.watch).toHaveBeenCalledTimes(1);
+    expect(h.findAll).not.toHaveBeenCalled();
+    await rereadShopSparkProofs(h.v2);
+    expect(h.watch).toHaveBeenCalledTimes(1);
+  });
+
+  it('calls what the first run decides a catch-up, not a defect', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    await prove(h, spark(quote));
+    sendSpark(h);
+    h.clock.now += SHOP_V2_SPARK_REREAD_MS;
+    await rereadShopSparkProofs(h.v2);
+    expect(await stored(h)).toMatchObject({ status: 'paid' });
+    expect(events()).not.toContain('shop.defect.spark_proof_missed');
+  });
+
+  it('logs a defect when only the periodic pass of the wallet worker finds the transfer', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    await prove(h, spark(quote));
+    sendSpark(h);
+    await shopSparkTransferSeen(h.v2, TRANSFER, true);
+    expect(await stored(h)).toMatchObject({ status: 'paid' });
+    expect(events()).toContain('shop.defect.spark_proof_missed');
+  });
+
   it('logs a defect when only the safety net finds the result', async () => {
     const { h, quote } = await ready('Spark', 'BTC');
     await prove(h, spark(quote));

@@ -72,6 +72,13 @@ export interface SparkViewerTokenOwnerResolution {
   next(): Promise<SparkViewerTokenOwnerPage>;
 }
 
+/** One event of {@link SparkViewer.watchTransfers}. */
+export type SparkViewerEvent =
+  /** The stream is open: every transfer that becomes final from now on is told. */
+  | { kind: 'connected' }
+  /** An incoming transfer became final (its sender cannot take it back). */
+  | { kind: 'transfer'; transferId: string };
+
 /** Read-only operator access used by the wallet transfer worker. */
 export interface SparkViewer {
   transfers(input: {
@@ -93,6 +100,22 @@ export interface SparkViewer {
     ownerResolution?: SparkViewerTokenOwnerResolution;
   }>;
   balance(sparkAddress: string): Promise<number>;
+  /**
+   * Hear of the incoming transfers of a wallet from the operator's event
+   * stream. The operator lets a viewer the wallet granted subscribe
+   * (`HasReadAccessToWallet` in its `SubscribeToEvents`), repeats no missed
+   * event, and tells only the sender of a returned transfer.
+   *
+   * @param input - Wallet key, the signal that ends the stream, and the
+   *   listener.
+   * @returns Resolves when the operator ends the stream; rejects when it
+   *   refuses or breaks it.
+   */
+  watchTransfers?(input: {
+    walletPubkey: string;
+    signal: AbortSignal;
+    onEvent: (event: SparkViewerEvent) => void;
+  }): Promise<void>;
 }
 
 /** A retired viewer KEK rotation kept, and when it was retired. */
@@ -281,6 +304,23 @@ type SdkViewer = {
   }): Promise<SdkTransferPage>;
   getTokenTransactions(input: QueryTokenTransactionsParams): Promise<SdkTokenPage>;
   getOwnedBalance(sparkAddress: string): Promise<unknown>;
+  // Protected members of `SparkReadonlyClient`: its own `subscribeToEvents`
+  // names only the key of its signer, not a wallet that granted it access.
+  config: { getCoordinatorAddress(): string };
+  connectionManager: {
+    createSparkStreamClient(address: string): Promise<{
+      subscribe_to_events(
+        input: { identityPublicKey: Uint8Array },
+        options: { signal: AbortSignal },
+      ): AsyncIterable<{ event?: SdkEvent | undefined }>;
+    }>;
+  };
+};
+
+/** `SubscribeToEventsResponse.event` of the SDK, as far as it is read. */
+type SdkEvent = {
+  $case: string;
+  receiverTransfer?: { transfer?: { id: string } | undefined };
 };
 
 function participantOf(value: unknown): { id: string; identityPublicKey: Uint8Array } | null {
@@ -932,6 +972,20 @@ async function viewerFromMnemonic(mnemonic: string): Promise<SparkViewer> {
     },
     async balance(sparkAddress) {
       return balanceSats(await sdk.getOwnedBalance(sparkAddress));
+    },
+    async watchTransfers({ walletPubkey, signal, onEvent }) {
+      const client = await sdk.connectionManager.createSparkStreamClient(
+        sdk.config.getCoordinatorAddress(),
+      );
+      const identityPublicKey = new Uint8Array(Buffer.from(walletPubkey, 'hex'));
+      for await (const { event } of client.subscribe_to_events({ identityPublicKey }, { signal })) {
+        const transferId = event?.receiverTransfer?.transfer?.id;
+        if (event?.$case === 'connected') {
+          onEvent({ kind: 'connected' });
+        } else if (event?.$case === 'receiverTransfer' && transferId !== undefined) {
+          onEvent({ kind: 'transfer', transferId });
+        }
+      }
     },
   };
 }

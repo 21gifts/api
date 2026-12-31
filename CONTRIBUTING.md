@@ -278,8 +278,7 @@ default boot): `ShopPayments`, `InMemoryShopPaymentStore`, `endPayment`, `lockAc
 `ShopSignal`, `ShopPaymentsV2`, `shopV2Error`, `shopNotFound`, `isShopV2`, `repeatedShopV2Key`, `paymentSeen`,
 `handleShopProofV2`, `rereadShopSparkProofs`, `viewerShopSpark`, `shopSparkTransferSeen`, and
 `normalizedTransfer`
-(the second Playwright project `shop-payment` reaches them over HTTP, except
-`shopSparkTransferSeen`, which needs the wallet transfer worker and is covered by unit tests);
+(the second Playwright project `shop-payment` reaches them over HTTP);
 `bolt11ExpiresAtMs` and `invoiceStillOpen`, which run only for a shop payment mint or an open
 repayment bill of a loan, and a loan is a post, which needs a verified wallet (their tests assert
 posting 409 `missing: ['lightning-address']`);

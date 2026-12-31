@@ -75,6 +75,9 @@ export interface V2Harness extends Harness {
   find: Mock<(...args: unknown[]) => Promise<ShopSparkLookup>>;
   /** One read for several transfers; it asks `find` for each. */
   findAll: Mock<ShopSpark['findAll']>;
+  /** The event stream of the wallet; it is not open unless a test says so. */
+  watch: Mock<ShopSpark['watch']>;
+  unwatch: Mock<ShopSpark['unwatch']>;
 }
 
 /** Rate limit key of the client the requests come from. */
@@ -174,13 +177,17 @@ export function v2Harness(options: { config?: boolean; orchestra?: boolean } = {
     }
     return found;
   });
+  const watch = vi.fn<ShopSpark['watch']>(() => false);
+  const unwatch = vi.fn<ShopSpark['unwatch']>();
   const v2 = new ShopPaymentsV2(h.shop, {
     readable,
     walletRead: () => undefined,
     find,
     findAll,
+    watch,
+    unwatch,
   });
-  return { ...h, v2, routes, quote, transfers, readable, find, findAll };
+  return { ...h, v2, routes, quote, transfers, readable, find, findAll, watch, unwatch };
 }
 
 /**
