@@ -67,6 +67,7 @@ import { InMemorySparkInvoiceStore } from './lib/spark-invoice-store';
 import { startMemberSparkInvoicePrune, startSparkInvoiceWorker } from './lib/spark-worker';
 import { startPosPaidWorker } from './lib/pos-paid-worker';
 import { startFondPaidWorker } from './lib/fond-paid-worker';
+import { FondPaymentFeed, publishWalletRead } from './lib/fond-payment-feed';
 import { resolveFxSpotUrl, startFxSpotWorker } from './lib/fx-spot';
 import { startWalletTransferWorker } from './lib/wallet-transfer-worker';
 import { createApp, parseBindAddr, resolveBindAddr } from './server';
@@ -291,6 +292,7 @@ if (import.meta.main) {
           now: Date.now,
         });
   const welcomeSweep: WelcomeSweepSwitch = { enabled: false };
+  const fondPaymentFeed = new FondPaymentFeed();
   // Started before the app serves, so a signed payment notice can read the receiving wallet at once.
   const walletTransferWorker =
     walletTransferStore === undefined || walletStore === undefined || sparkViewer === undefined
@@ -314,6 +316,22 @@ if (import.meta.main) {
             fxSpot: fxSpotStore,
           },
           now: Date.now,
+          ...(payoutSigner === 'fond'
+            ? {
+                onTransfer: (accountId, transferId, isPass) =>
+                  void publishWalletRead(
+                    {
+                      feed: fondPaymentFeed,
+                      authStore,
+                      fondUsername: resolveFondUsername(process.env),
+                      observedPayments: walletTransferStore,
+                    },
+                    accountId,
+                    transferId,
+                    isPass,
+                  ),
+              }
+            : {}),
         });
   const app = createApp({
     welcomeSweep,
@@ -358,8 +376,15 @@ if (import.meta.main) {
           walletTransferStore,
           walletCounterparties: walletTransferStore,
           tillReceipts: walletTransferStore,
+          observedPayments: walletTransferStore,
         }),
-    ...(walletTransferWorker === undefined ? {} : { walletReadNow: walletTransferWorker.readNow }),
+    ...(walletTransferWorker === undefined
+      ? {}
+      : {
+          walletReadNow: walletTransferWorker.readNow,
+          walletCompareNow: walletTransferWorker.compareNow,
+        }),
+    fondPaymentFeed,
     walletViewerPublicKey,
     ...(usageStore === undefined ? {} : { usageStore }),
     ...(memberEventStore === undefined ? {} : { memberEventStore }),
@@ -492,6 +517,7 @@ if (import.meta.main) {
         fetchImpl: globalThis.fetch,
         now: Date.now,
         fondUsername: resolveFondUsername(process.env),
+        onPaid: () => fondPaymentFeed.publish(),
         actions: {
           store: appInvoiceStore,
           authStore,

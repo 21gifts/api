@@ -1309,6 +1309,69 @@ describe('LNURL server wiring', () => {
     expect(await noDevice.json()).toEqual({ outcome: 'no_device' });
   });
 
+  it('pushes a wallet report of the Fond to the open payment stream', async () => {
+    const wallet = `02${'1'.repeat(64)}`;
+    const now = Date.parse('2026-12-01T12:00:00.000Z');
+    const auth = new InMemoryAuthStore();
+    await auth.createAccount({
+      id: 'fond-account',
+      linkingKey: null,
+      role: 'fond',
+      name: 'Fond',
+      forumLawsDismissed: false,
+      location: null,
+      viewKey: 'b'.repeat(64),
+      createdAt: now,
+      rulesAgreedAt: now,
+      username: 'tondo-fond',
+      walletRequired: true,
+    });
+    await auth.claimSparkPubkey('fond-account', wallet);
+    await auth.markSparkPubkeyVerified('fond-account', wallet, 'tondo-fond', now);
+    await auth.createSession({ token: 'fond-token', accountId: 'fond-account', createdAt: now });
+    const compared: string[] = [];
+    const app = createApp({
+      authStore: auth,
+      env: { PAYOUT_SIGNER: 'fond' },
+      now: () => now,
+      spendApiToken: 'public-id-key',
+      walletCompareNow: async (walletPubkey) => {
+        compared.push(walletPubkey);
+        return true;
+      },
+    });
+    const stream = await app.request('/fond/payments/events');
+    const reader = (stream.body as ReadableStream<Uint8Array>).getReader();
+    const next = async (): Promise<string> => new TextDecoder().decode((await reader.read()).value);
+    expect(await next()).toBe('retry: 1000\n\n');
+    expect(await next()).toBe('event: compared\ndata: {"ok":true}\n\n');
+    expect(compared).toEqual([wallet]);
+    const report = await app.request('/me/wallet/report', {
+      method: 'POST',
+      headers: { authorization: 'Bearer fond-token', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        balanceSats: 21,
+        syncedAt: new Date(now).toISOString(),
+        payments: [
+          {
+            id: 'p1',
+            direction: 'in',
+            status: 'completed',
+            amountSats: 21,
+            feeSats: 0,
+            timestamp: new Date(now).toISOString(),
+            method: 'spark',
+          },
+        ],
+      }),
+    });
+    expect(report.status).toBe(200);
+    expect(await next()).toBe('event: payments\ndata: {}\n\n');
+    const list = await (await app.request('/fond/payments')).json();
+    expect(list).toMatchObject({ payments: [{ direction: 'in', amountSats: 21 }], next: null });
+    await reader.cancel();
+  });
+
   it('does not mount the new routes when LNURL_SERVER_URL is unset', async () => {
     const app = createApp({ env: {} });
     const pairs = routePairs(app);

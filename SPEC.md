@@ -279,6 +279,9 @@ Public base URLs used in examples:
 | POST   | `/trust/confirm-moderator`                           | Bearer (moderator+)                                               | Staff: second, independent confirmation → `moderator`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | POST   | `/trust/reject-moderator`                            | Bearer (moderator+)                                               | Staff: reject an open proposal (subject stays verified)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | POST   | `/trust/appoint-moderator`                           | Bearer (founder)                                                  | Founder: appoint a moderator directly                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| GET    | `/fond/summary`                                      | none                                                              | Public Fond totals when `PAYOUT_SIGNER=fond`; otherwise 404                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| GET    | `/fond/payments`                                     | none                                                              | Public completed Fond payments with keyed ids, stored figures, no fee, and an opaque keyed cursor when `PAYOUT_SIGNER=fond`; otherwise 404                                                                                                                                                                                                                                                                                                                                                                                                                |
+| GET    | `/fond/payments/events`                              | none                                                              | Public server-sent events: `payments` when the list changed, `compared` when the comparison with the source that every connection starts has ended                                                                                                                                                                                                                                                                                                                                                                                                        |
 | POST   | `/funding/apply`                                     | Bearer                                                            | Open to verified and above: 400 About me / photo / location, 409 already pending, trial, or admitted, 200 pending, 503. Basis 403.                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | GET    | `/funding/applications`                              | Bearer (moderator+) or operator key token                         | Staff pending grant queue                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | GET    | `/funding/applications/:accountId`                   | Bearer (moderator+) or operator key token                         | Staff grant review                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
@@ -5070,7 +5073,8 @@ record of the value-movement facts those two sources observe or report.
 - `wallet_payment`: one row per member and wallet payment id, key
   `(account_id, payment_id)`. `direction` (`in` / `out`, seen from
   `account_id`), `status` (`pending` / `completed` / `failed`), `amount_sats`,
-  `fee_sats`, `paid_at` (payment time the app reported), `method` (reported, lower-cased,
+  `fee_sats`, `paid_at` (payment time the app reported), `method` (reported,
+  lower-cased,
   e.g. `lightning`, `spark`, `onchain`), `payment_hash`, `invoice` (BOLT11 or
   Spark invoice), `destination`, `description`, `lnurl_comment` (each `null`
   when not reported or screened out), `category`, `counterparty_account_id`
@@ -5936,7 +5940,7 @@ recipient `address` of `spend.ping.ok`, `spend.ping.skipped`,
 JSON line the process prints for the same event does not carry the address.
 There `address` is replaced by `addressRef`: the first 12 lower-case hex
 characters of HMAC-SHA256 over the lower-cased address, keyed with the
-trimmed `SPEND_API_TOKEN` (it authenticates no request; it is read only as this log reference key). While `SPEND_API_TOKEN` is unset or blank the line
+trimmed `SPEND_API_TOKEN` (it authenticates no request; it also keys the public payment ids and cursors of `GET /fond/payments`). While `SPEND_API_TOKEN` is unset or blank the line
 prints `"address": "[address]"` and no `addressRef`. In every other string
 field of the printed line, an email-shaped part (`local@domain.tld`, the `@` literal or written `%40`) is
 replaced by `[address]`. The request client fields are printed unchanged.
@@ -7506,6 +7510,31 @@ snapshot, the paid payouts, and the on-chain deposit address set by
 missing or cannot sign Fond payouts; `onchainAddress` is `null` when none is
 registered); a store throw or an unsafe sat total
 is **503** `{ "error": "Fond summary is unavailable" }`.
+
+`GET /fond/payments` and `GET /fond/payments/events` are public too and send
+`Cache-Control: no-store`. `GET /fond/payments?before=<cursor>` returns
+`{ "payments": [{ id, direction, amountSats, paidAt, counterparty, storedFiat }], "next" }`:
+the Fond account's completed payments, newest first, at most 50, with `next`
+as the cursor of the following page or `null`. `direction` is `in` or `out`,
+`counterparty` is `{ accountId, username, name }` for a direct transfer
+between a member and the Fond and `null` otherwise, and `storedFiat` is
+`{ "currency": "USD", "amount" }` for a paid Fond payout and `null`
+otherwise. A payment the server saw at the source before the Fond's wallet
+reported it has `counterparty: null` until that report; outgoing Lightning and
+on-chain payments appear only with it. The list is empty when that account is missing or cannot sign Fond
+payouts. A cursor that is malformed or matches no payment is **400**
+`{ "error": "Invalid cursor" }`.
+
+`GET /fond/payments/events` is a `text/event-stream`. `event: payments`
+(`data: {}`) says that the list changed. Every connection starts a comparison
+of the Fond's wallet with its source; `event: compared`
+(`data: { "ok": boolean }`) says that it ended, with `false` when it could not
+be made. The client reads the list again after both. `HEAD` opens no stream.
+At most 1000 connections are open at a time; one more is **503**.
+
+Both answer **503** `{ "error": "Fond payments are unavailable" }` without a
+`SPEND_API_TOKEN`, which keys the public ids, and the list also on a store
+throw.
 
 `GET /fond/payouts` and `POST /fond/payouts/:id/invoice` need the Fond
 account's session: no or invalid Bearer → **401** `{ "error": "Unauthorized" }`;

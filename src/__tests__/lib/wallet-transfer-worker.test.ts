@@ -2216,7 +2216,15 @@ describe('wallet transfer worker edge decisions', () => {
 describe('startWalletTransferWorker readNow', () => {
   const KEYS = ['2', '3', '4', '5', '6'].map((digit) => `02${digit.repeat(64)}`);
 
-  function harness(options: { failList?: unknown; failAddress?: string } = {}) {
+  function harness(
+    options: {
+      failList?: unknown;
+      failAddress?: string;
+      failBalance?: boolean;
+      onTransfer?: (accountId: string, transferId: string, isPass: boolean) => void;
+      onTokenRead?: () => void;
+    } = {},
+  ) {
     vi.useFakeTimers();
     const gates = new Map<string, Array<() => void>>();
     const reads: string[] = [];
@@ -2268,8 +2276,14 @@ describe('startWalletTransferWorker readNow', () => {
             rawCount: 1,
           };
         },
-        tokenTransactions: noTokenTransactions,
-        balance: async () => 0,
+        tokenTransactions: async () => {
+          options.onTokenRead?.();
+          return noTokenTransactions();
+        },
+        balance: async () => {
+          if (options.failBalance === true) throw new Error('balance failed');
+          return 0;
+        },
       },
       transfers: store,
       balances: { recordBalance: async () => undefined },
@@ -2286,6 +2300,7 @@ describe('startWalletTransferWorker readNow', () => {
         authStore: { hasRecoveryShareForVerifiedWallet: async () => false },
       },
       now: () => NOW,
+      ...(options.onTransfer === undefined ? {} : { onTransfer: options.onTransfer }),
     });
     const release = async (address: string): Promise<void> => {
       const waiting = gates.get(address) ?? [];
@@ -2381,6 +2396,95 @@ describe('startWalletTransferWorker readNow', () => {
     );
     expect(JSON.stringify(events)).not.toContain(OWNER);
     warn.mockRestore();
+  });
+
+  it('answers a comparison from a read that started after the call', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { handle, reads, release, address } = harness();
+    await vi.advanceTimersByTimeAsync(0);
+    const owner = address[0]!.sparkAddress;
+    const done: string[] = [];
+    void handle.compareNow(OWNER.toUpperCase()).then((ok) => done.push(`first ${ok}`));
+    void handle.compareNow(OWNER).then((ok) => done.push(`second ${ok}`));
+    void handle.compareNow(OWNER).then((ok) => done.push(`third ${ok}`));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads).toEqual([owner]);
+    await release(owner);
+    expect(done).toEqual(['first true']);
+    expect(reads).toEqual([owner, owner]);
+    await release(owner);
+    expect(done).toEqual(['first true', 'second true', 'third true']);
+    expect(reads).toHaveLength(2);
+    void handle.compareNow(OWNER).then((ok) => done.push(`fourth ${ok}`));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads).toHaveLength(3);
+    await release(owner);
+    expect(done).toHaveLength(4);
+    handle.stop();
+    vi.restoreAllMocks();
+  });
+
+  it('answers false for a failed read, an unknown wallet, a failed list, and after stop', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const owner = `spark1${OWNER.slice(2, 8)}`;
+    const failing = harness({ failAddress: owner });
+    await vi.advanceTimersByTimeAsync(0);
+    const failed = failing.handle.compareNow(OWNER);
+    await vi.advanceTimersByTimeAsync(0);
+    await failing.release(owner);
+    await expect(failed).resolves.toBe(false);
+    await expect(failing.handle.compareNow(`03${'9'.repeat(64)}`)).resolves.toBe(false);
+    failing.handle.stop();
+    await expect(failing.handle.compareNow(OWNER)).resolves.toBe(false);
+    const listing = harness({ failList: new Error('list failed') });
+    await vi.advanceTimersByTimeAsync(0);
+    await expect(listing.handle.compareNow(OWNER)).resolves.toBe(false);
+    listing.handle.stop();
+    vi.restoreAllMocks();
+  });
+
+  it('tells which transfers a requested read stored, also when the read fails later', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    for (const failBalance of [false, true]) {
+      const onTransfer = vi.fn();
+      const { handle, release } = harness({ onTransfer, failBalance });
+      await vi.advanceTimersByTimeAsync(0);
+      const compared = handle.compareNow(OWNER);
+      await vi.advanceTimersByTimeAsync(0);
+      await release(`spark1${OWNER.slice(2, 8)}`);
+      await expect(compared).resolves.toBe(!failBalance);
+      expect(onTransfer.mock.calls).toEqual([['account-0', transfer().id, false]]);
+      handle.stop();
+    }
+    vi.restoreAllMocks();
+  });
+
+  it('tells of a stored transfer before the read goes on', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const steps: string[] = [];
+    const { handle, release } = harness({
+      onTransfer: (_accountId, transferId) => steps.push(transferId),
+      onTokenRead: () => steps.push('tokens'),
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    const compared = handle.compareNow(OWNER);
+    await vi.advanceTimersByTimeAsync(0);
+    await release(`spark1${OWNER.slice(2, 8)}`);
+    await expect(compared).resolves.toBe(true);
+    expect(steps).toEqual([transfer().id, 'tokens']);
+    handle.stop();
+    vi.restoreAllMocks();
+  });
+
+  it('tells which transfers the periodic pass stored', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const onTransfer = vi.fn();
+    const { handle, release } = harness({ onTransfer });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await release(`spark1${OWNER.slice(2, 8)}`);
+    expect(onTransfer.mock.calls).toEqual([['account-0', transfer().id, true]]);
+    handle.stop();
+    vi.restoreAllMocks();
   });
 });
 

@@ -419,6 +419,79 @@ describe('InMemoryWalletStore', () => {
     ).resolves.toEqual([]);
   });
 
+  it('filters by status and applies an exclusive (paidAt, paymentId) keyset', async () => {
+    const store = new InMemoryWalletStore();
+    await store.upsertPayments([
+      payment({ paymentId: 'A', status: 'completed', paidAt: T1 }),
+      payment({ paymentId: 'B', status: 'pending', paidAt: T1 }),
+      payment({ paymentId: 'C', status: 'completed', paidAt: T1 }),
+      payment({ paymentId: 'D', status: 'completed', paidAt: T2 }),
+      payment({ accountId: 'other', paymentId: 'E', status: 'completed', paidAt: T1 }),
+    ]);
+    expect(
+      (await store.listPayments('account', 10, undefined, { status: 'completed' })).map(
+        (row) => row.paymentId,
+      ),
+    ).toEqual(['D', 'C', 'A']);
+    expect(
+      (
+        await store.listPayments(
+          'account',
+          10,
+          { paidAt: T1, paymentId: 'C' },
+          { status: 'completed' },
+        )
+      ).map((row) => row.paymentId),
+    ).toEqual(['A']);
+    expect(
+      (await store.listPayments('account', 10, { paidAt: T1, paymentId: 'B' })).map(
+        (row) => row.paymentId,
+      ),
+    ).toEqual(['A']);
+    expect(
+      (await store.listPayments('account', 10, { paidAt: T2, paymentId: 'D' })).map(
+        (row) => row.paymentId,
+      ),
+    ).toEqual(['C', 'B', 'A']);
+  });
+
+  it('filters by an exact paid time without changing the unfiltered list', async () => {
+    const store = new InMemoryWalletStore();
+    await store.upsertPayments([
+      payment({ paymentId: 'T1-a', status: 'completed', paidAt: T1 }),
+      payment({ paymentId: 'T1-b', status: 'pending', paidAt: T1 }),
+      payment({ paymentId: 'T2', status: 'completed', paidAt: T2 }),
+    ]);
+    expect(await store.listPayments('account', 10)).toHaveLength(3);
+    expect(
+      (await store.listPayments('account', 10, undefined, { paidAt: new Date(T1) })).map(
+        (row) => row.paymentId,
+      ),
+    ).toEqual(['T1-b', 'T1-a']);
+    expect(
+      (
+        await store.listPayments('account', 10, undefined, {
+          status: 'completed',
+          paidAt: new Date(T1),
+        })
+      ).map((row) => row.paymentId),
+    ).toEqual(['T1-a']);
+    const after = { paidAt: T1, paymentId: 'T1-b' };
+    expect(
+      (await store.listPayments('account', 10, after, { paidAt: new Date(T1) })).map(
+        (row) => row.paymentId,
+      ),
+    ).toEqual(['T1-a']);
+    expect(
+      (
+        await store.listPayments('account', 10, after, {
+          status: 'completed',
+          paidAt: new Date(T1),
+        })
+      ).map((row) => row.paymentId),
+    ).toEqual(['T1-a']);
+  });
+
   it('advances the staleness watermark on a no-op re-send, so an older different report is ignored', async () => {
     const t0 = new Date('2026-10-01T00:00:00.000Z');
     const t1 = new Date('2026-10-01T00:00:01.000Z');
@@ -631,6 +704,22 @@ describe('InMemoryWalletStore pairing by payment id', () => {
     expect(await only(bothUnknown, 'receiver')).toMatchObject({ category: 'unknown' });
   });
 
+  it('tells the account of every changed row, the paired one of another account included', async () => {
+    const store = new InMemoryWalletStore();
+    const heard: string[] = [];
+    const hear = (accountId: string): number => heard.push(accountId);
+    await store.upsertPayments([bare()], hear);
+    expect(heard).toEqual(['sender']);
+    // The same payment again, and an older observation, change nothing.
+    await store.upsertPayments([bare({ updatedAt: T2 })], hear);
+    await store.upsertPayments([bare({ amountSats: 99, updatedAt: T0 })], hear);
+    expect(heard).toEqual(['sender']);
+    await store.upsertPayments([bare({ amountSats: 22, updatedAt: T2 })], hear);
+    expect(heard).toEqual(['sender', 'sender']);
+    await store.upsertPayments([received({ updatedAt: T2 })], hear);
+    expect(heard).toEqual(['sender', 'sender', 'receiver', 'sender']);
+  });
+
   it('keeps a row its own report resolved while the account kind was looked up', async () => {
     let release: (kind: WalletAccountKind) => void = () => undefined;
     const store = new InMemoryWalletStore(
@@ -685,9 +774,9 @@ describe('PostgresWalletStore', () => {
       Array.from({ length: 20 }, (_, index) => payment({ paymentId: `p${index}` })),
     );
     // One upsert plus one pairing statement per payment.
-    expect(sql.executes).toHaveLength(40);
+    expect(sql.queries).toHaveLength(40);
     expect(
-      sql.executes
+      sql.queries
         .filter((entry) => entry.text.startsWith('INSERT INTO wallet_payment'))
         .map((entry) => entry.params[1]),
     ).toEqual(Array.from({ length: 20 }, (_, index) => `p${index}`));
@@ -702,9 +791,10 @@ describe('PostgresWalletStore', () => {
       text: expect.stringContaining('INSERT INTO wallet_balance_snapshot'),
       params: ['a', 'account', null, 21, T1, T1],
     });
-    expect(sql.executes).toHaveLength(5);
+    expect(sql.executes).toHaveLength(1);
+    expect(sql.queries).toHaveLength(4);
     // The two payments run concurrently: both upserts, then the pairing of each payment id.
-    const pairing = sql.executes.filter((entry) =>
+    const pairing = sql.queries.filter((entry) =>
       entry.text.startsWith('UPDATE wallet_payment AS t'),
     );
     expect(pairing.map((entry) => entry.params)).toEqual([
@@ -712,18 +802,18 @@ describe('PostgresWalletStore', () => {
       [T1, 'b'],
     ]);
     expect(pairing[0]?.text).toContain('WHERE t.payment_id = $2 AND s.payment_id = t.payment_id');
-    expect(sql.executes[1]?.text).toContain('ON CONFLICT (account_id, payment_id) DO UPDATE');
-    expect(sql.executes[1]?.text).toContain('COALESCE(EXCLUDED.invoice, wallet_payment.invoice)');
-    expect(sql.executes[1]?.text).toContain('IS DISTINCT FROM');
-    expect(sql.executes[1]?.text).toContain(
+    expect(sql.queries[0]?.text).toContain('ON CONFLICT (account_id, payment_id) DO UPDATE');
+    expect(sql.queries[0]?.text).toContain('COALESCE(EXCLUDED.invoice, wallet_payment.invoice)');
+    expect(sql.queries[0]?.text).toContain('IS DISTINCT FROM');
+    expect(sql.queries[0]?.text).toContain(
       'WHERE EXCLUDED.last_observed_at >= COALESCE(wallet_payment.last_observed_at, wallet_payment.updated_at)',
     );
-    expect(sql.executes[1]?.text).toContain('last_observed_at = EXCLUDED.last_observed_at');
-    expect(sql.executes[1]?.text).toContain('$17,$17)');
-    expect(sql.executes[1]?.text).toContain(
+    expect(sql.queries[0]?.text).toContain('last_observed_at = EXCLUDED.last_observed_at');
+    expect(sql.queries[0]?.text).toContain('$17,$17)');
+    expect(sql.queries[0]?.text).toContain(
       "category = CASE WHEN (EXCLUDED.category IN ('outside_lightning', 'onchain', 'unknown') AND wallet_payment.category NOT IN ('outside_lightning', 'onchain', 'unknown')) THEN wallet_payment.category ELSE EXCLUDED.category END",
     );
-    expect(sql.executes[1]?.params).toEqual([
+    expect(sql.queries[0]?.params).toEqual([
       'account',
       'a',
       'out',
@@ -744,6 +834,45 @@ describe('PostgresWalletStore', () => {
     ]);
     await store.recordBalance(balance({ id: 'viewer', walletPubkey: VIEWER_KEY }));
     expect(sql.executes.at(-1)?.params).toEqual(['viewer', 'account', VIEWER_KEY, 21, T1, T1]);
+  });
+
+  it('tells of each changed and paired row as soon as it is stored, also when a later write fails', async () => {
+    const stored: Record<string, unknown[] | Error> = {
+      'INSERT new': [{ changed: true }],
+      'UPDATE new': [{ account_id: 'peer' }],
+      'INSERT repeated': [{ changed: false }],
+      'UPDATE repeated': [],
+      'INSERT older': [],
+      'UPDATE older': [],
+      'INSERT halfway': [{ changed: true }],
+      'UPDATE halfway': new Error('sql failed'),
+    };
+    const sql: SqlClient = {
+      query: <T>(text: string, params: readonly unknown[] = []): Promise<T[]> => {
+        const answer = text.startsWith('INSERT')
+          ? stored[`INSERT ${String(params[1])}`]
+          : stored[`UPDATE ${String(params[1])}`];
+        return answer instanceof Error
+          ? Promise.reject(answer)
+          : Promise.resolve((answer ?? []) as T[]);
+      },
+      execute: () => Promise.resolve(),
+    };
+    const store = new PostgresWalletStore(sql);
+    const heard: string[] = [];
+    const hear = (accountId: string): number => heard.push(accountId);
+    await store.upsertPayments([payment({ paymentId: 'new' })], hear);
+    expect(heard).toEqual(['account', 'peer']);
+    await store.upsertPayments(
+      [payment({ paymentId: 'repeated' }), payment({ paymentId: 'older' })],
+      hear,
+    );
+    expect(heard).toEqual(['account', 'peer']);
+    await expect(store.upsertPayments([payment({ paymentId: 'halfway' })], hear)).rejects.toThrow(
+      'sql failed',
+    );
+    expect(heard).toEqual(['account', 'peer', 'account']);
+    await expect(store.upsertPayments([payment({ paymentId: 'new' })])).resolves.toBeUndefined();
   });
 
   it('maps latest balance Date/string timestamps and bigint values, including empty results', async () => {
@@ -902,6 +1031,58 @@ describe('PostgresWalletStore', () => {
     expect(sql.queries[1]?.params).toEqual(['account', 20]);
   });
 
+  it('adds status and keyset predicates with bound Postgres parameters', async () => {
+    const sql = new MockSql();
+    const paidAt = new Date('2026-10-02T00:00:00.000Z');
+    const store = new PostgresWalletStore(sql);
+    await store.listPayments('account', 51, { paidAt, paymentId: 'p' }, { status: 'completed' });
+    expect(sql.queries[0]?.text).toContain(
+      'AND (paid_at < $3 OR (paid_at = $3 AND payment_id COLLATE "C" < $4))',
+    );
+    expect(sql.queries[0]?.text).toContain('status = $5');
+    expect(sql.queries[0]?.params).toEqual(['account', 51, paidAt, 'p', 'completed']);
+    await store.listPayments('account', 51, undefined, { status: 'completed' });
+    expect(sql.queries[1]?.text).not.toContain('paid_at <');
+    expect(sql.queries[1]?.text).toContain('status = $3');
+    expect(sql.queries[1]?.params).toEqual(['account', 51, 'completed']);
+  });
+
+  it('numbers exact paid time and combined filters with and without a keyset', async () => {
+    const sql = new MockSql();
+    const paidAt = new Date('2026-10-02T00:00:00.000Z');
+    const store = new PostgresWalletStore(sql);
+    await store.listPayments('account', 51, undefined, { paidAt });
+    expect(sql.queries[0]?.text).toContain(`paid_at = $3`);
+    expect(sql.queries[0]?.params).toEqual(['account', 51, paidAt]);
+
+    await store.listPayments('account', 51, { paidAt, paymentId: 'p' }, { paidAt });
+    expect(sql.queries[1]?.text).toContain('payment_id COLLATE "C" < $4');
+    expect(sql.queries[1]?.text).toContain(`paid_at = $5`);
+    expect(sql.queries[1]?.params).toEqual(['account', 51, paidAt, 'p', paidAt]);
+
+    await store.listPayments('account', 51, undefined, {
+      status: 'completed',
+      paidAt,
+    });
+    expect(sql.queries[2]?.text).toContain(`status = $3`);
+    expect(sql.queries[2]?.text).toContain(`paid_at = $4`);
+    expect(sql.queries[2]?.params).toEqual(['account', 51, 'completed', paidAt]);
+
+    await store.listPayments(
+      'account',
+      51,
+      { paidAt, paymentId: 'p' },
+      {
+        status: 'completed',
+        paidAt,
+      },
+    );
+    expect(sql.queries[3]?.text).toContain('payment_id COLLATE "C" < $4');
+    expect(sql.queries[3]?.text).toContain(`status = $5`);
+    expect(sql.queries[3]?.text).toContain(`paid_at = $6`);
+    expect(sql.queries[3]?.params).toEqual(['account', 51, paidAt, 'p', 'completed', paidAt]);
+  });
+
   it('never binds secret-shaped optional values after the real report parser filters them', async () => {
     const phrase = 'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda omega';
     const nsec = `nsec1${'q'.repeat(58)}`;
@@ -943,7 +1124,8 @@ describe('PostgresWalletStore', () => {
         updatedAt: T2,
       })),
     );
-    const serialised = JSON.stringify(sql.executes.flatMap((entry) => entry.params));
+    expect(sql.queries).toHaveLength(2);
+    const serialised = JSON.stringify(sql.queries.flatMap((entry) => entry.params));
     for (const secret of [
       phrase,
       nsec,
