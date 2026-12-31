@@ -6898,6 +6898,11 @@ any of these fields are all stored. Rows stored before this rule have random
 ids; duplicates among them stay, and such an event gets one more row when it
 is sent again.
 
+Decision (2026-12-30): events of one account that agree in all of these fields,
+down to the millisecond, count as one event, even when they come from two
+separate actions, for example in two open tabs. The app sends no event id, so
+the api cannot tell them from a resend.
+
 **Storage.** `member_event` (`docs/schema/member_event.sql`), migrated at boot when `DATABASE_URL` is set and covered by `db_change`; in memory otherwise.
 
 **Response** `200` `{ "accepted": 3, "dropped": 1 }`. `accepted` counts the
