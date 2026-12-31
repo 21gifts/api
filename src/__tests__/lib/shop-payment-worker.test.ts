@@ -2055,6 +2055,8 @@ describe('after the duties', () => {
     await open(h, { nextSettleAt: null });
     const quote = String((await callback(h, 'Spark', 'BTC')).body['quote']);
     await prove(h, { quote, method: 'Spark', asset: 'BTC', tx: TRANSFER });
+    // The first run of a process only catches up; what a later one decides is a defect.
+    await runShopPaymentTick(h.shop, 2, h.v2);
     sendSpark(h, { createdAt: new Date(T0) });
     h.clock.now += 60_000;
     await runShopPaymentTick(h.shop, 2);
