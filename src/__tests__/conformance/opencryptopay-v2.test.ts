@@ -4,7 +4,7 @@
  *
  * The set is a copy, byte for byte, of `spec/v2-conformance.json` of
  * `openCryptoPay/landingPage` at commit
- * `1a68a36a6fd044cb40d441270b5d82b4248c1b29`. A newer set replaces the file
+ * `177520d08058ab464aadecf53dda595f68a70916` (pull request 115, set 0.6.2). A newer set replaces the file
  * and the hash below.
  */
 
@@ -15,7 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runCase, type ConformanceCase, type ConformanceSet } from './runner';
 import { openWorld, type EvmPair } from './world';
 
-const SET_SHA256 = '3aa2260371bdf3e5e5ba53de0aa1b214ec6517918d3be209bd5e6680ad74d04c';
+const SET_SHA256 = 'ef030e5142f24a738d4e156ec606cbb01e5955df97eb5d1379fddc418bf226d2';
 const file = readFileSync(
   fileURLToPath(new URL('./opencryptopay-v2-conformance.json', import.meta.url)),
 );
@@ -64,7 +64,7 @@ describe('OpenCryptoPay v2 conformance set', () => {
 
   it('is the pinned set, unchanged', () => {
     expect(createHash('sha256').update(file).digest('hex')).toBe(SET_SHA256);
-    expect(set.version).toBe('0.4.0');
+    expect(set.version).toBe('0.6.2');
     const ids = new Set(cases.map((row) => row.id));
     expect(Object.keys({ ...MISSING_HOOKS, ...WARNINGS }).filter((id) => !ids.has(id))).toEqual([]);
     expect(Object.keys(MISSING_FIXTURES).filter((name) => !(name in set.fixtures))).toEqual([]);

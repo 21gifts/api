@@ -22,7 +22,6 @@ import { wellKnownRoutes } from '@/routes/well-known';
 import { resolveWriteSet, writeRelayUrls } from '@/lib/nostr/relays';
 import { PAYMENT_ID } from '@/__tests__/helpers/shop-proof-fixture';
 import {
-  PAYMENT_QUOTE,
   SHOP,
   USER,
   open,
@@ -633,7 +632,7 @@ describe('GET /.well-known/lnurlp/:username with shop payments', () => {
         version: 2,
         id: USER,
         quote: {
-          id: expect.stringMatching(new RegExp(`^${PAYMENT_QUOTE}\\.`)),
+          id: expect.stringMatching(new RegExp(`^${PAYMENT_ID}\\.`)),
           payment: PAYMENT_ID,
         },
       });

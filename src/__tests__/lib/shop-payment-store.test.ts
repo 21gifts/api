@@ -62,7 +62,7 @@ function payment(partial: Partial<ShopPayment> = {}): ShopPayment {
     closedAt: null,
     metadata: null,
     walletPubkey: null,
-    v2QuoteId: null,
+    v2QuoteKey: null,
     paidBy: null,
     ...partial,
   };
@@ -1107,9 +1107,7 @@ describe('InMemoryShopPaymentStore', () => {
 
   it('details: one open row per scan, method, and asset; v1 readers never list them', async () => {
     await run(async (tx) => {
-      await tx.insertPayment(payment({ v2QuoteId: uid(0x701) }));
-      expect((await tx.paymentForV2Quote(uid(0x701)))?.id).toBe(uid(1));
-      expect(await tx.paymentForV2Quote(uid(0x702))).toBeNull();
+      await tx.insertPayment(payment({ v2QuoteKey: uid(0x701) }));
       expect(await tx.insertDetails(details())).toBe(true);
       expect(await tx.insertDetails(details({ id: uid(0x602) }))).toBe(false);
       expect(await tx.insertDetails(details({ id: uid(0x603), method: 'Lightning' }))).toBe(true);
@@ -1270,7 +1268,7 @@ function paymentSqlRow(overrides: Record<string, unknown> = {}): Record<string, 
     closed_at: null,
     metadata: null,
     wallet_pubkey: null,
-    v2_quote_id: null,
+    v2_quote_key: null,
     paid_by: null,
     ...overrides,
   };
@@ -2080,10 +2078,9 @@ describe('PostgresShopPaymentStore', () => {
       expect(await t.insertDetails(details())).toBe(false);
       expect(await t.getDetails(uid(0x601))).toBeNull();
       expect(await t.getDetails('nope')).toBeNull();
-      expect(await t.paymentForV2Quote('nope')).toBeNull();
-      tx.respond = () => [paymentSqlRow({ v2_quote_id: uid(0x701), paid_by: 'spark' })];
-      expect(await t.paymentForV2Quote(uid(0x701))).toEqual(
-        payment({ v2QuoteId: uid(0x701), paidBy: 'spark' }),
+      tx.respond = () => [paymentSqlRow({ v2_quote_key: uid(0x701), paid_by: 'spark' })];
+      expect(await t.getPayment(uid(1))).toEqual(
+        payment({ v2QuoteKey: uid(0x701), paidBy: 'spark' }),
       );
     });
     expect(tx.calls).toHaveLength(7);
@@ -2108,7 +2105,6 @@ describe('PostgresShopPaymentStore', () => {
       text: 'UPDATE shop_quote SET closed_at = $2 WHERE id = $1 AND version = 2 AND closed_at IS NULL',
       params: [uid(0x601), ISO(5)],
     });
-    expect(tx.calls[6]?.text).toMatch(/WHERE v2_quote_id = \$1/);
   });
 
   it('Spark proofs: insert, read by payment and transfer, update under a savepoint, and due', async () => {

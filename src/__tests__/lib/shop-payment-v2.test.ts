@@ -37,7 +37,7 @@ import {
 import {
   METADATA,
   OTHER_SCAN_QUOTE,
-  PAYMENT_QUOTE,
+  QUOTE_KEY,
   SCAN_QUOTE,
   SHOP,
   TRANSFER,
@@ -49,6 +49,7 @@ import {
   query,
   read,
   scan,
+  scanQuote,
   stored,
   v2Harness,
   type V2Harness,
@@ -184,7 +185,7 @@ describe('scan', () => {
         possibleStandards: ['OpenCryptoPay'],
         recipient: { name: 'Corner Shop' },
         quote: {
-          id: expect.stringMatching(new RegExp(`^${PAYMENT_QUOTE}\\.[0-9a-f-]{36}$`)),
+          id: expect.stringMatching(new RegExp(`^${PAYMENT_ID}\\.[0-9a-f-]{36}\\.[0-9a-f]{32}$`)),
           expiration: WINDOW_END,
           payment: PAYMENT_ID,
         },
@@ -260,18 +261,20 @@ describe('scan', () => {
       ids.add(id);
     }
     expect(ids.size).toBe(5);
+    // The key that signs them is in no answer.
+    expect([...ids].join()).not.toContain(QUOTE_KEY);
     for (const quote of ids) {
       expect((await callback(h, 'Lightning', 'BTC', { quote })).status).toBe(200);
     }
   });
 
-  it('serves a payment opened before the deployment without Lightning and gives it one quote part', async () => {
+  it('serves a payment opened before the deployment without Lightning and gives it one quote key', async () => {
     const h = v2Harness();
-    await open(h, { metadata: null, walletPubkey: null, v2QuoteId: null });
+    await open(h, { metadata: null, walletPubkey: null, v2QuoteKey: null });
     const [first, second] = await Promise.all([scan(h), scan(h)]);
-    const { v2QuoteId } = await stored(h);
+    const { v2QuoteKey } = await stored(h);
     const quotes = [first, second].map(({ body }) => (body['quote'] as { id: string }).id);
-    expect(quotes.map((id) => id.split('.')[0])).toEqual([v2QuoteId, v2QuoteId]);
+    expect(quotes).toEqual(quotes.map((id) => scanQuote(id.split('.')[1]!, v2QuoteKey!)));
     expect(first.body).toMatchObject({
       metadata: '[["text/plain","Corner Shop"]]',
       quote: { expiration: WINDOW_END },
@@ -289,16 +292,15 @@ describe('scan', () => {
     });
   });
 
-  it('keeps the quote part another container stored first', async () => {
+  it('keeps the quote key another container stored first', async () => {
     const h = v2Harness();
-    await open(h, { v2QuoteId: null });
+    await open(h, { v2QuoteKey: null });
     hookTx(h, 'lockPayment', async (tx, id: string) => {
-      await tx.updatePayment(id, {}, { v2QuoteId: uid(0x777) });
+      await tx.updatePayment(id, {}, { v2QuoteKey: uid(0x777) });
       return tx.lockPayment(id);
     });
-    expect((await scan(h)).body).toMatchObject({
-      quote: { id: expect.stringMatching(new RegExp(`^${uid(0x777)}\\.`)) },
-    });
+    const { id } = (await scan(h)).body['quote'] as { id: string };
+    expect(id).toBe(scanQuote(id.split('.')[1]!, uid(0x777)));
   });
 
   it('answers NO_PENDING_PAYMENT with the link fields', async () => {
@@ -422,6 +424,20 @@ describe('scan', () => {
       field: 'method',
     });
   });
+
+  it('checks the parameters of the simplified flow before it waits or finds nothing pending', async () => {
+    const h = v2Harness();
+    const opened = vi.spyOn(h.store, 'transaction');
+    expect(await scan(h, { method: 'Lightning', timeout: '10' })).toMatchObject({
+      status: 400,
+      body: { code: 'INVALID_REQUEST', field: 'asset' },
+    });
+    expect(opened).not.toHaveBeenCalled();
+    expect(await scan(h, { method: 'Lightning', asset: 'BTC' })).toMatchObject({
+      status: 404,
+      body: { code: 'NO_PENDING_PAYMENT', standard: 'OpenCryptoPay' },
+    });
+  });
 });
 
 describe('callback', () => {
@@ -458,10 +474,15 @@ describe('callback', () => {
     for (const quote of [
       uid(9),
       QUOTE_ID,
-      PAYMENT_QUOTE,
-      `${PAYMENT_QUOTE}.x`,
-      `${uid(9)}.${uid(8)}`,
+      PAYMENT_ID,
+      `${PAYMENT_ID}.${uid(8)}`,
+      // Never issued: another scan part, another code, another key.
+      SCAN_QUOTE.replace(uid(0x5a1), uid(8)),
+      `${SCAN_QUOTE.slice(0, -32)}${'0'.repeat(32)}`,
+      scanQuote(uid(0x5a1), uid(8)),
+      SCAN_QUOTE.toUpperCase(),
       `${SCAN_QUOTE}.${uid(8)}`,
+      scanQuote(uid(0x5a1), QUOTE_KEY, uid(9)),
     ]) {
       expect(await callback(h, 'Lightning', 'BTC', { quote })).toMatchObject(expired);
     }
@@ -470,6 +491,15 @@ describe('callback', () => {
     ).toMatchObject(expired);
     h.clock.now = T0 + 300_000;
     expect(await callback(h, 'Lightning', 'BTC')).toMatchObject(expired);
+  });
+
+  it('issues nothing for a payment that never had a v2 scan', async () => {
+    const h = v2Harness();
+    await open(h, { v2QuoteKey: null });
+    expect(await callback(h, 'Lightning', 'BTC')).toMatchObject({
+      status: 404,
+      body: { code: 'QUOTE_EXPIRED' },
+    });
   });
 
   it('answers PAYMENT_NOT_PENDING once accepted, paid, or ended, also for unknown methods and repeats', async () => {
@@ -787,7 +817,7 @@ describe('callback', () => {
   it('limits the Lightning and Spark details of one payment over all scans', async () => {
     const h = v2Harness();
     await open(h);
-    const quote = (n: number): string => `${PAYMENT_QUOTE}.${uid(0x2000 + n)}`;
+    const quote = (n: number): string => scanQuote(uid(0x2000 + n));
     for (let n = 0; n < SHOP_V2_MAX_LOCAL_DETAILS; n += 1) {
       const method = n % 2 === 0 ? 'Lightning' : 'Spark';
       expect((await callback(h, method, 'BTC', { quote: quote(n) })).status).toBe(200);
@@ -819,7 +849,7 @@ describe('callback', () => {
 });
 
 describe('paymentSeen', () => {
-  it('counts a verified transfer in bounds without a final loss, and a settling Spark transfer', async () => {
+  it('counts a verified transfer in bounds without a final loss, a signed transaction, and a settling Spark transfer', async () => {
     const h = v2Harness();
     await open(h);
     await v1Quote(h);
@@ -841,7 +871,14 @@ describe('paymentSeen', () => {
         ),
       );
     };
-    await add({ logIndex: null, source: 'hex', rawHex: 'ab' });
+    await add({ logIndex: null, source: 'detected' });
+    await add({
+      logIndex: null,
+      source: 'hex',
+      rawHex: 'ab',
+      result: 'refused',
+      refusal: 'hex_rejected',
+    });
     await add({ result: 'refunded', providerOrder: 'o1' });
     await add({ result: 'failed', providerOrder: 'o2' });
     await add({ result: 'refused', refusal: 'mismatch' });
@@ -851,6 +888,14 @@ describe('paymentSeen', () => {
     expect(await seen()).toBe(false);
     await add({ offerId: OFFER_USDT });
     expect(await seen()).toBe(true);
+    // The api broadcast it: seen before any block has it.
+    const sent = v2Harness();
+    await open(sent);
+    await v1Quote(sent);
+    await sent.store.transaction((tx) =>
+      tx.insertProof(proofRow({ logIndex: null, source: 'hex', rawHex: 'ab' })),
+    );
+    expect(await sent.store.transaction((tx) => paymentSeen(tx, PAYMENT_ID))).toBe(true);
   });
 });
 

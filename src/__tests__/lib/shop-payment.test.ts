@@ -508,7 +508,7 @@ function paymentRow(over: Partial<ShopPayment> = {}): ShopPayment {
     closedAt: null,
     metadata: null,
     walletPubkey: null,
-    v2QuoteId: null,
+    v2QuoteKey: null,
     paidBy: null,
     ...over,
   };
@@ -3131,7 +3131,7 @@ describe('creation procedure steps 1–8 (Creation procedure, By the payer, By a
     expect(await payerPayment(h)).toMatchObject({
       metadata: METADATA,
       walletPubkey: pubkeyFor(ACCOUNT_ID),
-      v2QuoteId: expect.any(String),
+      v2QuoteKey: expect.any(String),
       paidBy: null,
     });
     expect(eventsNamed('shop.alert.description_hash')).toEqual([]);
@@ -5539,7 +5539,7 @@ describe('callback order table (Callback)', () => {
     );
     expect(wrong).toEqual({
       status: 400,
-      json: { status: 'ERROR', reason: 'Amount does not match this payment' },
+      json: shopErrorBody(400, 'Amount does not match this payment'),
     });
     clock = T0 + 300_000;
     const none = await responseJson(
@@ -5553,7 +5553,7 @@ describe('callback order table (Callback)', () => {
     );
     expect(none).toEqual({
       status: 404,
-      json: { status: 'ERROR', reason: 'No pending payment found' },
+      json: shopErrorBody(404, 'No pending payment found'),
     });
     expect(h.net.issued).toHaveLength(1);
   });

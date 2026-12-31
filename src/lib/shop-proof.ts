@@ -150,7 +150,15 @@ export interface ShopProofCandidate {
   transferAmount: string | null;
   /** The Orchestra order the orders duty found, or `null`. */
   order: { orderId: string; status: string } | null;
+  /**
+   * Asked under the payment's lock before a new row is inserted; `false`
+   * inserts nothing and rejects with {@link ProofRefusedError}.
+   */
+  mayStore?: (tx: ShopTx) => Promise<boolean>;
 }
+
+/** Thrown out of the insert of a proof that may not be stored any more. */
+class ProofRefusedError extends Error {}
 
 /** Result of {@link storeProof}. */
 export interface StoredShopProof {
@@ -839,6 +847,7 @@ async function mergeOrderHolder(
  * @param shop - Service (store, ids, clock).
  * @param candidate - The verified deposit.
  * @returns The stored row and whether this call inserted it.
+ * @throws ProofRefusedError when `candidate.mayStore` answers `false`.
  */
 export function storeProof(
   shop: ShopPayments,
@@ -884,6 +893,9 @@ export function storeProof(
         proof = await applyProofOrder(tx, proof, candidate.order, nowMs, 'filling');
       }
       return { proof, created: false };
+    }
+    if (candidate.mayStore !== undefined && !(await candidate.mayStore(tx))) {
+      throw new ProofRefusedError();
     }
     const row: ShopProof = {
       id: shop.newId(),
@@ -1756,6 +1768,8 @@ export type ShopNewProofOutcome =
  * @param form - Parsed proof form.
  * @param url - RPC endpoint.
  * @param deadlineMs - Request deadline.
+ * @param mayStore - Asked under the payment's lock right before a signed
+ *   transaction is stored and broadcast; `false` rejects it.
  * @returns The stored proof, or why nothing was stored.
  */
 export function newEvmProof(
@@ -1766,10 +1780,11 @@ export function newEvmProof(
   form: ShopProofForm,
   url: string,
   deadlineMs: number,
+  mayStore?: (tx: ShopTx) => Promise<boolean>,
 ): Promise<ShopNewProofOutcome> {
   return form.kind === 'tx'
     ? newTxProof(shop, context, method, asset, form.hash, url, deadlineMs)
-    : newHexProof(shop, context, method, asset, form, url, deadlineMs);
+    : newHexProof(shop, context, method, asset, form, url, deadlineMs, mayStore);
 }
 
 /**
@@ -1848,6 +1863,7 @@ async function newTxProof(
  * @param form - Parsed `hex` form.
  * @param url - RPC endpoint.
  * @param deadlineMs - Request deadline.
+ * @param mayStore - See {@link newEvmProof}.
  * @returns The outcome.
  */
 async function newHexProof(
@@ -1858,6 +1874,7 @@ async function newHexProof(
   form: Extract<ShopProofForm, { kind: 'hex' }>,
   url: string,
   deadlineMs: number,
+  mayStore: ((tx: ShopTx) => Promise<boolean>) | undefined,
 ): Promise<ShopNewProofOutcome> {
   const verified = await verifyHexProof(shop, {
     quoteOffers: context.offers,
@@ -1873,7 +1890,7 @@ async function newHexProof(
   if (verified.kind === 'unavailable') {
     return { kind: 'unavailable' };
   }
-  const { proof, created } = await storeProof(shop, {
+  const stored = await storeProof(shop, {
     offer: verified.offer,
     paymentId: context.payment.id,
     source: 'hex',
@@ -1883,7 +1900,17 @@ async function newHexProof(
     rawHex: form.rawHex,
     transferAmount: verified.offer.amountIn,
     order: null,
+    ...(mayStore === undefined ? {} : { mayStore }),
+  }).catch((error: unknown) => {
+    if (error instanceof ProofRefusedError) {
+      return null;
+    }
+    throw error;
   });
+  if (stored === null) {
+    return { kind: 'rejected' };
+  }
+  const { proof, created } = stored;
   /* v8 ignore next 7 -- findRepeat already answered every row of this quote with this hash */
   if (!created) {
     return {

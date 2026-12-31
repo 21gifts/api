@@ -107,12 +107,11 @@ export interface ShopPayment {
   /** The shop's Spark identity key when the BOLT11 was minted, or `null` as above. */
   walletPubkey: string | null;
   /**
-   * First part of every OpenCryptoPay v2 scan quote of the payment (each v2
-   * pay request adds its own second part; they expire at
-   * {@link ShopPayment.windowEndsAt}), or `null` until the first v2 scan of a
-   * payment that was opened without one.
+   * Random secret that signs the payment's OpenCryptoPay v2 scan quotes (they
+   * expire at {@link ShopPayment.windowEndsAt}), or `null` until the first v2
+   * scan of a payment that was opened without one. No answer contains it.
    */
-  v2QuoteId: string | null;
+  v2QuoteKey: string | null;
   /** How a `paid` payment was paid, or `null` (not paid, or paid before the column existed). */
   paidBy: ShopPaidBy | null;
 }
@@ -131,7 +130,7 @@ export interface ShopDetails {
   paymentId: string;
   /**
    * The scan the details belong to: the second part of its `quote.id`, or
-   * {@link ShopPayment.v2QuoteId} for the simplified flow.
+   * the payment's id for the simplified flow.
    */
   scanId: string;
   /** Method name as the registry writes it. */
@@ -372,7 +371,7 @@ export type ShopPaymentPatch = Partial<
     | 'paidAt'
     | 'endedAt'
     | 'closedAt'
-    | 'v2QuoteId'
+    | 'v2QuoteKey'
     | 'paidBy'
   >
 >;
@@ -602,8 +601,6 @@ export interface ShopTx {
   /** Lookup rows due at `nowMs`, at most `limit`. */
   dueLookups(nowMs: number, limit: number): Promise<ShopProofLookup[]>;
 
-  /** The payment of a v2 scan quote, or `null`. */
-  paymentForV2Quote(quoteId: string): Promise<ShopPayment | null>;
   /**
    * Insert v2 transaction details.
    *
@@ -804,11 +801,9 @@ export const SHOP_PAYMENT_SCHEMA_SQL: readonly string[] = [
   ON shop_proof_lookup (next_try_at) WHERE done_at IS NULL`,
   `ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS metadata text`,
   `ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS wallet_pubkey text`,
-  `ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS v2_quote_id uuid`,
+  `ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS v2_quote_key uuid`,
   `ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS paid_by text
   CHECK (paid_by IN ('lightning', 'spark'))`,
-  `CREATE UNIQUE INDEX IF NOT EXISTS shop_payment_v2_quote_idx
-  ON shop_payment (v2_quote_id) WHERE v2_quote_id IS NOT NULL`,
   `CREATE INDEX IF NOT EXISTS shop_payment_settle_due_idx
   ON shop_payment (next_settle_at) WHERE next_settle_at IS NOT NULL AND closed_at IS NULL`,
   `ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS version smallint NOT NULL DEFAULT 1
@@ -1504,11 +1499,6 @@ class InMemoryShopTx implements ShopTx {
     );
   }
 
-  /** A copy of the scan quote's payment, or `null`. */
-  async paymentForV2Quote(quoteId: string): Promise<ShopPayment | null> {
-    return this.#payment((row) => row.v2QuoteId === quoteId);
-  }
-
   /** Store a copy unless open details of the scan, method, and asset exist. */
   async insertDetails(row: ShopDetails): Promise<boolean> {
     if (
@@ -1747,7 +1737,7 @@ interface PaymentSqlRow {
   closed_at: SqlTime | null;
   metadata: string | null;
   wallet_pubkey: string | null;
-  v2_quote_id: string | null;
+  v2_quote_key: string | null;
   paid_by: string | null;
 }
 
@@ -1867,7 +1857,7 @@ const PAYMENT_COLUMNS =
   'id, account_id, amount_sats, pos_charge_id, bolt11, payment_hash, bolt11_expires_at, status, ' +
   'end_reason, window_ends_at, replacements, next_settle_at, next_history_at, history_offset, ' +
   'successor_wait_until, created_at, accepted_at, paid_at, ended_at, closed_at, metadata, ' +
-  'wallet_pubkey, v2_quote_id, paid_by';
+  'wallet_pubkey, v2_quote_key, paid_by';
 /** Columns of `shop_quote` for v2 details (`version` is 2). */
 const DETAILS_COLUMNS = 'id, payment_id, method, asset, expires_at, created_at, closed_at, scan_id';
 /** Columns of `shop_spark_proof`. */
@@ -1906,7 +1896,7 @@ const PAYMENT_PATCH_COLUMNS: Readonly<Record<keyof ShopPaymentPatch, string>> = 
   paidAt: 'paid_at',
   endedAt: 'ended_at',
   closedAt: 'closed_at',
-  v2QuoteId: 'v2_quote_id',
+  v2QuoteKey: 'v2_quote_key',
   paidBy: 'paid_by',
 };
 
@@ -2038,7 +2028,7 @@ function mapPayment(row: PaymentSqlRow): ShopPayment {
     closedAt: asMaybeDate(row.closed_at),
     metadata: row.metadata,
     walletPubkey: row.wallet_pubkey,
-    v2QuoteId: row.v2_quote_id,
+    v2QuoteKey: row.v2_quote_key,
     paidBy: row.paid_by as ShopPaidBy | null,
   };
 }
@@ -2397,7 +2387,7 @@ class PostgresShopTx implements ShopTx {
       row.closedAt,
       row.metadata,
       row.walletPubkey,
-      row.v2QuoteId,
+      row.v2QuoteKey,
       row.paidBy,
     ];
     const rows = await this.#tx.query<{ id: string }>(
@@ -2875,11 +2865,6 @@ LIMIT $2`,
       [new Date(nowMs).toISOString(), limit],
     );
     return rows.map(mapLookup);
-  }
-
-  /** The scan quote's payment, or `null`; a malformed id runs no query. */
-  async paymentForV2Quote(quoteId: string): Promise<ShopPayment | null> {
-    return UUID_PATTERN.test(quoteId) ? this.#onePayment('v2_quote_id = $1', quoteId) : null;
   }
 
   /** `INSERT … ON CONFLICT DO NOTHING RETURNING id` with `version` 2 and no served amounts. */

@@ -156,14 +156,17 @@ export async function handleShopProofV2(
   if (details === null) {
     return null;
   }
-  if (context.payment.accountId !== account.id) {
+  // After the proof window no recorded result answers either; the watcher and
+  // the safety net still finish an undecided payment.
+  if (
+    context.payment.accountId !== account.id ||
+    startMs >= details.expiresAt.getTime() + SHOP_V2_PROOF_WINDOW_MS
+  ) {
     return refuse('QUOTE_EXPIRED');
   }
   const invalid = invalidProofField(query, details);
   if (invalid !== null) {
-    return startMs >= details.expiresAt.getTime() + SHOP_V2_PROOF_WINDOW_MS
-      ? refuse('QUOTE_EXPIRED')
-      : refuse('INVALID_REQUEST', invalid);
+    return refuse('INVALID_REQUEST', invalid);
   }
   return details.method === 'Spark'
     ? sparkProof(v2, context, details, query['tx']![0]!, overLimit ? null : deadlineMs)
@@ -258,12 +261,12 @@ async function recordHash(
 }
 
 /**
- * A proof of an EVM method. A recorded result wins over every other rule; a
- * hash is accepted until the proof window ends, a `hex` transaction only when
- * the api received it before `expiryDate`. A signed transaction is not
- * broadcast once the payment is paid, ended, or being paid another way; for
- * a payment that was already completed it is a double payment and rejected,
- * also after `expiryDate`.
+ * A proof of an EVM method inside its proof window. A recorded result wins
+ * over every other rule; a hash is accepted until the window ends, a `hex`
+ * transaction only when the api received it before `expiryDate`. A signed
+ * transaction is not broadcast once the payment is paid, ended, or being paid
+ * another way; when another payment completed it or is being confirmed, the
+ * transaction is rejected, also after `expiryDate`.
  *
  * @param v2 - Service.
  * @param context - Quote context.
@@ -309,23 +312,21 @@ async function evmProof(
   if (deadlineMs === null) {
     return shopV2Error('RATE_LIMITED', { retryAfter: SHOP_V2_RETRY_SECONDS });
   }
-  const nowMs = shop.deps.now();
-  const expiresMs = details.expiresAt.getTime();
-  if (nowMs >= expiresMs + SHOP_V2_PROOF_WINDOW_MS) {
-    return shopV2Error('QUOTE_EXPIRED');
-  }
   if (form.kind === 'hex') {
     const other = await shop.store.transaction(async (tx) => {
       const status = (await tx.getPayment(context.payment.id))?.status;
       return {
-        completed: status === 'accepted' || status === 'paid',
-        blocked: status !== 'open' || (await paymentSeen(tx, context.payment.id)),
+        ended: status !== 'open',
+        paid:
+          status === 'accepted' ||
+          status === 'paid' ||
+          (await paymentSeen(tx, context.payment.id)),
       };
     });
-    if (!other.completed && lookup === null && nowMs >= expiresMs) {
+    if (!other.paid && lookup === null && shop.deps.now() >= details.expiresAt.getTime()) {
       return shopV2Error('QUOTE_EXPIRED');
     }
-    if (other.blocked) {
+    if (other.paid || other.ended) {
       await recordHash(v2, context, details, method.chainId, form.hash, true);
       return answer(v2, details.id, { kind: 'rejected' });
     }
@@ -334,7 +335,20 @@ async function evmProof(
     await recordHash(v2, context, details, method.chainId, form.hash, false);
     return answer(v2, details.id, { kind: 'pending' });
   }
-  const outcome = await newEvmProof(shop, context, method, details.asset, form, url, deadlineMs);
+  // Again under the payment's lock: the verification above took RPC time.
+  const mayStore = async (tx: ShopTx): Promise<boolean> =>
+    (await tx.getPayment(context.payment.id))?.status === 'open' &&
+    !(await paymentSeen(tx, context.payment.id));
+  const outcome = await newEvmProof(
+    shop,
+    context,
+    method,
+    details.asset,
+    form,
+    url,
+    deadlineMs,
+    mayStore,
+  );
   switch (outcome.kind) {
     case 'proof': {
       const verdict = await verdictOf(outcome.proof);
@@ -640,12 +654,6 @@ async function sparkProof(
   }
   if (deadlineMs === null) {
     return shopV2Error('RATE_LIMITED', { retryAfter: SHOP_V2_RETRY_SECONDS });
-  }
-  if (
-    known?.status !== 'settling' &&
-    v2.shop.deps.now() >= details.expiresAt.getTime() + SHOP_V2_PROOF_WINDOW_MS
-  ) {
-    return shopV2Error('QUOTE_EXPIRED');
   }
   return answer(
     v2,

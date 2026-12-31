@@ -138,16 +138,14 @@ CREATE TABLE IF NOT EXISTS shop_proof_lookup (
 CREATE INDEX IF NOT EXISTS shop_proof_lookup_due_idx
   ON shop_proof_lookup (next_try_at) WHERE done_at IS NULL;
 
--- OpenCryptoPay v2: the BOLT11's metadata and wallet, the first part
--- of its scan quotes, and how it was paid. Issued details are shop_quote rows
+-- OpenCryptoPay v2: the BOLT11's metadata and wallet, the secret that
+-- signs its scan quotes, and how it was paid. Issued details are shop_quote rows
 -- with version 2; scan_id is the second part of the scan quote they belong to.
 ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS metadata text;
 ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS wallet_pubkey text;
-ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS v2_quote_id uuid;
+ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS v2_quote_key uuid;
 ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS paid_by text
   CHECK (paid_by IN ('lightning', 'spark'));
-CREATE UNIQUE INDEX IF NOT EXISTS shop_payment_v2_quote_idx
-  ON shop_payment (v2_quote_id) WHERE v2_quote_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS shop_payment_settle_due_idx
   ON shop_payment (next_settle_at) WHERE next_settle_at IS NOT NULL AND closed_at IS NULL;
 ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS version smallint NOT NULL DEFAULT 1

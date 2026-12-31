@@ -1595,7 +1595,7 @@ v1 case in `docs/response-times.csv`; the text asks for 100 ms.
 
 | Field or case                              | Rule here                                                                                                                                                                                                                                              |
 | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `quote`                                    | `<payment part>.<scan part>`. The payment part is chosen when the payment is inserted (`shop_payment.v2_quote_id`). Every answer makes up its own random scan part, so each has its own `id` and nothing is written. `expiration` is `window_ends_at`. |
+| `quote`                                    | `<payment part>.<scan part>`. The payment part is chosen when the payment is inserted (`shop_payment.v2_quote_key`). Every answer makes up its own random scan part, so each has its own `id` and nothing is written. `expiration` is `window_ends_at`. |
 | `metadata`                                 | The string of the wallet's pay request at the mint, stored on the payment. The BOLT11 commits to it.                                                                                                                                                   |
 | `requestedAmount`                          | BTC, as in v1.                                                                                                                                                                                                                                         |
 | Lightning                                  | Available with its amount, `minSendable`, and `maxSendable`.                                                                                                                                                                                           |
@@ -1851,7 +1851,7 @@ default. For the seconds of the overlap it can read a row of issued v2
 details as a quote of the payment; such a row has no `transferAmounts`
 entries, and the next fetch at the new container answers from the version
 1 rows alone. A payment it opened has no metadata, no wallet key, and no
-`v2_quote_id`; [Scan](#scan) states how v2 answers for it.
+`v2_quote_key`; [Scan](#scan) states how v2 answers for it.
 
 ```sql
 CREATE TABLE IF NOT EXISTS shop_payment (
@@ -1990,11 +1990,9 @@ CREATE INDEX IF NOT EXISTS shop_proof_lookup_due_idx
 -- its scan quotes, and how it was paid. Issued details are shop_quote rows with version 2.
 ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS metadata text;
 ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS wallet_pubkey text;
-ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS v2_quote_id uuid;
+ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS v2_quote_key uuid;
 ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS paid_by text
   CHECK (paid_by IN ('lightning', 'spark'));
-CREATE UNIQUE INDEX IF NOT EXISTS shop_payment_v2_quote_idx
-  ON shop_payment (v2_quote_id) WHERE v2_quote_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS shop_payment_settle_due_idx
   ON shop_payment (next_settle_at) WHERE next_settle_at IS NOT NULL AND closed_at IS NULL;
 ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS version smallint NOT NULL DEFAULT 1

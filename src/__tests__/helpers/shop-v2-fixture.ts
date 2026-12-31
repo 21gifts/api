@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { vi, type Mock } from 'vitest';
 import type { Account } from '@/lib/auth/store';
 import { erc20TransferData } from '@/lib/evm-transfer';
@@ -22,14 +23,28 @@ import { WALLET_PUBKEY } from './wallet-lnurl';
 
 /** Username of the v2 shop. */
 export const USER = 'shop';
-/** `v2QuoteId` of the seeded payment, the first part of its scan quotes. */
-export const PAYMENT_QUOTE = uid(0x501);
-/** Second part of the scan quote the tests use. */
+/** `v2QuoteKey` of the seeded payment, the secret of its scan quotes. */
+export const QUOTE_KEY = uid(0x501);
+
+/**
+ * A v2 scan quote as the api issues it.
+ *
+ * @param scanId - Its scan part.
+ * @param key - `v2QuoteKey` of the payment.
+ * @param paymentId - The payment.
+ * @returns The quote.
+ */
+export function scanQuote(scanId: string, key = QUOTE_KEY, paymentId = PAYMENT_ID): string {
+  const issued = `${paymentId}.${scanId}`;
+  return `${issued}.${createHmac('sha256', key).update(issued).digest('hex').slice(0, 32)}`;
+}
+
+/** Scan part of the scan quote the tests use. */
 export const SCAN_ID = uid(0x5a1);
 /** A v2 scan quote of the seeded payment. */
-export const SCAN_QUOTE = `${PAYMENT_QUOTE}.${SCAN_ID}`;
+export const SCAN_QUOTE = scanQuote(SCAN_ID);
 /** A scan quote of another scan of the seeded payment. */
-export const OTHER_SCAN_QUOTE = `${PAYMENT_QUOTE}.${uid(0x5a2)}`;
+export const OTHER_SCAN_QUOTE = scanQuote(uid(0x5a2));
 /** Metadata string of the seeded payment. */
 export const METADATA = '[["text/plain","Pay to Corner Shop"]]';
 /** BNB Chain RPC endpoint (tokens with 18 decimals). */
@@ -160,7 +175,7 @@ export async function open(h: V2Harness, over: Partial<ShopPayment> = {}): Promi
   const row = paymentRow({
     metadata: METADATA,
     walletPubkey: WALLET_PUBKEY,
-    v2QuoteId: PAYMENT_QUOTE,
+    v2QuoteKey: QUOTE_KEY,
     nextSettleAt: new Date(T0 + 5_000),
     ...over,
   });

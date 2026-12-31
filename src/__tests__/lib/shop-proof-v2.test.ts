@@ -43,6 +43,7 @@ import {
   userOpReceiptJson,
 } from '@/__tests__/helpers/shop-proof-fixture';
 import {
+  OTHER_SCAN_QUOTE,
   SCAN_QUOTE,
   TRANSFER,
   TRANSFER_2,
@@ -231,7 +232,7 @@ describe('version and quote', () => {
       id: OTHER_PAYMENT_ID,
       accountId: OTHER_ACCOUNT_ID,
       paymentHash: 'cd'.repeat(32),
-      v2QuoteId: uid(0x502),
+      v2QuoteKey: uid(0x502),
     });
     const foreign = await moreDetails(h, { paymentId: OTHER_PAYMENT_ID });
     for (const quote of ['x', uid(0x999), SCAN_QUOTE, foreign]) {
@@ -315,7 +316,6 @@ describe('EVM proof', () => {
 
   it('accepts a user operation and answers its repeats from the record', async () => {
     const { h, quote } = await ready();
-    const [offer] = await h.store.transaction((tx) => tx.offersOf(quote));
     await sendEvm(h, quote, HASH);
     const receipt = h.rpc['eth_getTransactionReceipt']!([HASH], '') as {
       result: { logs: unknown[] };
@@ -328,10 +328,14 @@ describe('EVM proof', () => {
     const values = evm(quote, { userOp: HASH_2 });
     expect(await prove(h, values)).toEqual(accepted(HASH));
     const calls = h.rpcCalls.length;
-    // Over the limit, and long after the proof window.
+    // Over the limit too, but not once the proof window ended.
     expect(await prove(h, values, true)).toEqual(accepted(HASH));
-    h.clock.now = offer!.expiresAt.getTime() + SHOP_V2_PROOF_WINDOW_MS + 1;
+    const { expiresAt } = (await h.store.transaction((tx) => tx.getDetails(quote)))!;
+    h.clock.now = expiresAt.getTime() + SHOP_V2_PROOF_WINDOW_MS - 1;
     expect(await prove(h, values)).toEqual(accepted(HASH));
+    h.clock.now += 1;
+    expect(await prove(h, values)).toMatchObject(EXPIRED);
+    expect(await prove(h, values, true)).toMatchObject(LIMITED);
     expect(h.rpcCalls).toHaveLength(calls);
   });
 
@@ -612,6 +616,59 @@ describe('signed transaction', () => {
     const { hex } = await signed(h, quote);
     expect(await prove(h, evm(quote, { hex }))).toMatchObject(REJECTED);
     expect(h.rpcCalls).toEqual([]);
+    // Also at or after expiryDate, where it would otherwise be QUOTE_EXPIRED.
+    const late = await signedTransfer({ nonce: 9 });
+    h.clock.now = T0 + 90_000;
+    expect(await prove(h, evm(quote, { hex: late }))).toMatchObject(REJECTED);
+    expect(h.rpcCalls).toEqual([]);
+  });
+
+  it('holds back other details and other transactions once it was broadcast', async () => {
+    const { h, quote } = await ready();
+    const other = String(
+      (await callback(h, 'Polygon', 'USDT', { quote: OTHER_SCAN_QUOTE })).body['quote'],
+    );
+    const { hex } = await signed(h, quote);
+    expect(await prove(h, evm(quote, { hex }))).toMatchObject(PENDING);
+    expect((await callback(h, 'Lightning', 'BTC')).body).toMatchObject({
+      code: 'TEMPORARILY_UNAVAILABLE',
+    });
+    const second = await signed(h, other);
+    expect(await prove(h, evm(other, { hex: second.hex }))).toMatchObject(REJECTED);
+    expect(rpcMethods(h).filter((name) => name === 'eth_sendRawTransaction')).toHaveLength(1);
+  });
+
+  it('broadcasts one of two transactions that arrive at the same time', async () => {
+    const { h, quote } = await ready();
+    const other = String(
+      (await callback(h, 'Polygon', 'USDT', { quote: OTHER_SCAN_QUOTE })).body['quote'],
+    );
+    const [one, two] = [await signed(h, quote), await signed(h, other)];
+    const answers = await Promise.all([
+      prove(h, evm(quote, { hex: one.hex })),
+      prove(h, evm(other, { hex: two.hex })),
+    ]);
+    expect(answers.map((answer) => answer!.status).sort()).toEqual([400, 503]);
+    expect(rpcMethods(h).filter((name) => name === 'eth_sendRawTransaction')).toHaveLength(1);
+  });
+
+  it('does not broadcast when a Spark transfer paid while it was verified', async () => {
+    const { h, quote } = await ready();
+    const { hex } = await signed(h, quote);
+    h.rpc['eth_gasPrice'] = () => {
+      void patch(h, { status: 'paid', paidAt: new Date(h.clock.now), paidBy: 'spark' });
+      return { result: '0x3b9aca00' };
+    };
+    expect(await prove(h, evm(quote, { hex }))).toMatchObject(REJECTED);
+    expect(rpcMethods(h)).not.toContain('eth_sendRawTransaction');
+  });
+
+  it('lets a store failure through while the transaction is stored', async () => {
+    const { h, quote } = await ready();
+    const { hex } = await signed(h, quote);
+    hookTx(h, 'insertProof', () => Promise.reject(new Error('connection lost')));
+    await expect(prove(h, evm(quote, { hex }))).rejects.toThrow('connection lost');
+    expect(rpcMethods(h)).not.toContain('eth_sendRawTransaction');
   });
 });
 
@@ -679,13 +736,18 @@ describe('Spark proof', () => {
         body: { code: 'TEMPORARILY_UNAVAILABLE', retryAfter: 5 },
       });
     }
-    // An unavailable viewer does not undo what was seen, and the window's end neither.
+    // An unavailable viewer does not undo what was seen, and the window's end
+    // neither: the request expires, the safety net still decides.
     h.find.mockResolvedValueOnce({ kind: 'unavailable' });
     expect(await prove(h, spark(quote))).toMatchObject(PENDING);
     expect(await sparkProofs(h)).toMatchObject([{ status: 'settling' }]);
     h.clock.now = T0 + 300_000 + SHOP_V2_PROOF_WINDOW_MS;
     sendSpark(h);
-    expect(await prove(h, spark(quote))).toEqual(accepted(TRANSFER));
+    expect(await prove(h, spark(quote))).toMatchObject(EXPIRED);
+    expect(await sparkProofs(h)).toMatchObject([{ status: 'settling' }]);
+    await rereadShopSparkProofs(h.v2);
+    expect(await sparkProofs(h)).toMatchObject([{ status: 'accepted' }]);
+    expect(await stored(h)).toMatchObject({ status: 'paid', paidBy: 'spark' });
   });
 
   it.each([
@@ -778,7 +840,7 @@ describe('Spark proof', () => {
     await open(h, {
       id: OTHER_PAYMENT_ID,
       paymentHash: 'cd'.repeat(32),
-      v2QuoteId: uid(0x502),
+      v2QuoteKey: uid(0x502),
     });
     const other = await moreDetails(h, { id: uid(0x702), paymentId: OTHER_PAYMENT_ID });
     expect(await prove(h, spark(other))).toMatchObject(REJECTED);
@@ -959,7 +1021,7 @@ describe('races between two ways to pay', () => {
     expect(await prove(h, spark(second, TRANSFER_2))).toMatchObject(REJECTED);
     expect(await receipts(h)).toMatchObject([{ kind: 'spark', ref: TRANSFER_2 }]);
     // The refunded transfer pays no other payment of the shop either.
-    await open(h, { id: OTHER_PAYMENT_ID, paymentHash: 'cd'.repeat(32), v2QuoteId: uid(0x502) });
+    await open(h, { id: OTHER_PAYMENT_ID, paymentHash: 'cd'.repeat(32), v2QuoteKey: uid(0x502) });
     const other = await moreDetails(h, { id: uid(0x702), paymentId: OTHER_PAYMENT_ID });
     expect(await prove(h, spark(other, TRANSFER_2))).toMatchObject(REJECTED);
     expect(await stored(h, OTHER_PAYMENT_ID)).toMatchObject({ status: 'open' });

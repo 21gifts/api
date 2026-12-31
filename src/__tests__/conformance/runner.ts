@@ -5,7 +5,7 @@
  * comes from {@link CaseWorld}.
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomInt } from 'node:crypto';
 import { STATUS_CODES } from 'node:http';
 import { isDeepStrictEqual } from 'node:util';
 import { inspectBolt11 } from '@/lib/bolt11';
@@ -27,6 +27,7 @@ interface Constraint {
   maxItems?: number;
   sameOrigin?: string;
   notBefore?: { var: string; offsetMs: number };
+  registeredAssets?: boolean;
   optional?: boolean;
 }
 
@@ -89,7 +90,7 @@ interface Step {
     timing?: Timing;
     capture?: Record<string, string>;
   };
-  expectIf?: { status: number; body: BodyRules }[];
+  expectIf?: { status: number; when?: Relation; body: BodyRules }[];
   repeat?: { max: number; intervalMs?: number };
   retryOn503?: { untilMs: number };
   action?: string;
@@ -115,6 +116,7 @@ export interface ConformanceSet {
   providerKinds: Record<string, string[]>;
   errorCodes: Record<string, number>;
   bodyKinds: Record<string, BodyKind>;
+  registry: { methods: string[]; assets: Record<string, string[]> };
   fixtures: Record<string, unknown>;
   cases: ConformanceCase[];
 }
@@ -245,6 +247,26 @@ function bolt11IssuedAt(pr: string): number {
   return [...words].reduce((seconds, word) => seconds * 32 + BECH32.indexOf(word), 0) * 1000;
 }
 
+/**
+ * A quote ID nobody issued: the part after the last `.`, or without one the
+ * last half, in random characters of the same alphabet.
+ */
+function forgeQuote(quote: string): string {
+  const dot = quote.lastIndexOf('.');
+  const keep = dot === -1 ? Math.floor(quote.length / 2) : dot + 1;
+  const tail = quote.slice(keep);
+  const alphabets = ['0123456789', '0123456789abcdef', '0123456789ABCDEF'];
+  const alphabet =
+    alphabets.find((set) => [...tail].every((char) => set.includes(char) || char === '-')) ??
+    'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  for (;;) {
+    const forged = tail.replace(/[A-Za-z0-9]/g, () => alphabet[randomInt(alphabet.length)]!);
+    if (forged !== tail) {
+      return quote.slice(0, keep) + forged;
+    }
+  }
+}
+
 function apply(fn: string, value: unknown, args: Record<string, unknown>, vars: Vars): unknown {
   const text = String(value);
   switch (fn) {
@@ -266,6 +288,8 @@ function apply(fn: string, value: unknown, args: Record<string, unknown>, vars: 
       const { units, scale } = decimal(text);
       return shift(units * 10n ** 11n, scale);
     }
+    case 'forgeQuote':
+      return forgeQuote(text);
     case 'v1ProofUrl':
       return text.replace('/cb', '/tx');
     default:
@@ -294,8 +318,31 @@ function hasType(value: unknown, type: string): boolean {
   }
 }
 
+/** Whether a `methods` element names a registered method with registered assets only. */
+function isRegistered(element: unknown, registry: ConformanceSet['registry']): boolean {
+  if (!isObject(element) || !Array.isArray(element['assets'])) {
+    return false;
+  }
+  const same = (a: string) => (b: unknown) => String(b).toLowerCase() === a.toLowerCase();
+  const method = registry.methods.find((name) => same(name)(element['method']));
+  return (
+    method !== undefined &&
+    element['assets'].every(
+      (row: unknown) =>
+        isObject(row) &&
+        (registry.assets[method] ?? []).some((name) => same(name)(row['asset'])),
+    )
+  );
+}
+
 /** The rules of one constraint a present value breaks. */
-function broken(value: unknown, rule: Constraint, answer: Answer, vars: Vars): string[] {
+function broken(
+  value: unknown,
+  rule: Constraint,
+  answer: Answer,
+  vars: Vars,
+  registry: ConformanceSet['registry'],
+): string[] {
   const list = Array.isArray(value) ? (value as unknown[]) : null;
   const literal =
     rule.equals === '$status'
@@ -326,6 +373,7 @@ function broken(value: unknown, rule: Constraint, answer: Answer, vars: Vars): s
         Date.parse(String(value)) >=
         Date.parse(String(vars[rule.notBefore!.var])) + rule.notBefore!.offsetMs,
     ],
+    ['registeredAssets', () => isRegistered(value, registry)],
   ];
   return checks
     .filter(([name, check]) => rule[name] !== undefined && !check())
@@ -476,7 +524,11 @@ class CaseRun {
       ];
     }
     const failures = this.#timing(timing ?? {}, answer.receivedAt - answer.sentAt);
-    const also = (step.expectIf ?? []).filter((entry) => entry.status === answer.status);
+    const also = (step.expectIf ?? []).filter(
+      (entry) =>
+        entry.status === answer.status &&
+        (entry.when === undefined || this.#holds(entry.when, answer)),
+    );
     for (const rules of [body ?? {}, ...also.map((entry) => entry.body)]) {
       failures.push(...this.#body(rules, answer));
     }
@@ -555,7 +607,9 @@ class CaseRun {
         if (!found.present) {
           return rule.optional === true ? [] : [`${path} is missing`];
         }
-        return broken(found.value, rule, answer, this.#vars).map((text) => `${path}: ${text}`);
+        return broken(found.value, rule, answer, this.#vars, this.set.registry).map(
+          (text) => `${path}: ${text}`,
+        );
       }),
     );
     return [
@@ -580,6 +634,14 @@ class CaseRun {
     return operand.fn === undefined
       ? value
       : apply(operand.fn, value, operand.args ?? {}, this.#vars);
+  }
+
+  #holds(relation: Relation, answer: Answer | null): boolean {
+    return holds(
+      relation.compare,
+      this.#operand(relation.left, answer),
+      this.#operand(relation.right, answer),
+    );
   }
 
   #relations(relations: Relation[], answer: Answer | null): string[] {

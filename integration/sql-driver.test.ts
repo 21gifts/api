@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { SQL } from 'bun';
 import { describe, expect, spyOn, test } from 'bun:test';
 import { Hono } from 'hono';
@@ -8566,7 +8566,7 @@ describe('PostgresShopPaymentStore', () => {
       closedAt: null,
       metadata: null,
       walletPubkey: null,
-      v2QuoteId: null,
+      v2QuoteKey: null,
       paidBy: null,
       ...partial,
     };
@@ -10234,7 +10234,7 @@ describe('PostgresShopPaymentStore', () => {
     const payment = shopPayment(accountId, now, {
       metadata: '[["text/plain","Shop"]]',
       walletPubkey,
-      v2QuoteId: crypto.randomUUID(),
+      v2QuoteKey: crypto.randomUUID(),
       ...partial,
     });
     const details: ShopDetails = {
@@ -10274,8 +10274,6 @@ describe('PostgresShopPaymentStore', () => {
       const transferId = crypto.randomUUID();
       await store.transaction(async (tx) => {
         expect(await tx.getPayment(payment.id)).toEqual(payment);
-        expect((await tx.paymentForV2Quote(payment.v2QuoteId ?? ''))?.id).toBe(payment.id);
-        expect(await tx.paymentForV2Quote(crypto.randomUUID())).toBeNull();
 
         // One open details row per scan, method, and asset; a closed one makes room.
         const second = { ...details, id: crypto.randomUUID(), createdAt: new Date(now) };
@@ -10425,8 +10423,13 @@ describe('PostgresShopPaymentStore', () => {
       ];
       const stored = await store.transaction((tx) => tx.getPayment(id));
       for (const answer of [first, second]) {
+        const issued = String((answer['quote'] as Record<string, unknown>)['id']);
+        const [paymentPart, scanPart] = issued.split('.');
+        const code = createHmac('sha256', stored?.v2QuoteKey ?? '')
+          .update(`${paymentPart}.${scanPart}`)
+          .digest('hex');
         expect(answer['quote']).toEqual({
-          id: expect.stringMatching(new RegExp(`^${stored?.v2QuoteId}\\.[0-9a-f-]{36}$`)),
+          id: `${id}.${scanPart}.${code.slice(0, 32)}`,
           expiration: new Date(now + 300_000).toISOString(),
           payment: id,
         });
@@ -10448,7 +10451,15 @@ describe('PostgresShopPaymentStore', () => {
     const warn = spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
       const { payment, account } = await sparkPayable(client, store, await newAccount());
-      const quote = `${payment.v2QuoteId}.${crypto.randomUUID()}`;
+      const scanned = (await (
+        await v2Container(client, mergeDb, pos).scan(
+          account,
+          account.username ?? '',
+          { version: ['2'] },
+          Date.now(),
+        )
+      ).json()) as { quote: { id: string } };
+      const quote = scanned.quote.id;
       const callback = (): Promise<Response> =>
         v2Container(client, mergeDb, pos).callback(account, account.username ?? '', {
           version: ['2'],
@@ -10782,7 +10793,7 @@ describe('mergeAccounts and the shop payment rows', () => {
         closedAt: null,
         metadata: null,
         walletPubkey: null,
-        v2QuoteId: null,
+        v2QuoteKey: null,
         paidBy: null,
       };
       expect(await shop.transaction((tx) => tx.insertPayment(open))).toBe(true);
@@ -10843,7 +10854,7 @@ describe('mergeAccounts and the shop payment rows', () => {
         closedAt: null,
         metadata: null,
         walletPubkey: null,
-        v2QuoteId: null,
+        v2QuoteKey: null,
         paidBy: null,
       };
       expect(await shop.transaction((tx) => tx.insertPayment(open))).toBe(true);
@@ -10896,7 +10907,7 @@ describe('mergeAccounts and the shop payment rows', () => {
         closedAt: null,
         metadata: null,
         walletPubkey: null,
-        v2QuoteId: null,
+        v2QuoteKey: null,
         paidBy: null,
       };
       expect(await shop.transaction((tx) => tx.insertPayment(paid))).toBe(true);
@@ -10999,7 +11010,7 @@ describe('mergeAccounts and the shop payment rows', () => {
         closedAt: null,
         metadata: null,
         walletPubkey: null,
-        v2QuoteId: null,
+        v2QuoteKey: null,
         paidBy: null,
       };
       expect(await shop.transaction((tx) => tx.insertPayment(open))).toBe(true);

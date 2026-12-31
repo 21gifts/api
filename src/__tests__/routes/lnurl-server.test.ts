@@ -1961,7 +1961,7 @@ describe('shop payment routes', () => {
       const res = await app.request('/lnurlp/cb/Ada?amount=1000');
       expect(res.status).toBe(404);
       expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*');
-      expect(await res.json()).toEqual({ status: 'ERROR', reason: 'No pending payment found' });
+      expect(await res.json()).toEqual(shopErrorBody(404, 'No pending payment found'));
     });
 
     it('passes the query and the repeated keys to the service', async () => {
@@ -2129,7 +2129,7 @@ describe('shop payment routes', () => {
       const h = harness();
       await h.store.transaction((tx) =>
         tx.insertPayment(
-          paymentRow({ accountId: ACCOUNT_ID, v2QuoteId: uid(0x501), metadata: '[]' }),
+          paymentRow({ accountId: ACCOUNT_ID, v2QuoteKey: uid(0x501), metadata: '[]' }),
         ),
       );
       const { app } = await shopApp(h.shop);

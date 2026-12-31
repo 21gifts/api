@@ -17,7 +17,7 @@ import { POS_CHARGE_TTL_MS } from '@/lib/pos-charge';
 import { InMemoryPosStore } from '@/lib/pos-store';
 import { SHOP_ASSETS, SHOP_METHODS, ShopPayments } from '@/lib/shop-payment';
 import { InMemoryShopPaymentStore, type ShopAsset } from '@/lib/shop-payment-store';
-import { ShopPaymentsV2 } from '@/lib/shop-payment-v2';
+import { ShopPaymentsV2, shopNotFound } from '@/lib/shop-payment-v2';
 import { runShopPaymentTick } from '@/lib/shop-payment-worker';
 import type { ShopSparkTransfer } from '@/lib/shop-spark';
 import { lnurlServerRoutes } from '@/routes/lnurl-server';
@@ -82,6 +82,8 @@ async function drive<T>(work: Promise<T>): Promise<T> {
 class Chains {
   readonly receipts = new Map<string, Record<string, unknown>>();
   readonly userOps = new Map<string, Record<string, unknown>>();
+  /** While set, the nodes show only these transactions. */
+  held: ReadonlySet<string> | null = null;
   /** Deposit address each transaction paid. */
   readonly paidTo = new Map<string, string>();
   #nonce = 0;
@@ -132,16 +134,20 @@ class Chains {
     return { userOpHash, bundleTxHash };
   }
 
+  #shows(hash: string): boolean {
+    return this.receipts.has(hash) && this.held?.has(hash) !== false;
+  }
+
   rpc(method: string, [first]: unknown[]): unknown {
     switch (method) {
       case 'eth_gasPrice':
         return '0x3b9aca00';
       case 'eth_getTransactionReceipt':
-        return this.receipts.get(String(first)) ?? null;
+        return this.#shows(String(first)) ? this.receipts.get(String(first)) : null;
       case 'eth_getUserOperationReceipt':
         return this.userOps.get(String(first)) ?? null;
       case 'eth_getTransactionByHash':
-        return this.receipts.has(String(first)) ? { hash: first } : null;
+        return this.#shows(String(first)) ? { hash: first } : null;
       case 'eth_sendRawTransaction':
         return this.mine(String(first));
       default:
@@ -297,7 +303,9 @@ export async function openWorld(pair: EvmPair): Promise<CaseWorld> {
       return transfer === undefined ? { kind: 'not_found' } : { kind: 'found', transfer };
     },
   });
+  // As `createApp` answers a path without a route.
   const app = new Hono()
+    .notFound(shopNotFound)
     .route(
       '/.well-known',
       wellKnownRoutes({
@@ -364,6 +372,18 @@ export async function openWorld(pair: EvmPair): Promise<CaseWorld> {
       })(),
     );
 
+  /** A payment that is seen and not yet decided: a Spark transfer that still settles. */
+  async function settling(): Promise<Vars> {
+    const spark = { version: '2', method: 'Spark', asset: 'BTC' };
+    const details = await request(
+      `${ORIGIN}/.well-known/lnurlp/shop?${new URLSearchParams(spark)}`,
+    );
+    const { quote } = JSON.parse(details.text) as { quote: string };
+    const tx = sendSpark(SATS, 'settling');
+    await request(`${ORIGIN}/lnurlp/tx/shop?${new URLSearchParams({ ...spark, quote, tx })}`);
+    return {};
+  }
+
   let ticks = 0;
   /** Time passes with the watcher running, as in the api. */
   async function sleep(ms: number): Promise<void> {
@@ -406,15 +426,16 @@ export async function openWorld(pair: EvmPair): Promise<CaseWorld> {
       return {};
     },
     // The api has no maintenance state. It serves no details while another
-    // payment is being confirmed: here a Spark transfer that still settles.
-    maintenance: async () => {
-      const spark = { version: '2', method: 'Spark', asset: 'BTC' };
-      const details = await request(
-        `${ORIGIN}/.well-known/lnurlp/shop?${new URLSearchParams(spark)}`,
-      );
-      const { quote } = JSON.parse(details.text) as { quote: string };
-      const tx = sendSpark(SATS, 'settling');
-      await request(`${ORIGIN}/lnurlp/tx/shop?${new URLSearchParams({ ...spark, quote, tx })}`);
+    // payment is being confirmed.
+    maintenance: settling,
+    'payment-settling': settling,
+    // The nodes know nothing of what is mined from now on.
+    'hold-visibility': async () => {
+      chains.held = new Set(chains.receipts.keys());
+      return {};
+    },
+    'release-visibility': async () => {
+      chains.held = null;
       return {};
     },
     // The accepted order pays the invoice, then the till asks for the next amount.
@@ -492,6 +513,7 @@ export async function openWorld(pair: EvmPair): Promise<CaseWorld> {
       payUrlBtc: `${base}/shop`,
       payUrlIdle: `${base}/idle`,
       payUrlUnknown: `${base}/nobody`,
+      payUrlNoLink: `${ORIGIN}/no-link`,
       statusUrlUnknown: `${ORIGIN}/lnurlp/status/${crypto.randomUUID()}`,
       proofUrlUnknown: `${ORIGIN}/lnurlp/tx/nobody`,
       evmMethod: method.method,

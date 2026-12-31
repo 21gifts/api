@@ -9,6 +9,8 @@
  * the pair a callback names, outside every lock and transaction.
  */
 
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import type { Context } from 'hono';
 import type { Account } from '@/lib/auth/store';
 import { logEvent } from '@/lib/log';
 import {
@@ -199,16 +201,74 @@ const SHOP_V2_PROOF_KINDS: Readonly<Record<ShopV2Choice['kind'], readonly string
 };
 
 /**
- * The two parts of a v2 scan quote, `<payment part>.<scan part>`. Every pay
- * request answer makes up its own scan part, so each has its own `quote.id`
- * and its own details, and the scan stays a pure read.
+ * The answer to a path without a route. A v2 request gets `UNKNOWN_LINK`
+ * (section 7.4: also a URL of the host that is no payment link), every other
+ * request the plain text of the framework.
+ *
+ * @param c - Request context.
+ * @returns The 404 response.
+ */
+export function shopNotFound(c: Context): Response {
+  return isShopV2(c.req.queries())
+    ? shopV2Error('UNKNOWN_LINK')
+    : c.text('404 Not Found', 404);
+}
+
+/** The parts of a v2 scan quote. */
+interface ScanQuote {
+  /** The payment. */
+  paymentId: string;
+  /** The random UUID of one pay request answer. */
+  scanId: string;
+  /** What proves that this api issued both, 32 hex digits. */
+  code: string;
+}
+
+/**
+ * The authentication code of a scan quote. Its key is stored with the payment
+ * and is in no answer, so every container can check a quote no one stored.
+ *
+ * @param key - {@link ShopPayment.v2QuoteKey}.
+ * @param paymentId - Payment id.
+ * @param scanId - The scan.
+ * @returns The first 128 bits of the HMAC-SHA-256, as 32 hex digits.
+ */
+function scanQuoteCode(key: string, paymentId: string, scanId: string): string {
+  return createHmac('sha256', key).update(`${paymentId}.${scanId}`).digest('hex').slice(0, 32);
+}
+
+/**
+ * Read a v2 scan quote, `<payment>.<scan>.<code>`. Every pay request answer
+ * makes up its own scan part, so each has its own `quote.id` and its own
+ * details, and the scan stays a pure read.
  *
  * @param raw - `quote` of a callback.
- * @returns Both UUIDs, lowercase, or `null` when it is no scan quote.
+ * @returns Its parts, not verified yet, or `null` when it is no scan quote.
  */
-function parseScanQuote(raw: string): { quoteId: string; scanId: string } | null {
-  const [quoteId, scanId, ...rest] = raw.split('.').map(normalizeUuid);
-  return quoteId && scanId && rest.length === 0 ? { quoteId, scanId } : null;
+function parseScanQuote(raw: string): ScanQuote | null {
+  const [payment = '', scan = '', code = '', ...rest] = raw.split('.');
+  const paymentId = normalizeUuid(payment);
+  const scanId = normalizeUuid(scan);
+  return paymentId !== null && scanId !== null && /^[0-9a-f]{32}$/.test(code) && rest.length === 0
+    ? { paymentId, scanId, code }
+    : null;
+}
+
+/**
+ * Whether this api issued a scan quote for a payment.
+ *
+ * @param payment - The payment the quote names.
+ * @param quote - The parts of the quote.
+ * @returns `true` when its code is the payment's.
+ */
+function isIssuedScanQuote(payment: ShopPayment, quote: ScanQuote): boolean {
+  return (
+    payment.v2QuoteKey !== null &&
+    timingSafeEqual(
+      Buffer.from(scanQuoteCode(payment.v2QuoteKey, payment.id, quote.scanId)),
+      Buffer.from(quote.code),
+    )
+  );
 }
 
 /** Outcome of issuing or repeating details. */
@@ -222,8 +282,9 @@ class SharedDepositError extends Error {}
 /**
  * Whether another way of paying this payment was already seen and can still
  * complete: a verified EVM transfer within its offer's bounds whose proof has
- * no final loss, or a Spark transfer that is still settling. A reported hash
- * nobody verified and a transfer of the wrong amount do not count.
+ * no final loss, a signed transaction the api took for broadcast, or a Spark
+ * transfer that is still settling. A reported hash nobody verified and a
+ * transfer of the wrong amount do not count.
  *
  * @param tx - Transaction.
  * @param paymentId - Payment id.
@@ -235,7 +296,7 @@ export async function paymentSeen(tx: ShopTx, paymentId: string): Promise<boolea
   }
   for (const proof of await tx.proofsOf(paymentId)) {
     if (
-      proof.logIndex === null ||
+      (proof.logIndex === null && proof.source !== 'hex') ||
       proof.result === 'refunded' ||
       proof.result === 'failed' ||
       proof.result === 'refused' ||
@@ -275,7 +336,8 @@ export class ShopPaymentsV2 {
    * `GET /.well-known/lnurlp/:username?version=2` after the username, wallet,
    * and rate limit checks: the pay request of the open payment, the details
    * of the simplified flow when `method` or `asset` is present, or
-   * `NO_PENDING_PAYMENT` after the wait of `timeout`.
+   * `NO_PENDING_PAYMENT` after the wait of `timeout`. The parameters of the
+   * simplified flow are checked before the wait (section 9).
    *
    * The api answers below the origin of `PUBLIC_BASE_URL` and is reached
    * through a proxy, so it cannot see the requested host. Every published pay
@@ -293,6 +355,13 @@ export class ShopPaymentsV2 {
     query: ShopV2Query,
     arrivedMs: number,
   ): Promise<Response> {
+    const choice =
+      query['method'] === undefined && query['asset'] === undefined
+        ? null
+        : this.#choiceOf(query, []);
+    if (choice instanceof Response) {
+      return choice;
+    }
     const payment = isExcludedShopUsername(username)
       ? null
       : await this.#awaitPayment(account, username, query, arrivedMs);
@@ -310,12 +379,9 @@ export class ShopPaymentsV2 {
         404,
       );
     }
-    if (query['method'] !== undefined || query['asset'] !== undefined) {
-      const choice = this.#choiceOf(query, []);
+    if (choice !== null) {
       // A repeat gets the same details, so the simplified flow is one scan.
-      return choice instanceof Response
-        ? choice
-        : this.#answer(account, username, payment, payment.v2QuoteId!, choice.found, true);
+      return this.#answer(account, username, payment, payment.id, choice.found, true);
     }
     return shopResponse(await this.#payRequest(account, username, payment), 200);
   }
@@ -337,10 +403,11 @@ export class ShopPaymentsV2 {
     const payment =
       quote === null
         ? null
-        : await this.shop.store.transaction((tx) => tx.paymentForV2Quote(quote.quoteId));
+        : await this.shop.store.transaction((tx) => tx.getPayment(quote.paymentId));
     if (
       quote === null ||
       payment === null ||
+      !isIssuedScanQuote(payment, quote) ||
       payment.accountId !== account.id ||
       payment.windowEndsAt.getTime() <= this.shop.deps.now()
     ) {
@@ -426,7 +493,7 @@ export class ShopPaymentsV2 {
    * @param username - Its username.
    * @param query - All query values (`timeout`).
    * @param arrivedMs - When the request arrived.
-   * @returns The payment with its scan quote, or `null`.
+   * @returns The payment with its scan quote key, or `null`.
    */
   async #awaitPayment(
     account: Account,
@@ -454,7 +521,7 @@ export class ShopPaymentsV2 {
 
   /**
    * One read of the account's open payment. A payment opened by an earlier
-   * version gets its scan quote here, once, under its row lock.
+   * version gets its scan quote key here, once, under its row lock.
    *
    * @param account - Shop account.
    * @param username - Its username.
@@ -470,15 +537,15 @@ export class ShopPaymentsV2 {
       const nowMs = this.shop.deps.now();
       const open = await tx.openPayment(account.id);
       if (open !== null && nowMs < open.windowEndsAt.getTime()) {
-        if (open.v2QuoteId !== null) {
+        if (open.v2QuoteKey !== null) {
           return { payment: open };
         }
         const locked = await tx.lockPayment(open.id);
         return {
           payment:
-            locked === null || locked.v2QuoteId !== null
+            locked === null || locked.v2QuoteKey !== null
               ? locked
-              : await tx.updatePayment(locked.id, {}, { v2QuoteId: this.shop.newId() }),
+              : await tx.updatePayment(locked.id, {}, { v2QuoteKey: this.shop.newId() }),
         };
       }
       const charge = await tx.pendingCharge(account.id, nowMs);
@@ -557,7 +624,7 @@ export class ShopPaymentsV2 {
    *
    * @param account - Shop account.
    * @param username - Its username.
-   * @param payment - The open payment, with its scan quote.
+   * @param payment - The open payment, with its scan quote key.
    * @returns The body.
    */
   async #payRequest(
@@ -592,6 +659,7 @@ export class ShopPaymentsV2 {
       });
     }
     const millisats = payment.amountSats * 1000;
+    const scanId = this.shop.newId();
     return {
       version: 2,
       id: username,
@@ -604,7 +672,7 @@ export class ShopPaymentsV2 {
       possibleStandards: ['OpenCryptoPay'],
       recipient: { name },
       quote: {
-        id: `${payment.v2QuoteId}.${this.shop.newId()}`,
+        id: `${payment.id}.${scanId}.${scanQuoteCode(payment.v2QuoteKey!, payment.id, scanId)}`,
         expiration: payment.windowEndsAt.toISOString(),
         payment: payment.id,
       },

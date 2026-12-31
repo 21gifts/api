@@ -36,7 +36,7 @@ import { debugShopProofsRoutes } from '@/routes/debug-shop-proofs';
 import { OrchestraClient } from '@/lib/orchestra';
 import { ShopPayments } from '@/lib/shop-payment';
 import { InMemoryShopPaymentStore } from '@/lib/shop-payment-store';
-import { ShopPaymentsV2 } from '@/lib/shop-payment-v2';
+import { ShopPaymentsV2, shopNotFound } from '@/lib/shop-payment-v2';
 import { NO_SHOP_SPARK, type ShopSpark } from '@/lib/shop-spark';
 import { grantContinuationRoutes } from '@/routes/grant-continuation';
 import { shopActivityRoutes } from '@/routes/shop-activity';
@@ -769,6 +769,9 @@ export function createApp(deps: AppDeps = {}): Hono {
     deps.welcomeInvoiceReservationStore ?? new InMemoryWelcomeInvoiceReservationStore();
 
   const app = new Hono();
+  if (shopPayments !== undefined) {
+    app.notFound(shopNotFound);
+  }
 
   app.use('*', requestLog({ apiLogStore, authStore: store, operatorLogin, now }));
   // NIP-05 must stay CORS `*` for any Origin (Damus / browsers). Register this
