@@ -635,6 +635,7 @@ The debug object uses the same optional ISO-8601 `goalClosedAt` and
 
 - **Purpose:** Public current price of 1 BTC in USD, CHF, EUR, and PHP, independent of gifts: `{ asOf, source, rates }` where `asOf` is the ISO fetch time, `source` is `coinbase-exchange-rates`, and `rates` holds fiat per 1 BTC as decimal text at provider precision. A currency without a usable quote is omitted from `rates`. The background worker refreshes the stored quote every 5 minutes from one Coinbase response (`BTC_FIAT_SPOT_URL`); the request never calls the provider. A failed fetch keeps the last good quote and its `asOf` (Postgres `btc_fiat_spot` survives a restart). Does not change `GET /gifts/stats`.
 - **Errors:** None. No quote ever fetched, or a store that throws (`fx.spot.read_failed`), is 200 `{ asOf: null, source: null, rates: {} }` with `Cache-Control: no-store`; a stored quote is cached `public, max-age=60`.
+- **Defect:** The price changes the displayed value of a holding. Refreshing it by timer, and a route that only reads the stored quote, break the [hard rule](../../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
 - **Used by:** App fiat amount entry (point of sale, gift amounts).
 - **Auth:** Public.
 

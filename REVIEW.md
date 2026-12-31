@@ -9,7 +9,7 @@ The sentence in the review prompt that names these files is a reminder. It is no
 Blocking check for every diff, from the [hard rule in CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based):
 
 - Does this diff add or change how something the user sees (points 1 and 2) gets into the api or to the app, and does it ask at intervals there instead of being pushed (point 3)? If yes: blocking defect. A short interval, a long-poll that re-reads the store, and older code that works the same way are no excuse.
-- Is the event forwarded immediately, and does the connection restore itself and deliver what the app missed (point 5)? If not: blocking defect.
+- If this diff adds or changes an event path: is the event forwarded immediately, and does the connection restore itself and deliver what the app missed (point 5)? If not: blocking defect.
 - Does a reload answer from the store alone, without a fresh comparison with the source (point 4)? If yes: blocking defect.
 - Does anything rely on a periodic comparison, or does that comparison find a lost event without logging a defect of the event path (point 6)? If yes: blocking defect.
 - Does the pull request claim that a source has no events? Then it has to contain everything point 7 asks for, and the owner has to have decided before the merge. If anything is missing: blocking defect.

@@ -379,6 +379,7 @@
 - **Purpose:** Hono sub-app for public `GET /fx/spot`: the stored BTC price in USD, CHF, EUR, and PHP. It only reads the spot store and never calls the provider.
 - **Inputs:** `{ store: FxSpotStore }` (`createApp` passes `fxSpotStore`, default empty `InMemoryFxSpotStore`).
 - **Returns / side effects:** Hono app mounted at `/fx`. A stored quote answers 200 `{ asOf, source, rates }` with `Cache-Control: public, max-age=60`. No quote, or a store that throws (logs `fx.spot.read_failed`), answers 200 `{ asOf: null, source: null, rates: {} }` with `Cache-Control: no-store`.
+- **Defect:** The price changes the displayed value of a holding, and this route only reads the stored quote; that breaks the [hard rule](../../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
 - **Used by:** `createApp`.
 
 ## Function: resolveFxSpotUrl
@@ -414,6 +415,7 @@
 - **Purpose:** Keep the BTC spot quote fresh in the background so `GET /fx/spot` never calls the provider per request.
 - **Inputs:** `FxSpotWorkerDeps` and an optional interval (default `FX_SPOT_REFRESH_MS`, 5 minutes).
 - **Returns / side effects:** Runs `runFxSpotTick` at once and then every interval; ticks never overlap. A throwing tick logs `fx.spot.tick.failed` and the next interval retries. Returns `{ stop }`, which clears the interval.
+- **Defect:** The price changes the displayed value of a holding, so refreshing it by this timer breaks the [hard rule](../../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
 - **Used by:** Boot (`src/index.ts`), on every boot (memory and Postgres).
 
 ## Function: resolveCandlesUrl
