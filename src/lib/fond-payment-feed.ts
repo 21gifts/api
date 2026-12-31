@@ -12,7 +12,7 @@ import type { Account, AuthStore } from '@/lib/auth/store';
 import { logEvent } from '@/lib/log';
 import type { ObservedPaymentStore } from '@/lib/wallet-transfer-store';
 
-/** Pause between two comment lines that keep an idle connection open, below the 10 s idle limit of the server. */
+/** Pause between two comment lines that keep an idle connection open, well below the idle limit of the server. */
 export const FOND_EVENTS_KEEPALIVE_MS = 5_000;
 
 /** Open connections the feed serves at the same time. */

@@ -1805,7 +1805,8 @@ report of a payment, so invented IDs do not delay a real one there either.
 `{ "version": 2, "status": <status> }` with the statuses of [Wait](#wait):
 an `accepted` payment is `Pending`. With `wait` it is held while the
 payment is `Pending`. A larger `wait` counts as 25; one that is repeated or
-no whole number is `INVALID_REQUEST`.
+no whole number is `INVALID_REQUEST`. The server keeps a silent connection
+open for 40 s, longer than any held request.
 
 The hold of the status route and of the scan's `timeout` reads no row at
 intervals. The store raises an in-process signal after the commit of every

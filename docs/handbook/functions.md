@@ -6131,7 +6131,7 @@ The two containers of a deploy each run their own ticks. Their per-process Orche
 
 ## Function: fondPaymentEventStream
 
-- **Purpose:** The body of one `GET /fond/payments/events` answer: `retry: 1000`, one `payments` event per publish, one `compared` event with `{ ok }` when the comparison ends, and a comment line every `FOND_EVENTS_KEEPALIVE_MS` (5 seconds, below the 10-second idle limit of the server).
+- **Purpose:** The body of one `GET /fond/payments/events` answer: `retry: 1000`, one `payments` event per publish, one `compared` event with `{ ok }` when the comparison ends, and a comment line every `FOND_EVENTS_KEEPALIVE_MS` (5 seconds, well below the 40-second idle limit of the server).
 - **Inputs:** The feed, and `compare`, which starts the comparison and answers whether it was complete; a rejection counts as `false`.
 - **Returns / side effects:** A `ReadableStream`. Cancelling it ends the subscription and the timer. A connection with more than 100 unread chunks is closed; the client opens a new one.
 - **Used by:** `fondRoutes`.

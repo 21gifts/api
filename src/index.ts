@@ -78,6 +78,11 @@ import { createApp, parseBindAddr, resolveBindAddr } from './server';
 
 /* v8 ignore start — Bun runtime boot path; exercised by smoke tests, not unit tests */
 const POSTGRES_REOPEN_MS = 1000;
+/**
+ * Bun closes a connection that sends nothing for this long. Above the longest
+ * held request (25 s, `GET /lnurlp/status/:payment`); Bun's default is 10 s.
+ */
+const HTTP_IDLE_TIMEOUT_SECONDS = 40;
 
 interface BunDatabase {
   client: SqlClient;
@@ -423,7 +428,12 @@ if (import.meta.main) {
     bannerStore: banners,
     ...(appSparkInvoiceStore === undefined ? {} : { sparkInvoiceStore: appSparkInvoiceStore }),
   });
-  Bun.serve({ fetch: app.fetch, hostname: host, port });
+  Bun.serve({
+    fetch: app.fetch,
+    hostname: host,
+    port,
+    idleTimeout: HTTP_IDLE_TIMEOUT_SECONDS,
+  });
   console.warn(`21gifts-api listening on ${host}:${port}`);
   const welcomeCatchUp = (): void => {
     void syncWelcomePing({

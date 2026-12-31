@@ -177,6 +177,18 @@ test('Function: ShopSignal — a held status request answers within a second of 
   expect(answeredMs - noticedMs).toBeLessThan(1_000);
 });
 
+test('a status request without a change is held for the full 25 seconds and then answered', async ({
+  request,
+}) => {
+  test.setTimeout(90_000);
+  const scene = await scanned(request, 'v2hold', 2_115);
+  const details = await detailsOf(scene, 'Lightning', 'BTC');
+  const startMs = Date.now();
+  const answer = await scene.wallet.status(details, 25);
+  expect(answer).toMatchObject({ status: 200, body: { version: 2, status: 'Pending' } });
+  expect(Date.now() - startMs).toBeGreaterThanOrEqual(24_900);
+});
+
 test('Function: isShopV2 — a repeated version is answered as if it were absent', async ({
   request,
 }) => {
