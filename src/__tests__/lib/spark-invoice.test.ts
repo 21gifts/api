@@ -169,11 +169,16 @@ describe('issueSparkInvoice', () => {
     const store: SparkInvoiceStore = {
       issue: () => Promise.reject(new Error('down')),
       listOpen: () => Promise.resolve([]),
+      listByPaymentHashes: () => Promise.resolve([]),
+      listSentBefore: () => Promise.resolve({ rows: [], next: null }),
+      sentAt: () => Promise.resolve(null),
       markSettled: () => Promise.resolve(false),
       issueMember: () => Promise.resolve(),
       listOpenMember: () => Promise.resolve([]),
+      listRetryMember: () => Promise.resolve([]),
       claimMemberNotified: () => Promise.resolve(false),
       releaseMemberNotified: () => Promise.resolve(false),
+      completeMemberNotified: () => Promise.resolve(false),
       pruneMember: () => Promise.resolve(0),
     };
     expect(await issueSparkInvoice({ now: () => 1, sparkInvoices: store }, wallet, zap)).toBeNull();

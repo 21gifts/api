@@ -13,7 +13,8 @@
  *   `eth_getUserOperationReceipt`, `eth_getTransactionByHash`,
  *   `eth_sendRawTransaction`;
  * - the LNURL server on {@link LNURL_PORT}: `/.well-known/lnurlp/<name>`,
- *   `/lnurlp/<name>/invoice`, `/verify/<hash>`, `/lnurlpay/<pubkey>`;
+ *   `/lnurlp/<name>/invoice` (with `nostr` for a zap), `/verify/<hash>`,
+ *   `/lnurlpay/<pubkey>` with `/metadata`, `/recover` and `/transfer`;
  * - the control endpoint on {@link CONTROL_PORT}, which also serves the
  *   spot price at `/__spot` (the api's `BTC_FIAT_SPOT_URL`);
  *
@@ -25,7 +26,7 @@
  * Run: `bun e2e/shop-payment/stand-ins/server.ts`.
  */
 
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   getAddress,
   keccak256,
@@ -120,6 +121,8 @@ const TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a
 /** ERC-4337 EntryPoint v0.7 and its `UserOperationEvent` topic. */
 const ENTRY_POINT = '0x0000000071727de22e5e9d8baf0edac6f37da032';
 const USER_OPERATION_EVENT = '0x49628fd1471006c1482da88028e9ce4dbb080b815c9b0344d39e5a8e6ec1419f';
+/** Zap key the LNURL server names (a public test point; it signs no receipt). */
+const ZAP_PUBKEY = '79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798';
 const GAS_PRICE = '0x3b9aca00';
 /**
  * The stand-in's price: 1 sat is 0.001 USD, i.e. 1000 units of a 6-decimals
@@ -951,8 +954,30 @@ async function lnurl(req: Request): Promise<Response> {
       lightning_address: `${username}@${PUBLIC_HOST}`,
     });
   }
+  if (req.method === 'POST' && parts[0] === 'lnurlpay' && parts.length === 3) {
+    const pubkey = parts[1] ?? '';
+    const { value } = await readJson(req);
+    if (parts[2] === 'transfer' && isRecord(value) && typeof value['username'] === 'string') {
+      registrations.set(value['username'], pubkey);
+    } else if (parts[2] !== 'recover') {
+      return lnurlError(404, 'Not found');
+    }
+    const username = [...registrations].find(([, key]) => key === pubkey)?.[0];
+    if (username === undefined) {
+      return json('user not found', 404);
+    }
+    return json({
+      lnurl: `lnurlp://${PUBLIC_HOST}/lnurlp/${username}`,
+      lightning_address: `${username}@${PUBLIC_HOST}`,
+      username,
+      description: `Pay to ${username}@${PUBLIC_HOST}`,
+    });
+  }
   if (req.method !== 'GET') {
     return lnurlError(404, 'Not found');
+  }
+  if (parts[0] === 'lnurlpay' && parts[2] === 'metadata' && parts.length === 3) {
+    return json({ metadata: [] });
   }
   if (parts[0] === '.well-known' && parts[1] === 'lnurlp' && parts.length === 3) {
     const name = parts[2] ?? '';
@@ -969,6 +994,8 @@ async function lnurl(req: Request): Promise<Response> {
         ['text/identifier', `${name}@${PUBLIC_HOST}`],
       ]),
       commentAllowed: 255,
+      allowsNostr: true,
+      nostrPubkey: ZAP_PUBKEY,
     });
   }
   if (parts[0] === 'lnurlp' && parts[2] === 'invoice' && parts.length === 3) {
@@ -980,7 +1007,12 @@ async function lnurl(req: Request): Promise<Response> {
     if (!Number.isSafeInteger(amount) || amount < 1000 || amount % 1000 !== 0) {
       return lnurlError(400, 'Invalid amount');
     }
-    const minted = await mintBolt11(amount, `Pay to ${name}`, 1200);
+    const zapRequest = url.searchParams.get('nostr');
+    const minted = await mintBolt11(
+      amount,
+      zapRequest === null ? `Pay to ${name}` : createHash('sha256').update(zapRequest).digest(),
+      1200,
+    );
     const invoice: Invoice = {
       pr: minted.pr,
       paymentHash: minted.paymentHash,

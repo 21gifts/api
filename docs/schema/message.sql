@@ -120,6 +120,11 @@ CREATE INDEX IF NOT EXISTS message_invoice_created_at_idx
   ON message_invoice (created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS message_invoice_message_id_idx
   ON message_invoice (message_id, created_at DESC);
+-- A giver-day part description is reserved once. Expired attempts receive a
+-- new part index, so the same marker is never minted twice.
+CREATE UNIQUE INDEX IF NOT EXISTS message_invoice_repayment_part_description_uidx
+  ON message_invoice (message_id, description)
+  WHERE result = 'ok' AND description LIKE 'repayp:%';
 
 -- Cached DeepL output per message and UI locale. source_sha256 is SHA-256 of
 -- the stored `message.text` so an edit invalidates the row. ON DELETE CASCADE
@@ -282,15 +287,32 @@ $message_goal_currency$;
 ALTER TABLE message ADD COLUMN IF NOT EXISTS goal_repayable boolean;
 -- Optional agreed repayment term in whole days on a repayable ask; SQL NULL or 1..3650.
 ALTER TABLE message ADD COLUMN IF NOT EXISTS goal_term_days integer;
--- Set once, when collected sats first reach the ask. Null until then.
+-- Set once, when the ask is first reached: a fiat ask when the collected fiat
+-- in its currency reaches ROUND(goal_amount, 2) (sats do not count), any
+-- other ask when collected sats reach goal_sats. Null until then.
 ALTER TABLE message ADD COLUMN IF NOT EXISTS goal_funded_at timestamptz;
--- Asks already full before this column existed start their term now, before receipt times are filled.
+-- Set once when the author ends collecting. Null until then; a close is final.
+ALTER TABLE message ADD COLUMN IF NOT EXISTS goal_closed_at timestamptz;
+-- True only when an early fiat close froze per-giver debt cents.
+ALTER TABLE message ADD COLUMN IF NOT EXISTS goal_debt_frozen boolean NOT NULL DEFAULT false;
+-- Runs on every boot. Asks already reached but still unstamped start their
+-- term now, before receipt times are filled. Only rows with goal_funded_at
+-- IS NULL are written; a stored goal_funded_at is never rewritten.
 UPDATE message
 SET goal_funded_at = now()
 WHERE goal_repayable IS TRUE
-  AND goal_sats IS NOT NULL
-  AND sats >= goal_sats
-  AND goal_funded_at IS NULL;
+  AND goal_funded_at IS NULL
+  AND (CASE
+         WHEN goal_currency IN ('USD','CHF','EUR','PHP') AND goal_amount IS NOT NULL
+         THEN ROUND(goal_amount, 2) > 0
+          AND (CASE goal_currency
+                 WHEN 'USD' THEN COALESCE(fiat_usd, 0)
+                 WHEN 'CHF' THEN COALESCE(fiat_chf, 0)
+                 WHEN 'EUR' THEN COALESCE(fiat_eur, 0)
+                 ELSE COALESCE(fiat_php, 0)
+               END) >= ROUND(goal_amount, 2)
+         ELSE goal_sats IS NOT NULL AND goal_sats > 0 AND sats >= goal_sats
+       END);
 -- recorded_at is added above. This backfill runs only after goal_funded_at exists.
 UPDATE nostr_zap_receipt AS r
 SET recorded_at = COALESCE(m.goal_funded_at, now())
@@ -304,6 +326,28 @@ CREATE TABLE IF NOT EXISTS message_repayment (
   due_sats bigint NOT NULL,
   paid_at timestamptz NOT NULL,
   PRIMARY KEY (message_id, day_index, recipient_account_id)
+);
+-- One settled part of a giver-day share. Units are sats for BTC loans and
+-- cents for fiat loans. Sats is the exact amount the part was billed for.
+-- Part-based shares stay exclusively in this table, including when complete.
+CREATE TABLE IF NOT EXISTS message_repayment_part (
+  message_id uuid NOT NULL REFERENCES message (id) ON DELETE CASCADE,
+  day_index integer NOT NULL,
+  recipient_account_id uuid NOT NULL,
+  part_index integer NOT NULL,
+  units bigint NOT NULL CHECK (units > 0),
+  sats bigint NOT NULL CHECK (sats >= 0),
+  paid_at timestamptz NOT NULL,
+  PRIMARY KEY (message_id, day_index, recipient_account_id, part_index)
+);
+-- Per-giver cents frozen only when a fiat loan is closed before filling. Loans
+-- that filled on their own continue to use their payment-time snapshots.
+CREATE TABLE IF NOT EXISTS message_credit_payer_snapshot (
+  message_id uuid NOT NULL REFERENCES message (id) ON DELETE CASCADE,
+  account_id uuid NOT NULL,
+  currency text NOT NULL CHECK (currency IN ('USD','CHF','EUR','PHP')),
+  units bigint NOT NULL CHECK (units >= 0),
+  PRIMARY KEY (message_id, account_id)
 );
 DO $message_goal_repayable$
 BEGIN
@@ -405,6 +449,13 @@ CREATE INDEX IF NOT EXISTS message_invoice_ok_payment_hash_idx
   ON message_invoice (payment_hash, created_at DESC, id DESC)
   WHERE result = 'ok';
 ALTER TABLE message_invoice ADD COLUMN IF NOT EXISTS heart boolean NOT NULL DEFAULT false;
+-- true: POST /messages/:id/invoice checked the pinned amounts against a fresh
+-- stored spot (or pinned them itself at that spot) when it minted the row.
+-- NULL = unchecked: every row minted before the release that added this
+-- column (no backfill, in every environment, including rows a develop
+-- environment had already checked). false = unchecked too: a later row the
+-- server did not check (unpinned, or a conversation invoice).
+ALTER TABLE message_invoice ADD COLUMN IF NOT EXISTS fiat_spot_checked boolean;
 -- Structured postal address on a pin; all five columns or none.
 ALTER TABLE message ADD COLUMN IF NOT EXISTS place_street text;
 ALTER TABLE message ADD COLUMN IF NOT EXISTS place_house_number text;

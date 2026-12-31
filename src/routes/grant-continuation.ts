@@ -1,7 +1,8 @@
 import { Hono } from 'hono';
+import type { OperatorLogin } from '@/lib/operator-login';
 import { resolveSession } from '@/lib/auth/service';
 import type { AuthStore } from '@/lib/auth/store';
-import { isOperatorBearer } from '@/lib/debug-token';
+import { checkOperator } from '@/lib/operator';
 import { measureGrantContinuation } from '@/lib/grant-continuation';
 import { logEvent } from '@/lib/log';
 import type { ShopNoteRef } from '@/lib/message-store';
@@ -11,7 +12,7 @@ import { bearerToken } from '@/routes/me';
 const WINDOW_DAYS = 7;
 const MS_PER_DAY = 86_400_000;
 
-/** Collaborators the `/funding/goal` route needs. All required except `debugReadToken`. */
+/** Collaborators the `/funding/goal` route needs. All required except `operatorLogin`. */
 export interface GrantContinuationRouteDeps {
   /** Shared auth persistence port. */
   authStore: AuthStore;
@@ -21,27 +22,25 @@ export interface GrantContinuationRouteDeps {
   messages: { listLiveAssignedShops(): Promise<ShopNoteRef[]> };
   /** POS charges in the UTC window, every status. */
   pos: { listCreatedBetween(startMs: number, endMs: number): Promise<PosChargeRef[]> };
-  /** Operator write token, or `undefined` when unset. Reads the same body as a session. */
-  debugToken: string | undefined;
-  /** Optional operator read-only token. Reads the same body as a session. */
-  debugReadToken?: string;
+  /** SSH key login whose short-lived tokens this route accepts. */
+  operatorLogin?: OperatorLogin | undefined;
 }
 
 /**
  * Build the `/funding/goal` route group.
  *
  * Mounted at `/funding/goal` so the public path is `GET /funding/goal`.
- * Any signed-in role may read it. `DEBUG_TOKEN` or `DEBUG_READ_TOKEN` also
+ * Any signed-in role may read it. An operator key token of any level also
  * reads it without a session, because the body holds only counts.
  * This does not serve the public 30-day series.
  *
- * @param deps - Auth store, clock, shop notes, POS charges, and operator tokens.
+ * @param deps - Auth store, clock, shop notes, POS charges, and the optional SSH key login.
  * @returns A Hono app with `GET /`.
  */
 export function grantContinuationRoutes(deps: GrantContinuationRouteDeps): Hono {
   return new Hono().get('/', async (c) => {
     const authorization = c.req.header('authorization');
-    if (!isOperatorBearer(deps.debugToken, deps.debugReadToken, authorization)) {
+    if ((await checkOperator('read', deps, authorization)) !== true) {
       const token = bearerToken(authorization);
       if (token === null) {
         return c.json({ error: 'Unauthorized' }, 401);

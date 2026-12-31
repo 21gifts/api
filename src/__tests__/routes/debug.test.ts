@@ -8,8 +8,15 @@ import { InMemoryPushStore } from '@/lib/push-store';
 import * as authService from '@/lib/auth/service';
 import { WRONG_ACCOUNT_ERROR } from '@/lib/auth/wrong-account';
 import type { MergeDb } from '@/lib/account-merge';
+import { OperatorLogin } from '@/lib/operator-login';
 import { debugRoutes } from '@/routes/debug';
+import { seededOperatorLogin } from '@/__tests__/helpers/operator-key-token';
 import { LNURL_SERVER, createWalletAccount } from '@/__tests__/helpers/wallet-lnurl';
+
+const OP_KEYS = await seededOperatorLogin();
+const OP_READ = OP_KEYS.tokens.read;
+const OP_WRITE = OP_KEYS.tokens.write;
+const OP_ADMIN = OP_KEYS.tokens.admin;
 
 const MERGE_FROM = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const MERGE_INTO = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
@@ -43,12 +50,54 @@ async function createMergeAccount(
  */
 function mergeDbForStore(
   store: InMemoryAuthStore,
-  options: { bothGrants?: boolean; shopPaymentOpen?: boolean } = {},
+  options: {
+    bothGrants?: boolean;
+    shopPaymentOpen?: boolean;
+    welcomeInvoiceOpen?: boolean;
+    repaymentUnavailable?: boolean;
+  } = {},
 ): MergeDb {
   return {
     async begin(run) {
       return run({
         async query<T>(text: string, params: readonly unknown[] = []): Promise<T[]> {
+          if (text.includes('SELECT legacy.message_id')) {
+            return (
+              options.repaymentUnavailable === true
+                ? [
+                    {
+                      message_id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+                      day_index: 0,
+                      recipient_account_id: MERGE_FROM,
+                      due_sats: 10,
+                      paid_at: new Date(0),
+                      goal_currency: 'USD',
+                      goal_amount: null,
+                      goal_term_days: 1,
+                    },
+                  ]
+                : []
+            ) as T[];
+          }
+          if (text.includes('WITH named AS') && text.includes('message_credit_payer_snapshot')) {
+            return [
+              {
+                account_id: MERGE_FROM,
+                sats: 10,
+                usd: null,
+                chf: null,
+                eur: null,
+                php: null,
+              },
+            ] as T[];
+          }
+          if (text.includes('FROM welcome_invoice_reservation')) {
+            return (
+              options.welcomeInvoiceOpen === true
+                ? [{ account_id: MERGE_FROM }, { account_id: MERGE_INTO }]
+                : []
+            ) as T[];
+          }
           if (text.includes('FOR UPDATE')) {
             const rows: Array<{
               id: string;
@@ -96,13 +145,13 @@ function mergeDbForStore(
 
 function mountDebug(
   store: InMemoryAuthStore,
-  options: { debugToken?: string; mergeDb?: MergeDb } = {},
+  options: { operatorLogin?: OperatorLogin; mergeDb?: MergeDb } = {},
 ): Hono {
   return new Hono().route(
     '/debug/accounts',
     debugRoutes({
       store,
-      debugToken: options.debugToken,
+      ...(options.operatorLogin === undefined ? {} : { operatorLogin: options.operatorLogin }),
       ...(options.mergeDb === undefined ? {} : { mergeDb: options.mergeDb }),
     }),
   );
@@ -111,7 +160,7 @@ function mountDebug(
 async function postMerge(
   app: Hono,
   body: unknown,
-  authorization = 'Bearer debug-token',
+  authorization = `Bearer ${OP_ADMIN}`,
 ): Promise<Response> {
   return app.request('/debug/accounts/merge', {
     method: 'POST',
@@ -143,7 +192,6 @@ describe('debugRoutes', () => {
       '/debug/accounts',
       debugRoutes({
         store: new InMemoryAuthStore(),
-        debugToken: undefined,
       }),
     );
     const res = await app.request('/debug/accounts');
@@ -151,15 +199,21 @@ describe('debugRoutes', () => {
     expect(await res.json()).toEqual({ error: 'Debug is not configured' });
   });
 
-  it('returns 503 when the token is blank', async () => {
+  it('returns 503 when the key login has no allowed signers', async () => {
     const app = new Hono().route(
       '/debug/accounts',
       debugRoutes({
         store: new InMemoryAuthStore(),
-        debugToken: '  ',
+        operatorLogin: new OperatorLogin({
+          signers: null,
+          store: OP_KEYS.operatorLoginStore,
+          now: Date.now,
+        }),
       }),
     );
-    const res = await app.request('/debug/accounts', { headers: { authorization: 'Bearer   ' } });
+    const res = await app.request('/debug/accounts', {
+      headers: { authorization: `Bearer ${OP_READ}` },
+    });
     expect(res.status).toBe(503);
   });
 
@@ -168,11 +222,39 @@ describe('debugRoutes', () => {
       '/debug/accounts',
       debugRoutes({
         store: new InMemoryAuthStore(),
-        debugToken: 'secret',
+        operatorLogin: OP_KEYS.operatorLogin,
       }),
     );
     const res = await app.request('/debug/accounts');
     expect(res.status).toBe(401);
+    const unknown = await app.request('/debug/accounts', {
+      headers: { authorization: 'Bearer secret' },
+    });
+    expect(unknown.status).toBe(401);
+    expect(await unknown.json()).toEqual({ error: 'Unauthorized' });
+  });
+
+  it('answers 403 for a key token below the level of each route', async () => {
+    const app = new Hono().route(
+      '/debug/accounts',
+      debugRoutes({ store: new InMemoryAuthStore(), operatorLogin: OP_KEYS.operatorLogin }),
+    );
+    const json = { 'content-type': 'application/json' };
+    const cases: Array<{ path: string; method: string; token: string }> = [
+      { path: '/debug/accounts', method: 'POST', token: OP_READ },
+      { path: '/debug/accounts/acc', method: 'PATCH', token: OP_WRITE },
+      { path: '/debug/accounts/acc/session', method: 'POST', token: OP_WRITE },
+      { path: '/debug/accounts/merge', method: 'POST', token: OP_WRITE },
+    ];
+    for (const { path, method, token } of cases) {
+      const res = await app.request(path, {
+        method,
+        headers: { ...json, authorization: `Bearer ${token}` },
+        body: '{}',
+      });
+      expect(res.status).toBe(403);
+      expect(await res.json()).toEqual({ error: 'Forbidden' });
+    }
   });
 
   it('lists accounts for a valid bearer', async () => {
@@ -194,9 +276,12 @@ describe('debugRoutes', () => {
       kekId: 1,
       custody: 'custodial',
     });
-    const app = new Hono().route('/debug/accounts', debugRoutes({ store, debugToken: 'secret' }));
+    const app = new Hono().route(
+      '/debug/accounts',
+      debugRoutes({ store, operatorLogin: OP_KEYS.operatorLogin }),
+    );
     const res = await app.request('/debug/accounts', {
-      headers: { authorization: 'Bearer secret' },
+      headers: { authorization: `Bearer ${OP_READ}` },
     });
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
@@ -232,9 +317,12 @@ describe('debugRoutes', () => {
       createdAt: 1,
       rulesAgreedAt: null,
     });
-    const app = new Hono().route('/debug/accounts', debugRoutes({ store, debugToken: 'secret' }));
+    const app = new Hono().route(
+      '/debug/accounts',
+      debugRoutes({ store, operatorLogin: OP_KEYS.operatorLogin }),
+    );
     const res = await app.request('/debug/accounts', {
-      headers: { authorization: 'Bearer secret' },
+      headers: { authorization: `Bearer ${OP_READ}` },
     });
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
@@ -270,9 +358,12 @@ describe('debugRoutes', () => {
       rulesAgreedAt: null,
     });
     Object.assign(store, { listNostrKeys: async () => [] });
-    const app = new Hono().route('/debug/accounts', debugRoutes({ store, debugToken: 'secret' }));
+    const app = new Hono().route(
+      '/debug/accounts',
+      debugRoutes({ store, operatorLogin: OP_KEYS.operatorLogin }),
+    );
     const res = await app.request('/debug/accounts', {
-      headers: { authorization: 'Bearer secret' },
+      headers: { authorization: `Bearer ${OP_READ}` },
     });
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
@@ -321,17 +412,20 @@ describe('debugRoutes', () => {
       kekId: 1,
       custody: 'custodial',
     });
-    const app = new Hono().route('/debug/accounts', debugRoutes({ store, debugToken: 'secret' }));
+    const app = new Hono().route(
+      '/debug/accounts',
+      debugRoutes({ store, operatorLogin: OP_KEYS.operatorLogin }),
+    );
     const missing = await app.request('/debug/accounts/not-a-uuid', {
-      headers: { authorization: 'Bearer secret' },
+      headers: { authorization: `Bearer ${OP_READ}` },
     });
     expect(missing.status).toBe(404);
     const unknown = await app.request('/debug/accounts/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', {
-      headers: { authorization: 'Bearer secret' },
+      headers: { authorization: `Bearer ${OP_READ}` },
     });
     expect(unknown.status).toBe(404);
     const res = await app.request(`/debug/accounts/${id}`, {
-      headers: { authorization: 'Bearer secret' },
+      headers: { authorization: `Bearer ${OP_READ}` },
     });
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
@@ -357,7 +451,6 @@ describe('debugRoutes', () => {
       '/debug/accounts',
       debugRoutes({
         store: new InMemoryAuthStore(),
-        debugToken: undefined,
       }),
     );
     const res = await app.request('/debug/accounts/acc', {
@@ -374,7 +467,7 @@ describe('debugRoutes', () => {
       '/debug/accounts',
       debugRoutes({
         store: new InMemoryAuthStore(),
-        debugToken: 'secret',
+        operatorLogin: OP_KEYS.operatorLogin,
       }),
     );
     const res = await app.request('/debug/accounts/acc', {
@@ -390,12 +483,12 @@ describe('debugRoutes', () => {
       '/debug/accounts',
       debugRoutes({
         store: new InMemoryAuthStore(),
-        debugToken: 'secret',
+        operatorLogin: OP_KEYS.operatorLogin,
       }),
     );
     const res = await app.request('/debug/accounts/acc', {
       method: 'PATCH',
-      headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${OP_ADMIN}`, 'content-type': 'application/json' },
       body: JSON.stringify({}),
     });
     expect(res.status).toBe(400);
@@ -410,12 +503,12 @@ describe('debugRoutes', () => {
       '/debug/accounts',
       debugRoutes({
         store: new InMemoryAuthStore(),
-        debugToken: 'secret',
+        operatorLogin: OP_KEYS.operatorLogin,
       }),
     );
     const res = await app.request('/debug/accounts/acc', {
       method: 'PATCH',
-      headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${OP_ADMIN}`, 'content-type': 'application/json' },
       body: JSON.stringify({ role: 'admin' }),
     });
     expect(res.status).toBe(400);
@@ -430,12 +523,12 @@ describe('debugRoutes', () => {
       '/debug/accounts',
       debugRoutes({
         store: new InMemoryAuthStore(),
-        debugToken: 'secret',
+        operatorLogin: OP_KEYS.operatorLogin,
       }),
     );
     const res = await app.request('/debug/accounts/acc', {
       method: 'PATCH',
-      headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${OP_ADMIN}`, 'content-type': 'application/json' },
       body: 'not-json',
     });
     expect(res.status).toBe(400);
@@ -446,12 +539,12 @@ describe('debugRoutes', () => {
       '/debug/accounts',
       debugRoutes({
         store: new InMemoryAuthStore(),
-        debugToken: 'secret',
+        operatorLogin: OP_KEYS.operatorLogin,
       }),
     );
     const res = await app.request('/debug/accounts/missing', {
       method: 'PATCH',
-      headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${OP_ADMIN}`, 'content-type': 'application/json' },
       body: JSON.stringify({ role: 'verified' }),
     });
     expect(res.status).toBe(404);
@@ -465,11 +558,11 @@ describe('debugRoutes', () => {
     const updateAccount = vi.spyOn(store, 'updateAccount');
     const app = new Hono().route(
       '/debug/accounts',
-      debugRoutes({ store, debugToken: 'secret', lnurlServer: LNURL_SERVER }),
+      debugRoutes({ store, operatorLogin: OP_KEYS.operatorLogin, lnurlServer: LNURL_SERVER }),
     );
     const res = await app.request(`/debug/accounts/${id}`, {
       method: 'PATCH',
-      headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${OP_ADMIN}`, 'content-type': 'application/json' },
       body: JSON.stringify({ username: '  Grace ' }),
     });
     expect(res.status).toBe(200);
@@ -497,7 +590,10 @@ describe('debugRoutes', () => {
     const renameUsername = vi.spyOn(store, 'renameUsername');
     const updateAccount = vi.spyOn(store, 'updateAccount');
     const setSessionRefused = vi.spyOn(store, 'setSessionRefused');
-    const app = new Hono().route('/debug/accounts', debugRoutes({ store, debugToken: 'secret' }));
+    const app = new Hono().route(
+      '/debug/accounts',
+      debugRoutes({ store, operatorLogin: OP_KEYS.operatorLogin }),
+    );
 
     for (const body of [
       { username: 'grace', role: 'moderator' },
@@ -506,7 +602,7 @@ describe('debugRoutes', () => {
     ]) {
       const res = await app.request('/debug/accounts/acc', {
         method: 'PATCH',
-        headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+        headers: { authorization: `Bearer ${OP_ADMIN}`, 'content-type': 'application/json' },
         body: JSON.stringify(body),
       });
       expect(res.status).toBe(400);
@@ -527,11 +623,14 @@ describe('debugRoutes', () => {
   it('PATCH returns 400 for an invalid username', async () => {
     const store = new InMemoryAuthStore();
     await createMergeAccount(store, 'acc', 'b'.repeat(64), { username: 'ada' });
-    const app = new Hono().route('/debug/accounts', debugRoutes({ store, debugToken: 'secret' }));
+    const app = new Hono().route(
+      '/debug/accounts',
+      debugRoutes({ store, operatorLogin: OP_KEYS.operatorLogin }),
+    );
     for (const username of ['bad name', 'ada..', '_', 'a'.repeat(33)]) {
       const res = await app.request('/debug/accounts/acc', {
         method: 'PATCH',
-        headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+        headers: { authorization: `Bearer ${OP_ADMIN}`, 'content-type': 'application/json' },
         body: JSON.stringify({ username }),
       });
       expect(res.status).toBe(400);
@@ -546,10 +645,13 @@ describe('debugRoutes', () => {
     const store = new InMemoryAuthStore();
     await createMergeAccount(store, 'acc', 'b'.repeat(64), { username: 'ada' });
     await createMergeAccount(store, 'other', 'c'.repeat(64), { username: 'grace' });
-    const app = new Hono().route('/debug/accounts', debugRoutes({ store, debugToken: 'secret' }));
+    const app = new Hono().route(
+      '/debug/accounts',
+      debugRoutes({ store, operatorLogin: OP_KEYS.operatorLogin }),
+    );
     const res = await app.request('/debug/accounts/acc', {
       method: 'PATCH',
-      headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${OP_ADMIN}`, 'content-type': 'application/json' },
       body: JSON.stringify({ username: ' GRACE ' }),
     });
     expect(res.status).toBe(409);
@@ -560,10 +662,13 @@ describe('debugRoutes', () => {
   it("PATCH accepts the account's own username", async () => {
     const store = new InMemoryAuthStore();
     await createMergeAccount(store, 'acc', 'b'.repeat(64), { username: 'ada' });
-    const app = new Hono().route('/debug/accounts', debugRoutes({ store, debugToken: 'secret' }));
+    const app = new Hono().route(
+      '/debug/accounts',
+      debugRoutes({ store, operatorLogin: OP_KEYS.operatorLogin }),
+    );
     const res = await app.request('/debug/accounts/acc', {
       method: 'PATCH',
-      headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${OP_ADMIN}`, 'content-type': 'application/json' },
       body: JSON.stringify({ username: ' ADA ' }),
     });
     expect(res.status).toBe(200);
@@ -575,10 +680,13 @@ describe('debugRoutes', () => {
     const store = new InMemoryAuthStore();
     await createMergeAccount(store, 'acc', 'b'.repeat(64), { username: 'ada' });
     vi.spyOn(store, 'renameUsername').mockResolvedValue({ ok: false, reason: 'taken' });
-    const app = new Hono().route('/debug/accounts', debugRoutes({ store, debugToken: 'secret' }));
+    const app = new Hono().route(
+      '/debug/accounts',
+      debugRoutes({ store, operatorLogin: OP_KEYS.operatorLogin }),
+    );
     const res = await app.request('/debug/accounts/acc', {
       method: 'PATCH',
-      headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${OP_ADMIN}`, 'content-type': 'application/json' },
       body: JSON.stringify({ username: 'grace' }),
     });
     expect(res.status).toBe(409);
@@ -589,10 +697,13 @@ describe('debugRoutes', () => {
     const store = new InMemoryAuthStore();
     await createMergeAccount(store, 'acc', 'b'.repeat(64), { username: 'ada' });
     vi.spyOn(store, 'renameUsername').mockResolvedValue({ ok: false, reason: 'missing' });
-    const app = new Hono().route('/debug/accounts', debugRoutes({ store, debugToken: 'secret' }));
+    const app = new Hono().route(
+      '/debug/accounts',
+      debugRoutes({ store, operatorLogin: OP_KEYS.operatorLogin }),
+    );
     const res = await app.request('/debug/accounts/acc', {
       method: 'PATCH',
-      headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${OP_ADMIN}`, 'content-type': 'application/json' },
       body: JSON.stringify({ username: 'grace' }),
     });
     expect(res.status).toBe(404);
@@ -602,11 +713,11 @@ describe('debugRoutes', () => {
   it('PATCH returns 404 for a missing account when renaming', async () => {
     const app = new Hono().route(
       '/debug/accounts',
-      debugRoutes({ store: new InMemoryAuthStore(), debugToken: 'secret' }),
+      debugRoutes({ store: new InMemoryAuthStore(), operatorLogin: OP_KEYS.operatorLogin }),
     );
     const res = await app.request('/debug/accounts/missing', {
       method: 'PATCH',
-      headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${OP_ADMIN}`, 'content-type': 'application/json' },
       body: JSON.stringify({ username: 'grace' }),
     });
     expect(res.status).toBe(404);
@@ -619,10 +730,13 @@ describe('debugRoutes', () => {
       username: 'platform',
       isPlatform: true,
     });
-    const app = new Hono().route('/debug/accounts', debugRoutes({ store, debugToken: 'secret' }));
+    const app = new Hono().route(
+      '/debug/accounts',
+      debugRoutes({ store, operatorLogin: OP_KEYS.operatorLogin }),
+    );
     const res = await app.request('/debug/accounts/plat', {
       method: 'PATCH',
-      headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${OP_ADMIN}`, 'content-type': 'application/json' },
       body: JSON.stringify({ username: 'renamed' }),
     });
     expect(res.status).toBe(409);
@@ -643,10 +757,13 @@ describe('debugRoutes', () => {
       createdAt: 1,
       rulesAgreedAt: null,
     });
-    const app = new Hono().route('/debug/accounts', debugRoutes({ store, debugToken: 'secret' }));
+    const app = new Hono().route(
+      '/debug/accounts',
+      debugRoutes({ store, operatorLogin: OP_KEYS.operatorLogin }),
+    );
     const res = await app.request('/debug/accounts/acc', {
       method: 'PATCH',
-      headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${OP_ADMIN}`, 'content-type': 'application/json' },
       body: JSON.stringify({ role: 'founder' }),
     });
     expect(res.status).toBe(200);
@@ -685,10 +802,13 @@ describe('debugRoutes', () => {
       createdAt: 1,
       rulesAgreedAt: null,
     });
-    const app = new Hono().route('/debug/accounts', debugRoutes({ store, debugToken: 'secret' }));
+    const app = new Hono().route(
+      '/debug/accounts',
+      debugRoutes({ store, operatorLogin: OP_KEYS.operatorLogin }),
+    );
     const res = await app.request('/debug/accounts/acc', {
       method: 'PATCH',
-      headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${OP_ADMIN}`, 'content-type': 'application/json' },
       body: JSON.stringify({ role: 'initiator' }),
     });
     expect(res.status).toBe(200);
@@ -716,10 +836,13 @@ describe('debugRoutes', () => {
       createdAt: 1,
       rulesAgreedAt: null,
     });
-    const app = new Hono().route('/debug/accounts', debugRoutes({ store, debugToken: 'secret' }));
+    const app = new Hono().route(
+      '/debug/accounts',
+      debugRoutes({ store, operatorLogin: OP_KEYS.operatorLogin }),
+    );
     const res = await app.request('/debug/accounts/acc', {
       method: 'PATCH',
-      headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${OP_ADMIN}`, 'content-type': 'application/json' },
       body: JSON.stringify({ role: 'software_developer' }),
     });
     expect(res.status).toBe(200);
@@ -732,6 +855,45 @@ describe('debugRoutes', () => {
         (e) => e['event'] === 'debug.accounts.role_set' && e['role'] === 'software_developer',
       ),
     ).toBe(true);
+  });
+
+  it('PATCH sets the role to director and back to verified', async () => {
+    const store = new InMemoryAuthStore();
+    await store.createAccount({
+      id: 'acc',
+      linkingKey: null,
+      role: 'verified',
+      name: null,
+      forumLawsDismissed: false,
+      location: null,
+      viewKey: 'b'.repeat(64),
+      createdAt: 1,
+      rulesAgreedAt: null,
+    });
+    const app = new Hono().route(
+      '/debug/accounts',
+      debugRoutes({ store, operatorLogin: OP_KEYS.operatorLogin }),
+    );
+    const res = await app.request('/debug/accounts/acc', {
+      method: 'PATCH',
+      headers: { authorization: `Bearer ${OP_ADMIN}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ role: 'director' }),
+    });
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { role: string }).role).toBe('director');
+    expect((await store.getAccount('acc'))?.role).toBe('director');
+    expect(
+      parsedEvents(warn).some(
+        (e) => e['event'] === 'debug.accounts.role_set' && e['role'] === 'director',
+      ),
+    ).toBe(true);
+    const back = await app.request('/debug/accounts/acc', {
+      method: 'PATCH',
+      headers: { authorization: `Bearer ${OP_ADMIN}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ role: 'verified' }),
+    });
+    expect(back.status).toBe(200);
+    expect((await store.getAccount('acc'))?.role).toBe('verified');
   });
 
   it('PATCH sets the role to fond', async () => {
@@ -747,10 +909,13 @@ describe('debugRoutes', () => {
       createdAt: 1,
       rulesAgreedAt: null,
     });
-    const app = new Hono().route('/debug/accounts', debugRoutes({ store, debugToken: 'secret' }));
+    const app = new Hono().route(
+      '/debug/accounts',
+      debugRoutes({ store, operatorLogin: OP_KEYS.operatorLogin }),
+    );
     const res = await app.request('/debug/accounts/acc', {
       method: 'PATCH',
-      headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${OP_ADMIN}`, 'content-type': 'application/json' },
       body: JSON.stringify({ role: 'fond' }),
     });
     expect(res.status).toBe(200);
@@ -772,10 +937,13 @@ describe('debugRoutes', () => {
       createdAt: 1,
       rulesAgreedAt: null,
     });
-    const app = new Hono().route('/debug/accounts', debugRoutes({ store, debugToken: 'secret' }));
+    const app = new Hono().route(
+      '/debug/accounts',
+      debugRoutes({ store, operatorLogin: OP_KEYS.operatorLogin }),
+    );
     const res = await app.request('/debug/accounts/acc', {
       method: 'PATCH',
-      headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${OP_ADMIN}`, 'content-type': 'application/json' },
       body: JSON.stringify({ role: 'fond', platform: true }),
     });
     expect(res.status).toBe(400);
@@ -797,10 +965,13 @@ describe('debugRoutes', () => {
       rulesAgreedAt: null,
       isPlatform: true,
     });
-    const app = new Hono().route('/debug/accounts', debugRoutes({ store, debugToken: 'secret' }));
+    const app = new Hono().route(
+      '/debug/accounts',
+      debugRoutes({ store, operatorLogin: OP_KEYS.operatorLogin }),
+    );
     const res = await app.request('/debug/accounts/acc', {
       method: 'PATCH',
-      headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${OP_ADMIN}`, 'content-type': 'application/json' },
       body: JSON.stringify({ role: 'fond' }),
     });
     expect(res.status).toBe(409);
@@ -821,11 +992,14 @@ describe('debugRoutes', () => {
       createdAt: 1,
       rulesAgreedAt: null,
     });
-    const app = new Hono().route('/debug/accounts', debugRoutes({ store, debugToken: 'secret' }));
+    const app = new Hono().route(
+      '/debug/accounts',
+      debugRoutes({ store, operatorLogin: OP_KEYS.operatorLogin }),
+    );
     const updateAccount = vi.spyOn(store, 'updateAccount');
     const res = await app.request('/debug/accounts/acc', {
       method: 'PATCH',
-      headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${OP_ADMIN}`, 'content-type': 'application/json' },
       body: JSON.stringify({ sessionRefused: true }),
     });
     expect(res.status).toBe(200);
@@ -835,7 +1009,7 @@ describe('debugRoutes', () => {
     expect((await store.getAccount('acc'))?.sessionRefused).toBe(true);
     const off = await app.request('/debug/accounts/acc', {
       method: 'PATCH',
-      headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${OP_ADMIN}`, 'content-type': 'application/json' },
       body: JSON.stringify({ sessionRefused: false }),
     });
     expect(off.status).toBe(200);
@@ -861,10 +1035,13 @@ describe('debugRoutes', () => {
       kekId: 1,
       custody: 'custodial',
     });
-    const app = new Hono().route('/debug/accounts', debugRoutes({ store, debugToken: 'secret' }));
+    const app = new Hono().route(
+      '/debug/accounts',
+      debugRoutes({ store, operatorLogin: OP_KEYS.operatorLogin }),
+    );
     const res = await app.request('/debug/accounts/acc', {
       method: 'PATCH',
-      headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${OP_ADMIN}`, 'content-type': 'application/json' },
       body: JSON.stringify({ role: 'verified' }),
     });
     expect(res.status).toBe(200);
@@ -904,10 +1081,13 @@ describe('debugRoutes', () => {
       rulesAgreedAt: null,
       isPlatform: true,
     });
-    const app = new Hono().route('/debug/accounts', debugRoutes({ store, debugToken: 'secret' }));
+    const app = new Hono().route(
+      '/debug/accounts',
+      debugRoutes({ store, operatorLogin: OP_KEYS.operatorLogin }),
+    );
     const res = await app.request('/debug/accounts/acc', {
       method: 'PATCH',
-      headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${OP_ADMIN}`, 'content-type': 'application/json' },
       body: JSON.stringify({ platform: true }),
     });
     expect(res.status).toBe(200);
@@ -949,13 +1129,13 @@ describe('debugRoutes', () => {
       '/debug/accounts',
       debugRoutes({
         store,
-        debugToken: 'secret',
+        operatorLogin: OP_KEYS.operatorLogin,
         conversationStore: conversations,
       }),
     );
     const res = await app.request('/debug/accounts/acc', {
       method: 'PATCH',
-      headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${OP_ADMIN}`, 'content-type': 'application/json' },
       body: JSON.stringify({ platform: true }),
     });
     expect(res.status).toBe(200);
@@ -979,18 +1159,18 @@ describe('debugRoutes', () => {
       '/debug/accounts',
       debugRoutes({
         store,
-        debugToken: 'secret',
+        operatorLogin: OP_KEYS.operatorLogin,
         now: () => 1_700_000_000_000,
       }),
     );
     const missing = await app.request('/debug/accounts/missing/session', {
       method: 'POST',
-      headers: { authorization: 'Bearer secret' },
+      headers: { authorization: `Bearer ${OP_ADMIN}` },
     });
     expect(missing.status).toBe(404);
     const res = await app.request('/debug/accounts/acc/session', {
       method: 'POST',
-      headers: { authorization: 'Bearer secret' },
+      headers: { authorization: `Bearer ${OP_ADMIN}` },
     });
     expect(res.status).toBe(200);
     const body = (await res.json()) as { token: string };
@@ -998,11 +1178,11 @@ describe('debugRoutes', () => {
     expect((await store.getSession(body.token))?.accountId).toBe('acc');
     const defaultClock = new Hono().route(
       '/debug/accounts',
-      debugRoutes({ store, debugToken: 'secret' }),
+      debugRoutes({ store, operatorLogin: OP_KEYS.operatorLogin }),
     );
     const again = await defaultClock.request('/debug/accounts/acc/session', {
       method: 'POST',
-      headers: { authorization: 'Bearer secret' },
+      headers: { authorization: `Bearer ${OP_ADMIN}` },
     });
     expect(again.status).toBe(200);
   });
@@ -1027,13 +1207,13 @@ describe('debugRoutes', () => {
       '/debug/accounts',
       debugRoutes({
         store,
-        debugToken: 'secret',
+        operatorLogin: OP_KEYS.operatorLogin,
         now: () => 1_700_000_000_000,
       }),
     );
     const res = await app.request(`/debug/accounts/${id}/session`, {
       method: 'POST',
-      headers: { authorization: 'Bearer secret' },
+      headers: { authorization: `Bearer ${OP_ADMIN}` },
     });
     expect(res.status).toBe(403);
     expect(await res.json()).toEqual({ error: WRONG_ACCOUNT_ERROR });
@@ -1061,13 +1241,13 @@ describe('debugRoutes', () => {
       '/debug/accounts',
       debugRoutes({
         store,
-        debugToken: 'secret',
+        operatorLogin: OP_KEYS.operatorLogin,
         now: () => 1_700_000_000_000,
       }),
     );
     const res = await app.request('/debug/accounts/acc/session', {
       method: 'POST',
-      headers: { authorization: 'Bearer secret' },
+      headers: { authorization: `Bearer ${OP_ADMIN}` },
     });
     expect(res.status).toBe(403);
     expect(await res.json()).toEqual({ error: WRONG_ACCOUNT_ERROR });
@@ -1094,13 +1274,13 @@ describe('debugRoutes', () => {
       '/debug/accounts',
       debugRoutes({
         store,
-        debugToken: 'secret',
+        operatorLogin: OP_KEYS.operatorLogin,
         now: () => 1_700_000_000_000,
       }),
     );
     const res = await app.request('/debug/accounts/acc/session', {
       method: 'POST',
-      headers: { authorization: 'Bearer secret' },
+      headers: { authorization: `Bearer ${OP_ADMIN}` },
     });
     expect(res.status).toBe(500);
   });
@@ -1108,14 +1288,17 @@ describe('debugRoutes', () => {
   it('PATCH refuses the removed lightningAddress field', async () => {
     const store = new InMemoryAuthStore();
     await createWalletAccount(store, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'ada');
-    const app = new Hono().route('/debug/accounts', debugRoutes({ store, debugToken: 'secret' }));
+    const app = new Hono().route(
+      '/debug/accounts',
+      debugRoutes({ store, operatorLogin: OP_KEYS.operatorLogin }),
+    );
     for (const body of [
       { lightningAddress: null },
       { role: 'moderator', lightningAddress: null },
     ]) {
       const res = await app.request('/debug/accounts/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', {
         method: 'PATCH',
-        headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+        headers: { authorization: `Bearer ${OP_ADMIN}`, 'content-type': 'application/json' },
         body: JSON.stringify(body),
       });
       expect(res.status).toBe(400);
@@ -1133,9 +1316,9 @@ describe('debugRoutes', () => {
     await createWalletAccount(store, id, 'ada');
     const app = new Hono().route(
       '/debug/accounts',
-      debugRoutes({ store, debugToken: 'secret', lnurlServer: LNURL_SERVER }),
+      debugRoutes({ store, operatorLogin: OP_KEYS.operatorLogin, lnurlServer: LNURL_SERVER }),
     );
-    const headers = { authorization: 'Bearer secret' };
+    const headers = { authorization: `Bearer ${OP_ADMIN}` };
     const list = (await (await app.request('/debug/accounts', { headers })).json()) as {
       accounts: Array<{ lightningAddress: string | null; lightningAddressVerified: boolean }>;
     };
@@ -1155,7 +1338,10 @@ describe('debugRoutes', () => {
       })
     ).json()) as { lightningAddress: string | null };
     expect(patched.lightningAddress).toBe('ada@example.test');
-    const off = new Hono().route('/debug/accounts', debugRoutes({ store, debugToken: 'secret' }));
+    const off = new Hono().route(
+      '/debug/accounts',
+      debugRoutes({ store, operatorLogin: OP_KEYS.operatorLogin }),
+    );
     const plain = (await (await off.request(`/debug/accounts/${id}`, { headers })).json()) as {
       lightningAddress: string | null;
     };
@@ -1167,7 +1353,6 @@ describe('debugRoutes', () => {
       '/debug/accounts',
       debugRoutes({
         store: new InMemoryAuthStore(),
-        debugToken: undefined,
       }),
     );
     const res = await app.request('/debug/accounts', {
@@ -1186,7 +1371,7 @@ describe('debugRoutes', () => {
       '/debug/accounts',
       debugRoutes({
         store: new InMemoryAuthStore(),
-        debugToken: 'secret',
+        operatorLogin: OP_KEYS.operatorLogin,
       }),
     );
     const res = await app.request('/debug/accounts', {
@@ -1207,7 +1392,7 @@ describe('debugRoutes', () => {
       '/debug/accounts',
       debugRoutes({
         store,
-        debugToken: 'secret',
+        operatorLogin: OP_KEYS.operatorLogin,
         ...(messageStore === undefined ? {} : { messageStore }),
         pushStore: new InMemoryPushStore(),
         notificationStore: new InMemoryNotificationStore(),
@@ -1216,7 +1401,7 @@ describe('debugRoutes', () => {
     return async (accounts) =>
       app.request('/debug/accounts', {
         method: 'POST',
-        headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+        headers: { authorization: `Bearer ${OP_WRITE}`, 'content-type': 'application/json' },
         body: typeof accounts === 'string' ? accounts : JSON.stringify({ accounts }),
       });
   }
@@ -1385,11 +1570,11 @@ describe('debugRoutes', () => {
     const messageStore = new InMemoryMessageStore();
     const app = new Hono().route(
       '/debug/accounts',
-      debugRoutes({ store, debugToken: 'secret', messageStore }),
+      debugRoutes({ store, operatorLogin: OP_KEYS.operatorLogin, messageStore }),
     );
     const res = await app.request('/debug/accounts', {
       method: 'POST',
-      headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${OP_WRITE}`, 'content-type': 'application/json' },
       body: JSON.stringify({ accounts: [{ name: 'Ada', username: 'ada' }] }),
     });
     expect(res.status).toBe(200);
@@ -1412,7 +1597,7 @@ describe('debugRoutes', () => {
   });
 
   it('POST /debug/accounts/merge returns 401 with a wrong bearer', async () => {
-    const app = mountDebug(new InMemoryAuthStore(), { debugToken: 'debug-token' });
+    const app = mountDebug(new InMemoryAuthStore(), { operatorLogin: OP_KEYS.operatorLogin });
     const res = await app.request('/debug/accounts/merge', {
       method: 'POST',
       headers: { authorization: 'Bearer wrong' },
@@ -1424,7 +1609,7 @@ describe('debugRoutes', () => {
   it('POST /debug/accounts/merge returns 400 for body {}', async () => {
     const store = new InMemoryAuthStore();
     const app = mountDebug(store, {
-      debugToken: 'debug-token',
+      operatorLogin: OP_KEYS.operatorLogin,
       mergeDb: mergeDbForStore(store),
     });
     const res = await postMerge(app, {});
@@ -1436,7 +1621,7 @@ describe('debugRoutes', () => {
     const store = new InMemoryAuthStore();
     await createMergeAccount(store, MERGE_FROM, 'a'.repeat(64));
     const app = mountDebug(store, {
-      debugToken: 'debug-token',
+      operatorLogin: OP_KEYS.operatorLogin,
       mergeDb: mergeDbForStore(store),
     });
     const res = await postMerge(app, { from: MERGE_FROM, into: MERGE_FROM });
@@ -1448,7 +1633,7 @@ describe('debugRoutes', () => {
     const store = new InMemoryAuthStore();
     await createMergeAccount(store, MERGE_FROM, 'a'.repeat(64));
     const app = mountDebug(store, {
-      debugToken: 'debug-token',
+      operatorLogin: OP_KEYS.operatorLogin,
       mergeDb: mergeDbForStore(store),
     });
     const res = await postMerge(app, { from: MERGE_FROM, into: MERGE_MISSING });
@@ -1461,7 +1646,7 @@ describe('debugRoutes', () => {
     await createMergeAccount(store, MERGE_FROM, 'a'.repeat(64), { isPlatform: true });
     await createMergeAccount(store, MERGE_INTO, 'b'.repeat(64));
     const app = mountDebug(store, {
-      debugToken: 'debug-token',
+      operatorLogin: OP_KEYS.operatorLogin,
       mergeDb: mergeDbForStore(store),
     });
     const res = await postMerge(app, { from: MERGE_FROM, into: MERGE_INTO });
@@ -1473,7 +1658,7 @@ describe('debugRoutes', () => {
     const store = new InMemoryAuthStore();
     await createMergeAccount(store, MERGE_FROM, 'a'.repeat(64));
     await createMergeAccount(store, MERGE_INTO, 'b'.repeat(64));
-    const app = mountDebug(store, { debugToken: 'debug-token' });
+    const app = mountDebug(store, { operatorLogin: OP_KEYS.operatorLogin });
     const res = await postMerge(app, { from: MERGE_FROM, into: MERGE_INTO });
     expect(res.status).toBe(503);
     expect(await res.json()).toEqual({ error: 'Merge is unavailable' });
@@ -1484,7 +1669,7 @@ describe('debugRoutes', () => {
     await createMergeAccount(store, MERGE_FROM, 'a'.repeat(64));
     await createMergeAccount(store, MERGE_INTO, 'b'.repeat(64));
     const app = mountDebug(store, {
-      debugToken: 'debug-token',
+      operatorLogin: OP_KEYS.operatorLogin,
       mergeDb: mergeDbForStore(store, { bothGrants: true }),
     });
     const res = await postMerge(app, { from: MERGE_FROM, into: MERGE_INTO });
@@ -1497,7 +1682,7 @@ describe('debugRoutes', () => {
     await createMergeAccount(store, MERGE_FROM, 'a'.repeat(64));
     await createMergeAccount(store, MERGE_INTO, 'b'.repeat(64));
     const app = mountDebug(store, {
-      debugToken: 'debug-token',
+      operatorLogin: OP_KEYS.operatorLogin,
       mergeDb: mergeDbForStore(store, { shopPaymentOpen: true }),
     });
     const res = await postMerge(app, { from: MERGE_FROM, into: MERGE_INTO });
@@ -1506,12 +1691,40 @@ describe('debugRoutes', () => {
     expect(await store.getAccount(MERGE_FROM)).toBeDefined();
   });
 
+  it('POST /debug/accounts/merge returns 409 while both welcome invoices are open', async () => {
+    const store = new InMemoryAuthStore();
+    await createMergeAccount(store, MERGE_FROM, 'a'.repeat(64));
+    await createMergeAccount(store, MERGE_INTO, 'b'.repeat(64));
+    const app = mountDebug(store, {
+      operatorLogin: OP_KEYS.operatorLogin,
+      mergeDb: mergeDbForStore(store, { welcomeInvoiceOpen: true }),
+    });
+    const res = await postMerge(app, { from: MERGE_FROM, into: MERGE_INTO });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: 'Welcome invoice already open' });
+    expect(await store.getAccount(MERGE_FROM)).toBeDefined();
+  });
+
+  it('POST /debug/accounts/merge returns 409 when legacy repayment units are unavailable', async () => {
+    const store = new InMemoryAuthStore();
+    await createMergeAccount(store, MERGE_FROM, 'a'.repeat(64));
+    await createMergeAccount(store, MERGE_INTO, 'b'.repeat(64));
+    const app = mountDebug(store, {
+      operatorLogin: OP_KEYS.operatorLogin,
+      mergeDb: mergeDbForStore(store, { repaymentUnavailable: true }),
+    });
+
+    const res = await postMerge(app, { from: MERGE_FROM, into: MERGE_INTO });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: 'Repayment history is unavailable' });
+  });
+
   it('POST /debug/accounts/merge returns the moved message count', async () => {
     const store = new InMemoryAuthStore();
     await createMergeAccount(store, MERGE_FROM, 'a'.repeat(64));
     await createMergeAccount(store, MERGE_INTO, 'b'.repeat(64));
     const app = mountDebug(store, {
-      debugToken: 'debug-token',
+      operatorLogin: OP_KEYS.operatorLogin,
       mergeDb: mergeDbForStore(store),
     });
     const res = await postMerge(app, { from: MERGE_FROM, into: MERGE_INTO });
@@ -1529,7 +1742,7 @@ describe('debugRoutes', () => {
       },
     };
     const app = mountDebug(store, {
-      debugToken: 'debug-token',
+      operatorLogin: OP_KEYS.operatorLogin,
       mergeDb,
     });
     const res = await postMerge(app, { from: MERGE_FROM, into: MERGE_INTO });
@@ -1556,7 +1769,7 @@ describe('debugRoutes', () => {
       },
     };
     const app = mountDebug(store, {
-      debugToken: 'debug-token',
+      operatorLogin: OP_KEYS.operatorLogin,
       mergeDb,
     });
     const res = await postMerge(app, { from: MERGE_FROM, into: MERGE_INTO });
@@ -1570,5 +1783,103 @@ describe('debugRoutes', () => {
     );
     expect(event).toBeDefined();
     expect(event !== undefined && !('sqlState' in event)).toBe(true);
+  });
+
+  describe('GET /debug/accounts/:id/held-shares', () => {
+    const BOX_HELD = 'a'.repeat(32);
+    const BOX_UNLABELED = 'b'.repeat(32);
+    const BOX_FOR = 'c'.repeat(32);
+    const BOX_ELSEWHERE = 'd'.repeat(32);
+    const CIPHERTEXT = Uint8Array.from({ length: 29 }, (_, i) => (i === 0 ? 1 : 7));
+
+    async function seeded(): Promise<InMemoryAuthStore> {
+      const store = new InMemoryAuthStore();
+      await createMergeAccount(store, MERGE_FROM, '1'.repeat(64));
+      await createMergeAccount(store, MERGE_INTO, '2'.repeat(64));
+      await createMergeAccount(store, MERGE_MISSING, '3'.repeat(64));
+      const put = (accountId: string, id: string, now: number, ownerAccountId?: string) =>
+        store.putHeldShareBox({
+          accountId,
+          id,
+          ciphertext: CIPHERTEXT,
+          now,
+          limit: 50,
+          ...(ownerAccountId === undefined ? {} : { ownerAccountId }),
+        });
+      await put(MERGE_FROM, BOX_HELD, 1_000, MERGE_INTO);
+      await put(MERGE_FROM, BOX_UNLABELED, 2_000);
+      await put(MERGE_INTO, BOX_FOR, 3_000, MERGE_FROM);
+      await put(MERGE_MISSING, BOX_ELSEWHERE, 4_000);
+      return store;
+    }
+
+    const read = (app: Hono, id: string, token = OP_READ): Promise<Response> =>
+      Promise.resolve(
+        app.request(`/debug/accounts/${id}/held-shares`, {
+          headers: { authorization: `Bearer ${token}` },
+        }),
+      );
+
+    it('answers both directions for a read key token, never with a ciphertext', async () => {
+      const app = mountDebug(await seeded(), { operatorLogin: OP_KEYS.operatorLogin });
+      const res = await read(app, MERGE_FROM.toUpperCase());
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body).toEqual({
+        accountId: MERGE_FROM,
+        holds: [
+          {
+            boxId: BOX_HELD,
+            holderAccountId: MERGE_FROM,
+            ownerAccountId: MERGE_INTO,
+            createdAt: '1970-01-01T00:00:01.000Z',
+          },
+          {
+            boxId: BOX_UNLABELED,
+            holderAccountId: MERGE_FROM,
+            ownerAccountId: null,
+            createdAt: '1970-01-01T00:00:02.000Z',
+          },
+        ],
+        heldBy: [
+          {
+            boxId: BOX_FOR,
+            holderAccountId: MERGE_INTO,
+            ownerAccountId: MERGE_FROM,
+            createdAt: '1970-01-01T00:00:03.000Z',
+          },
+        ],
+        unlabeledElsewhere: 1,
+      });
+      expect(JSON.stringify(body)).not.toContain(Buffer.from(CIPHERTEXT).toString('base64url'));
+      expect(JSON.stringify(body)).not.toContain('ciphertext');
+      const events = parsedEvents(warn).filter(
+        (e) => e['event'] === 'debug.accounts.held_shares.shown',
+      );
+      expect(events).toEqual([
+        expect.objectContaining({ accountId: MERGE_FROM, holds: 2, heldBy: 1 }),
+      ]);
+      // The log carries counts, never a box id.
+      const logged = warn.mock.calls.map((call) => String(call[0])).join('\n');
+      for (const id of [BOX_HELD, BOX_UNLABELED, BOX_FOR, BOX_ELSEWHERE]) {
+        expect(logged).not.toContain(id);
+      }
+    });
+
+    it('answers 404 for a malformed or unknown account id', async () => {
+      const app = mountDebug(await seeded(), { operatorLogin: OP_KEYS.operatorLogin });
+      for (const id of ['acc', 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee']) {
+        const res = await read(app, id);
+        expect(res.status).toBe(404);
+        expect(await res.json()).toEqual({ error: 'Not found' });
+      }
+    });
+
+    it('needs an operator key token', async () => {
+      const app = mountDebug(await seeded(), { operatorLogin: OP_KEYS.operatorLogin });
+      const res = await read(app, MERGE_FROM, 'nope');
+      expect(res.status).toBe(401);
+      expect(await res.json()).toEqual({ error: 'Unauthorized' });
+    });
   });
 });

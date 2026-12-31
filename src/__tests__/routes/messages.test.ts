@@ -6,7 +6,11 @@ import { tmpdir } from 'node:os';
 import { Hono } from 'hono';
 import type { FxSpotQuote } from '@/lib/fx-spot';
 import { InMemoryAuthStore, type Account } from '@/lib/auth/store';
-import { InMemoryMessageStore, type MessageStore } from '@/lib/message-store';
+import {
+  InMemoryMessageStore,
+  type MessageInvoiceAttempt,
+  type MessageStore,
+} from '@/lib/message-store';
 import { InMemoryNotificationStore } from '@/lib/notification-store';
 import {
   MESSAGE_MAX_LENGTH,
@@ -46,6 +50,10 @@ import { InMemoryShopIdentityStore, shopNpub, type ShopIdentityStore } from '@/l
 import { runOcpPlaceOutboxPass } from '@/lib/ocp-outbox';
 import type { MapPush } from '@/lib/ocp-place';
 import { removeForumVideo, resolveMediaDir, videoFilePath } from '@/lib/video';
+import { seededOperatorLogin } from '@/__tests__/helpers/operator-key-token';
+
+const OP_KEYS = await seededOperatorLogin();
+const OP_READ = OP_KEYS.tokens.read;
 
 function parsedEvents(warn: ReturnType<typeof vi.spyOn>): Array<Record<string, unknown>> {
   return warn.mock.calls
@@ -237,6 +245,7 @@ function throwingStore(overrides: Partial<MessageStore> = {}): MessageStore {
     listHidden: boom,
     listIdsByPrefix: boom,
     listPlaces: async () => [],
+    listShopPins: boom,
     listLiveAssignedShops: boom,
     listDirectChildren: boom,
     listChildIds: boom,
@@ -302,6 +311,7 @@ function throwingStore(overrides: Partial<MessageStore> = {}): MessageStore {
     heartStats: boom,
     heartSenders: boom,
     listInvoiceAttempts: boom,
+    listInvoiceAttemptsForMessage: boom,
     listRecentOkInvoiceAttempts: boom,
     recordZapIngest: boom,
     listZapIngests: boom,
@@ -314,6 +324,7 @@ function throwingStore(overrides: Partial<MessageStore> = {}): MessageStore {
     listInvoiceAttemptsForPayer: boom,
     listIndexedZapIngests: boom,
     listAuthoredMessages: boom,
+    listFundedCredits: boom,
     listOpenConversationZapEventIds: boom,
     attributeZapReceipt: boom,
     recordZapper: boom,
@@ -327,10 +338,20 @@ function throwingStore(overrides: Partial<MessageStore> = {}): MessageStore {
     listBlockedPubkeyRows: boom,
     listUnattributedIndexedReceipts: (_limit, _before) => boom(),
     listCreditPayers: boom,
+    previewCreditPayerSnapshot: boom,
     sumUnassignedCreditSats: boom,
     listRepayments: boom,
     listLoanLedger: boom,
     markRepaymentPaid: boom,
+    listRepaymentParts: boom,
+    withAccountLocks: async () => boom(),
+    withMessageLock: async () => boom(),
+    withRepaymentLock: async () => boom(),
+    markRepaymentPartPaid: boom,
+    isClaimOnlyRepaymentInvoice: boom,
+    settleRepaymentPayment: boom,
+    settleRepaymentPaymentLocked: boom,
+    closeCredit: boom,
     ...overrides,
   };
 }
@@ -376,6 +397,148 @@ describe('GET /messages', () => {
     const res = await mount(await rulesStore()).request('/messages', { headers: AUTH });
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ messages: [] });
+  });
+
+  it('exposes goalClosedAt on closed credits in list and single-message JSON only', async () => {
+    const closedId = '16161616-1616-4161-8161-161616161616';
+    const openId = '17171717-1717-4171-8171-171717171717';
+    const closedAt = new Date('2026-11-12T09:10:11.000Z');
+    const messageStore = new InMemoryMessageStore([
+      {
+        id: closedId,
+        accountId: 'acc',
+        name: 'Ada',
+        text: 'closed credit',
+        createdAt: new Date(now()),
+        hasPhoto: false,
+        ...unsignedNostrDefaults(),
+        goalRepayable: true,
+        goalClosedAt: closedAt,
+      },
+      {
+        id: openId,
+        accountId: 'acc',
+        name: 'Ada',
+        text: 'open credit',
+        createdAt: new Date(now() + 1),
+        hasPhoto: false,
+        ...unsignedNostrDefaults(),
+        goalRepayable: true,
+      },
+    ]);
+    const app = mount(await rulesStore(), messageStore);
+
+    const listed = await app.request('/messages', { headers: AUTH });
+    expect(listed.status).toBe(200);
+    const listBody = (await listed.json()) as {
+      messages: Array<{ id: string; goalClosedAt?: string }>;
+    };
+    expect(listBody.messages.find((row) => row.id === closedId)?.goalClosedAt).toBe(
+      closedAt.toISOString(),
+    );
+    expect(listBody.messages.find((row) => row.id === openId)).not.toHaveProperty('goalClosedAt');
+
+    const single = await app.request(`/messages/${closedId}`);
+    expect(single.status).toBe(200);
+    expect(await single.json()).toMatchObject({
+      id: closedId,
+      goalRepayable: true,
+      goalClosedAt: closedAt.toISOString(),
+    });
+  });
+
+  it('exposes the stored goalFundedAt in list and single JSON, never on replies', async () => {
+    const fundedId = '18181818-1818-4181-8181-181818181818';
+    const collectingId = '19191919-1919-4191-8191-191919191919';
+    const plainId = '1a1a1a1a-1a1a-41a1-81a1-1a1a1a1a1a1a';
+    const replyId = '1b1b1b1b-1b1b-41b1-81b1-1b1b1b1b1b1b';
+    const fundedAt = new Date('2026-11-10T08:09:10.123Z');
+    // The funded fiat credit collected less than its typed amount today: the
+    // stored stamp (set under the old sats rule) still wins, never a recount.
+    const messageStore = new InMemoryMessageStore([
+      {
+        id: fundedId,
+        accountId: 'acc',
+        name: 'Ada',
+        text: 'funded credit',
+        createdAt: new Date(now()),
+        hasPhoto: false,
+        ...unsignedNostrDefaults(),
+        sats: 1000,
+        amountUsd: '0.50',
+        goalSats: 1000,
+        goalCurrency: 'USD',
+        goalAmount: '10.00',
+        goalRepayable: true,
+        goalTermDays: 30,
+        goalFundedAt: fundedAt,
+      },
+      {
+        id: collectingId,
+        accountId: 'acc',
+        name: 'Ada',
+        text: 'collecting credit',
+        createdAt: new Date(now() + 1),
+        hasPhoto: false,
+        ...unsignedNostrDefaults(),
+        goalSats: 1000,
+        goalRepayable: true,
+        goalTermDays: 30,
+        goalFundedAt: null,
+      },
+      {
+        id: plainId,
+        accountId: 'acc',
+        name: 'Ada',
+        text: 'no ask',
+        createdAt: new Date(now() + 2),
+        hasPhoto: false,
+        ...unsignedNostrDefaults(),
+      },
+      {
+        id: replyId,
+        accountId: 'acc',
+        name: 'Ada',
+        text: 'reply',
+        createdAt: new Date(now() + 3),
+        hasPhoto: false,
+        ...unsignedNostrDefaults(),
+        parentId: fundedId,
+        sats: 21,
+      },
+    ]);
+    const app = mount(await rulesStore(), messageStore);
+
+    const listed = await app.request('/messages', { headers: AUTH });
+    expect(listed.status).toBe(200);
+    const listBody = (await listed.json()) as {
+      messages: Array<{ id: string; goalFundedAt?: string }>;
+    };
+    expect(listBody.messages.find((row) => row.id === fundedId)?.goalFundedAt).toBe(
+      fundedAt.toISOString(),
+    );
+    expect(listBody.messages.find((row) => row.id === collectingId)).not.toHaveProperty(
+      'goalFundedAt',
+    );
+    expect(listBody.messages.find((row) => row.id === plainId)).not.toHaveProperty('goalFundedAt');
+
+    const single = await app.request(`/messages/${fundedId}`);
+    expect(single.status).toBe(200);
+    expect(await single.json()).toMatchObject({
+      id: fundedId,
+      goalRepayable: true,
+      goalCurrency: 'USD',
+      goalFundedAt: fundedAt.toISOString(),
+    });
+    const collecting = await app.request(`/messages/${collectingId}`);
+    expect(collecting.status).toBe(200);
+    expect(await collecting.json()).not.toHaveProperty('goalFundedAt');
+
+    const replies = await app.request(`/messages/${fundedId}/replies`);
+    expect(replies.status).toBe(200);
+    const replyBody = (await replies.json()) as { messages: Array<{ id: string }> };
+    expect(replyBody.messages.map((row) => row.id)).toEqual([replyId]);
+    expect(replyBody.messages[0]).not.toHaveProperty('goalFundedAt');
   });
 
   it('drops missing-file video notes from the list', async () => {
@@ -3887,6 +4050,50 @@ describe('POST /messages', () => {
     );
   });
 
+  it.each([
+    [499, 0],
+    [500, 1],
+  ])(
+    'needs half the daily grant in shop payments before the spend ping (%i sats)',
+    async (sats, pings) => {
+      const spendPing = {
+        ping: vi.fn(async (_address: string, _messageId: string, _kind?: string) => undefined),
+      };
+      // On the grant gate day, so the funding and shop-payment gates apply.
+      const gateNow = Date.parse(`${FUNDING_REQUIRED_FROM_UTC}T12:00:00.000Z`);
+      const auth = await namedStore('Ada');
+      await auth.createSession({ token: 'tok', accountId: 'acc', createdAt: gateNow });
+      const res = await mount(auth, new InMemoryMessageStore(), {
+        now: () => gateNow,
+        spendPing,
+        lnurlServer: LNURL_SERVER,
+        fundingStore: admittedFunding(),
+        recoveryShareRequiredFrom: null,
+        walletTransfers: {
+          hasShopPayment: async (_id, _from, _to, minSats = 1) => sats >= minSats,
+        },
+        rosterStore: { get: async () => ({ paymentsEnabled: true, recipients: [] }) as never },
+        fxSpot: {
+          latest: async () => ({
+            asOf: '2026-11-16T00:00:00.000Z',
+            source: 'test',
+            rates: { USD: '100000' },
+          }),
+        },
+      }).request('/messages', {
+        method: 'POST',
+        headers: { ...AUTH, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          text: 'hello',
+          photo: { contentType: 'image/jpeg', data: JPEG_B64 },
+        }),
+      });
+      expect(res.status).toBe(200);
+      // The verified poster also gets the welcome ping; only the daily one counts.
+      expect(spendPing.ping.mock.calls.filter((call) => call[2] === 'daily')).toHaveLength(pings);
+    },
+  );
+
   it('does not ping spend when the poster has no receiving address', async () => {
     const spendPing = { ping: vi.fn(async (_address: string, _messageId: string) => undefined) };
     const res = await mount(await staffStore('Ada'), new InMemoryMessageStore(), {
@@ -4434,6 +4641,7 @@ describe('POST /messages', () => {
       listHidden: (limit) => base.listHidden(limit),
       listIdsByPrefix: (prefix) => base.listIdsByPrefix(prefix),
       listPlaces: (limit) => base.listPlaces(limit),
+      listShopPins: (limit) => base.listShopPins(limit),
       listLiveAssignedShops: () => base.listLiveAssignedShops(),
       listDirectChildren: (parentId) => base.listDirectChildren(parentId),
       listChildIds: (parentId) => base.listChildIds(parentId),
@@ -4509,6 +4717,7 @@ describe('POST /messages', () => {
       heartStats: (ids, viewer) => base.heartStats(ids, viewer),
       heartSenders: (id) => base.heartSenders(id),
       listInvoiceAttempts: (limit) => base.listInvoiceAttempts(limit),
+      listInvoiceAttemptsForMessage: (messageId) => base.listInvoiceAttemptsForMessage(messageId),
       listRecentOkInvoiceAttempts: (since, limit) => base.listRecentOkInvoiceAttempts(since, limit),
       recordZapIngest: (row) => base.recordZapIngest(row),
       listZapIngests: (limit) => base.listZapIngests(limit),
@@ -4516,10 +4725,25 @@ describe('POST /messages', () => {
       findOkInvoiceByDescription: (messageId, description) =>
         base.findOkInvoiceByDescription(messageId, description),
       listCreditPayers: (messageId) => base.listCreditPayers(messageId),
+      previewCreditPayerSnapshot: (messageId, currency, through) =>
+        base.previewCreditPayerSnapshot(messageId, currency, through),
       sumUnassignedCreditSats: (messageId) => base.sumUnassignedCreditSats(messageId),
       listRepayments: (messageId) => base.listRepayments(messageId),
       listLoanLedger: (accountId) => base.listLoanLedger(accountId),
       markRepaymentPaid: (row) => base.markRepaymentPaid(row),
+      listRepaymentParts: (messageId) => base.listRepaymentParts(messageId),
+      withAccountLocks: (accountIds, run) => base.withAccountLocks(accountIds, () => run(store)),
+      withMessageLock: (messageId, run) => base.withMessageLock(messageId, run),
+      withRepaymentLock: (messageId, dayIndex, recipientAccountId, run) =>
+        base.withRepaymentLock(messageId, dayIndex, recipientAccountId, run),
+      markRepaymentPartPaid: (row) => base.markRepaymentPartPaid(row),
+      isClaimOnlyRepaymentInvoice: (paymentHash, identity) =>
+        base.isClaimOnlyRepaymentInvoice(paymentHash, identity),
+      settleRepaymentPayment: (paymentHash, receiptEventId, claimedAt, settlement) =>
+        base.settleRepaymentPayment(paymentHash, receiptEventId, claimedAt, settlement),
+      settleRepaymentPaymentLocked: (paymentHash, receiptEventId, claimedAt, settlement) =>
+        base.settleRepaymentPaymentLocked(paymentHash, receiptEventId, claimedAt, settlement),
+      closeCredit: (messageId, at) => base.closeCredit(messageId, at),
       findOkInvoiceByPr: (pr) => base.findOkInvoiceByPr(pr),
       updateZapReceiptGift: (...args: Parameters<InMemoryMessageStore['updateZapReceiptGift']>) =>
         base.updateZapReceiptGift(...args),
@@ -4529,6 +4753,7 @@ describe('POST /messages', () => {
         base.listInvoiceAttemptsForPayer(payerAccountId),
       listIndexedZapIngests: () => base.listIndexedZapIngests(),
       listAuthoredMessages: (accountId) => base.listAuthoredMessages(accountId),
+      listFundedCredits: () => base.listFundedCredits(),
       listOpenConversationZapEventIds: () => base.listOpenConversationZapEventIds(),
       replacePhotos: (id, photos) => base.replacePhotos(id, photos),
       attributeZapReceipt: (receiptEventId, attribution) =>
@@ -4587,6 +4812,7 @@ describe('POST /messages', () => {
       listHidden: (limit) => base.listHidden(limit),
       listIdsByPrefix: (prefix) => base.listIdsByPrefix(prefix),
       listPlaces: (limit) => base.listPlaces(limit),
+      listShopPins: (limit) => base.listShopPins(limit),
       listLiveAssignedShops: () => base.listLiveAssignedShops(),
       listDirectChildren: (parentId) => base.listDirectChildren(parentId),
       listChildIds: (parentId) => base.listChildIds(parentId),
@@ -4660,6 +4886,7 @@ describe('POST /messages', () => {
       heartStats: (ids, viewer) => base.heartStats(ids, viewer),
       heartSenders: (id) => base.heartSenders(id),
       listInvoiceAttempts: (limit) => base.listInvoiceAttempts(limit),
+      listInvoiceAttemptsForMessage: (messageId) => base.listInvoiceAttemptsForMessage(messageId),
       listRecentOkInvoiceAttempts: (since, limit) => base.listRecentOkInvoiceAttempts(since, limit),
       recordZapIngest: (row) => base.recordZapIngest(row),
       listZapIngests: (limit) => base.listZapIngests(limit),
@@ -4667,10 +4894,25 @@ describe('POST /messages', () => {
       findOkInvoiceByDescription: (messageId, description) =>
         base.findOkInvoiceByDescription(messageId, description),
       listCreditPayers: (messageId) => base.listCreditPayers(messageId),
+      previewCreditPayerSnapshot: (messageId, currency, through) =>
+        base.previewCreditPayerSnapshot(messageId, currency, through),
       sumUnassignedCreditSats: (messageId) => base.sumUnassignedCreditSats(messageId),
       listRepayments: (messageId) => base.listRepayments(messageId),
       listLoanLedger: (accountId) => base.listLoanLedger(accountId),
       markRepaymentPaid: (row) => base.markRepaymentPaid(row),
+      listRepaymentParts: (messageId) => base.listRepaymentParts(messageId),
+      withAccountLocks: (accountIds, run) => base.withAccountLocks(accountIds, () => run(store)),
+      withMessageLock: (messageId, run) => base.withMessageLock(messageId, run),
+      withRepaymentLock: (messageId, dayIndex, recipientAccountId, run) =>
+        base.withRepaymentLock(messageId, dayIndex, recipientAccountId, run),
+      markRepaymentPartPaid: (row) => base.markRepaymentPartPaid(row),
+      isClaimOnlyRepaymentInvoice: (paymentHash, identity) =>
+        base.isClaimOnlyRepaymentInvoice(paymentHash, identity),
+      settleRepaymentPayment: (paymentHash, receiptEventId, claimedAt, settlement) =>
+        base.settleRepaymentPayment(paymentHash, receiptEventId, claimedAt, settlement),
+      settleRepaymentPaymentLocked: (paymentHash, receiptEventId, claimedAt, settlement) =>
+        base.settleRepaymentPaymentLocked(paymentHash, receiptEventId, claimedAt, settlement),
+      closeCredit: (messageId, at) => base.closeCredit(messageId, at),
       findOkInvoiceByPr: (pr) => base.findOkInvoiceByPr(pr),
       updateZapReceiptGift: (...args: Parameters<InMemoryMessageStore['updateZapReceiptGift']>) =>
         base.updateZapReceiptGift(...args),
@@ -4680,6 +4922,7 @@ describe('POST /messages', () => {
         base.listInvoiceAttemptsForPayer(payerAccountId),
       listIndexedZapIngests: () => base.listIndexedZapIngests(),
       listAuthoredMessages: (accountId) => base.listAuthoredMessages(accountId),
+      listFundedCredits: () => base.listFundedCredits(),
       listOpenConversationZapEventIds: () => base.listOpenConversationZapEventIds(),
       replacePhotos: (id, photos) => base.replacePhotos(id, photos),
       attributeZapReceipt: (receiptEventId, attribution) =>
@@ -5002,6 +5245,251 @@ describe('POST /messages/:id/invoice', () => {
     expect(await hit()).toBe(429);
   });
 
+  it('does not let an account merge delete the payer during a paused invoice mint', async () => {
+    const { parseNostrKek } = await import('@/lib/nostr/kek');
+    const { ensureAccountNostrKey } = await import('@/lib/nostr/keys');
+    const kek = parseNostrKek('11'.repeat(32));
+    const authStore = await namedStore('Ada');
+    await ensureAccountNostrKey(authStore, 'acc', kek);
+    const messageStore = new InMemoryMessageStore();
+    const messageId = '57575757-5757-4757-8757-575757575757';
+    await messageStore.create({
+      id: messageId,
+      accountId: 'acc',
+      name: 'Ada',
+      text: 'hi',
+      createdAt: new Date(now()),
+      hasPhoto: false,
+      ...unsignedNostrDefaults(),
+      eventId: 'ee'.repeat(32),
+    });
+    let releaseMint!: () => void;
+    const mintGate = new Promise<void>((resolve) => {
+      releaseMint = resolve;
+    });
+    let mintPaused!: () => void;
+    const paused = new Promise<void>((resolve) => {
+      mintPaused = resolve;
+    });
+    const fetchImpl = async (input: string | URL | Request): Promise<Response> => {
+      if (String(input).includes('/.well-known/lnurlp/')) {
+        return new Response(
+          JSON.stringify({
+            callback: 'https://example.test/lnurlp/callback',
+            minSendable: 1000,
+            maxSendable: 10_000_000_000,
+            allowsNostr: true,
+            nostrPubkey: 'aa'.repeat(32),
+          }),
+          { headers: { 'content-type': 'application/json' } },
+        );
+      }
+      mintPaused();
+      await mintGate;
+      return new Response(JSON.stringify({ pr: 'lnbc21n1test' }), {
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+    const app = mount(authStore, messageStore, {
+      nostrKek: kek,
+      lnurlServer: LNURL_SERVER,
+      fetchImpl,
+    });
+
+    await withNip57True(async () => {
+      const mint = app.request(`/messages/${messageId}/invoice`, {
+        method: 'POST',
+        headers: { ...AUTH, 'content-type': 'application/json' },
+        body: JSON.stringify({ sats: 21 }),
+      });
+      await paused;
+      let mergeEntered = false;
+      const merge = messageStore.withAccountLocks(['acc'], async () => {
+        mergeEntered = true;
+        await authStore.deleteAccount('acc');
+      });
+      await Promise.resolve();
+      expect(mergeEntered).toBe(false);
+
+      releaseMint();
+      expect((await mint).status).toBe(200);
+      await merge;
+      expect(mergeEntered).toBe(true);
+    });
+  });
+
+  it('does not persist a minted invoice when the payer is gone at the final re-read', async () => {
+    const { parseNostrKek } = await import('@/lib/nostr/kek');
+    const { ensureAccountNostrKey } = await import('@/lib/nostr/keys');
+    const kek = parseNostrKek('11'.repeat(32));
+    const authStore = await namedStore('Ada');
+    await ensureAccountNostrKey(authStore, 'acc', kek);
+    const messageStore = new InMemoryMessageStore();
+    const messageId = '58585858-5858-4858-8858-585858585858';
+    await messageStore.create({
+      id: messageId,
+      accountId: 'acc',
+      name: 'Ada',
+      text: 'hi',
+      createdAt: new Date(now()),
+      hasPhoto: false,
+      ...unsignedNostrDefaults(),
+      eventId: 'ee'.repeat(32),
+    });
+    const fetchImpl = async (input: string | URL | Request): Promise<Response> => {
+      if (String(input).includes('/.well-known/lnurlp/')) {
+        return new Response(
+          JSON.stringify({
+            callback: 'https://example.test/lnurlp/callback',
+            minSendable: 1000,
+            maxSendable: 10_000_000_000,
+            allowsNostr: true,
+            nostrPubkey: 'aa'.repeat(32),
+          }),
+          { headers: { 'content-type': 'application/json' } },
+        );
+      }
+      await authStore.deleteAccount('acc');
+      return new Response(JSON.stringify({ pr: 'lnbc21n1test' }), {
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+    const app = mount(authStore, messageStore, {
+      nostrKek: kek,
+      lnurlServer: LNURL_SERVER,
+      fetchImpl,
+    });
+
+    await withNip57True(async () => {
+      const response = await app.request(`/messages/${messageId}/invoice`, {
+        method: 'POST',
+        headers: { ...AUTH, 'content-type': 'application/json' },
+        body: JSON.stringify({ sats: 21 }),
+      });
+
+      expect(response.status).toBe(401);
+      expect(await messageStore.listInvoiceAttemptsForMessage(messageId)).toEqual([]);
+    });
+  });
+
+  it('rechecks a payer deleted by the merge that held the account lock first', async () => {
+    const authStore = await namedStore('Ada');
+    const messageStore = new InMemoryMessageStore();
+    let releaseMerge!: () => void;
+    const mergeGate = new Promise<void>((resolve) => {
+      releaseMerge = resolve;
+    });
+    let mergeEntered!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      mergeEntered = resolve;
+    });
+    const held = messageStore.withAccountLocks(['acc'], async () => {
+      mergeEntered();
+      await mergeGate;
+    });
+    await entered;
+    const withAccountLocks = messageStore.withAccountLocks.bind(messageStore);
+    let invoiceLockRequested!: () => void;
+    const requested = new Promise<void>((resolve) => {
+      invoiceLockRequested = resolve;
+    });
+    vi.spyOn(messageStore, 'withAccountLocks').mockImplementation((accountIds, run) => {
+      invoiceLockRequested();
+      return withAccountLocks(accountIds, run);
+    });
+    const app = mount(authStore, messageStore);
+    const request = app.request('/messages/59595959-5959-4959-8959-595959595959/invoice', {
+      method: 'POST',
+      headers: { ...AUTH, 'content-type': 'application/json' },
+      body: JSON.stringify({ sats: 21 }),
+    });
+    await requested;
+    await authStore.deleteAccount('acc');
+    releaseMerge();
+    await held;
+
+    expect((await request).status).toBe(401);
+  });
+
+  it('locks an uppercase direct gift id until mint storage finishes before close', async () => {
+    const { parseNostrKek } = await import('@/lib/nostr/kek');
+    const { ensureAccountNostrKey } = await import('@/lib/nostr/keys');
+    const kek = parseNostrKek('11'.repeat(32));
+    const authStore = await namedStore('Ada');
+    await ensureAccountNostrKey(authStore, 'acc', kek);
+    const messageStore = new InMemoryMessageStore();
+    const messageId = 'a6565656-5656-4656-8656-565656565656';
+    await messageStore.create({
+      id: messageId,
+      accountId: 'acc',
+      name: 'Ada',
+      text: 'collecting credit',
+      createdAt: new Date(now()),
+      hasPhoto: false,
+      ...unsignedNostrDefaults(),
+      eventId: 'ee'.repeat(32),
+      goalSats: 1_000,
+      goalRepayable: true,
+      goalTermDays: 2,
+      goalFundedAt: null,
+    });
+    let entered = (): void => undefined;
+    const mintStarted = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let release = (): void => undefined;
+    const mintGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const fetchImpl = async (input: string | URL | Request): Promise<Response> => {
+      if (String(input).includes('/.well-known/lnurlp/')) {
+        return Response.json({
+          callback: 'https://example.test/lnurlp/callback',
+          minSendable: 1000,
+          maxSendable: 10_000_000_000,
+          allowsNostr: true,
+          nostrPubkey: 'aa'.repeat(32),
+        });
+      }
+      entered();
+      await mintGate;
+      return Response.json({ pr: 'lnbc21n1test' });
+    };
+    const app = new Hono().route(
+      '/messages',
+      messagesRoutes({
+        store: messageStore,
+        authStore,
+        now,
+        nostrKek: kek,
+        lnurlServer: LNURL_SERVER,
+        fetchImpl,
+        postLimiter: new PostRateLimiter(),
+        replyLimiter: new PostRateLimiter(REPLY_POST_CAPS),
+        invoiceLimiter: new InvoiceRateLimiter(),
+      }),
+    );
+    await withNip57True(async () => {
+      const issue = app.request(`/messages/${messageId.toUpperCase()}/invoice`, {
+        method: 'POST',
+        headers: { ...AUTH, 'content-type': 'application/json' },
+        body: JSON.stringify({ sats: 21 }),
+      });
+      await mintStarted;
+      let closeFinished = false;
+      const close = messageStore.closeCredit(messageId, new Date(now())).then((result) => {
+        closeFinished = true;
+        return result;
+      });
+      await Promise.resolve();
+      expect(closeFinished).toBe(false);
+      release();
+      expect((await issue).status).toBe(200);
+      expect(await messageStore.listInvoiceAttemptsForMessage(messageId)).toHaveLength(1);
+      expect((await close)?.closedAt).toEqual(new Date(now()));
+    });
+  });
+
   it('does not consume the invoice limiter on a missing id', async () => {
     const limiter = new InvoiceRateLimiter();
     const app = new Hono().route(
@@ -5172,9 +5660,12 @@ describe('POST /messages/:id/invoice', () => {
     expect(attempts[0]?.result).toBe('bad_body');
   });
 
-  it('stores the fiat shown with the invoice even when the text is rejected', async () => {
+  it('stores the fiat shown unpinned when the text is rejected before the spot check', async () => {
     const messageStore = new InMemoryMessageStore();
-    const app = mount(await namedStore('Ada'), messageStore);
+    const latest = vi.fn(async () => {
+      throw new Error('the spot is not read before the text check');
+    });
+    const app = mount(await namedStore('Ada'), messageStore, { fxSpot: { latest } });
     const res = await app.request('/messages/11111111-1111-4111-8111-111111111111/invoice', {
       method: 'POST',
       headers: { ...AUTH, 'content-type': 'application/json' },
@@ -5188,9 +5679,10 @@ describe('POST /messages/:id/invoice', () => {
       }),
     });
     expect(res.status).toBe(400);
+    expect(latest).not.toHaveBeenCalled();
     const attempt = (await messageStore.listInvoiceAttempts(1))[0];
     expect(attempt?.result).toBe('bad_body');
-    expect(attempt?.fiatPinned).toBe(true);
+    expect(attempt?.fiatPinned).toBe(false);
     expect(attempt?.amountUsd).toBe('5.00');
     expect(attempt?.amountChf).toBe('4.00');
     expect(attempt?.amountEur).toBe('4.50');
@@ -5210,6 +5702,492 @@ describe('POST /messages/:id/invoice', () => {
     expect(attempt?.result).toBe('bad_body');
     expect(attempt?.fiatPinned).toBe(false);
     expect(attempt?.amountUsd).toBeNull();
+  });
+
+  describe('shown amounts against the stored spot', () => {
+    // 1 BTC = 50 000 USD = 45 000 CHF = 46 000 EUR = 2 800 000 PHP.
+    // Stamped one minute before the route clock, so it is fresh.
+    const quote: FxSpotQuote = {
+      asOf: new Date(now() - 60_000).toISOString(),
+      source: 'test',
+      rates: { USD: '50000.00', CHF: '45000.00', EUR: '46000.00', PHP: '2800000.00' },
+    };
+    const missingId = '11111111-1111-4111-8111-111111111111';
+
+    async function invoice(
+      body: Record<string, unknown>,
+      fxSpot: MessagesRouteDeps['fxSpot'],
+    ): Promise<{ res: Response; attempt: MessageInvoiceAttempt | undefined }> {
+      const messageStore = new InMemoryMessageStore();
+      const app = mount(
+        await namedStore('Ada'),
+        messageStore,
+        fxSpot === undefined ? {} : { fxSpot },
+      );
+      const res = await app.request(`/messages/${missingId}/invoice`, {
+        method: 'POST',
+        headers: { ...AUTH, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      return { res, attempt: (await messageStore.listInvoiceAttempts(1))[0] };
+    }
+
+    it('rejects 1 sat whose shown PHP is far above its spot value, so no invoice can fund a credit', async () => {
+      const latest = vi.fn(async () => quote);
+      const { res, attempt } = await invoice({ sats: 1, amountPhp: '999999.00' }, { latest });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: 'Shown amount is above the current price' });
+      expect(latest).toHaveBeenCalledTimes(1);
+      expect(attempt).toMatchObject({
+        result: 'bad_body',
+        httpStatus: 400,
+        amountSats: 1,
+        pr: null,
+        paymentHash: null,
+        fiatPinned: false,
+        amountPhp: '999999.00',
+      });
+    });
+
+    it('pins amounts up to the exact spot value plus 10 percent', async () => {
+      // 1000 sats = 0.50 USD, 0.45 CHF, 0.46 EUR, 28.00 PHP; plus 10 %:
+      // 0.55 USD, 0.495 CHF, 0.506 EUR, 30.80 PHP.
+      const { res, attempt } = await invoice(
+        {
+          sats: 1000,
+          amountUsd: '0.55',
+          amountChf: '0.49',
+          amountEur: '0.50',
+          amountPhp: '30.80',
+        },
+        { latest: async () => quote },
+      );
+      expect(res.status).toBe(404);
+      expect(attempt).toMatchObject({
+        result: 'not_found',
+        fiatPinned: true,
+        amountUsd: '0.55',
+        amountChf: '0.49',
+        amountEur: '0.50',
+        amountPhp: '30.80',
+      });
+    });
+
+    it('rejects one cent above the tolerance', async () => {
+      const { res, attempt } = await invoice(
+        { sats: 1000, amountUsd: '0.56' },
+        { latest: async () => quote },
+      );
+      expect(res.status).toBe(400);
+      expect(attempt?.result).toBe('bad_body');
+    });
+
+    it('rejects one cent on 1 sat, whose value is far below a cent', async () => {
+      // 1 sat = 0.0005 USD; plus 10 % is 0.00055 USD, not rounded up to 0.01.
+      const { res, attempt } = await invoice(
+        { sats: 1, amountUsd: '0.01', amountChf: '0.00', amountEur: null },
+        { latest: async () => quote },
+      );
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: 'Shown amount is above the current price' });
+      expect(attempt).toMatchObject({ result: 'bad_body', fiatPinned: false, amountUsd: '0.01' });
+    });
+
+    it('lets 1 sat show 0.00 and pins it', async () => {
+      const { attempt } = await invoice(
+        { sats: 1, amountUsd: '0.00', amountChf: null },
+        { latest: async () => quote },
+      );
+      expect(attempt).toMatchObject({ result: 'not_found', fiatPinned: true, amountUsd: '0.00' });
+    });
+
+    it('lets one cent through at the smallest sats worth it', async () => {
+      // 1 cent = 20 sats; 19 sats * 1.10 = 1.045 cents, 18 sats * 1.10 = 0.99 cents.
+      const within = await invoice({ sats: 19, amountUsd: '0.01' }, { latest: async () => quote });
+      expect(within.attempt).toMatchObject({ result: 'not_found', fiatPinned: true });
+      const above = await invoice({ sats: 18, amountUsd: '0.01' }, { latest: async () => quote });
+      expect(above.res.status).toBe(400);
+    });
+
+    async function expectUnavailable(
+      body: Record<string, unknown>,
+      fxSpot: MessagesRouteDeps['fxSpot'],
+      sent: Partial<MessageInvoiceAttempt>,
+    ): Promise<void> {
+      const { res, attempt } = await invoice(body, fxSpot);
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({ error: 'Messages are unavailable' });
+      expect(attempt).toMatchObject({
+        result: 'spot_unavailable',
+        httpStatus: 503,
+        pr: null,
+        paymentHash: null,
+        fiatPinned: false,
+        ...sent,
+      });
+    }
+
+    it('mints nothing when no spot quote is stored', async () => {
+      await expectUnavailable(
+        { sats: 1, amountPhp: '999999.00' },
+        { latest: async () => null },
+        { amountPhp: '999999.00' },
+      );
+    });
+
+    it('mints nothing without a spot reader', async () => {
+      await expectUnavailable({ sats: 21, amountUsd: '5.00' }, undefined, { amountUsd: '5.00' });
+    });
+
+    it('mints nothing when the spot read throws', async () => {
+      await expectUnavailable(
+        { sats: 1000, amountUsd: '0.50' },
+        { latest: () => Promise.reject(new Error('spot down')) },
+        { amountUsd: '0.50' },
+      );
+    });
+
+    it('mints nothing when the quote lacks a shown currency', async () => {
+      await expectUnavailable(
+        { sats: 1000, amountUsd: '0.50', amountPhp: '28.00' },
+        { latest: async () => ({ ...quote, rates: { USD: '50000.00' } }) },
+        { amountUsd: '0.50', amountPhp: '28.00' },
+      );
+    });
+
+    it('mints nothing when the quote is 10 minutes old or older', async () => {
+      const stale = { ...quote, asOf: new Date(now() - 10 * 60_000).toISOString() };
+      await expectUnavailable(
+        { sats: 1000, amountUsd: '0.50' },
+        { latest: async () => stale },
+        { amountUsd: '0.50' },
+      );
+      const almost = { ...quote, asOf: new Date(now() - 10 * 60_000 + 1).toISOString() };
+      const { attempt } = await invoice(
+        { sats: 1000, amountUsd: '0.50' },
+        { latest: async () => almost },
+      );
+      expect(attempt).toMatchObject({ result: 'not_found', fiatPinned: true, amountUsd: '0.50' });
+    });
+
+    it('mints nothing when the quote time cannot be read', async () => {
+      await expectUnavailable(
+        { sats: 1000, amountUsd: '0.50' },
+        { latest: async () => ({ ...quote, asOf: 'nope' }) },
+        { amountUsd: '0.50' },
+      );
+    });
+
+    it('needs no spot for amounts that claim nothing', async () => {
+      const latest = vi.fn(async () => null);
+      const { attempt } = await invoice(
+        { sats: 21, amountUsd: '0.00', amountPhp: null },
+        { latest },
+      );
+      expect(attempt).toMatchObject({ result: 'not_found', fiatPinned: true, amountUsd: '0.00' });
+    });
+
+    it('does not read the spot when no amount key is sent', async () => {
+      const latest = vi.fn(async () => null);
+      const { attempt } = await invoice({ sats: 21 }, { latest });
+      expect(latest).not.toHaveBeenCalled();
+      expect(attempt).toMatchObject({ result: 'not_found', fiatPinned: false, amountUsd: null });
+    });
+
+    it('refuses a pinned gift without the currency of a collecting fiat credit', async () => {
+      const messageStore = new InMemoryMessageStore();
+      const app = mount(await namedStore('Ada'), messageStore, {
+        fxSpot: { latest: async () => quote },
+      });
+      const ids = {
+        external: '31313131-3131-4313-8313-313131313131',
+        member: '32323232-3232-4323-8323-323232323232',
+        funded: '33333333-3333-4333-8333-333333333333',
+        bitcoin: '34343434-3434-4343-8343-343434343434',
+        plain: '35353535-3535-4353-8353-353535353535',
+      };
+      const ask = async (id: string, over: Partial<MessageRow>): Promise<void> => {
+        await messageStore.create({
+          id,
+          accountId: null,
+          name: 'External',
+          text: 'fiat credit',
+          createdAt: new Date(now()),
+          hasPhoto: false,
+          ...unsignedNostrDefaults(),
+          goalSats: 2000,
+          goalCurrency: 'USD',
+          goalAmount: '2.00',
+          goalRepayable: true,
+          goalTermDays: 1,
+          goalFundedAt: null,
+          ...over,
+        });
+      };
+      await ask(ids.external, {});
+      await ask(ids.member, { accountId: 'bob', name: 'Bob' });
+      await ask(ids.funded, { goalFundedAt: new Date(now()) });
+      await ask(ids.bitcoin, { goalCurrency: 'BTC', goalAmount: '2000' });
+      await ask(ids.plain, { goalRepayable: null, goalTermDays: null });
+      const pay = async (
+        id: string,
+        body: Record<string, unknown>,
+      ): Promise<{ res: Response; attempt: MessageInvoiceAttempt | undefined }> => {
+        // Every attempt here has the same clock time, so find the new one by id.
+        const before = new Set((await messageStore.listInvoiceAttempts(100)).map((row) => row.id));
+        const res = await app.request(`/messages/${id}/invoice`, {
+          method: 'POST',
+          headers: { ...AUTH, 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        const after = await messageStore.listInvoiceAttempts(100);
+        return { res, attempt: after.find((row) => !before.has(row.id)) };
+      };
+
+      // 1000 sats = 0.50 USD = 0.45 CHF at the quote. CHF alone claims nothing
+      // toward a USD goal, so the gift is refused before any author check.
+      const external = await pay(ids.external, { sats: 1000, amountChf: '0.45' });
+      expect(external.res.status).toBe(400);
+      expect(await external.res.json()).toEqual({
+        error: 'A gift to this credit needs an amount in its currency',
+      });
+      expect(external.attempt).toMatchObject({
+        result: 'bad_body',
+        httpStatus: 400,
+        authorAccountId: 'acc',
+        pr: null,
+        fiatPinned: false,
+        amountUsd: null,
+        amountChf: '0.45',
+      });
+      const member = await pay(ids.member, { sats: 1000, amountChf: '0.45' });
+      expect(member.res.status).toBe(400);
+      expect(member.attempt).toMatchObject({ result: 'bad_body', authorAccountId: 'bob' });
+
+      // With the USD amount, without amount keys (the server pins the spot
+      // value), once funded, on a bitcoin credit, or on a plain ask, the gift
+      // goes on to the author checks.
+      for (const [id, body] of [
+        [ids.external, { sats: 1000, amountUsd: '0.50' }],
+        [ids.external, { sats: 1000, amountUsd: '0.00' }],
+        [ids.external, { sats: 1000 }],
+        [ids.funded, { sats: 1000, amountChf: '0.45' }],
+        [ids.bitcoin, { sats: 1000, amountChf: '0.45' }],
+        [ids.plain, { sats: 1000, amountChf: '0.45' }],
+      ] as const) {
+        const passed = await pay(id, body);
+        expect(passed.attempt?.result).toBe('no_author');
+      }
+    });
+
+    it('pins the spot value of an unpinned gift to a collecting fiat credit, or mints nothing', async () => {
+      const ids = {
+        usd: '36363636-3636-4363-8363-363636363636',
+        chf: '37373737-3737-4373-8373-373737373737',
+        funded: '38383838-3838-4383-8383-383838383838',
+        bitcoin: '39393939-3939-4393-8393-393939393939',
+        plain: '3a3a3a3a-3a3a-43a3-83a3-3a3a3a3a3a3a',
+      };
+      type Pay = (
+        id: string,
+        body: Record<string, unknown>,
+      ) => Promise<{ res: Response; attempt: MessageInvoiceAttempt | undefined }>;
+      const setup = async (fxSpot: MessagesRouteDeps['fxSpot']): Promise<Pay> => {
+        const messageStore = new InMemoryMessageStore();
+        const app = mount(
+          await namedStore('Ada'),
+          messageStore,
+          fxSpot === undefined ? {} : { fxSpot },
+        );
+        const ask = async (id: string, over: Partial<MessageRow>): Promise<void> => {
+          await messageStore.create({
+            id,
+            accountId: null,
+            name: 'External',
+            text: 'fiat credit',
+            createdAt: new Date(now()),
+            hasPhoto: false,
+            ...unsignedNostrDefaults(),
+            goalSats: 2000,
+            goalCurrency: 'USD',
+            goalAmount: '2.00',
+            goalRepayable: true,
+            goalTermDays: 1,
+            goalFundedAt: null,
+            ...over,
+          });
+        };
+        await ask(ids.usd, {});
+        await ask(ids.chf, { goalCurrency: 'CHF' });
+        await ask(ids.funded, { goalFundedAt: new Date(now()) });
+        await ask(ids.bitcoin, { goalCurrency: 'BTC', goalAmount: '2000' });
+        await ask(ids.plain, { goalRepayable: null, goalTermDays: null });
+        return async (id, body) => {
+          const before = new Set((await messageStore.listInvoiceAttempts(100)).map((r) => r.id));
+          const res = await app.request(`/messages/${id}/invoice`, {
+            method: 'POST',
+            headers: { ...AUTH, 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+          });
+          const after = await messageStore.listInvoiceAttempts(100);
+          return { res, attempt: after.find((row) => !before.has(row.id)) };
+        };
+      };
+
+      // 1000 sats at the fresh quote: 0.50 USD, 0.45 CHF, 0.46 EUR, 28.00 PHP.
+      // The server pins them, so the gift goes on to the author checks with an
+      // amount in the credit currency.
+      const fresh = await setup({ latest: async () => quote });
+      for (const id of [ids.usd, ids.chf]) {
+        const pinned = await fresh(id, { sats: 1000 });
+        expect(pinned.attempt).toMatchObject({
+          result: 'no_author',
+          fiatPinned: true,
+          amountUsd: '0.50',
+          amountChf: '0.45',
+          amountEur: '0.46',
+          amountPhp: '28.00',
+        });
+      }
+      // Rounded down, never in the payer's favour: 19 sats is 0.0095 USD.
+      const dust = await fresh(ids.usd, { sats: 19 });
+      expect(dust.attempt).toMatchObject({ fiatPinned: true, amountUsd: '0.00' });
+
+      const expectRefused = async (pay: Pay, id: string): Promise<void> => {
+        const { res, attempt } = await pay(id, { sats: 1000 });
+        expect(res.status).toBe(503);
+        expect(await res.json()).toEqual({ error: 'Messages are unavailable' });
+        expect(attempt).toMatchObject({
+          result: 'spot_unavailable',
+          httpStatus: 503,
+          authorAccountId: 'acc',
+          pr: null,
+          paymentHash: null,
+          fiatPinned: false,
+          amountUsd: null,
+          amountChf: null,
+          amountEur: null,
+          amountPhp: null,
+        });
+      };
+      // No reader, no quote, a failed read, a stale or unreadable quote, or a
+      // quote without the credit currency (an unusable rate counts as none).
+      await expectRefused(await setup(undefined), ids.usd);
+      await expectRefused(await setup({ latest: async () => null }), ids.usd);
+      await expectRefused(
+        await setup({ latest: () => Promise.reject(new Error('spot down')) }),
+        ids.usd,
+      );
+      await expectRefused(
+        await setup({
+          latest: async () => ({ ...quote, asOf: new Date(now() - 10 * 60_000).toISOString() }),
+        }),
+        ids.usd,
+      );
+      await expectRefused(
+        await setup({ latest: async () => ({ ...quote, asOf: 'nope' }) }),
+        ids.usd,
+      );
+      const usdOnly = await setup({
+        latest: async () => ({ ...quote, rates: { USD: '50000.00', CHF: '0' } }),
+      });
+      await expectRefused(usdOnly, ids.chf);
+      expect((await usdOnly(ids.usd, { sats: 1000 })).attempt).toMatchObject({
+        result: 'no_author',
+        fiatPinned: true,
+        amountUsd: '0.50',
+        amountChf: null,
+      });
+
+      // Once funded, on a bitcoin credit, or on a plain ask, an unpinned gift
+      // reads no spot and stays unpinned.
+      const latest = vi.fn(async () => null);
+      const other = await setup({ latest });
+      for (const id of [ids.funded, ids.bitcoin, ids.plain]) {
+        const passed = await other(id, { sats: 1000 });
+        expect(passed.attempt).toMatchObject({
+          result: 'no_author',
+          fiatPinned: false,
+          amountUsd: null,
+        });
+      }
+      expect(latest).not.toHaveBeenCalled();
+    });
+
+    it('stores the server-pinned amount on the minted gift to a collecting fiat credit', async () => {
+      const { parseNostrKek } = await import('@/lib/nostr/kek');
+      const { ensureAccountNostrKey } = await import('@/lib/nostr/keys');
+      const kek = parseNostrKek('11'.repeat(32));
+      const authStore = await namedStore('Ada');
+      await ensureAccountNostrKey(authStore, 'acc', kek);
+      const messageStore = new InMemoryMessageStore();
+      const messageId = '3b3b3b3b-3b3b-43b3-83b3-3b3b3b3b3b3b';
+      await messageStore.create({
+        id: messageId,
+        accountId: 'acc',
+        name: 'Ada',
+        text: 'collecting fiat credit',
+        createdAt: new Date(now()),
+        hasPhoto: false,
+        ...unsignedNostrDefaults(),
+        eventId: 'ee'.repeat(32),
+        goalSats: 2000,
+        goalCurrency: 'PHP',
+        goalAmount: '56.00',
+        goalRepayable: true,
+        goalTermDays: 1,
+        goalFundedAt: null,
+      });
+      const fetchImpl = async (input: string | URL | Request): Promise<Response> => {
+        if (String(input).includes('/.well-known/lnurlp/')) {
+          return Response.json({
+            callback: 'https://example.test/lnurlp/callback',
+            minSendable: 1000,
+            maxSendable: 10_000_000_000,
+            allowsNostr: true,
+            nostrPubkey: 'aa'.repeat(32),
+          });
+        }
+        return Response.json({ pr: 'lnbc21n1test' });
+      };
+      const app = new Hono().route(
+        '/messages',
+        messagesRoutes({
+          store: messageStore,
+          authStore,
+          now,
+          nostrKek: kek,
+          lnurlServer: LNURL_SERVER,
+          fetchImpl,
+          fxSpot: { latest: async () => quote },
+          postLimiter: new PostRateLimiter(),
+          replyLimiter: new PostRateLimiter(REPLY_POST_CAPS),
+          invoiceLimiter: new InvoiceRateLimiter(),
+        }),
+      );
+      await withNip57True(async () => {
+        const res = await app.request(`/messages/${messageId}/invoice`, {
+          method: 'POST',
+          headers: { ...AUTH, 'content-type': 'application/json' },
+          body: JSON.stringify({ sats: 1000 }),
+        });
+        expect(res.status).toBe(200);
+      });
+      // The ok row settles with these amounts (`pinnedInvoiceFiat`), not with
+      // sats priced again at settlement. The server checked them, so a
+      // collecting credit counts them (`fiat_spot_checked`).
+      expect(await messageStore.listInvoiceAttemptsForMessage(messageId)).toEqual([
+        expect.objectContaining({
+          result: 'ok',
+          fiatPinned: true,
+          fiatSpotChecked: true,
+          amountUsd: '0.50',
+          amountChf: '0.45',
+          amountEur: '0.46',
+          amountPhp: '28.00',
+        }),
+      ]);
+    });
   });
 
   it('returns 401 without a session', async () => {
@@ -6716,6 +7694,7 @@ describe('POST /messages/:id/invoice', () => {
       listHidden: (limit) => base.listHidden(limit),
       listIdsByPrefix: (prefix) => base.listIdsByPrefix(prefix),
       listPlaces: (limit) => base.listPlaces(limit),
+      listShopPins: (limit) => base.listShopPins(limit),
       listLiveAssignedShops: () => base.listLiveAssignedShops(),
       listDirectChildren: (parentId) => base.listDirectChildren(parentId),
       listChildIds: (parentId) => base.listChildIds(parentId),
@@ -6789,6 +7768,7 @@ describe('POST /messages/:id/invoice', () => {
       heartStats: (ids, viewer) => base.heartStats(ids, viewer),
       heartSenders: (id) => base.heartSenders(id),
       listInvoiceAttempts: (limit) => base.listInvoiceAttempts(limit),
+      listInvoiceAttemptsForMessage: (messageId) => base.listInvoiceAttemptsForMessage(messageId),
       listRecentOkInvoiceAttempts: (since, limit) => base.listRecentOkInvoiceAttempts(since, limit),
       recordZapIngest: (row) => base.recordZapIngest(row),
       listZapIngests: (limit) => base.listZapIngests(limit),
@@ -6796,10 +7776,25 @@ describe('POST /messages/:id/invoice', () => {
       findOkInvoiceByDescription: (messageId, description) =>
         base.findOkInvoiceByDescription(messageId, description),
       listCreditPayers: (messageId) => base.listCreditPayers(messageId),
+      previewCreditPayerSnapshot: (messageId, currency, through) =>
+        base.previewCreditPayerSnapshot(messageId, currency, through),
       sumUnassignedCreditSats: (messageId) => base.sumUnassignedCreditSats(messageId),
       listRepayments: (messageId) => base.listRepayments(messageId),
       listLoanLedger: (accountId) => base.listLoanLedger(accountId),
       markRepaymentPaid: (row) => base.markRepaymentPaid(row),
+      listRepaymentParts: (messageId) => base.listRepaymentParts(messageId),
+      withAccountLocks: (accountIds, run) => base.withAccountLocks(accountIds, () => run(store)),
+      withMessageLock: (messageId, run) => base.withMessageLock(messageId, () => run(store)),
+      withRepaymentLock: (messageId, dayIndex, recipientAccountId, run) =>
+        base.withRepaymentLock(messageId, dayIndex, recipientAccountId, run),
+      markRepaymentPartPaid: (row) => base.markRepaymentPartPaid(row),
+      isClaimOnlyRepaymentInvoice: (paymentHash, identity) =>
+        base.isClaimOnlyRepaymentInvoice(paymentHash, identity),
+      settleRepaymentPayment: (paymentHash, receiptEventId, claimedAt, settlement) =>
+        base.settleRepaymentPayment(paymentHash, receiptEventId, claimedAt, settlement),
+      settleRepaymentPaymentLocked: (paymentHash, receiptEventId, claimedAt, settlement) =>
+        base.settleRepaymentPaymentLocked(paymentHash, receiptEventId, claimedAt, settlement),
+      closeCredit: (messageId, at) => base.closeCredit(messageId, at),
       findOkInvoiceByPr: (pr) => base.findOkInvoiceByPr(pr),
       updateZapReceiptGift: (...args: Parameters<InMemoryMessageStore['updateZapReceiptGift']>) =>
         base.updateZapReceiptGift(...args),
@@ -6809,6 +7804,7 @@ describe('POST /messages/:id/invoice', () => {
         base.listInvoiceAttemptsForPayer(payerAccountId),
       listIndexedZapIngests: () => base.listIndexedZapIngests(),
       listAuthoredMessages: (accountId) => base.listAuthoredMessages(accountId),
+      listFundedCredits: () => base.listFundedCredits(),
       listOpenConversationZapEventIds: () => base.listOpenConversationZapEventIds(),
       replacePhotos: (id, photos) => base.replacePhotos(id, photos),
       attributeZapReceipt: (receiptEventId, attribution) =>
@@ -7130,6 +8126,180 @@ describe('GET /messages/places', () => {
     ).request('/messages/places', { headers: AUTH });
     expect(res.status).toBe(503);
     expect(await res.json()).toEqual({ error: 'Messages are unavailable' });
+  });
+});
+
+describe('GET /messages/shops/public', () => {
+  const SHOP_TEXT = 'Fresh coffee and cake every morning.\n\n#21GiftsShop';
+  const ADDRESS = {
+    street: 'Bahnhofstrasse',
+    houseNumber: '1',
+    postalCode: '8001',
+    city: 'Zürich',
+    country: 'CH',
+  };
+  const PIN = { lat: 47.37, lng: 8.54, label: 'Stall', address: ADDRESS };
+  const TILL = { id: 'till', username: 'stall', name: 'Stall Till' };
+  const KEYS = [
+    'city',
+    'country',
+    'countryCode',
+    'description',
+    'houseNumber',
+    'id',
+    'lat',
+    'lng',
+    'name',
+    'postalCode',
+    'shopNpub',
+    'street',
+  ];
+
+  function shopRow(id: string, extra: Partial<MessageRow> = {}): MessageRow {
+    return {
+      id,
+      accountId: 'acc',
+      name: 'Ada Author',
+      text: SHOP_TEXT,
+      createdAt: new Date(now()),
+      hasPhoto: false,
+      hasVideo: false,
+      videoContentType: null,
+      ...unsignedNostrDefaults(),
+      authorPubkey: 'f'.repeat(64),
+      place: PIN,
+      shopAccount: TILL,
+      shopNpub: `npub1${id}`,
+      ...extra,
+    };
+  }
+
+  async function seeded(): Promise<InMemoryMessageStore> {
+    const store = new InMemoryMessageStore([
+      shopRow('11111111-1111-4111-8111-111111111111'),
+      shopRow('22222222-2222-4222-8222-222222222222', {
+        createdAt: new Date(now() + 1000),
+      }),
+      shopRow('33333333-3333-4333-8333-333333333333', {
+        text: 'Fresh coffee and cake every morning.',
+      }),
+      shopRow('44444444-4444-4444-8444-444444444444', { shopNpub: null }),
+      shopRow('55555555-5555-4555-8555-555555555555', { text: 'Cafe\n\n#21GiftsShop' }),
+      shopRow('66666666-6666-4666-8666-666666666666', {
+        place: { ...PIN, address: null },
+      }),
+      shopRow('77777777-7777-4777-8777-777777777777', {
+        deletedAt: new Date(now()),
+        deletedBy: 'staff',
+      }),
+      shopRow('88888888-8888-4888-8888-888888888888', {
+        parentId: '11111111-1111-4111-8111-111111111111',
+      }),
+    ]);
+    await store.updatePhoto('22222222-2222-4222-8222-222222222222', {
+      contentType: 'image/webp',
+      bytes: JPEG_BYTES,
+    });
+    return store;
+  }
+
+  it('lists only listed, complete, live top-level shops with allowlisted fields and no session', async () => {
+    const res = await mount(await seededStore(), await seeded(), {
+      env: { PUBLIC_BASE_URL: 'https://21.gifts' },
+    }).request('/messages/shops/public');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('cache-control')).toBe('public, max-age=60');
+    const raw = await res.text();
+    const body = JSON.parse(raw) as { shops: Array<Record<string, unknown>> };
+    expect(Object.keys(body)).toEqual(['shops']);
+    expect(body.shops.map((shop) => shop['id'])).toEqual([
+      '22222222-2222-4222-8222-222222222222',
+      '11111111-1111-4111-8111-111111111111',
+    ]);
+    expect(Object.keys(body.shops[0] ?? {}).sort()).toEqual([...KEYS, 'photoUrl'].sort());
+    expect(Object.keys(body.shops[1] ?? {}).sort()).toEqual(KEYS);
+    expect(body.shops[0]).toEqual({
+      id: '22222222-2222-4222-8222-222222222222',
+      name: 'Stall',
+      description: 'Fresh coffee and cake every morning.',
+      lat: 47.37,
+      lng: 8.54,
+      street: 'Bahnhofstrasse',
+      houseNumber: '1',
+      postalCode: '8001',
+      city: 'Zürich',
+      country: 'CH',
+      countryCode: 'CH',
+      shopNpub: 'npub122222222-2222-4222-8222-222222222222',
+      photoUrl: 'https://api.21.gifts/messages/22222222-2222-4222-8222-222222222222/photo.webp',
+    });
+    for (const leaked of ['Ada Author', 'acc', 'createdAt', 'f'.repeat(64), 'till', 'Stall Till']) {
+      expect(raw).not.toContain(`"${leaked}"`);
+    }
+  });
+
+  it('answers without env and ignores a bearer that is not a session', async () => {
+    const res = await mount(await seededStore(), await seeded()).request('/messages/shops/public', {
+      headers: { authorization: 'Bearer nope' },
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { shops: Array<{ photoUrl?: string }> };
+    expect(body.shops).toHaveLength(2);
+    expect(body.shops[0]?.photoUrl).toBe(
+      '/messages/22222222-2222-4222-8222-222222222222/photo.webp',
+    );
+  });
+
+  it('applies the OpenCryptoPay gate itself even when the store sends an npub', async () => {
+    const res = await mount(
+      await seededStore(),
+      throwingStore({
+        listShopPins: async () => [
+          {
+            id: '99999999-9999-4999-8999-999999999999',
+            text: 'Cafe\n\n#21GiftsShop',
+            place: PIN,
+            shopNpub: 'npub1incomplete',
+            photoContentType: null,
+          },
+          {
+            id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+            text: SHOP_TEXT,
+            place: { ...PIN, label: 'Bahnhofstrasse Stall' },
+            shopNpub: 'npub1nameaddress',
+            photoContentType: null,
+          },
+        ],
+      }),
+    ).request('/messages/shops/public');
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ shops: [] });
+  });
+
+  it('reads the store with the 1000 cap', async () => {
+    let seen: number | undefined;
+    const res = await mount(
+      await seededStore(),
+      throwingStore({
+        listShopPins: async (limit: number) => {
+          seen = limit;
+          return [];
+        },
+      }),
+    ).request('/messages/shops/public');
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ shops: [] });
+    expect(seen).toBe(1000);
+  });
+
+  it('returns 503 and logs when the store fails', async () => {
+    const res = await mount(await seededStore(), throwingStore()).request('/messages/shops/public');
+    expect(res.status).toBe(503);
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    expect(await res.json()).toEqual({ error: 'Messages are unavailable' });
+    expect(parsedEvents(warn).map((event) => event['event'])).toContain(
+      'messages.shops_public.failed',
+    );
   });
 });
 
@@ -8258,7 +9428,13 @@ describe('GET /messages/:id/replies', () => {
         olderHash,
         21,
         now(),
-        { amountUsd: '0.02', amountChf: '0.02', amountEur: '0.02', amountPhp: '1.25' },
+        {
+          fiatPinned: true,
+          amountUsd: '0.02',
+          amountChf: '0.02',
+          amountEur: '0.02',
+          amountPhp: '1.25',
+        },
       ],
       [
         'inv-newer',
@@ -8266,7 +9442,13 @@ describe('GET /messages/:id/replies', () => {
         newerHash,
         1,
         now() + 1,
-        { amountUsd: '0.00', amountChf: '0.00', amountEur: '0.00', amountPhp: '0.00' },
+        {
+          fiatPinned: true,
+          amountUsd: '0.00',
+          amountChf: '0.00',
+          amountEur: '0.00',
+          amountPhp: '0.00',
+        },
       ],
       ['inv-missing', 'gone', missingHash, 5, now() + 2, {}],
     ] as const) {
@@ -10724,6 +11906,35 @@ describe('DELETE /messages/:id', () => {
     expect(res.status).toBe(403);
   });
 
+  it('returns 403 for a director (Moderators group member without moderator rights)', async () => {
+    const auth = await namedStore('Ada');
+    const account = await auth.getAccount('acc');
+    expect(account).toBeDefined();
+    if (account === undefined) {
+      throw new Error('expected account');
+    }
+    await auth.updateAccount({ ...account, role: 'director' });
+    const messages = new InMemoryMessageStore();
+    await messages.create({
+      id: NOTE_ID,
+      accountId: 'other',
+      name: 'Bob',
+      text: 'not mine',
+      createdAt: new Date(now()),
+      hasPhoto: false,
+      ...unsignedNostrDefaults(),
+    });
+    const res = await mount(auth, messages).request(`/messages/${NOTE_ID}`, {
+      method: 'DELETE',
+      headers: AUTH,
+    });
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ error: 'Forbidden' });
+    expect((await messages.getById(NOTE_ID))?.deletedAt ?? null).toBeNull();
+    const hidden = await mount(auth, messages).request('/messages/hidden', { headers: AUTH });
+    expect(hidden.status).toBe(403);
+  });
+
   it('returns 404 for a non-uuid id', async () => {
     const { auth, messages } = await staffStore('founder');
     const res = await mount(auth, messages).request('/messages/not-a-uuid', {
@@ -10809,6 +12020,156 @@ describe('DELETE /messages/:id', () => {
       headers: AUTH,
     });
     expect(res.status).toBe(204);
+  });
+
+  it('deletes a credit whose only share is fully settled by parts', async () => {
+    const { auth, messages } = await staffStore('founder');
+    const creditId = '22222222-2222-4222-8222-222222222222';
+    await messages.create({
+      id: creditId,
+      accountId: 'acc',
+      name: 'Ada',
+      text: 'settled credit',
+      createdAt: new Date(now()),
+      hasPhoto: false,
+      ...unsignedNostrDefaults(),
+      goalSats: 10,
+      goalRepayable: true,
+      goalTermDays: 1,
+      goalFundedAt: new Date('2099-01-01T00:00:00.000Z'),
+    });
+    await messages.recordZapReceipt('credit-gift', creditId, 10, null);
+    await messages.updateZapReceiptGift('credit-gift', { payerAccountId: 'giver' });
+    await messages.markRepaymentPartPaid({
+      messageId: creditId,
+      dayIndex: 0,
+      recipientAccountId: 'giver',
+      partIndex: 0,
+      units: 10n,
+      sats: 10,
+      shareUnits: 10n,
+      paidAt: new Date(now()),
+    });
+
+    const response = await mount(auth, messages).request(`/messages/${creditId}`, {
+      method: 'DELETE',
+      headers: AUTH,
+    });
+    expect(response.status).toBe(204);
+  });
+
+  it('deletes an early-closed fiat credit whose frozen schedule has no positive units', async () => {
+    const { auth, messages } = await staffStore('founder');
+    for (const [creditId, goalAmount] of [
+      ['24242424-2424-4242-8242-242424242424', '1.00'],
+      ['25252525-2525-4252-8252-252525252525', null],
+    ] as const) {
+      await messages.create({
+        id: creditId,
+        accountId: 'acc',
+        name: 'Ada',
+        text: 'debt-free fiat credit',
+        createdAt: new Date(now()),
+        hasPhoto: false,
+        ...unsignedNostrDefaults(),
+        goalSats: 100,
+        goalCurrency: 'USD',
+        goalAmount,
+        goalRepayable: true,
+        goalTermDays: 1,
+        goalFundedAt: null,
+      });
+      await messages.recordZapReceipt(`unassigned-fiat-gift-${creditId}`, creditId, 10, null);
+      await messages.closeCredit(creditId, new Date('2099-01-01T00:00:00.000Z'));
+
+      expect((await messages.getById(creditId))?.goalDebtFrozen).toBe(true);
+      const response = await mount(auth, messages).request(`/messages/${creditId}`, {
+        method: 'DELETE',
+        headers: AUTH,
+      });
+
+      expect(response.status).toBe(204);
+    }
+  });
+
+  it('keeps an early-closed fiat credit open only for its positive frozen remainder', async () => {
+    const { auth, messages } = await staffStore('founder');
+    const creditId = '26262626-2626-4262-8262-262626262626';
+    await messages.create({
+      id: creditId,
+      accountId: 'acc',
+      name: 'Ada',
+      text: 'frozen fiat remainder',
+      createdAt: new Date(now()),
+      hasPhoto: false,
+      ...unsignedNostrDefaults(),
+      goalSats: 100,
+      goalCurrency: 'USD',
+      // Above the 1.00 collected, so the credit is still collecting when it closes.
+      goalAmount: '2.00',
+      goalRepayable: true,
+      goalTermDays: 1,
+      goalFundedAt: null,
+    });
+    await messages.recordZapReceipt('priced-fiat-gift', creditId, 10, {
+      usd: '1.00',
+      chf: null,
+      eur: null,
+      php: null,
+    });
+    await messages.updateZapReceiptGift('priced-fiat-gift', { payerAccountId: 'giver' });
+    await messages.closeCredit(creditId, new Date('2099-01-01T00:00:00.000Z'));
+
+    const open = await mount(auth, messages).request(`/messages/${creditId}`, {
+      method: 'DELETE',
+      headers: AUTH,
+    });
+    expect(open.status).toBe(409);
+
+    await messages.markRepaymentPartPaid({
+      messageId: creditId,
+      dayIndex: 0,
+      recipientAccountId: 'giver',
+      partIndex: 0,
+      units: 100n,
+      sats: 10,
+      shareUnits: 100n,
+      paidAt: new Date(now()),
+    });
+    const settled = await mount(auth, messages).request(`/messages/${creditId}`, {
+      method: 'DELETE',
+      headers: AUTH,
+    });
+    expect(settled.status).toBe(204);
+  });
+
+  it('uses the payer as the recorded author of a closed external credit invoice', async () => {
+    const { auth, messages } = await staffStore('founder');
+    const creditId = '23232323-2323-4232-8232-232323232323';
+    await messages.create({
+      id: creditId,
+      accountId: null,
+      name: 'External',
+      text: 'closed external credit',
+      createdAt: new Date(now()),
+      hasPhoto: false,
+      ...unsignedNostrDefaults(),
+      goalSats: 10,
+      goalRepayable: true,
+      goalTermDays: 1,
+      goalClosedAt: new Date(now()),
+      authorPubkey: '23'.repeat(32),
+    });
+    const response = await mount(auth, messages).request(`/messages/${creditId}/invoice`, {
+      method: 'POST',
+      headers: { ...AUTH, 'content-type': 'application/json' },
+      body: JSON.stringify({ sats: 1 }),
+    });
+    expect(response.status).toBe(409);
+    expect((await messages.listInvoiceAttempts(1))[0]).toMatchObject({
+      result: 'credit_closed',
+      authorAccountId: 'acc',
+    });
   });
 
   it('returns 204 when already tagged', async () => {
@@ -10898,6 +12259,21 @@ describe('DELETE /messages/:id', () => {
 
   it('hides the note from public reads, list, invoice, and inReplyTo', async () => {
     const { auth, messages } = await staffStore('founder');
+    const closedHiddenId = '33333333-3333-4333-8333-333333333333';
+    await messages.create({
+      id: closedHiddenId,
+      accountId: 'acc',
+      name: 'Ada',
+      text: 'closed hidden credit',
+      createdAt: new Date(now()),
+      hasPhoto: false,
+      ...unsignedNostrDefaults(),
+      goalSats: 10,
+      goalRepayable: true,
+      goalTermDays: 1,
+      goalClosedAt: new Date(now()),
+    });
+    expect(await messages.markDeleted(closedHiddenId, new Date(now()), 'acc')).toBe(true);
     const mp4Bytes = new Uint8Array(32);
     mp4Bytes.set([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]);
     const videoId = '22222222-2222-4222-8222-222222222222';
@@ -10943,6 +12319,19 @@ describe('DELETE /messages/:id', () => {
         })
       ).status,
     ).toBe(404);
+    const closedHiddenInvoice = await app.request(`/messages/${closedHiddenId}/invoice`, {
+      method: 'POST',
+      headers: { ...AUTH, 'content-type': 'application/json' },
+      body: JSON.stringify({ sats: 21 }),
+    });
+    expect(closedHiddenInvoice.status).toBe(404);
+    expect(await closedHiddenInvoice.json()).toEqual({ error: 'Not found' });
+    expect(
+      (await messages.listInvoiceAttempts(2)).find((row) => row.messageId === closedHiddenId),
+    ).toMatchObject({
+      messageId: closedHiddenId,
+      result: 'not_found',
+    });
     expect(
       (
         await app.request('/messages', {
@@ -11888,6 +13277,38 @@ describe('GET /messages/hidden', () => {
       expect(json['goalAmount']).toBe('0.00000001');
       expect(json['goalAmountUsd']).toBe('0.00');
       expect(json['goalSats']).toBe(1);
+    });
+
+    it('refuses a repayable fiat ask below half a cent, which could never be funded', async () => {
+      // A fiat credit is funded when collected cents reach the typed cents
+      // (half-up); 0.004 is 0 cents, a goal that is never reached.
+      const dustSpot = askSpot({ ...spot, rates: { ...spot.rates, USD: '100000000.00' } });
+      const dust = await post(
+        {
+          text: 'dust loan',
+          goalCurrency: 'USD',
+          goalAmount: '0.004',
+          goalRepayable: true,
+          goalTermDays: 30,
+        },
+        dustSpot,
+      );
+      expect(dust.res.status).toBe(400);
+      expect(dust.json).toEqual({ error: 'Ask amount is unavailable' });
+      expect(await dust.messageStore.listLatest(10)).toHaveLength(0);
+      const halfCent = await post(
+        {
+          text: 'half-cent loan',
+          goalCurrency: 'USD',
+          goalAmount: '0.005',
+          goalRepayable: true,
+          goalTermDays: 30,
+        },
+        dustSpot,
+      );
+      expect(halfCent.res.status).toBe(200);
+      expect(halfCent.json['goalAmountUsd']).toBe('0.01');
+      expect(halfCent.json['goalTermDays']).toBe(30);
     });
 
     it('rounds the sat price of a fiat ask half-up', async () => {
@@ -15048,7 +16469,7 @@ describe('heart invoices on POST /messages/:id/invoice', () => {
 
 describe('GET /messages/hidden and GET /messages/:id/edits with an operator token', () => {
   const SHOP_ID = '11111111-1111-4111-8111-111111111111';
-  const TOKENS = { debugToken: 'op-write', debugReadToken: 'op-read' };
+  const TOKENS = { operatorLogin: OP_KEYS.operatorLogin };
 
   async function shopStore(): Promise<InMemoryMessageStore> {
     const messages = new InMemoryMessageStore();
@@ -15064,25 +16485,25 @@ describe('GET /messages/hidden and GET /messages/:id/edits with an operator toke
     return messages;
   }
 
-  it.each(['op-write', 'op-read'])(
-    'reads both staff logs with %s and no session',
-    async (token) => {
-      const app = mount(new InMemoryAuthStore(), await shopStore(), TOKENS);
-      const headers = { authorization: `Bearer ${token}` };
-      const hidden = await app.request('/messages/hidden', { headers });
-      expect(hidden.status).toBe(200);
-      expect(await hidden.json()).toEqual({ messages: [] });
-      const edits = await app.request('/messages/' + SHOP_ID + '/edits', { headers });
-      expect(edits.status).toBe(200);
-      expect(await edits.json()).toEqual({ edits: [] });
-    },
-  );
+  it('reads both staff logs with a read key token and no session', async () => {
+    const token = OP_READ;
+    const app = mount(new InMemoryAuthStore(), await shopStore(), TOKENS);
+    const headers = { authorization: `Bearer ${token}` };
+    const hidden = await app.request('/messages/hidden', { headers });
+    expect(hidden.status).toBe(200);
+    expect(await hidden.json()).toEqual({ messages: [] });
+    const edits = await app.request('/messages/' + SHOP_ID + '/edits', { headers });
+    expect(edits.status).toBe(200);
+    expect(await edits.json()).toEqual({ edits: [] });
+  });
 
   it('keeps the session gate for a wrong bearer and a basis session', async () => {
     const app = mount(await seededStore(), await shopStore(), TOKENS);
     for (const path of ['/messages/hidden', '/messages/' + SHOP_ID + '/edits']) {
-      const wrong = await app.request(path, { headers: { authorization: 'Bearer op-other' } });
-      expect(wrong.status).toBe(401);
+      for (const bearer of ['op-other', 'e2e-debug-token']) {
+        const wrong = await app.request(path, { headers: { authorization: `Bearer ${bearer}` } });
+        expect(wrong.status).toBe(401);
+      }
       const basis = await app.request(path, { headers: AUTH });
       expect(basis.status).toBe(403);
     }

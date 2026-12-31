@@ -55,6 +55,7 @@ import type { NotificationStore } from '@/lib/notification-store';
 import type { PushStore } from '@/lib/push-store';
 import { InMemoryFundingStore, type FundingStore } from '@/lib/funding-store';
 import { loadPayoutEligibility } from '@/lib/payout-eligibility';
+import type { WalletTransferStore } from '@/lib/wallet-transfer-store';
 import type { SpendPing } from '@/lib/spend-ping';
 import type { TranslateTarget } from '@/lib/translate-config';
 import {
@@ -67,12 +68,14 @@ import { bearerToken } from '@/routes/me';
 
 /**
  * `/conversations` — signed-in private messaging (member↔member, member↔platform,
- * member↔Damus, closed moderator_group). Nothing public. DEBUG_TOKEN cannot
- * read member PNs.
+ * member↔Damus, closed moderator_group). Nothing public. An operator key
+ * token cannot read member PNs.
  */
 
 /** Collaborators the `/conversations` routes need. */
 export interface ConversationRouteDeps {
+  /** Server-verified wallet transfers for the shop-payment payout gate. */
+  walletTransfers?: Pick<WalletTransferStore, 'hasShopPayment'>;
   /** Conversation persistence. */
   store: ConversationStore;
   /** Shared auth persistence port. */
@@ -498,7 +501,8 @@ async function serveConversationPhoto(
 /**
  * Build the `/conversations` route group. `GET /` lists the inbox and never
  * pins `moderator_group`; `GET /moderator-group` is the closed-group tool
- * for anyone at least moderator. Photo GET routes and
+ * for every group member (`isModeratorGroupMember`: at least director, not
+ * the platform account). Photo GET routes and
  * `POST /:id/messages/:messageId/translate` register before `GET /:id`.
  *
  * @param deps - Stores, clock, optional spend ping, invoice collaborators, wait injects, optional push and notification stores, optional `translationStore` (default empty `InMemoryTranslationStore`), optional `env`, and the optional `lnurlServer` and `sparkInvoices` for wallet-backed counterparts.
@@ -1016,15 +1020,16 @@ export function conversationRoutes(deps: ConversationRouteDeps): Hono {
                   deps.now(),
                 );
                 if (publicToday) {
-                  const { eligible } = await loadPayoutEligibility(
+                  const { eligible, reason } = await loadPayoutEligibility(
                     deps.fundingStore ?? new InMemoryFundingStore(),
                     deps.authStore,
                     account,
                     deps.now(),
                     deps.recoveryShareRequiredFrom ?? null,
+                    deps.walletTransfers,
                   );
                   if (!eligible) {
-                    logEvent('spend.ping.skipped', { reason: 'not_eligible' });
+                    logEvent('spend.ping.skipped', { reason: reason ?? 'not_eligible' });
                   } else {
                     try {
                       await deps.spendPing.ping(address, created.id, 'moderator');

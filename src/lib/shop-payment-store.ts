@@ -403,8 +403,20 @@ export interface ShopTx {
    * @returns The ended rows.
    */
   endLapsedWindows(nowMs: number): Promise<ShopPayment[]>;
-  /** Payments due for a watcher duty at `nowMs`, at most `limit`. */
-  duePayments(duty: ShopPaymentDuty, nowMs: number, limit: number): Promise<ShopPayment[]>;
+  /**
+   * Payments due for a watcher duty at `nowMs`, at most `limit`. For the
+   * settlement duty, `nextReads` is the watcher's in-memory schedule (payment
+   * id to the time of its next read): a payment scheduled after `nowMs` is left
+   * out, and among the due ones the scheduled time replaces `next_settle_at` in
+   * the order (a payment not read yet keeps its `next_settle_at`), so the
+   * payments take turns.
+   */
+  duePayments(
+    duty: ShopPaymentDuty,
+    nowMs: number,
+    limit: number,
+    nextReads?: ReadonlyMap<string, number>,
+  ): Promise<ShopPayment[]>;
   /** Payments of an account that are neither `paid` nor closed. */
   unsettledPayments(accountId: string): Promise<ShopPayment[]>;
 
@@ -727,7 +739,10 @@ function proofMatches(row: ShopProof, where: ShopProofWhere): boolean {
   );
 }
 
-/** Settlement order: `accepted` first, then charge-backed, then `nextSettleAt`, then `id`. */
+/**
+ * Settlement order: `accepted` first, then charge-backed, then the in-memory
+ * next read (or `nextSettleAt` when there is none), then `id`.
+ */
 function settleRank(row: ShopPayment): number {
   return (row.status === 'accepted' ? 2 : 0) + (row.posChargeId === null ? 0 : 1);
 }
@@ -737,21 +752,24 @@ const PAYMENT_DUTY: Readonly<
   Record<
     ShopPaymentDuty,
     {
-      due: (row: ShopPayment, nowMs: number) => boolean;
-      order: (a: ShopPayment, b: ShopPayment) => number;
+      due: (row: ShopPayment, nowMs: number, nextReads: ReadonlyMap<string, number>) => boolean;
+      order: (nextReads: ReadonlyMap<string, number>) => (a: ShopPayment, b: ShopPayment) => number;
     }
   >
 > = {
   settle: {
-    due: (row, nowMs) =>
-      row.status !== 'paid' && row.closedAt === null && ms(row.nextSettleAt) <= nowMs,
-    order: (a, b) =>
+    due: (row, nowMs, nextReads) =>
+      row.status !== 'paid' &&
+      row.closedAt === null &&
+      ms(row.nextSettleAt) <= nowMs &&
+      (nextReads.get(row.id) ?? nowMs) <= nowMs,
+    order: (nextReads) => (a, b) =>
       settleRank(b) - settleRank(a) ||
-      byTimeThenId<ShopPayment>((row) => ms(row.nextSettleAt))(a, b),
+      byTimeThenId<ShopPayment>((row) => nextReads.get(row.id) ?? ms(row.nextSettleAt))(a, b),
   },
   history: {
     due: (row, nowMs) => ms(row.nextHistoryAt) <= nowMs,
-    order: byTimeThenId((row) => ms(row.nextHistoryAt)),
+    order: () => byTimeThenId((row) => ms(row.nextHistoryAt)),
   },
 };
 
@@ -1006,13 +1024,18 @@ class InMemoryShopTx implements ShopTx {
     return ended;
   }
 
-  /** Copies of the payments due for `duty`, in the duty's order. */
-  async duePayments(duty: ShopPaymentDuty, nowMs: number, limit: number): Promise<ShopPayment[]> {
+  /** Copies of the payments due for `duty`, in the duty's order (see {@link ShopTx.duePayments}). */
+  async duePayments(
+    duty: ShopPaymentDuty,
+    nowMs: number,
+    limit: number,
+    nextReads: ReadonlyMap<string, number> = new Map(),
+  ): Promise<ShopPayment[]> {
     const { due, order } = PAYMENT_DUTY[duty];
     return structuredClone(
       this.#t.payments
-        .filter((row) => due(row, nowMs))
-        .sort(order)
+        .filter((row) => due(row, nowMs, nextReads))
+        .sort(order(nextReads))
         .slice(0, limit),
     );
   }
@@ -1491,10 +1514,15 @@ const LOOKUP_PATCH_COLUMNS: Readonly<Record<keyof ShopProofLookupPatch, string>>
   doneAt: 'done_at',
 };
 
-/** `WHERE` and `ORDER BY` of each payment duty; `$1` is now, `$2` the limit. */
+/**
+ * `WHERE` and `ORDER BY` of each payment duty; `$1` is now, `$2` the limit,
+ * and `next_read.at` the in-memory next read of the payment (`$3` ids, `$4`
+ * times; null when it has none).
+ */
 const PAYMENT_DUTY_SQL: Readonly<Record<ShopPaymentDuty, string>> = {
   settle: `status <> 'paid' AND closed_at IS NULL AND next_settle_at <= $1
-ORDER BY (status = 'accepted') DESC, (pos_charge_id IS NOT NULL) DESC, next_settle_at, id`,
+  AND (next_read.at IS NULL OR next_read.at <= $1)
+ORDER BY (status = 'accepted') DESC, (pos_charge_id IS NOT NULL) DESC, COALESCE(next_read.at, next_settle_at), id`,
   history: `next_history_at <= $1
 ORDER BY next_history_at, id`,
 };
@@ -1955,13 +1983,26 @@ RETURNING ${PAYMENT_COLUMNS}`,
     return rows.map(mapPayment);
   }
 
-  /** Payments due for `duty` (see {@link PAYMENT_DUTY_SQL}). */
-  async duePayments(duty: ShopPaymentDuty, nowMs: number, limit: number): Promise<ShopPayment[]> {
+  /** Payments due for `duty` (see {@link PAYMENT_DUTY_SQL} and {@link ShopTx.duePayments}). */
+  async duePayments(
+    duty: ShopPaymentDuty,
+    nowMs: number,
+    limit: number,
+    nextReads: ReadonlyMap<string, number> = new Map(),
+  ): Promise<ShopPayment[]> {
+    const scheduled = [...nextReads];
     const rows = await this.#tx.query<PaymentSqlRow>(
       `SELECT ${PAYMENT_COLUMNS} FROM shop_payment
+LEFT JOIN unnest($3::uuid[], $4::timestamptz[]) AS next_read (payment_id, at)
+  ON next_read.payment_id = shop_payment.id
 WHERE ${PAYMENT_DUTY_SQL[duty]}
 LIMIT $2`,
-      [new Date(nowMs).toISOString(), limit],
+      [
+        new Date(nowMs).toISOString(),
+        limit,
+        postgresTextArrayLiteral(scheduled.map(([id]) => id)),
+        postgresTextArrayLiteral(scheduled.map(([, atMs]) => new Date(atMs).toISOString())),
+      ],
     );
     return rows.map(mapPayment);
   }

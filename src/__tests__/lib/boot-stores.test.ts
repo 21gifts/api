@@ -36,8 +36,22 @@ import { PostgresBannerStore } from '@/lib/banner-store';
 import { PostgresSparkInvoiceStore } from '@/lib/spark-invoice-store';
 import { InMemoryFondPayoutStore, PostgresFondPayoutStore } from '@/lib/fond-payout-store';
 import { PostgresWalletStore } from '@/lib/wallet-store';
+import { PostgresWalletTransferStore } from '@/lib/wallet-transfer-store';
+import { PostgresWelcomeInvoiceReservationStore } from '@/lib/welcome-reservation';
 import { PostgresMemberEventStore } from '@/lib/member-event-store';
 import { PostgresShopIdentityStore } from '@/lib/shop-identity';
+import { kekIdOf } from '@/lib/nostr/kek';
+import { encryptNostrSecret, publicKeyHexFromSecret } from '@/lib/nostr/keys';
+import { PostgresNostrRetiredKeyStore } from '@/lib/nostr/retired-key';
+import { holdDbChangeBootLock } from '@/lib/db-change';
+
+// The boot lock and the background history cleanup talk to Postgres locks
+// and catalogs that these scripted clients do not answer; both are covered in
+// src/__tests__/lib/db-change.test.ts and the Postgres tests.
+vi.mock('@/lib/db-change', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/db-change')>()),
+  holdDbChangeBootLock: vi.fn(async () => async () => undefined),
+}));
 
 function unusedClient(): SqlClient {
   return {
@@ -50,6 +64,42 @@ function unusedClient(): SqlClient {
   };
 }
 
+/** Boot check of the current KEKs (`rotateKeks`): one sample row per key, none here. */
+const KEK_CHECK_SAMPLES = [
+  'SELECT id::text AS account_id, nostr_nsec_ciphertext FROM account',
+  'SELECT message_id::text AS message_id, nostr_nsec_ciphertext FROM shop_identity',
+  'SELECT account_id::text AS account_id, recovery_share_ciphertext FROM recovery_share',
+];
+
+/**
+ * Whether `text` is a rotation or viewer read that finds no row here: the
+ * viewer row, a shop key under another id, or a retired key or viewer.
+ */
+function emptyKeyRead(text: string): boolean {
+  return (
+    text.includes('FROM spark_viewer_key') ||
+    text.includes('retired_key') ||
+    (text.includes('FROM shop_identity') && text.includes('nostr_kek_id'))
+  );
+}
+
+function withSparkViewerTransaction(client: SqlClient): SqlClient {
+  const transactional: SqlClient = {
+    query: async <T>(text: string, params?: readonly unknown[]): Promise<T[]> => {
+      if (emptyKeyRead(text)) {
+        return [] as T[];
+      }
+      if (KEK_CHECK_SAMPLES.some((sample) => text.startsWith(sample))) {
+        return [] as T[];
+      }
+      return client.query<T>(text, params);
+    },
+    execute: (text, params) => client.execute(text, params),
+    transaction: (run) => run(transactional),
+  };
+  return transactional;
+}
+
 function parsedEvents(warn: ReturnType<typeof vi.spyOn>): Array<Record<string, unknown>> {
   return warn.mock.calls
     .map((call) => call[0])
@@ -58,7 +108,86 @@ function parsedEvents(warn: ReturnType<typeof vi.spyOn>): Array<Record<string, u
 }
 
 describe('openBootStores', () => {
+  it('rejects SQL boot when the Spark viewer key cannot be ensured', async () => {
+    const viewerFailure = new Error('viewer key unavailable');
+    const client: SqlClient = {
+      query: async <T>(text: string): Promise<T[]> => {
+        if (text.toLowerCase().includes('spark_viewer')) {
+          throw viewerFailure;
+        }
+        return [] as T[];
+      },
+      execute: async (text: string) => {
+        if (text.toLowerCase().includes('spark_viewer')) {
+          throw viewerFailure;
+        }
+      },
+    };
+    client.transaction = (run) => run(client);
+
+    await expect(openBootStores('postgres://gifts21@localhost/gifts21', () => client)).rejects.toBe(
+      viewerFailure,
+    );
+  });
+
+  it('holds the db_change boot lock from before the first migration until the db_change DDL is done', async () => {
+    const order: string[] = [];
+    vi.mocked(holdDbChangeBootLock).mockImplementationOnce(async () => {
+      order.push('barrier');
+      return async () => {
+        order.push('release');
+      };
+    });
+    const stop = new Error('stop after the migrations');
+    // The Spark viewer key read after the migrations ends the boot.
+    const stopsHere = (text: string): boolean =>
+      order.includes('release') && text.toLowerCase().includes('spark_viewer');
+    const client: SqlClient = {
+      query: async <T>(text: string): Promise<T[]> => {
+        order.push(text);
+        if (stopsHere(text)) throw stop;
+        return [] as T[];
+      },
+      execute: async (text: string) => {
+        order.push(text);
+        if (stopsHere(text)) throw stop;
+      },
+    };
+    client.transaction = (run) => run(client);
+    await expect(openBootStores('postgres://gifts21@localhost/gifts21', () => client)).rejects.toBe(
+      stop,
+    );
+    const barrierAt = order.indexOf('barrier');
+    const releaseAt = order.indexOf('release');
+    expect(barrierAt).toBeGreaterThan(-1);
+    expect(barrierAt).toBeLessThan(order.findIndex((text) => text.includes('btc_usd_daily')));
+    expect(barrierAt).toBeLessThan(order.findIndex((text) => text.includes('api_log')));
+    // Released only after the db_change DDL, its attach loop.
+    const attachAt = order.findIndex((text) => text.includes('$attach$'));
+    expect(attachAt).toBeGreaterThan(barrierAt);
+    expect(releaseAt).toBeGreaterThan(attachAt);
+    expect(vi.mocked(holdDbChangeBootLock)).toHaveBeenCalledWith(client);
+  });
+
   let warn: ReturnType<typeof vi.spyOn>;
+
+  it('logs an unavailable Spark viewer and keeps the in-memory boot usable', async () => {
+    const sparkViewer = await import('@/lib/spark-viewer');
+    const ensureSparkViewer = vi
+      .spyOn(sparkViewer, 'ensureSparkViewer')
+      .mockRejectedValueOnce(new Error('unavailable'));
+
+    const result = await openBootStores(
+      undefined,
+      vi.fn(() => unusedClient()),
+    );
+    ensureSparkViewer.mockRestore();
+
+    expect(result.sparkViewer).toBeUndefined();
+    expect(parsedEvents(warn)).toContainEqual(
+      expect.objectContaining({ event: 'spark_viewer.unavailable' }),
+    );
+  });
 
   beforeEach(() => {
     warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
@@ -101,11 +230,19 @@ describe('openBootStores', () => {
       debugDbStore,
       sparkInvoiceStore,
       walletStore,
+      walletTransferStore,
+      welcomeInvoiceReservationStore,
+      sparkViewer,
+      previousWalletSparkViewer,
+      nostrRetiredKeyStore,
+      walletViewerPublicKey,
       memberEventStore,
       nostrKek,
       recoveryShareKek,
     } = await openBootStores(undefined, factory);
     expect(authStore).toBeInstanceOf(InMemoryAuthStore);
+    expect(previousWalletSparkViewer).toBe(sparkViewer);
+    expect(nostrRetiredKeyStore).toBeUndefined();
     expect(nostrKek).toBeUndefined();
     expect(recoveryShareKek).toBeUndefined();
     expect(giftStore).toBeUndefined();
@@ -129,6 +266,10 @@ describe('openBootStores', () => {
     expect(debugDbStore).toBeUndefined();
     expect(sparkInvoiceStore).toBeUndefined();
     expect(walletStore).toBeUndefined();
+    expect(walletTransferStore).toBeUndefined();
+    expect(welcomeInvoiceReservationStore).toBeUndefined();
+    expect(sparkViewer).toBeDefined();
+    expect(walletViewerPublicKey).toMatch(/^0[23][0-9a-f]{64}$/);
     expect(memberEventStore).toBeUndefined();
     expect(btcUsdRates).toBeInstanceOf(InMemoryBtcUsdStore);
     expect(fiatRates).toBeInstanceOf(InMemoryFiatStore);
@@ -163,6 +304,10 @@ describe('openBootStores', () => {
       bannerStore,
       debugDbStore,
       walletStore,
+      walletTransferStore,
+      welcomeInvoiceReservationStore,
+      sparkViewer,
+      walletViewerPublicKey,
       memberEventStore,
     } = await openBootStores('   ', factory);
     expect(authStore).toBeInstanceOf(InMemoryAuthStore);
@@ -185,6 +330,10 @@ describe('openBootStores', () => {
     expect(bannerStore).toBeUndefined();
     expect(debugDbStore).toBeUndefined();
     expect(walletStore).toBeUndefined();
+    expect(walletTransferStore).toBeUndefined();
+    expect(welcomeInvoiceReservationStore).toBeUndefined();
+    expect(sparkViewer).toBeDefined();
+    expect(walletViewerPublicKey).toMatch(/^0[23][0-9a-f]{64}$/);
     expect(memberEventStore).toBeUndefined();
     expect(btcUsdRates).toBeInstanceOf(InMemoryBtcUsdStore);
     expect(fiatRates).toBeInstanceOf(InMemoryFiatStore);
@@ -234,7 +383,7 @@ describe('openBootStores', () => {
         operations.push(`execute:${text}`);
       },
     };
-    const factory = vi.fn(() => client);
+    const factory = vi.fn(() => withSparkViewerTransaction(client));
 
     const {
       authStore,
@@ -261,8 +410,13 @@ describe('openBootStores', () => {
       debugDbStore,
       sparkInvoiceStore,
       walletStore,
+      walletTransferStore,
+      welcomeInvoiceReservationStore,
       memberEventStore,
       recoveryShareKek,
+      sparkViewer,
+      previousWalletSparkViewer,
+      nostrRetiredKeyStore,
     } = await openBootStores(url, factory, {
       fetchImpl: async () => new Response('[]', { status: 200 }),
       candlesUrl: 'https://example.test/candles',
@@ -298,11 +452,37 @@ describe('openBootStores', () => {
     expect(debugDbStore).toBeInstanceOf(PostgresDebugDbStore);
     expect(sparkInvoiceStore).toBeInstanceOf(PostgresSparkInvoiceStore);
     expect(walletStore).toBeInstanceOf(PostgresWalletStore);
+    expect(walletTransferStore).toBeInstanceOf(PostgresWalletTransferStore);
+    expect(welcomeInvoiceReservationStore).toBeInstanceOf(PostgresWelcomeInvoiceReservationStore);
     expect(memberEventStore).toBeInstanceOf(PostgresMemberEventStore);
+    expect(nostrRetiredKeyStore).toBeInstanceOf(PostgresNostrRetiredKeyStore);
+    // No retired viewer: previous wallets read with the current viewer itself.
+    expect(previousWalletSparkViewer).toBe(sparkViewer);
     expect(btcUsdRates).toBeInstanceOf(PostgresBtcUsdStore);
     expect(fiatRates).toBeInstanceOf(PostgresFiatStore);
     expect(fxSpotStore).toBeInstanceOf(PostgresFxSpotStore);
     expect(executes.length).toBeGreaterThan(0);
+    // The retired-key table and its cleanup triggers come after shop_identity
+    // and before db_change; the retired viewer table with the viewer table.
+    const shopIdentityIdx = executes.findIndex((q) =>
+      q.includes('CREATE TABLE IF NOT EXISTS shop_identity'),
+    );
+    const retiredKeyIdx = executes.findIndex((q) =>
+      q.includes('CREATE TABLE IF NOT EXISTS nostr_retired_key'),
+    );
+    const retiredViewerIdx = executes.findIndex((q) =>
+      q.includes('CREATE TABLE IF NOT EXISTS spark_viewer_retired_key'),
+    );
+    const dbChangeTableIdx = executes.findIndex((q) =>
+      /CREATE TABLE IF NOT EXISTS db_change/i.test(q),
+    );
+    expect(retiredKeyIdx).toBeGreaterThan(shopIdentityIdx);
+    expect(shopIdentityIdx).toBeGreaterThanOrEqual(0);
+    expect(dbChangeTableIdx).toBeGreaterThan(retiredKeyIdx);
+    expect(dbChangeTableIdx).toBeGreaterThan(retiredViewerIdx);
+    expect(retiredViewerIdx).toBeGreaterThanOrEqual(0);
+    expect(executes.some((q) => q.includes('trg_account_nostr_retired_key'))).toBe(true);
+    expect(executes.some((q) => q.includes('trg_shop_identity_nostr_retired_key'))).toBe(true);
     expect(executes.some((q) => q.includes('message'))).toBe(true);
     expect(executes.some((q) => q.includes('contact'))).toBe(true);
     expect(executes.some((q) => q.includes('pos_charge'))).toBe(true);
@@ -352,6 +532,15 @@ describe('openBootStores', () => {
     const walletIdx = executes.findIndex((q) =>
       /CREATE TABLE IF NOT EXISTS wallet_balance_snapshot/i.test(q),
     );
+    const walletTransferIdx = executes.findIndex((q) =>
+      /CREATE TABLE IF NOT EXISTS wallet_transfer/i.test(q),
+    );
+    const sparkViewerIdx = executes.findIndex((q) =>
+      /CREATE TABLE IF NOT EXISTS spark_viewer_key/i.test(q),
+    );
+    const welcomeReservationIdx = executes.findIndex((q) =>
+      /CREATE TABLE IF NOT EXISTS welcome_invoice_reservation/i.test(q),
+    );
     const memberEventIdx = executes.findIndex((q) =>
       /CREATE TABLE IF NOT EXISTS member_event/i.test(q),
     );
@@ -367,10 +556,18 @@ describe('openBootStores', () => {
     }
     expect(recoveryTableIdx[1]).toBeGreaterThan(recoveryTableIdx[0] ?? -1);
     expect(recoveryTableIdx[2]).toBeGreaterThan(recoveryTableIdx[1] ?? -1);
+    // Account merge always has the reservation table because auth owns its DDL.
+    expect(welcomeReservationIdx).toBeGreaterThan(recoveryTableIdx[2] ?? -1);
     expect(sparkInvoiceIdx).toBeGreaterThanOrEqual(0);
+    expect(sparkInvoiceIdx).toBeGreaterThan(welcomeReservationIdx);
     expect(walletIdx).toBeGreaterThan(sparkInvoiceIdx);
     expect(memberEventIdx).toBeGreaterThan(walletIdx);
+    // migrateWalletSchema owns both wallet_payment and wallet_transfer before the viewer table.
+    expect(walletTransferIdx).toBeGreaterThan(walletIdx);
+    expect(sparkViewerIdx).toBeGreaterThan(walletTransferIdx);
+    expect(memberEventIdx).toBeGreaterThan(sparkViewerIdx);
     expect(dbChangeIdx).toBeGreaterThan(memberEventIdx);
+    expect(dbChangeIdx).toBeGreaterThan(sparkViewerIdx);
     expect(dbChangeIdx).toBeGreaterThan(sparkInvoiceIdx);
     expect(trustIdx).toBeGreaterThanOrEqual(0);
     expect(fundingIdx).toBeGreaterThan(trustIdx);
@@ -465,6 +662,30 @@ describe('openBootStores', () => {
     ]);
   });
 
+  it('provisions the Spark viewer when the Spark operator is not configured', async () => {
+    delete process.env['SPARK_OPERATOR_URL'];
+    const client: SqlClient = {
+      query: async <T>(text: string): Promise<T[]> =>
+        (text.includes('min(paid_at)') ? [{ min: null, max: null }] : []) as T[],
+      execute: async () => undefined,
+    };
+
+    const stores = await openBootStores(
+      'postgres://gifts21@localhost/gifts21',
+      () => withSparkViewerTransaction(client),
+      {
+        fetchImpl: async () => new Response('[]', { status: 200 }),
+        candlesUrl: 'https://example.test/candles',
+        frankfurterUrl: 'https://example.test/frankfurter',
+        nostrQuerier: new RecordingQuerier(),
+        zapRelayUrls: ['wss://relay.example'],
+      },
+    );
+
+    expect(stores.sparkViewer).toBeDefined();
+    expect(stores.walletViewerPublicKey).toMatch(/^0[23][0-9a-f]{64}$/);
+  });
+
   it('logs gifts.fx.boot_fill.failed and still returns stores when fill throws', async () => {
     const diagnosticInserts: unknown[] = [];
     const legacyQueries: string[] = [];
@@ -556,10 +777,14 @@ describe('openBootStores', () => {
       debugDbStore,
       walletStore,
       memberEventStore,
-    } = await openBootStores('postgres://gifts21@localhost/gifts21', () => client, {
-      fetchImpl: async () => new Response('[]', { status: 200 }),
-      candlesUrl: 'https://example.test/candles',
-    });
+    } = await openBootStores(
+      'postgres://gifts21@localhost/gifts21',
+      () => withSparkViewerTransaction(client),
+      {
+        fetchImpl: async () => new Response('[]', { status: 200 }),
+        candlesUrl: 'https://example.test/candles',
+      },
+    );
     expect(authStore).toBeInstanceOf(PostgresAuthStore);
     expect(giftStore).toBeInstanceOf(QueryGiftStore);
     expect(giftRecorder).toBeInstanceOf(SqlGiftRecorder);
@@ -641,10 +866,14 @@ describe('openBootStores', () => {
         }
       },
     };
-    await openBootStores('postgres://gifts21@localhost/gifts21', () => client, {
-      fetchImpl: async () => new Response('[]', { status: 200 }),
-      candlesUrl: 'https://example.test/candles',
-    });
+    await openBootStores(
+      'postgres://gifts21@localhost/gifts21',
+      () => withSparkViewerTransaction(client),
+      {
+        fetchImpl: async () => new Response('[]', { status: 200 }),
+        candlesUrl: 'https://example.test/candles',
+      },
+    );
     await Promise.resolve();
     expect(parsedEvents(warn).some((e) => e['event'] === 'gifts.fx.boot_fill.failed')).toBe(true);
     expect(parsedEvents(warn).some((e) => e['event'] === 'diagnostic.write.failed')).toBe(true);
@@ -669,7 +898,7 @@ describe('openBootStores', () => {
     });
     const stores = await openBootStores(
       'postgres://gifts21@localhost/gifts21',
-      () => client('primary'),
+      () => withSparkViewerTransaction(client('primary')),
       {
         fetchImpl: async () => new Response('[]', { status: 200 }),
         candlesUrl: 'https://example.test/candles',
@@ -689,6 +918,7 @@ describe('openBootStores', () => {
       ms: 1,
       accountId: null,
       authKind: 'none',
+      operator: null,
       clientIp: null,
       clientCountry: null,
       cfRay: null,
@@ -718,13 +948,17 @@ describe('openBootStores', () => {
       execute: async () => undefined,
     };
 
-    const stores = await openBootStores('postgres://gifts21@localhost/gifts21', () => client, {
-      fetchImpl: async () => new Response('[]', { status: 200 }),
-      candlesUrl: 'https://example.test/candles',
-      frankfurterUrl: 'https://example.test/frankfurter',
-      nostrQuerier: new RecordingQuerier(),
-      zapRelayUrls: ['wss://relay.example'],
-    });
+    const stores = await openBootStores(
+      'postgres://gifts21@localhost/gifts21',
+      () => withSparkViewerTransaction(client),
+      {
+        fetchImpl: async () => new Response('[]', { status: 200 }),
+        candlesUrl: 'https://example.test/candles',
+        frankfurterUrl: 'https://example.test/frankfurter',
+        nostrQuerier: new RecordingQuerier(),
+        zapRelayUrls: ['wss://relay.example'],
+      },
+    );
 
     expect(stores.messageStore).toBeInstanceOf(PostgresMessageStore);
     expect(stores.shopIdentityStore).toBeInstanceOf(PostgresShopIdentityStore);
@@ -771,7 +1005,7 @@ describe('openBootStores', () => {
     };
     const stores = await openBootStores(
       'postgres://gifts21@localhost/gifts21',
-      () => client,
+      () => withSparkViewerTransaction(client),
       {
         fetchImpl: async () => new Response('[]', { status: 200 }),
         candlesUrl: 'https://example.test/candles',
@@ -805,7 +1039,7 @@ describe('openBootStores', () => {
     };
     const stores = await openBootStores(
       'postgres://gifts21@localhost/gifts21',
-      () => client,
+      () => withSparkViewerTransaction(client),
       {
         fetchImpl: async () => new Response('[]', { status: 200 }),
         candlesUrl: 'https://example.test/candles',
@@ -866,6 +1100,198 @@ describe('openBootStores', () => {
     });
   });
 
+  describe('KEK ids and KEK rotation on the SQL path', () => {
+    const quietClient = (): SqlClient => ({
+      query: async <T>(text: string): Promise<T[]> =>
+        (text.includes('min(paid_at)') ? [{ min: null, max: null }] : []) as T[],
+      execute: async () => undefined,
+    });
+    const boot = (client: SqlClient = quietClient()): Promise<unknown> =>
+      openBootStores('postgres://gifts21@localhost/gifts21', () => client);
+
+    afterEach(() => {
+      delete process.env['NOSTR_NSEC_KEK_ID'];
+      delete process.env['NOSTR_NSEC_KEK_PREVIOUS'];
+      delete process.env['RECOVERY_SHARE_KEK_ID'];
+      delete process.env['RECOVERY_SHARE_KEK_PREVIOUS'];
+    });
+
+    it('stops the boot for a malformed previous Nostr key or one equal to another key', async () => {
+      process.env['NOSTR_NSEC_KEK_PREVIOUS'] = 'AB'.repeat(32);
+      await expect(boot()).rejects.toThrow(
+        'NOSTR_NSEC_KEK_PREVIOUS must be 64 lowercase hex characters',
+      );
+      process.env['NOSTR_NSEC_KEK_PREVIOUS'] = 'ab'.repeat(32);
+      await expect(boot()).rejects.toThrow(
+        'NOSTR_NSEC_KEK_PREVIOUS must differ from NOSTR_NSEC_KEK',
+      );
+      process.env['NOSTR_NSEC_KEK_PREVIOUS'] = 'cd'.repeat(32);
+      await expect(boot()).rejects.toThrow(
+        'NOSTR_NSEC_KEK_PREVIOUS must differ from RECOVERY_SHARE_KEK',
+      );
+      process.env['RECOVERY_SHARE_KEK_PREVIOUS'] = 'ef'.repeat(32);
+      process.env['NOSTR_NSEC_KEK_PREVIOUS'] = 'ef'.repeat(32);
+      await expect(boot()).rejects.toThrow(
+        'NOSTR_NSEC_KEK_PREVIOUS must differ from RECOVERY_SHARE_KEK_PREVIOUS',
+      );
+    });
+
+    it('stops the boot for a KEK id that is not a positive integer', async () => {
+      process.env['NOSTR_NSEC_KEK_ID'] = '0';
+      await expect(boot()).rejects.toThrow('NOSTR_NSEC_KEK_ID must be a positive integer');
+      process.env['NOSTR_NSEC_KEK_ID'] = '2';
+      process.env['RECOVERY_SHARE_KEK_ID'] = 'two';
+      await expect(boot()).rejects.toThrow('RECOVERY_SHARE_KEK_ID must be a positive integer');
+    });
+
+    it('stops the boot for a malformed previous recovery key or one equal to a current key', async () => {
+      process.env['RECOVERY_SHARE_KEK_PREVIOUS'] = 'EF'.repeat(32);
+      await expect(boot()).rejects.toThrow(
+        'RECOVERY_SHARE_KEK_PREVIOUS must be 64 lowercase hex characters',
+      );
+      process.env['RECOVERY_SHARE_KEK_PREVIOUS'] = 'cd'.repeat(32);
+      await expect(boot()).rejects.toThrow(
+        'RECOVERY_SHARE_KEK_PREVIOUS must differ from RECOVERY_SHARE_KEK',
+      );
+      process.env['RECOVERY_SHARE_KEK_PREVIOUS'] = 'ab'.repeat(32);
+      await expect(boot()).rejects.toThrow(
+        'RECOVERY_SHARE_KEK_PREVIOUS must differ from NOSTR_NSEC_KEK',
+      );
+    });
+
+    it('stops the boot when a Nostr key is under another id and NOSTR_NSEC_KEK_PREVIOUS is unset', async () => {
+      process.env['NOSTR_NSEC_KEK_ID'] = '2';
+      const stale = {
+        id: '00000000-0000-4000-8000-000000000001',
+        kek_id: 1,
+        envelope: new Uint8Array(65),
+      };
+      const client: SqlClient = {
+        query: async <T>(text: string, params: readonly unknown[] = []): Promise<T[]> => {
+          if (text.includes('min(paid_at)')) return [{ min: null, max: null }] as T[];
+          if (text.startsWith('SELECT id::text AS id, nostr_kek_id AS kek_id')) {
+            return (params[1] === null ? [stale] : []) as T[];
+          }
+          return [] as T[];
+        },
+        execute: async () => undefined,
+      };
+      await expect(boot(withSparkViewerTransaction(client))).rejects.toThrow(
+        'KEK rotation stopped: 1 Nostr key(s) are stored under another NOSTR_NSEC_KEK_ID; set NOSTR_NSEC_KEK_PREVIOUS to the previous NOSTR_NSEC_KEK',
+      );
+    });
+
+    it('rotates after the db_change triggers and before the viewer key, logs counts only, and republishes', async () => {
+      process.env['NOSTR_NSEC_KEK_ID'] = '2';
+      process.env['NOSTR_NSEC_KEK_PREVIOUS'] = '12'.repeat(32);
+      process.env['RECOVERY_SHARE_KEK_ID'] = '3';
+      process.env['RECOVERY_SHARE_KEK_PREVIOUS'] = 'ef'.repeat(32);
+      const accountId = '00000000-0000-4000-8000-000000000001';
+      const oldSecret = new Uint8Array(32).fill(4);
+      const oldPubkey = publicKeyHexFromSecret(oldSecret);
+      const oldEnvelope = await encryptNostrSecret(
+        oldSecret,
+        new Uint8Array(32).fill(0x12),
+        accountId,
+        1,
+      );
+      const operations: Array<{ text: string; params: readonly unknown[] }> = [];
+      const client: SqlClient = {
+        query: async <T>(text: string, params: readonly unknown[] = []): Promise<T[]> => {
+          operations.push({ text, params });
+          if (text.includes('min(paid_at)')) return [{ min: null, max: null }] as T[];
+          if (text.startsWith('SELECT id::text AS id, nostr_kek_id AS kek_id')) {
+            return (
+              params[1] === null ? [{ id: accountId, kek_id: 1, envelope: oldEnvelope }] : []
+            ) as T[];
+          }
+          if (text.startsWith('UPDATE account') && text.includes('nostr_kek_id = $5')) {
+            return [{ id: accountId }] as T[];
+          }
+          return [] as T[];
+        },
+        execute: async (text: string, params: readonly unknown[] = []) => {
+          operations.push({ text, params });
+        },
+      };
+      const worker = await import('@/lib/nostr/worker');
+      const forget = vi.spyOn(worker, 'forgetNostrAnnouncements');
+      const opened = await openBootStores(
+        'postgres://gifts21@localhost/gifts21',
+        () => withSparkViewerTransaction(client),
+        {
+          fetchImpl: async () => new Response('[]', { status: 200 }),
+          candlesUrl: 'https://example.test/candles',
+          frankfurterUrl: 'https://example.test/frankfurter',
+          nostrQuerier: new RecordingQuerier(),
+          zapRelayUrls: ['wss://relay.example'],
+        },
+      );
+      const lastTrigger = operations.reduce(
+        (last, o, i) =>
+          o.text.includes('CREATE TRIGGER trg_db_change AFTER INSERT OR UPDATE OR DELETE')
+            ? i
+            : last,
+        -1,
+      );
+      expect(lastTrigger).toBeGreaterThanOrEqual(0);
+      const select = operations.findIndex((o) =>
+        o.text.startsWith('SELECT id::text AS id, nostr_kek_id AS kek_id'),
+      );
+      const updateIdx = operations.findIndex(
+        (o) => o.text.startsWith('UPDATE account') && o.text.includes('nostr_kek_id = $5'),
+      );
+      const update = operations[updateIdx];
+      // The old key is kept as a retired key, sealed under the current id, after the update.
+      const retireIdx = operations.findIndex((o) =>
+        o.text.includes('INSERT INTO nostr_retired_key'),
+      );
+      expect(retireIdx).toBeGreaterThan(updateIdx);
+      expect(operations[retireIdx]?.params.slice(0, 3)).toEqual(['account', accountId, oldPubkey]);
+      expect(operations[retireIdx]?.params[4]).toBe(2);
+      const shares = operations.find((o) =>
+        o.text.includes('substring(recovery_share_ciphertext FROM 2 FOR 4)'),
+      );
+      const roster = operations.findIndex((o) => o.text === DAILY_ROSTER_ACCOUNT_LINK_SQL);
+      expect(select).toBeGreaterThan(lastTrigger);
+      expect(roster).toBeGreaterThan(select);
+      expect(operations[select]?.params[0]).toBe(2);
+      expect(update?.params[3]).toBe(2);
+      expect(update?.params[4]).toBe(1);
+      expect([...((shares?.params[0] as Uint8Array) ?? [])]).toEqual([0, 0, 0, 3]);
+      const done = parsedEvents(warn).filter((event) => event['event'] === 'kek.rotation.done');
+      expect(done).toEqual([
+        expect.objectContaining({
+          accounts: 1,
+          shops: 0,
+          sparkViewer: 0,
+          retiredKeys: 0,
+          recoveryShares: 0,
+          recoverySharesPending: 0,
+        }),
+      ]);
+      expect(Object.keys(done[0] ?? {}).sort()).toEqual([
+        'accounts',
+        'event',
+        'recoveryShares',
+        'recoverySharesPending',
+        'retiredKeys',
+        'shops',
+        'sparkViewer',
+        'ts',
+      ]);
+      expect(JSON.stringify(warn.mock.calls)).not.toContain('12'.repeat(32));
+      expect(forget).toHaveBeenCalledWith(
+        opened.authStore,
+        opened.shopIdentityStore,
+        expect.objectContaining({ rotatedAccountIds: [accountId], rotatedShopMessageIds: [] }),
+      );
+      expect(kekIdOf(opened.nostrKek!)).toBe(2);
+      expect(kekIdOf(opened.recoveryShareKek!)).toBe(3);
+      forget.mockRestore();
+    });
+  });
+
   it('links roster rows to accounts after the db_change triggers with the LNURL host', async () => {
     const operations: Array<{
       kind: 'query' | 'execute';
@@ -888,18 +1314,22 @@ describe('openBootStores', () => {
       },
     };
 
-    await openBootStores('postgres://gifts21@localhost/gifts21', () => client, {
-      fetchImpl: async () => new Response('[]', { status: 200 }),
-      candlesUrl: 'https://example.test/candles',
-      frankfurterUrl: 'https://example.test/frankfurter',
-      nostrQuerier: new RecordingQuerier(),
-      zapRelayUrls: ['wss://relay.example'],
-      lnurlServer: {
-        baseUrl: 'http://lnurl.internal',
-        publicBaseUrl: 'https://21.gifts',
-        host: '21.Gifts',
+    await openBootStores(
+      'postgres://gifts21@localhost/gifts21',
+      () => withSparkViewerTransaction(client),
+      {
+        fetchImpl: async () => new Response('[]', { status: 200 }),
+        candlesUrl: 'https://example.test/candles',
+        frankfurterUrl: 'https://example.test/frankfurter',
+        nostrQuerier: new RecordingQuerier(),
+        zapRelayUrls: ['wss://relay.example'],
+        lnurlServer: {
+          baseUrl: 'http://lnurl.internal',
+          publicBaseUrl: 'https://21.gifts',
+          host: '21.Gifts',
+        },
       },
-    });
+    );
 
     const rosterIdx = operations.findIndex((o) =>
       /CREATE TABLE IF NOT EXISTS daily_roster_entry/i.test(o.text),
@@ -943,13 +1373,17 @@ describe('openBootStores', () => {
       },
     };
 
-    await openBootStores('postgres://gifts21@localhost/gifts21', () => client, {
-      fetchImpl: async () => new Response('[]', { status: 200 }),
-      candlesUrl: 'https://example.test/candles',
-      frankfurterUrl: 'https://example.test/frankfurter',
-      nostrQuerier: new RecordingQuerier(),
-      zapRelayUrls: ['wss://relay.example'],
-    });
+    await openBootStores(
+      'postgres://gifts21@localhost/gifts21',
+      () => withSparkViewerTransaction(client),
+      {
+        fetchImpl: async () => new Response('[]', { status: 200 }),
+        candlesUrl: 'https://example.test/candles',
+        frankfurterUrl: 'https://example.test/frankfurter',
+        nostrQuerier: new RecordingQuerier(),
+        zapRelayUrls: ['wss://relay.example'],
+      },
+    );
 
     const lastTriggerIdx = operations.reduce(
       (last, text, i) => (text.includes('trg_db_change') ? i : last),
@@ -969,6 +1403,100 @@ describe('openBootStores', () => {
     expect(logged[0]?.['repaired']).toBe(3);
   });
 
+  it('removes Damus threads without a member message once, after the db_change triggers', async () => {
+    const operations: Array<{ text: string; params: readonly unknown[] | undefined }> = [];
+    const client: SqlClient = {
+      query: async <T>(text: string, params?: readonly unknown[]): Promise<T[]> => {
+        operations.push({ text, params });
+        if (text.includes('min(paid_at)')) {
+          return [{ min: null, max: null }] as T[];
+        }
+        if (text.includes('INSERT INTO app_setting')) {
+          return [{ key: 'member_damus_cleanup' }] as T[];
+        }
+        if (text.includes('SELECT c.id, c.account_a')) {
+          return [{ id: '00000000-0000-4000-8000-000000000001', account_a: 'acc' }] as T[];
+        }
+        if (text.startsWith('DELETE FROM conversation_message WHERE')) {
+          return [{ id: 'm1' }, { id: 'm2' }] as T[];
+        }
+        return [] as T[];
+      },
+      execute: async (text: string, params?: readonly unknown[]) => {
+        operations.push({ text, params });
+      },
+    };
+
+    await openBootStores(
+      'postgres://gifts21@localhost/gifts21',
+      () => withSparkViewerTransaction(client),
+      {
+        fetchImpl: async () => new Response('[]', { status: 200 }),
+        candlesUrl: 'https://example.test/candles',
+        frankfurterUrl: 'https://example.test/frankfurter',
+        nostrQuerier: new RecordingQuerier(),
+        zapRelayUrls: ['wss://relay.example'],
+      },
+    );
+
+    const lastTriggerIdx = operations.reduce(
+      (last, o, i) => (o.text.includes('trg_db_change') ? i : last),
+      -1,
+    );
+    const markers = operations.filter((o) => o.text.includes('INSERT INTO app_setting'));
+    expect(markers).toHaveLength(1);
+    expect(markers[0]?.params?.[0]).toBe('member_damus_cleanup');
+    expect(operations.findIndex((o) => o.text.includes('INSERT INTO app_setting'))).toBeGreaterThan(
+      lastTriggerIdx,
+    );
+    expect(
+      operations.some((o) => o.text.startsWith('DELETE FROM conversation WHERE id = ANY')),
+    ).toBe(true);
+    const logged = parsedEvents(warn).filter(
+      (event) => event['event'] === 'conversations.damus_cleanup',
+    );
+    expect(logged).toHaveLength(1);
+    expect(Object.keys(logged[0] ?? {}).sort()).toEqual(['event', 'messages', 'threads', 'ts']);
+    expect(logged[0]).toMatchObject({ threads: 1, messages: 2 });
+  });
+
+  it('defers the Damus thread cleanup when the external-zapper backfill fails', async () => {
+    const operations: string[] = [];
+    const client: SqlClient = {
+      query: async <T>(text: string): Promise<T[]> => {
+        operations.push(text);
+        if (text.includes('min(paid_at)')) {
+          return [{ min: null, max: null }] as T[];
+        }
+        if (text.includes('r.payer_account_id IS NULL AND r.payer_pubkey IS NULL')) {
+          throw new Error('receipts unavailable');
+        }
+        return [] as T[];
+      },
+      execute: async (text: string) => {
+        operations.push(text);
+      },
+    };
+
+    await openBootStores(
+      'postgres://gifts21@localhost/gifts21',
+      () => withSparkViewerTransaction(client),
+      {
+        fetchImpl: async () => new Response('[]', { status: 200 }),
+        candlesUrl: 'https://example.test/candles',
+        frankfurterUrl: 'https://example.test/frankfurter',
+        nostrQuerier: new RecordingQuerier(),
+        zapRelayUrls: ['wss://relay.example'],
+      },
+    );
+
+    expect(operations.some((text) => text.includes('INSERT INTO app_setting'))).toBe(false);
+    const events = parsedEvents(warn).map((event) => event['event']);
+    expect(events).toContain('nostr.zapper.backfill.failed');
+    expect(events).toContain('conversations.damus_cleanup.deferred');
+    expect(events).not.toContain('conversations.damus_cleanup');
+  });
+
   it('links roster rows by legacy address only when the LNURL server is off', async () => {
     const queries: Array<{ text: string; params: readonly unknown[] | undefined }> = [];
     const client: SqlClient = {
@@ -982,14 +1510,18 @@ describe('openBootStores', () => {
       execute: async () => undefined,
     };
 
-    await openBootStores('postgres://gifts21@localhost/gifts21', () => client, {
-      fetchImpl: async () => new Response('[]', { status: 200 }),
-      candlesUrl: 'https://example.test/candles',
-      frankfurterUrl: 'https://example.test/frankfurter',
-      nostrQuerier: new RecordingQuerier(),
-      zapRelayUrls: ['wss://relay.example'],
-      lnurlServer: null,
-    });
+    await openBootStores(
+      'postgres://gifts21@localhost/gifts21',
+      () => withSparkViewerTransaction(client),
+      {
+        fetchImpl: async () => new Response('[]', { status: 200 }),
+        candlesUrl: 'https://example.test/candles',
+        frankfurterUrl: 'https://example.test/frankfurter',
+        nostrQuerier: new RecordingQuerier(),
+        zapRelayUrls: ['wss://relay.example'],
+        lnurlServer: null,
+      },
+    );
 
     expect(queries.filter((q) => q.text === DAILY_ROSTER_ACCOUNT_LINK_SQL)).toEqual([
       { text: DAILY_ROSTER_ACCOUNT_LINK_SQL, params: [null] },
@@ -1032,7 +1564,7 @@ describe('openBootStores', () => {
     };
     const { btcUsdRates, fiatRates, giftStore, giftRecorder } = await openBootStores(
       'postgres://gifts21@localhost/gifts21',
-      () => client,
+      () => withSparkViewerTransaction(client),
     );
     expect(giftStore).toBeInstanceOf(QueryGiftStore);
     expect(giftRecorder).toBeInstanceOf(SqlGiftRecorder);

@@ -1,4 +1,5 @@
 import { Hono, type Context } from 'hono';
+import type { OperatorLogin } from '@/lib/operator-login';
 import { z } from 'zod';
 import { serializeOwnerAccountWithPosts } from '@/lib/auth/account-json';
 import { resolveSession } from '@/lib/auth/service';
@@ -16,15 +17,21 @@ import {
 } from '@/lib/funding';
 import { loadGrantEffective, type FundingStore } from '@/lib/funding-store';
 import { pingTodayMedia } from '@/lib/funding-ping';
+import type { WalletTransferStore } from '@/lib/wallet-transfer-store';
 import { buildFundingPayoutMatrix } from '@/lib/funding-payouts';
 import type { GiftStore } from '@/lib/gift-store';
-import { isOperatorBearer } from '@/lib/debug-token';
+import { checkOperator, requireOperator } from '@/lib/operator';
 import { attachHeartStats } from '@/lib/heart-stats';
 import { logEvent } from '@/lib/log';
 import { MESSAGE_LIST_LIMIT, messagePay, serializeMessage, type MessageRow } from '@/lib/message';
 import type { MessageStore } from '@/lib/message-store';
 import type { SpendPing } from '@/lib/spend-ping';
-import { canEditDailyPayoutRoster, roleAtLeast } from '@/lib/auth/roles';
+import {
+  canEditDailyPayoutRoster,
+  earnsModeratorGroupPay,
+  isModeratorGroupMember,
+  roleAtLeast,
+} from '@/lib/auth/roles';
 import type { LnurlServerConfig } from '@/lib/config';
 import {
   DAILY_ROSTER_INVALID_ADDRESS,
@@ -36,14 +43,12 @@ import {
   DAILY_ROSTER_UNKNOWN_PERSON,
   DailyRosterRequestError,
   normalizeDailyRosterComment,
-  withPayoutAddresses,
   withRecipientIdentities,
   type DailyRosterDocument,
-  type DailyRosterPayoutDocument,
   type DailyRosterPublic,
 } from '@/lib/daily-roster';
 import { InMemoryDailyRosterStore, type DailyRosterStore } from '@/lib/daily-roster-store';
-import { checkSpendAuth } from '@/lib/spend-auth';
+import type { FxSpotStore } from '@/lib/fx-spot-store';
 import { receivingAddress } from '@/lib/receiving-address';
 import { isStaffRole } from '@/lib/trust';
 import { normalizeUsername } from '@/lib/username';
@@ -52,7 +57,7 @@ import { bearerToken } from '@/routes/me';
 import { MESSAGE_ID_RE } from '@/routes/messages';
 
 /**
- * Member apply (open), staff review with a per-round admission limit, the
+ * Member apply (open), member withdrawal, staff review with a per-round admission limit, the
  * public places count, and the initiator/founder daily payout roster.
  * Bearer session required except the public `GET /funding/places`. Grant
  * routes are independent of `account.role`
@@ -62,6 +67,8 @@ import { MESSAGE_ID_RE } from '@/routes/messages';
 
 /** Collaborators the funding routes need. */
 export interface FundingRouteDeps {
+  /** Server-verified transfers for the shop-payment payout gate. */
+  walletTransfers?: Pick<WalletTransferStore, 'hasShopPayment'>;
   /** Shared auth persistence port. */
   authStore: AuthStore;
   /** Funding-grant persistence port. */
@@ -83,19 +90,14 @@ export interface FundingRouteDeps {
    * Daily payout roster. Omitted → a fresh in-memory store.
    */
   rosterStore?: DailyRosterStore;
-  /**
-   * Spend-worker shared secret for the full-document roster routes and the
-   * worker write routes. Unset → those routes return 503 like the invoices.
-   */
-  spendApiToken?: string;
+  /** Stored BTC-USD spot for the daily grant's 50 % shop-spend minimum. */
+  fxSpotStore?: Pick<FxSpotStore, 'latest'>;
   /** Outbound gifts. Daily rows mark a payout day collected. */
   gifts: GiftStore;
   /** Admission round for `POST /admit` and `GET /places`. Omitted → {@link CURRENT_GRANT_ROUND}. */
   grantRound?: GrantRound;
-  /** Operator write token. Unset → no operator read on the staff GET routes or `GET /daily-roster/links`. */
-  debugToken?: string;
-  /** Operator read-only token. Unset → no operator read on the staff GET routes or `GET /daily-roster/links`. */
-  debugReadToken?: string;
+  /** SSH key login whose short-lived tokens this route accepts. */
+  operatorLogin?: OperatorLogin | undefined;
 }
 
 /** 409 body when every place of the round is taken. */
@@ -154,7 +156,7 @@ function rosterKey(body: {
 /**
  * True when a JSON value has a string `username` or `address`. Update uses
  * this so a bad amount is `Invalid address or amount` and a missing key is
- * `Unknown address`, matching spend.
+ * `Unknown address`.
  *
  * @param raw - Parsed JSON, or `null` when the body was not JSON.
  * @returns Whether `username` or `address` is a string.
@@ -252,20 +254,6 @@ async function rosterAccountId(deps: FundingRouteDeps, key: string): Promise<str
   return account.id;
 }
 
-/**
- * Spend document of a stored roster: each row with its payout address now.
- *
- * @param deps - Route collaborators.
- * @param roster - Stored document.
- * @returns The spend document.
- */
-function payoutDocument(
-  deps: FundingRouteDeps,
-  roster: DailyRosterDocument,
-): Promise<DailyRosterPayoutDocument> {
-  return withPayoutAddresses(roster, (id) => deps.authStore.getAccount(id), deps.lnurlServer);
-}
-
 /** Logged roster action. Never a comment or a Lightning address. */
 type DailyRosterAction =
   | 'read'
@@ -287,7 +275,7 @@ type RosterReply =
 
 /** Resolve the account behind a request's bearer session, or `null`. */
 async function authedAccount(
-  deps: FundingRouteDeps,
+  deps: Pick<FundingRouteDeps, 'authStore' | 'now'>,
   header: string | undefined,
 ): Promise<Account | null> {
   const token = bearerToken(header);
@@ -369,9 +357,17 @@ async function dropMissingVideoRow(
   return null;
 }
 
-/** Staff session or a 401/403 JSON response. */
-async function requireStaff(
-  deps: FundingRouteDeps,
+/**
+ * Staff session (`isStaffRole`) or a 401/403 JSON response.
+ *
+ * @param deps - Auth store and clock.
+ * @param header - Raw `Authorization` header.
+ * @returns The staff caller, or 401 `Unauthorized` without a valid session
+ *   and 403 `Forbidden` below moderator.
+ * @throws Whatever the auth store throws while resolving the session; not caught here.
+ */
+export async function requireStaff(
+  deps: Pick<FundingRouteDeps, 'authStore' | 'now'>,
   header: string | undefined,
 ): Promise<{ caller: Account } | { error: string; status: 401 | 403 }> {
   const caller = await authedAccount(deps, header);
@@ -387,7 +383,7 @@ async function requireStaff(
 /**
  * Gate for the staff GET routes: an operator token or a staff session.
  *
- * @param deps - Route collaborators (operator tokens and auth store).
+ * @param deps - Route collaborators (SSH key login and auth store).
  * @param header - Raw `Authorization` header.
  * @returns The reading account id (`null` for an operator token), otherwise
  *   the 401/403 error.
@@ -396,7 +392,7 @@ async function staffOrOperatorRead(
   deps: FundingRouteDeps,
   header: string | undefined,
 ): Promise<{ viewerAccountId: string | null } | { error: string; status: 401 | 403 }> {
-  if (isOperatorBearer(deps.debugToken, deps.debugReadToken, header)) {
+  if ((await checkOperator('read', deps, header)) === true) {
     return { viewerAccountId: null };
   }
   const staff = await requireStaff(deps, header);
@@ -439,57 +435,6 @@ async function openDailyRoster(
   return { caller };
 }
 
-/**
- * Map {@link checkSpendAuth} to a Hono JSON response, or `null` when ok.
- *
- * @param status - Auth check result.
- * @param json - Hono `c.json` bound to the request.
- * @returns 503/401 response, or `null` to continue.
- */
-function spendAuthGate(
-  status: ReturnType<typeof checkSpendAuth>,
-  json: (body: { error: string }, status: 401 | 503) => Response,
-): Response | null {
-  if (status === 'unconfigured') {
-    return json({ error: 'Spend invoices are not configured' }, 503);
-  }
-  if (status === 'unauthorized') {
-    return json({ error: 'Unauthorized' }, 401);
-  }
-  return null;
-}
-
-/**
- * Spend Bearer then the stored document with payout addresses. Store 400
- * stays `{ error }`.
- *
- * @param c - Hono context.
- * @param deps - Route collaborators (spend token, account lookup, LNURL server).
- * @param call - Store read or write.
- * @returns 200 spend document, 401/503 from {@link spendAuthGate}, 400, or 502.
- */
-async function answerSpendDocument(
-  c: Context,
-  deps: FundingRouteDeps,
-  call: () => Promise<DailyRosterDocument>,
-): Promise<Response> {
-  const denied = spendAuthGate(
-    checkSpendAuth(deps.spendApiToken, c.req.header('Authorization')),
-    (body, status) => c.json(body, status),
-  );
-  if (denied !== null) {
-    return denied;
-  }
-  try {
-    return c.json(await payoutDocument(deps, await call()), 200);
-  } catch (err) {
-    if (err instanceof DailyRosterRequestError && err.status === 400) {
-      return c.json({ error: err.error }, 400);
-    }
-    return c.json({ error: DAILY_ROSTER_UNAVAILABLE }, 502);
-  }
-}
-
 /** Roster log fields: the session actor, or `operator` for a token read. */
 type RosterLogFields =
   { accountId: string; action: DailyRosterAction } | { operator: true; action: DailyRosterAction };
@@ -506,7 +451,7 @@ function rosterLogFields(caller: Account | null, action: DailyRosterAction): Ros
 }
 
 /**
- * Call spend and map failures. Success and 502 log the actor id and action only.
+ * Call the roster store and map failures. Success and 502 log the actor id and action only.
  *
  * @param deps - Route collaborators (auth store and LNURL server for the edit key).
  * @param caller - Initiator or founder, or `null` for an operator-token read.
@@ -565,9 +510,10 @@ function stopRoster(c: Context, stop: RosterStop): Response {
  *
  * Mounted at `/funding` so the public paths are `POST /funding/apply`,
  * `GET /funding/places`,
- * `GET /funding/applications`, `GET /funding/applications/:accountId`,
+ * `GET /funding/applications`, `GET /funding/withdrawals`,
+ * `GET /funding/applications/:accountId`,
  * `POST /funding/trial`, `POST /funding/admit`, `POST /funding/reject`,
- * `GET /funding/payout-days`, `GET /funding/daily-roster`,
+ * `POST /funding/withdraw`, `GET /funding/payout-days`, `GET /funding/daily-roster`,
  * `GET /funding/daily-roster/links`,
  * `POST /funding/daily-roster/comment`, `POST /funding/daily-roster/payments`,
  * `POST /funding/daily-roster/recipients`,
@@ -575,19 +521,8 @@ function stopRoster(c: Context, stop: RosterStop): Response {
  * `POST /funding/daily-roster/recipients/delete`,
  * `POST /funding/daily-roster/moderators`,
  * `POST /funding/daily-roster/moderators/update`,
- * `POST /funding/daily-roster/moderators/delete`,
- * `POST /funding/daily-roster/moderators/payments`,
- * `GET /funding/daily-roster/document`,
- * `POST /funding/daily-roster/document`,
- * `POST /funding/daily-roster/worker/comment`,
- * `POST /funding/daily-roster/worker/payments`,
- * `POST /funding/daily-roster/worker/recipients`,
- * `POST /funding/daily-roster/worker/recipients/update`,
- * `POST /funding/daily-roster/worker/recipients/delete`,
- * `POST /funding/daily-roster/worker/moderators`,
- * `POST /funding/daily-roster/worker/moderators/update`,
- * `POST /funding/daily-roster/worker/moderators/delete`, and
- * `POST /funding/daily-roster/worker/moderators/payments`.
+ * `POST /funding/daily-roster/moderators/delete`, and
+ * `POST /funding/daily-roster/moderators/payments`.
  *
  * `POST /apply` is open to `verified` and above. It runs the About-me,
  * photo, location, and grant write. That walk returns 400
@@ -595,7 +530,21 @@ function stopRoster(c: Context, stop: RosterStop): Response {
  * `{ error: 'About me photo is required' }`, 400
  * `{ error: 'Location is required' }`, 409 `{ error: 'Conflict' }`,
  * 200 `{ funding }` (log `funding.applied`), or 503
- * `{ error: 'Funding is unavailable' }`. `basis` is 403 Forbidden.
+ * `{ error: 'Funding is unavailable' }`. `basis` is 403 Forbidden. A
+ * withdrawn grant may apply again like `none` or `rejected`.
+ *
+ * `POST /withdraw` lets the caller leave the program on their own: an
+ * effective `pending`, `trial`, or `admitted` grant becomes `withdrawn`
+ * (compare-and-set on the status read, log `funding.withdrawn`); any other
+ * status is 409 `{ error: 'Conflict' }`. `basis` is 403 Forbidden.
+ *
+ * `GET /withdrawals` (operator key token only, like
+ * `GET /daily-roster/links`, through {@link requireOperator} at `read`: any
+ * session is 401, and both answer 503 while the key login is not configured)
+ * lists every
+ * withdrawal ever written, newest first, from
+ * {@link FundingStore.listWithdrawals}, with the live name and whether the
+ * account's current grant is no longer `withdrawn` (`reapplied`).
  *
  * `GET /places` needs no session and returns the current round's places
  * count, or 503 `{ error: 'Funding is unavailable' }`. `POST /admit` admits
@@ -603,13 +552,20 @@ function stopRoster(c: Context, stop: RosterStop): Response {
  * `{ error: 'All grant places are taken' }`.
  *
  * @param deps - Auth store, funding store, message store, gift store, clock,
- *   optional spend ping, optional roster store, optional spend token,
+ *   optional spend ping, optional roster store,
  *   optional LNURL server, and optional admission round.
- * @returns A Hono app with member apply, staff review, the public places
+ * @returns A Hono app with member apply and withdrawal, staff review, the public places
  *   count, and daily roster routes.
  */
 export function fundingRoutes(deps: FundingRouteDeps): Hono {
   const rosterStore = deps.rosterStore ?? new InMemoryDailyRosterStore();
+  // A staff decision's ping applies the daily grant's 50 % shop-spend minimum
+  // with the same roster the routes read; no stored spot fails it closed.
+  const pingDeps = {
+    ...deps,
+    roster: rosterStore,
+    ...(deps.fxSpotStore === undefined ? {} : { fxSpot: deps.fxSpotStore }),
+  };
   return new Hono()
     .post('/apply', async (c) => {
       const caller = await authedAccount(deps, c.req.header('authorization'));
@@ -648,7 +604,7 @@ export function fundingRoutes(deps: FundingRouteDeps): Hono {
             admittedAt: null,
             note: null,
           },
-          ['none', 'rejected'],
+          ['none', 'rejected', 'withdrawn'],
         );
         if (grant === undefined) {
           return c.json({ error: 'Conflict' }, 409);
@@ -705,6 +661,34 @@ export function fundingRoutes(deps: FundingRouteDeps): Hono {
         }
         logEvent('funding.applications.listed', { count: applications.length });
         return c.json({ applications }, 200);
+      } catch {
+        logEvent('funding.list.failed');
+        return c.json({ error: 'Funding is unavailable' }, 503);
+      }
+    })
+    .get('/withdrawals', requireOperator('read', deps), async (c) => {
+      try {
+        const rows = await deps.fundingStore.listWithdrawals();
+        const names = new Map<string, string | null>();
+        const reapplied = new Map<string, boolean>();
+        for (const row of rows) {
+          if (!names.has(row.accountId)) {
+            const account = await deps.authStore.getAccount(row.accountId);
+            const current = await deps.fundingStore.getByAccountId(row.accountId);
+            names.set(row.accountId, account?.name ?? null);
+            reapplied.set(row.accountId, current !== undefined && current.status !== 'withdrawn');
+          }
+        }
+        const withdrawals = rows.map((row) => ({
+          accountId: row.accountId,
+          name: names.get(row.accountId) ?? null,
+          withdrawnAt: row.withdrawnAt,
+          from: row.from,
+          admittedAt: row.admittedAt,
+          reapplied: reapplied.get(row.accountId) === true,
+        }));
+        logEvent('funding.withdrawals.listed', { count: withdrawals.length });
+        return c.json({ withdrawals }, 200);
       } catch {
         logEvent('funding.list.failed');
         return c.json({ error: 'Funding is unavailable' }, 503);
@@ -825,7 +809,7 @@ export function fundingRoutes(deps: FundingRouteDeps): Hono {
           return c.json({ error: 'Conflict' }, 409);
         }
         logEvent('funding.trial', { accountId: subject.id, actorId: staff.caller.id });
-        await pingTodayMedia(deps, subject, nowMs, effectiveStatus(grant, nowMs), true);
+        await pingTodayMedia(pingDeps, subject, nowMs, effectiveStatus(grant, nowMs), true);
         return c.json(decisionBody(subject, grant, nowMs, staff.caller.name), 200);
       } catch {
         logEvent('funding.write.failed');
@@ -883,7 +867,7 @@ export function fundingRoutes(deps: FundingRouteDeps): Hono {
         }
         logEvent('funding.admitted', { accountId: subject.id, actorId: staff.caller.id });
         if (status === 'pending') {
-          await pingTodayMedia(deps, subject, nowMs, effectiveStatus(grant, nowMs), true);
+          await pingTodayMedia(pingDeps, subject, nowMs, effectiveStatus(grant, nowMs), true);
         }
         return c.json(decisionBody(subject, grant, nowMs, staff.caller.name), 200);
       } catch {
@@ -939,6 +923,50 @@ export function fundingRoutes(deps: FundingRouteDeps): Hono {
         return c.json({ error: 'Funding is unavailable' }, 503);
       }
     })
+    .post('/withdraw', async (c) => {
+      const caller = await authedAccount(deps, c.req.header('authorization'));
+      if (caller === null) {
+        return c.json({ error: 'Unauthorized' }, 401);
+      }
+      if (!roleAtLeast(caller.role, 'verified')) {
+        return c.json({ error: 'Forbidden' }, 403);
+      }
+      const nowMs = deps.now();
+      try {
+        const observed = await loadGrantEffective(deps.fundingStore, caller.id, nowMs);
+        const from = effectiveStatus(observed, nowMs);
+        if (
+          observed === undefined ||
+          (from !== 'pending' && from !== 'trial' && from !== 'admitted')
+        ) {
+          return c.json({ error: 'Conflict' }, 409);
+        }
+        const grant = await deps.fundingStore.transition(
+          {
+            accountId: caller.id,
+            status: 'withdrawn',
+            appliedAt: observed.appliedAt,
+            decidedAt: nowMs,
+            decidedBy: caller.id,
+            trialUtcDate: null,
+            admittedAt: null,
+            note: observed.note,
+          },
+          [observed.status],
+        );
+        if (grant === undefined) {
+          return c.json({ error: 'Conflict' }, 409);
+        }
+        logEvent('funding.withdrawn', { accountId: caller.id, from });
+        return c.json(
+          { funding: serializeOwnerFunding(caller.role, grant, nowMs, null, caller.id) },
+          200,
+        );
+      } catch {
+        logEvent('funding.write.failed');
+        return c.json({ error: 'Funding is unavailable' }, 503);
+      }
+    })
     .get('/payout-days', async (c) => {
       const reader = await staffOrOperatorRead(deps, c.req.header('authorization'));
       if ('status' in reader) {
@@ -971,7 +999,7 @@ export function fundingRoutes(deps: FundingRouteDeps): Hono {
     })
     .get('/daily-roster', async (c) => {
       const header = c.req.header('authorization');
-      if (isOperatorBearer(deps.debugToken, deps.debugReadToken, header)) {
+      if ((await checkOperator('read', deps, header)) === true) {
         return answerRoster(c, await callRoster(deps, null, 'read', () => rosterStore.get()));
       }
       const opened = await openDailyRoster(deps, header);
@@ -981,10 +1009,7 @@ export function fundingRoutes(deps: FundingRouteDeps): Hono {
       const result = await callRoster(deps, opened.caller, 'read', () => rosterStore.get());
       return answerRoster(c, result);
     })
-    .get('/daily-roster/links', async (c) => {
-      if (!isOperatorBearer(deps.debugToken, deps.debugReadToken, c.req.header('authorization'))) {
-        return c.json({ error: 'Unauthorized' }, 401);
-      }
+    .get('/daily-roster/links', requireOperator('read', deps), async (c) => {
       try {
         const report = await rosterStore.linkReport();
         logEvent('funding.daily_roster', rosterLogFields(null, 'links'));
@@ -993,113 +1018,6 @@ export function fundingRoutes(deps: FundingRouteDeps): Hono {
         logEvent('funding.daily_roster.failed', rosterLogFields(null, 'links'));
         return c.json({ error: DAILY_ROSTER_UNAVAILABLE }, 502);
       }
-    })
-    .get('/daily-roster/document', async (c) => {
-      return answerSpendDocument(c, deps, () => rosterStore.get());
-    })
-    .post('/daily-roster/document', async (c) => {
-      return answerSpendDocument(c, deps, async () =>
-        rosterStore.importDocument(await c.req.json().catch(() => null)),
-      );
-    })
-    .post('/daily-roster/worker/comment', async (c) => {
-      return answerSpendDocument(c, deps, async () => {
-        const parsed = rosterCommentBody.safeParse(await c.req.json().catch(() => null));
-        if (!parsed.success) {
-          throw new DailyRosterRequestError(400, DAILY_ROSTER_INVALID_COMMENT);
-        }
-        const comment = normalizeDailyRosterComment(parsed.data.comment);
-        if (comment === undefined) {
-          throw new DailyRosterRequestError(400, DAILY_ROSTER_INVALID_COMMENT);
-        }
-        return rosterStore.setComment(comment);
-      });
-    })
-    .post('/daily-roster/worker/payments', async (c) => {
-      return answerSpendDocument(c, deps, async () => {
-        const parsed = rosterPaymentsBody.safeParse(await c.req.json().catch(() => null));
-        if (!parsed.success) {
-          throw new DailyRosterRequestError(400, DAILY_ROSTER_INVALID_PAYMENTS);
-        }
-        return rosterStore.setPaymentsEnabled(parsed.data.enabled);
-      });
-    })
-    .post('/daily-roster/worker/recipients', async (c) => {
-      return answerSpendDocument(c, deps, async () => {
-        const parsed = rosterRecipientBody.safeParse(await c.req.json().catch(() => null));
-        const key = parsed.success ? rosterKey(parsed.data) : undefined;
-        if (!parsed.success || key === undefined) {
-          throw new DailyRosterRequestError(400, DAILY_ROSTER_INVALID_ADDRESS);
-        }
-        return rosterStore.addRecipient(await rosterAccountId(deps, key), parsed.data.amountUsd);
-      });
-    })
-    .post('/daily-roster/worker/recipients/update', async (c) => {
-      return answerSpendDocument(c, deps, async () => {
-        const raw = await c.req.json().catch(() => null);
-        const parsed = rosterRecipientBody.safeParse(raw);
-        const key = parsed.success ? rosterKey(parsed.data) : undefined;
-        if (!parsed.success || key === undefined) {
-          throw new DailyRosterRequestError(
-            400,
-            rawKeyIsString(raw) ? DAILY_ROSTER_INVALID_ADDRESS : DAILY_ROSTER_UNKNOWN_ADDRESS,
-          );
-        }
-        return rosterStore.updateRecipient(await rosterAccountId(deps, key), parsed.data.amountUsd);
-      });
-    })
-    .post('/daily-roster/worker/recipients/delete', async (c) => {
-      return answerSpendDocument(c, deps, async () => {
-        const parsed = rosterDeleteBody.safeParse(await c.req.json().catch(() => null));
-        const key = parsed.success ? rosterKey(parsed.data) : undefined;
-        if (key === undefined) {
-          throw new DailyRosterRequestError(400, DAILY_ROSTER_UNKNOWN_ADDRESS);
-        }
-        return rosterStore.deleteRecipient(await rosterAccountId(deps, key));
-      });
-    })
-    .post('/daily-roster/worker/moderators', async (c) => {
-      return answerSpendDocument(c, deps, async () => {
-        const parsed = rosterRecipientBody.safeParse(await c.req.json().catch(() => null));
-        const key = parsed.success ? rosterKey(parsed.data) : undefined;
-        if (!parsed.success || key === undefined) {
-          throw new DailyRosterRequestError(400, DAILY_ROSTER_INVALID_ADDRESS);
-        }
-        return rosterStore.addModerator(await rosterAccountId(deps, key), parsed.data.amountUsd);
-      });
-    })
-    .post('/daily-roster/worker/moderators/update', async (c) => {
-      return answerSpendDocument(c, deps, async () => {
-        const raw = await c.req.json().catch(() => null);
-        const parsed = rosterRecipientBody.safeParse(raw);
-        const key = parsed.success ? rosterKey(parsed.data) : undefined;
-        if (!parsed.success || key === undefined) {
-          throw new DailyRosterRequestError(
-            400,
-            rawKeyIsString(raw) ? DAILY_ROSTER_INVALID_ADDRESS : DAILY_ROSTER_UNKNOWN_ADDRESS,
-          );
-        }
-        return rosterStore.updateModerator(await rosterAccountId(deps, key), parsed.data.amountUsd);
-      });
-    })
-    .post('/daily-roster/worker/moderators/delete', async (c) => {
-      return answerSpendDocument(c, deps, async () => {
-        const parsed = rosterDeleteBody.safeParse(await c.req.json().catch(() => null));
-        const key = parsed.success ? rosterKey(parsed.data) : undefined;
-        if (key === undefined) {
-          throw new DailyRosterRequestError(400, DAILY_ROSTER_UNKNOWN_ADDRESS);
-        }
-        return rosterStore.deleteModerator(await rosterAccountId(deps, key));
-      });
-    })
-    .post('/daily-roster/worker/moderators/payments', async (c) => {
-      return answerSpendDocument(c, deps, async () => {
-        const parsed = rosterPaymentsBody.safeParse(await c.req.json().catch(() => null));
-        if (!parsed.success) {
-          throw new DailyRosterRequestError(400, DAILY_ROSTER_INVALID_PAYMENTS);
-        }
-        return rosterStore.setModeratorPaymentsEnabled(parsed.data.enabled);
-      });
     })
     .post('/daily-roster/comment', async (c) => {
       const opened = await openDailyRoster(deps, c.req.header('authorization'));
@@ -1226,6 +1144,12 @@ export function fundingRoutes(deps: FundingRouteDeps): Hono {
       }
       if (account === undefined) {
         return c.json({ error: DAILY_ROSTER_UNKNOWN_PERSON }, 400);
+      }
+      // Same rule as the stipend gate of issueGiftInvoice: a group member who
+      // earns no moderator-group pay (software developer, director) gets no
+      // stipend row.
+      if (isModeratorGroupMember(account) && !earnsModeratorGroupPay(account)) {
+        return c.json({ error: DAILY_ROSTER_INVALID_PERSON }, 400);
       }
       const listedId = account.id;
       const result = await callRoster(deps, opened.caller, 'moderator-add', () =>

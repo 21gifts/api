@@ -18,6 +18,17 @@ import type { WelcomeSweepSwitch } from '@/lib/welcome-media';
 import { debugPaymentsRoutes } from '@/routes/debug-payments';
 import { storeRecoveryShare } from '@/__tests__/helpers/recovery';
 import { LNURL_SERVER } from '@/__tests__/helpers/wallet-lnurl';
+import type { WalletTransferStore } from '@/lib/wallet-transfer-store';
+import type { OperatorLogin } from '@/lib/operator-login';
+import { seededOperatorLogin } from '@/__tests__/helpers/operator-key-token';
+import type { DailyRosterStore } from '@/lib/daily-roster-store';
+import type { FxSpotStore } from '@/lib/fx-spot-store';
+
+const OP_KEYS = await seededOperatorLogin();
+const OP_LOGIN = OP_KEYS.operatorLogin;
+const READ_AUTH = `Bearer ${OP_KEYS.tokens.read}`;
+const WRITE_AUTH = `Bearer ${OP_KEYS.tokens.write}`;
+const ADMIN_AUTH = `Bearer ${OP_KEYS.tokens.admin}`;
 
 function parsedEvents(warn: ReturnType<typeof vi.spyOn>): Array<Record<string, unknown>> {
   return warn.mock.calls
@@ -28,7 +39,7 @@ function parsedEvents(warn: ReturnType<typeof vi.spyOn>): Array<Record<string, u
 
 function mount(
   store: InMemoryMessageStore,
-  debugToken: string | undefined,
+  operatorLogin: OperatorLogin | undefined,
   extra: {
     spendPing?: {
       ping: (
@@ -53,6 +64,9 @@ function mount(
     now?: () => number;
     giftStore?: InMemoryGiftStore;
     welcomeSweep?: WelcomeSweepSwitch;
+    walletTransfers?: Pick<WalletTransferStore, 'hasShopPayment'>;
+    rosterStore?: Pick<DailyRosterStore, 'get'>;
+    fxSpotStore?: Pick<FxSpotStore, 'latest'>;
   } = {},
 ): Hono {
   return new Hono().route(
@@ -61,7 +75,7 @@ function mount(
       store,
       auth: extra.auth ?? new InMemoryAuthStore(),
       now: extra.now ?? (() => Date.parse('2026-09-18T12:00:00.000Z')),
-      debugToken,
+      operatorLogin,
       ...(extra.spendPing === undefined ? {} : { spendPing: extra.spendPing }),
       ...(extra.fundingStore === undefined ? {} : { fundingStore: extra.fundingStore }),
       ...(extra.recoveryShareRequiredFrom === undefined
@@ -72,6 +86,9 @@ function mount(
       giftStore: extra.giftStore ?? new InMemoryGiftStore(),
       lnurlServer: LNURL_SERVER,
       welcomeSweep: extra.welcomeSweep ?? { enabled: false },
+      ...(extra.walletTransfers === undefined ? {} : { walletTransfers: extra.walletTransfers }),
+      ...(extra.rosterStore === undefined ? {} : { rosterStore: extra.rosterStore }),
+      ...(extra.fxSpotStore === undefined ? {} : { fxSpotStore: extra.fxSpotStore }),
     }),
   );
 }
@@ -107,8 +124,9 @@ const SPEND_JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
 const SPEND_PHOTO = { contentType: 'image/jpeg' as const, bytes: SPEND_JPEG };
 const SPEND_NOW = (): number => Date.parse('2026-09-30T12:00:00.000Z');
 const SPEND_CREATED_AT = new Date('2026-09-30T08:00:00.000Z');
+const READ_HEADERS = { authorization: READ_AUTH };
 const SPEND_HEADERS = {
-  authorization: 'Bearer secret',
+  authorization: WRITE_AUTH,
   'content-type': 'application/json',
 };
 
@@ -183,25 +201,8 @@ describe('debugPaymentsRoutes', () => {
     expect(settle.status).toBe(503);
   });
 
-  it('returns 503 when the token is blank', async () => {
-    const app = mount(new InMemoryMessageStore(), '  ');
-    const invoices = await app.request('/debug/invoices', {
-      headers: { authorization: 'Bearer   ' },
-    });
-    expect(invoices.status).toBe(503);
-    const ingests = await app.request('/debug/zap-ingests', {
-      headers: { authorization: 'Bearer   ' },
-    });
-    expect(ingests.status).toBe(503);
-    const settle = await app.request('/debug/invoices/settle', {
-      method: 'POST',
-      headers: { authorization: 'Bearer   ' },
-    });
-    expect(settle.status).toBe(503);
-  });
-
   it('returns 401 without a matching bearer on both paths', async () => {
-    const app = mount(new InMemoryMessageStore(), 'secret');
+    const app = mount(new InMemoryMessageStore(), OP_LOGIN);
     const invoices = await app.request('/debug/invoices');
     expect(invoices.status).toBe(401);
     expect(await invoices.json()).toEqual({ error: 'Unauthorized' });
@@ -210,6 +211,33 @@ describe('debugPaymentsRoutes', () => {
     expect(await ingests.json()).toEqual({ error: 'Unauthorized' });
     const settle = await app.request('/debug/invoices/settle', { method: 'POST' });
     expect(settle.status).toBe(401);
+    const unknown = await app.request('/debug/invoices', {
+      headers: { authorization: 'Bearer secret' },
+    });
+    expect(unknown.status).toBe(401);
+  });
+
+  it('returns 403 for a key token below the route level', async () => {
+    const app = mount(new InMemoryMessageStore(), OP_LOGIN);
+    const settle = await app.request('/debug/invoices/settle', {
+      method: 'POST',
+      headers: { authorization: WRITE_AUTH, 'content-type': 'application/json' },
+      body: '{}',
+    });
+    expect(settle.status).toBe(403);
+    expect(await settle.json()).toEqual({ error: 'Forbidden' });
+    const spend = await app.request('/debug/spend-ping', {
+      method: 'POST',
+      headers: { authorization: READ_AUTH, 'content-type': 'application/json' },
+      body: '{}',
+    });
+    expect(spend.status).toBe(403);
+    const sweep = await app.request('/debug/welcome-sweep', {
+      method: 'PUT',
+      headers: { authorization: READ_AUTH, 'content-type': 'application/json' },
+      body: '{"enabled":true}',
+    });
+    expect(sweep.status).toBe(403);
   });
 
   it('lists invoice attempts newest-first with ISO dates', async () => {
@@ -240,12 +268,14 @@ describe('debugPaymentsRoutes', () => {
       httpStatus: 400,
       pr: null,
       isNip57Invoice: false,
+      fiatPinned: true,
+      fiatSpotChecked: true,
     };
     await store.recordInvoiceAttempt(early);
     await store.recordInvoiceAttempt(late);
-    const app = mount(store, 'secret');
+    const app = mount(store, OP_LOGIN);
     const res = await app.request('/debug/invoices', {
-      headers: { authorization: 'Bearer secret' },
+      headers: { authorization: READ_AUTH },
     });
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
@@ -259,6 +289,10 @@ describe('debugPaymentsRoutes', () => {
     expect(body.invoices[0]?.['isNip57Invoice']).toBe(false);
     expect(body.invoices[1]?.['pr']).toBe('lnbc21n1test');
     expect(body.invoices[1]?.['isNip57Invoice']).toBe(true);
+    // The operator sees whether the server checked the pinned amounts at mint
+    // (the 409 "needs a checked amount" of a manual settle reads this mark).
+    expect(body.invoices[0]?.['fiatSpotChecked']).toBe(true);
+    expect(body.invoices[1]?.['fiatSpotChecked']).toBe(false);
     expect(JSON.stringify(body)).not.toMatch(/nsec/i);
     expect(parsedEvents(warn).some((e) => e['event'] === 'debug.invoices.listed')).toBe(true);
   });
@@ -288,9 +322,9 @@ describe('debugPaymentsRoutes', () => {
     };
     await store.recordZapIngest(early);
     await store.recordZapIngest(late);
-    const app = mount(store, 'secret');
+    const app = mount(store, OP_LOGIN);
     const res = await app.request('/debug/zap-ingests', {
-      headers: { authorization: 'Bearer secret' },
+      headers: { authorization: READ_AUTH },
     });
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
@@ -307,8 +341,8 @@ describe('debugPaymentsRoutes', () => {
   });
 
   it('validates the manual-settle body and note', async () => {
-    const app = mount(new InMemoryMessageStore(), 'secret');
-    const headers = { authorization: 'Bearer secret', 'content-type': 'application/json' };
+    const app = mount(new InMemoryMessageStore(), OP_LOGIN);
+    const headers = { authorization: ADMIN_AUTH, 'content-type': 'application/json' };
     for (const body of [
       '{',
       '[]',
@@ -331,8 +365,8 @@ describe('debugPaymentsRoutes', () => {
   });
 
   it('maps manual-settle validation and lookup failures', async () => {
-    const headers = { authorization: 'Bearer secret', 'content-type': 'application/json' };
-    const emptyApp = mount(new InMemoryMessageStore(), 'secret');
+    const headers = { authorization: ADMIN_AUTH, 'content-type': 'application/json' };
+    const emptyApp = mount(new InMemoryMessageStore(), OP_LOGIN);
     const shape = await emptyApp.request('/debug/invoices/settle', {
       method: 'POST',
       headers,
@@ -365,7 +399,7 @@ describe('debugPaymentsRoutes', () => {
     await seedSettleInvoice(conversationStore, 'cc'.repeat(32), {
       conversationId: 'conversation',
     });
-    const conversation = await mount(conversationStore, 'secret').request(
+    const conversation = await mount(conversationStore, OP_LOGIN).request(
       '/debug/invoices/settle',
       {
         method: 'POST',
@@ -380,7 +414,7 @@ describe('debugPaymentsRoutes', () => {
 
     const missingMessageStore = new InMemoryMessageStore();
     await seedSettleInvoice(missingMessageStore, 'dd'.repeat(32), { messageId: 'missing' });
-    const missingMessage = await mount(missingMessageStore, 'secret').request(
+    const missingMessage = await mount(missingMessageStore, OP_LOGIN).request(
       '/debug/invoices/settle',
       {
         method: 'POST',
@@ -392,15 +426,118 @@ describe('debugPaymentsRoutes', () => {
     expect(await missingMessage.json()).toEqual({ error: 'Message not found' });
   });
 
+  it('maps a settle refused on a collecting fiat credit to 409 without crediting', async () => {
+    const store = new InMemoryMessageStore();
+    await store.create({
+      id: 'credit-message',
+      accountId: 'settle-author',
+      name: 'Ada',
+      text: 'loan',
+      createdAt: new Date('2026-09-18T10:00:00.000Z'),
+      hasPhoto: false,
+      ...unsignedNostrDefaults(),
+      eventId: 'ee'.repeat(32),
+      goalSats: 100,
+      goalRepayable: true,
+      goalTermDays: 1,
+      goalFundedAt: null,
+      goalCurrency: 'CHF',
+      goalAmount: '100.00',
+    });
+    const unpinnedHash = 'e5'.repeat(32);
+    const pinnedHash = 'e6'.repeat(32);
+    const invoice: MessageInvoiceAttempt = {
+      id: 'credit-unpinned',
+      createdAt: new Date('2026-09-18T11:00:00.000Z'),
+      messageId: 'credit-message',
+      payerAccountId: 'settle-payer',
+      authorAccountId: 'settle-author',
+      amountSats: 210_000,
+      lightningAddress: 'ada@example.com',
+      zapRequest: { content: 'Thank you' },
+      result: 'ok',
+      httpStatus: 200,
+      pr: 'lnbc-credit-unpinned',
+      paymentHash: unpinnedHash,
+      description: null,
+      descriptionHash: null,
+      isNip57Invoice: true,
+      lnurlResponse: null,
+      fiatPinned: false,
+    };
+    await store.recordInvoiceAttempt(invoice);
+    await store.recordInvoiceAttempt({
+      ...invoice,
+      id: 'credit-pinned',
+      pr: 'lnbc-credit-pinned',
+      paymentHash: pinnedHash,
+      fiatPinned: true,
+      amountUsd: '2.10',
+      amountChf: null,
+      amountEur: null,
+      amountPhp: null,
+    });
+    // Pinned before the spot check (fiat_spot_checked NULL): the payer chose the CHF.
+    const uncheckedHash = 'e7'.repeat(32);
+    await store.recordInvoiceAttempt({
+      ...invoice,
+      id: 'credit-unchecked',
+      pr: 'lnbc-credit-unchecked',
+      paymentHash: uncheckedHash,
+      fiatPinned: true,
+      amountUsd: null,
+      amountChf: '999999.00',
+      amountEur: null,
+      amountPhp: null,
+    });
+    // The stored quote is one minute old: a manual settle still does not price
+    // the unpinned invoice, because its payment time is not known.
+    const app = mount(store, OP_LOGIN, {
+      fxSpotStore: {
+        latest: async () => ({
+          asOf: '2026-09-18T11:59:00.000Z',
+          source: 'test',
+          rates: { CHF: '100000' },
+        }),
+      },
+    });
+    const settle = async (paymentHash: string): Promise<Response> =>
+      app.request('/debug/invoices/settle', {
+        method: 'POST',
+        headers: { authorization: ADMIN_AUTH, 'content-type': 'application/json' },
+        body: JSON.stringify({ paymentHash, note: 'operator proof' }),
+      });
+
+    const unpriced = await settle(unpinnedHash);
+    expect(unpriced.status).toBe(409);
+    expect(await unpriced.json()).toEqual({
+      error: 'A gift to this credit needs a checked amount',
+    });
+    const pinned = await settle(pinnedHash);
+    expect(pinned.status).toBe(409);
+    expect(await pinned.json()).toEqual({
+      error: 'A gift to this credit needs an amount in its currency',
+    });
+    const unchecked = await settle(uncheckedHash);
+    expect(unchecked.status).toBe(409);
+    expect(await unchecked.json()).toEqual({
+      error: 'A gift to this credit needs a checked amount',
+    });
+    expect((await store.getById('credit-message'))?.sats).toBe(0);
+    expect(await store.zapPaymentReceiptId(unpinnedHash)).toBeUndefined();
+    expect(await store.zapPaymentReceiptId(pinnedHash)).toBeUndefined();
+    expect(await store.zapPaymentReceiptId(uncheckedHash)).toBeUndefined();
+  });
+
   it('settles with optional preimage and rejects a second settle', async () => {
     const store = new InMemoryMessageStore();
     const preimage = '00'.repeat(32);
     const paymentHash = createHash('sha256').update(Buffer.from(preimage, 'hex')).digest('hex');
     await seedSettleInvoice(store, paymentHash);
-    const app = mount(store, 'secret', { fundingStore: new InMemoryFundingStore() });
+    const app = mount(store, OP_LOGIN, { fundingStore: new InMemoryFundingStore() });
     const request = {
       method: 'POST',
-      headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+      headers: { authorization: ADMIN_AUTH, 'content-type': 'application/json' },
       body: JSON.stringify({ paymentHash, note: ' Wallet evidence ', preimage }),
     };
     const settled = await app.request('/debug/invoices/settle', request);
@@ -423,17 +560,17 @@ describe('debugPaymentsRoutes', () => {
     const paymentHash = 'ab'.repeat(32);
     await seedSettleInvoice(store, paymentHash);
     const spendPing = { ping: vi.fn(async () => undefined) };
-    const app = mount(store, 'secret', { spendPing });
+    const app = mount(store, OP_LOGIN, { spendPing });
     const settled = await app.request('/debug/invoices/settle', {
       method: 'POST',
-      headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+      headers: { authorization: ADMIN_AUTH, 'content-type': 'application/json' },
       body: JSON.stringify({ paymentHash, note: 'Wallet evidence' }),
     });
     expect(settled.status).toBe(200);
     expect(spendPing.ping).not.toHaveBeenCalled();
   });
 
-  it('returns resumed true when a failed ingest write is retried', async () => {
+  it('retries atomically after a failed ingest write', async () => {
     class FailingIngestStore extends InMemoryMessageStore {
       failIngest = true;
 
@@ -448,24 +585,24 @@ describe('debugPaymentsRoutes', () => {
     const store = new FailingIngestStore();
     const paymentHash = 'ac'.repeat(32);
     await seedSettleInvoice(store, paymentHash);
-    const app = mount(store, 'secret');
+    const app = mount(store, OP_LOGIN);
     const request = {
       method: 'POST',
-      headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+      headers: { authorization: ADMIN_AUTH, 'content-type': 'application/json' },
       body: JSON.stringify({ paymentHash, note: 'Wallet evidence' }),
     };
 
     const failed = await app.request('/debug/invoices/settle', request);
     expect(failed.status).toBe(503);
     expect(await failed.json()).toEqual({ error: 'Messages are unavailable' });
-    expect((await store.getById('settle-message'))?.sats).toBe(210_000);
+    expect((await store.getById('settle-message'))?.sats).toBe(0);
 
     const resumed = await app.request('/debug/invoices/settle', request);
     expect(resumed.status).toBe(200);
     expect(await resumed.json()).toMatchObject({
       messageId: 'settle-message',
       amountSats: 210_000,
-      resumed: true,
+      resumed: false,
     });
     expect((await store.getById('settle-message'))?.sats).toBe(210_000);
     expect(await store.listZapIngests(10)).toHaveLength(1);
@@ -481,7 +618,7 @@ describe('debugPaymentsRoutes', () => {
         store,
         auth: new InMemoryAuthStore(),
         now: () => Date.parse('2026-09-18T12:00:00.000Z'),
-        debugToken: 'secret',
+        operatorLogin: OP_LOGIN,
         pushStore: new InMemoryPushStore(),
         notificationStore: new InMemoryNotificationStore(),
         conversationStore: new InMemoryConversationStore(),
@@ -492,7 +629,7 @@ describe('debugPaymentsRoutes', () => {
     );
     const settled = await app.request('/debug/invoices/settle', {
       method: 'POST',
-      headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+      headers: { authorization: ADMIN_AUTH, 'content-type': 'application/json' },
       body: JSON.stringify({ paymentHash, note: 'Wallet evidence' }),
     });
     expect(settled.status).toBe(200);
@@ -505,10 +642,10 @@ describe('debugPaymentsRoutes', () => {
         return Promise.reject(new Error('settle boom'));
       }
     }
-    const app = mount(new ThrowingStore(), 'secret');
+    const app = mount(new ThrowingStore(), OP_LOGIN);
     const res = await app.request('/debug/invoices/settle', {
       method: 'POST',
-      headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+      headers: { authorization: ADMIN_AUTH, 'content-type': 'application/json' },
       body: JSON.stringify({ paymentHash: 'aa'.repeat(32), note: 'operator proof' }),
     });
     expect(res.status).toBe(503);
@@ -528,14 +665,14 @@ describe('debugPaymentsRoutes', () => {
       listDebug: boom,
       postCountsByUtcDay: boom,
     } as unknown as InMemoryMessageStore;
-    const app = mount(store, 'secret');
+    const app = mount(store, OP_LOGIN);
     const invoices = await app.request('/debug/invoices', {
-      headers: { authorization: 'Bearer secret' },
+      headers: { authorization: READ_AUTH },
     });
     expect(invoices.status).toBe(503);
     expect(await invoices.json()).toEqual({ error: 'Messages are unavailable' });
     const ingests = await app.request('/debug/zap-ingests', {
-      headers: { authorization: 'Bearer secret' },
+      headers: { authorization: READ_AUTH },
     });
     expect(ingests.status).toBe(503);
     expect(await ingests.json()).toEqual({ error: 'Messages are unavailable' });
@@ -568,7 +705,7 @@ describe('debugPaymentsRoutes', () => {
       SPEND_PHOTO,
     );
     const spendPing = spendPingMock();
-    const app = mount(store, 'secret', { spendPing, auth, now: SPEND_NOW });
+    const app = mount(store, OP_LOGIN, { spendPing, auth, now: SPEND_NOW });
     const res = await app.request('/debug/spend-ping', {
       method: 'POST',
       headers: SPEND_HEADERS,
@@ -602,22 +739,9 @@ describe('debugPaymentsRoutes', () => {
     expect(spendPing.pingOnDay).not.toHaveBeenCalled();
   });
 
-  it('returns 503 for spend-ping when the token is blank', async () => {
-    const spendPing = spendPingMock();
-    const app = mount(new InMemoryMessageStore(), '  ', { spendPing });
-    const res = await app.request('/debug/spend-ping', {
-      method: 'POST',
-      headers: { authorization: 'Bearer   ' },
-    });
-    expect(res.status).toBe(503);
-    expect(await res.json()).toEqual({ error: 'Debug is not configured' });
-    expect(spendPing.ping).not.toHaveBeenCalled();
-    expect(spendPing.pingOnDay).not.toHaveBeenCalled();
-  });
-
   it('returns 401 for spend-ping without a bearer', async () => {
     const spendPing = spendPingMock();
-    const app = mount(new InMemoryMessageStore(), 'secret', { spendPing });
+    const app = mount(new InMemoryMessageStore(), OP_LOGIN, { spendPing });
     const res = await app.request('/debug/spend-ping', { method: 'POST' });
     expect(res.status).toBe(401);
     expect(await res.json()).toEqual({ error: 'Unauthorized' });
@@ -626,7 +750,7 @@ describe('debugPaymentsRoutes', () => {
   });
 
   it('returns 503 when spend ping is not configured', async () => {
-    const app = mount(new InMemoryMessageStore(), 'secret');
+    const app = mount(new InMemoryMessageStore(), OP_LOGIN);
     const res = await app.request('/debug/spend-ping', {
       method: 'POST',
       headers: SPEND_HEADERS,
@@ -638,7 +762,7 @@ describe('debugPaymentsRoutes', () => {
 
   it('rejects malformed spend-ping bodies', async () => {
     const spendPing = spendPingMock();
-    const app = mount(new InMemoryMessageStore(), 'secret', { spendPing });
+    const app = mount(new InMemoryMessageStore(), OP_LOGIN, { spendPing });
     for (const body of ['{', '"x"', '[1]', '{"messageId":1}', '{"messageId":"not-a-uuid"}']) {
       const res = await app.request('/debug/spend-ping', {
         method: 'POST',
@@ -654,7 +778,7 @@ describe('debugPaymentsRoutes', () => {
 
   it('returns 404 when the spend-ping message is missing', async () => {
     const spendPing = spendPingMock();
-    const app = mount(new InMemoryMessageStore(), 'secret', { spendPing });
+    const app = mount(new InMemoryMessageStore(), OP_LOGIN, { spendPing });
     const res = await app.request('/debug/spend-ping', {
       method: 'POST',
       headers: SPEND_HEADERS,
@@ -683,7 +807,7 @@ describe('debugPaymentsRoutes', () => {
     );
     await store.markDeleted(messageId, new Date(), 'staff');
     const spendPing = spendPingMock();
-    const app = mount(store, 'secret', { spendPing, now: SPEND_NOW });
+    const app = mount(store, OP_LOGIN, { spendPing, now: SPEND_NOW });
     const res = await app.request('/debug/spend-ping', {
       method: 'POST',
       headers: SPEND_HEADERS,
@@ -722,7 +846,7 @@ describe('debugPaymentsRoutes', () => {
       SPEND_PHOTO,
     );
     const spendPing = spendPingMock();
-    const app = mount(store, 'secret', { spendPing, now: SPEND_NOW });
+    const app = mount(store, OP_LOGIN, { spendPing, now: SPEND_NOW });
     const res = await app.request('/debug/spend-ping', {
       method: 'POST',
       headers: SPEND_HEADERS,
@@ -756,7 +880,7 @@ describe('debugPaymentsRoutes', () => {
       SPEND_PHOTO,
     );
     const spendPing = spendPingMock();
-    const app = mount(store, 'secret', { spendPing, now: SPEND_NOW });
+    const app = mount(store, OP_LOGIN, { spendPing, now: SPEND_NOW });
     const res = await app.request('/debug/spend-ping', {
       method: 'POST',
       headers: SPEND_HEADERS,
@@ -784,7 +908,7 @@ describe('debugPaymentsRoutes', () => {
       SPEND_PHOTO,
     );
     const spendPing = spendPingMock();
-    const app = mount(store, 'secret', { spendPing, now: SPEND_NOW });
+    const app = mount(store, OP_LOGIN, { spendPing, now: SPEND_NOW });
     const res = await app.request('/debug/spend-ping', {
       method: 'POST',
       headers: SPEND_HEADERS,
@@ -804,7 +928,7 @@ describe('debugPaymentsRoutes', () => {
       }
     }
     const spendPing = spendPingMock();
-    const app = mount(new ThrowingGetByIdStore(), 'secret', { spendPing });
+    const app = mount(new ThrowingGetByIdStore(), OP_LOGIN, { spendPing });
     const res = await app.request('/debug/spend-ping', {
       method: 'POST',
       headers: SPEND_HEADERS,
@@ -839,7 +963,7 @@ describe('debugPaymentsRoutes', () => {
       SPEND_PHOTO,
     );
     const spendPing = spendPingMock();
-    const app = mount(store, 'secret', {
+    const app = mount(store, OP_LOGIN, {
       spendPing,
       auth: new ThrowingAuthStore(),
       now: SPEND_NOW,
@@ -880,7 +1004,7 @@ describe('debugPaymentsRoutes', () => {
       SPEND_PHOTO,
     );
     const spendPing = spendPingMock();
-    const app = mount(store, 'secret', { spendPing, auth, now: SPEND_NOW });
+    const app = mount(store, OP_LOGIN, { spendPing, auth, now: SPEND_NOW });
     const res = await app.request('/debug/spend-ping', {
       method: 'POST',
       headers: SPEND_HEADERS,
@@ -915,7 +1039,7 @@ describe('debugPaymentsRoutes', () => {
       SPEND_PHOTO,
     );
     const spendPing = spendPingMock();
-    const app = mount(store, 'secret', { spendPing, auth, now: SPEND_NOW });
+    const app = mount(store, OP_LOGIN, { spendPing, auth, now: SPEND_NOW });
     const res = await app.request('/debug/spend-ping', {
       method: 'POST',
       headers: SPEND_HEADERS,
@@ -952,7 +1076,7 @@ describe('debugPaymentsRoutes', () => {
       SPEND_PHOTO,
     );
     const spendPing = spendPingMock();
-    const app = mount(store, 'secret', { spendPing, auth, now: SPEND_NOW });
+    const app = mount(store, OP_LOGIN, { spendPing, auth, now: SPEND_NOW });
     const res = await app.request('/debug/spend-ping', {
       method: 'POST',
       headers: SPEND_HEADERS,
@@ -987,7 +1111,7 @@ describe('debugPaymentsRoutes', () => {
       SPEND_PHOTO,
     );
     const spendPing = spendPingMock();
-    const app = mount(store, 'secret', { spendPing, auth, now: SPEND_NOW });
+    const app = mount(store, OP_LOGIN, { spendPing, auth, now: SPEND_NOW });
     const res = await app.request('/debug/spend-ping', {
       method: 'POST',
       headers: SPEND_HEADERS,
@@ -1025,7 +1149,7 @@ describe('debugPaymentsRoutes', () => {
       ...unsignedNostrDefaults(),
     });
     const spendPing = spendPingMock();
-    const app = mount(store, 'secret', { spendPing, auth, now: SPEND_NOW });
+    const app = mount(store, OP_LOGIN, { spendPing, auth, now: SPEND_NOW });
     const res = await app.request('/debug/spend-ping', {
       method: 'POST',
       headers: SPEND_HEADERS,
@@ -1068,7 +1192,7 @@ describe('debugPaymentsRoutes', () => {
       ...unsignedNostrDefaults(),
     });
     const spendPing = spendPingMock();
-    const app = mount(store, 'secret', { spendPing, auth, now: SPEND_NOW });
+    const app = mount(store, OP_LOGIN, { spendPing, auth, now: SPEND_NOW });
     const res = await app.request('/debug/spend-ping', {
       method: 'POST',
       headers: SPEND_HEADERS,
@@ -1114,7 +1238,7 @@ describe('debugPaymentsRoutes', () => {
       ...unsignedNostrDefaults(),
     });
     const spendPing = spendPingMock();
-    const app = mount(store, 'secret', { spendPing, auth, now: SPEND_NOW });
+    const app = mount(store, OP_LOGIN, { spendPing, auth, now: SPEND_NOW });
     const res = await app.request('/debug/spend-ping', {
       method: 'POST',
       headers: SPEND_HEADERS,
@@ -1155,7 +1279,7 @@ describe('debugPaymentsRoutes', () => {
       SPEND_PHOTO,
     );
     const spendPing = spendPingMock();
-    const app = mount(store, 'secret', {
+    const app = mount(store, OP_LOGIN, {
       spendPing,
       auth,
       now: SPEND_NOW,
@@ -1206,7 +1330,7 @@ describe('debugPaymentsRoutes', () => {
       SPEND_PHOTO,
     );
     const spendPing = spendPingMock();
-    const app = mount(store, 'secret', {
+    const app = mount(store, OP_LOGIN, {
       spendPing,
       auth,
       now: SPEND_NOW,
@@ -1250,7 +1374,7 @@ describe('debugPaymentsRoutes', () => {
       ping: vi.fn(async () => undefined),
       pingOnDay: vi.fn(async () => Promise.reject(new Error('ping boom'))),
     };
-    const app = mount(store, 'secret', { spendPing, auth, now: SPEND_NOW });
+    const app = mount(store, OP_LOGIN, { spendPing, auth, now: SPEND_NOW });
     const res = await app.request('/debug/spend-ping', {
       method: 'POST',
       headers: SPEND_HEADERS,
@@ -1290,7 +1414,7 @@ describe('debugPaymentsRoutes', () => {
       ping: vi.fn(async () => undefined),
       pingOnDay: vi.fn(async () => ({ status: 'skipped' as const, reason: 'paid' })),
     };
-    const app = mount(store, 'secret', { spendPing, auth, now: SPEND_NOW });
+    const app = mount(store, OP_LOGIN, { spendPing, auth, now: SPEND_NOW });
     const res = await app.request('/debug/spend-ping', {
       method: 'POST',
       headers: SPEND_HEADERS,
@@ -1329,7 +1453,7 @@ describe('debugPaymentsRoutes', () => {
       ping: vi.fn(async () => undefined),
       pingOnDay: vi.fn(async () => ({ status: 'failed' as const })),
     };
-    const app = mount(store, 'secret', { spendPing, auth, now: SPEND_NOW });
+    const app = mount(store, OP_LOGIN, { spendPing, auth, now: SPEND_NOW });
     const res = await app.request('/debug/spend-ping', {
       method: 'POST',
       headers: SPEND_HEADERS,
@@ -1365,7 +1489,7 @@ describe('debugPaymentsRoutes', () => {
       SPEND_PHOTO,
     );
     const spendPing = { ping: vi.fn(async () => undefined) };
-    const app = mount(store, 'secret', { spendPing, auth, now: SPEND_NOW });
+    const app = mount(store, OP_LOGIN, { spendPing, auth, now: SPEND_NOW });
     const res = await app.request('/debug/spend-ping', {
       method: 'POST',
       headers: SPEND_HEADERS,
@@ -1399,7 +1523,7 @@ describe('debugPaymentsRoutes', () => {
       SPEND_PHOTO,
     );
     const spendPing = spendPingMock();
-    const app = mount(store, 'secret', { spendPing, auth, now: SPEND_NOW });
+    const app = mount(store, OP_LOGIN, { spendPing, auth, now: SPEND_NOW });
     const res = await app.request('/debug/spend-ping', {
       method: 'POST',
       headers: SPEND_HEADERS,
@@ -1461,12 +1585,19 @@ describe('debugPaymentsRoutes', () => {
       spendPing: ReturnType<typeof spendPingMock>,
       requiredFrom: string | null = '2026-10-29',
     ): Promise<Response> {
-      const app = mount(deps.store, 'secret', {
+      const app = mount(deps.store, OP_LOGIN, {
         spendPing,
         auth: deps.auth,
         fundingStore: deps.fundingStore,
         recoveryShareRequiredFrom: requiredFrom,
         now: GATE_NOW,
+        walletTransfers: {
+          // Only the daily minimum of the 1 USD default grant at 100 000 USD/BTC
+          // passes, so a call that dropped the 50 % minimum fails the test.
+          hasShopPayment: async (_id, _from, _to, minSats = 1) => minSats === 500,
+        },
+        rosterStore: { get: async () => ({ paymentsEnabled: true, recipients: [] }) as never },
+        fxSpotStore: { latest: async () => ({ rates: { USD: '100000' } }) as never },
       });
       return app.request('/debug/spend-ping', {
         method: 'POST',
@@ -1514,9 +1645,10 @@ describe('debugPaymentsRoutes', () => {
     });
 
     it.each([
-      ['the start day', '2026-10-29', false],
-      ['the day before the start day', '2026-10-30', true],
-    ])('settling a platform-note zap on %s', async (_label, requiredFrom, pinged) => {
+      ['the start day', '2026-10-29', true, false],
+      ['the day before the start day', '2026-10-30', true, true],
+      ['the day before the start day without media', '2026-10-30', false, false],
+    ])('settling a platform-note zap on %s', async (_label, requiredFrom, hasMedia, pinged) => {
       const store = new InMemoryMessageStore();
       const auth = new InMemoryAuthStore();
       await auth.createAccount(
@@ -1533,6 +1665,20 @@ describe('debugPaymentsRoutes', () => {
         name: 'Ada',
         forumLawsDismissed: false,
       });
+      if (hasMedia) {
+        await store.create(
+          {
+            id: '19191919-1919-4191-8191-191919191919',
+            accountId: 'settle-payer',
+            name: 'Ada',
+            text: 'today photo',
+            createdAt: new Date('2026-10-29T08:00:00.000Z'),
+            hasPhoto: false,
+            ...unsignedNostrDefaults(),
+          },
+          SPEND_PHOTO,
+        );
+      }
       const preimage = '16'.repeat(32);
       const paymentHash = createHash('sha256').update(Buffer.from(preimage, 'hex')).digest('hex');
       await seedSettleInvoice(store, paymentHash);
@@ -1549,15 +1695,22 @@ describe('debugPaymentsRoutes', () => {
         },
       ]);
       const spendPing = { ping: vi.fn(async () => undefined) };
-      const res = await mount(store, 'secret', {
+      const res = await mount(store, OP_LOGIN, {
         spendPing,
         auth,
         fundingStore,
         recoveryShareRequiredFrom: requiredFrom,
         now: GATE_NOW,
+        walletTransfers: {
+          // Only the daily minimum of the 1 USD default grant at 100 000 USD/BTC
+          // passes, so a call that dropped the 50 % minimum fails the test.
+          hasShopPayment: async (_id, _from, _to, minSats = 1) => minSats === 500,
+        },
+        rosterStore: { get: async () => ({ paymentsEnabled: true, recipients: [] }) as never },
+        fxSpotStore: { latest: async () => ({ rates: { USD: '100000' } }) as never },
       }).request('/debug/invoices/settle', {
         method: 'POST',
-        headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+        headers: { authorization: ADMIN_AUTH, 'content-type': 'application/json' },
         body: JSON.stringify({ paymentHash, note: 'evidence', preimage }),
       });
       expect(res.status).toBe(200);
@@ -1632,7 +1785,18 @@ describe('debugPaymentsRoutes', () => {
     it('replays every event of the window onto its own day', async () => {
       const { store, auth, fundingStore } = await seeded();
       const spendPing = spendPingMock();
-      const app = mount(store, 'secret', { spendPing, auth, fundingStore, now: WINDOW_NOW });
+      const hasShopPayment = vi.fn(
+        async (_id: string, _from: string, _to: string, minSats = 1) => minSats <= 500,
+      );
+      const app = mount(store, OP_LOGIN, {
+        spendPing,
+        auth,
+        fundingStore,
+        now: WINDOW_NOW,
+        walletTransfers: { hasShopPayment },
+        rosterStore: { get: async () => ({ paymentsEnabled: true, recipients: [] }) as never },
+        fxSpotStore: { latest: async () => ({ rates: { USD: '100000' } }) as never },
+      });
       const res = await post(app, WINDOW);
       expect(res.status).toBe(200);
       const json = (await res.json()) as Record<string, unknown>;
@@ -1649,6 +1813,7 @@ describe('debugPaymentsRoutes', () => {
       expect(spendPing.pingOnDay.mock.calls).toEqual([
         ['ada@example.test', MESSAGE_ID, '2026-09-29', 'admitted', 'daily'],
       ]);
+      expect(hasShopPayment).toHaveBeenCalledWith(ACCOUNT_ID, '2026-09-28', '2026-09-29', 500);
       const replayed = parsedEvents(warn).find((e) => e['event'] === 'debug.spend_ping.replayed');
       expect(replayed).toMatchObject({ dryRun: false, events: 2, paid: 1 });
     });
@@ -1660,7 +1825,7 @@ describe('debugPaymentsRoutes', () => {
           store: new InMemoryMessageStore(),
           auth: new InMemoryAuthStore(),
           now: WINDOW_NOW,
-          debugToken: 'secret',
+          operatorLogin: OP_LOGIN,
           spendPing: spendPingMock(),
           conversationStore: new InMemoryConversationStore(),
           trustStore: new InMemoryTrustStore(),
@@ -1676,7 +1841,7 @@ describe('debugPaymentsRoutes', () => {
     it('dry-run pings nothing', async () => {
       const { store, auth, fundingStore } = await seeded();
       const spendPing = spendPingMock();
-      const app = mount(store, 'secret', { spendPing, auth, fundingStore, now: WINDOW_NOW });
+      const app = mount(store, OP_LOGIN, { spendPing, auth, fundingStore, now: WINDOW_NOW });
       const res = await post(app, { ...WINDOW, dryRun: true });
       expect(res.status).toBe(200);
       expect(await res.json()).toMatchObject({
@@ -1698,7 +1863,7 @@ describe('debugPaymentsRoutes', () => {
           kind: 'daily',
         },
       ]);
-      const app = mount(store, 'secret', {
+      const app = mount(store, OP_LOGIN, {
         spendPing,
         auth,
         fundingStore,
@@ -1721,7 +1886,7 @@ describe('debugPaymentsRoutes', () => {
       [{ ...WINDOW, messageId: MESSAGE_ID }],
     ])('returns 400 for the window body %j', async (body) => {
       const spendPing = spendPingMock();
-      const app = mount(new InMemoryMessageStore(), 'secret', { spendPing, now: WINDOW_NOW });
+      const app = mount(new InMemoryMessageStore(), OP_LOGIN, { spendPing, now: WINDOW_NOW });
       const res = await post(app, body);
       expect(res.status).toBe(400);
       expect(await res.json()).toEqual({ error: 'Invalid body' });
@@ -1729,7 +1894,7 @@ describe('debugPaymentsRoutes', () => {
     });
 
     it('returns 503 when pingOnDay is missing', async () => {
-      const app = mount(new InMemoryMessageStore(), 'secret', {
+      const app = mount(new InMemoryMessageStore(), OP_LOGIN, {
         spendPing: { ping: vi.fn(async () => undefined) },
         now: WINDOW_NOW,
       });
@@ -1742,7 +1907,7 @@ describe('debugPaymentsRoutes', () => {
       const { store, auth } = await seeded();
       const fundingStore = new InMemoryFundingStore();
       vi.spyOn(fundingStore, 'listGrants').mockRejectedValue(new Error('down'));
-      const app = mount(store, 'secret', {
+      const app = mount(store, OP_LOGIN, {
         spendPing: spendPingMock(),
         auth,
         fundingStore,
@@ -1781,10 +1946,10 @@ describe('/debug/welcome-sweep', () => {
     return { store, auth };
   }
 
-  it('answers 503 without a debug token and 401 without the bearer', async () => {
+  it('answers 503 without a key login and 401 without the bearer', async () => {
     const store = new InMemoryMessageStore();
     expect((await mount(store, undefined).request('/debug/welcome-sweep')).status).toBe(503);
-    const app = mount(store, 'secret');
+    const app = mount(store, OP_LOGIN);
     expect((await app.request('/debug/welcome-sweep')).status).toBe(401);
     expect((await app.request('/debug/welcome-sweep', { method: 'PUT' })).status).toBe(401);
   });
@@ -1792,8 +1957,8 @@ describe('/debug/welcome-sweep', () => {
   it('lists the accounts the sweep would ping without pinging', async () => {
     const { store, auth } = await seedOwed();
     const spendPing = spendPingMock();
-    const app = mount(store, 'secret', { spendPing, auth });
-    const res = await app.request('/debug/welcome-sweep', { headers: SPEND_HEADERS });
+    const app = mount(store, OP_LOGIN, { spendPing, auth });
+    const res = await app.request('/debug/welcome-sweep', { headers: READ_HEADERS });
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({
       enabled: false,
@@ -1808,23 +1973,23 @@ describe('/debug/welcome-sweep', () => {
   it('leaves out an account welcomed at its legacy external address', async () => {
     const { store, auth } = await seedOwed();
     const gifts = new InMemoryGiftStore([], [accountId]);
-    const app = mount(store, 'secret', { auth, giftStore: gifts });
-    const res = await app.request('/debug/welcome-sweep', { headers: SPEND_HEADERS });
+    const app = mount(store, OP_LOGIN, { auth, giftStore: gifts });
+    const res = await app.request('/debug/welcome-sweep', { headers: READ_HEADERS });
     expect(await res.json()).toEqual({ enabled: false, spendPing: false, wouldPing: [] });
   });
 
   it('answers 503 when the accounts cannot be read', async () => {
     const auth = new InMemoryAuthStore();
     vi.spyOn(auth, 'listAccounts').mockRejectedValue(new Error('down'));
-    const app = mount(new InMemoryMessageStore(), 'secret', { auth });
-    const res = await app.request('/debug/welcome-sweep', { headers: SPEND_HEADERS });
+    const app = mount(new InMemoryMessageStore(), OP_LOGIN, { auth });
+    const res = await app.request('/debug/welcome-sweep', { headers: READ_HEADERS });
     expect(res.status).toBe(503);
     expect(await res.json()).toEqual({ error: 'Messages are unavailable' });
   });
 
   it('turns the switch on and off', async () => {
     const welcomeSweep = { enabled: false };
-    const app = mount(new InMemoryMessageStore(), 'secret', { welcomeSweep });
+    const app = mount(new InMemoryMessageStore(), OP_LOGIN, { welcomeSweep });
     const on = await app.request('/debug/welcome-sweep', {
       method: 'PUT',
       headers: SPEND_HEADERS,
@@ -1833,7 +1998,7 @@ describe('/debug/welcome-sweep', () => {
     expect(on.status).toBe(200);
     expect(await on.json()).toEqual({ enabled: true });
     expect(welcomeSweep.enabled).toBe(true);
-    const listed = await app.request('/debug/welcome-sweep', { headers: SPEND_HEADERS });
+    const listed = await app.request('/debug/welcome-sweep', { headers: READ_HEADERS });
     expect(((await listed.json()) as { enabled: boolean }).enabled).toBe(true);
     const off = await app.request('/debug/welcome-sweep', {
       method: 'PUT',
@@ -1846,7 +2011,7 @@ describe('/debug/welcome-sweep', () => {
 
   it('rejects a body without an enabled boolean', async () => {
     const welcomeSweep = { enabled: false };
-    const app = mount(new InMemoryMessageStore(), 'secret', { welcomeSweep });
+    const app = mount(new InMemoryMessageStore(), OP_LOGIN, { welcomeSweep });
     for (const body of ['{"enabled":"yes"}', '{"enabled":true,"x":1}', 'nope']) {
       const res = await app.request('/debug/welcome-sweep', {
         method: 'PUT',

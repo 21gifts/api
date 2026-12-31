@@ -4,22 +4,30 @@
  *
  * `GET /health` is public and unauthenticated. It reports whether queued
  * payouts are being paid. `GET /summary` is public and reads the Fond
- * account's completed wallet totals, latest balance snapshot, paid payouts,
- * and completed payment list. The other routes are the member session of the single `fond`
+ * account's completed wallet totals, latest balance snapshot, and paid
+ * payouts. `GET /payments` is public and lists the account's completed
+ * payments. The other routes are the member session of the single `fond`
  * account that pays the queued instructions from its own in-app wallet. The
  * API decides every payout in the ping path. Those routes only request the
  * recipient invoice and convert the stored USD amount at the current spot.
  * The API's paid worker detects settlement itself. Never log addresses,
  * payment hashes, BOLT11, or Spark invoices.
+ *
+ * `GET /summary` also reads the Fond's on-chain deposit address and returns
+ * it as `onchainAddress` (`null` when none is registered).
+ * `PUT /deposit-address` is the session route that stores it for the gated
+ * Fond account.
  */
 
-import { createHmac } from 'node:crypto';
 import { Hono } from 'hono';
 import type { Account, AuthStore } from '@/lib/auth/store';
 import { canSignFondPayouts } from '@/lib/auth/roles';
 import { resolveSession } from '@/lib/auth/service';
 import { fetchBtcUsdSpot } from '@/lib/btc-usd-spot';
 import type { LnurlServerConfig, PayoutSigner } from '@/lib/config';
+import { createHash, createHmac } from 'node:crypto';
+import { base58, bech32, bech32m } from '@scure/base';
+import { z } from 'zod';
 import {
   FOND_CLAIM_LEASE_MS,
   FOND_OVERDUE_MS,
@@ -29,6 +37,7 @@ import {
 import type { FetchFn } from '@/lib/lnurlp';
 import { logEvent } from '@/lib/log';
 import { addUtcDays } from '@/lib/member-habit';
+import { usdToMsat } from '@/lib/money';
 import { accountByReceivingAddress } from '@/lib/receiving-address';
 import { encodeSparkInvoice, uuidV7 } from '@/lib/spark-invoice';
 import { normalizeUuid } from '@/lib/uuid';
@@ -292,6 +301,28 @@ async function sessionAccount(
   return (await resolveSession(deps.authStore, deps.now(), token)) ?? undefined;
 }
 
+/**
+ * The Fond session rule: a session whose account `canSignFondPayouts` accepts
+ * for `FOND_USERNAME`.
+ *
+ * @param deps - Route collaborators.
+ * @param header - `Authorization` header.
+ * @returns The session account, or the 401/403 refusal.
+ */
+async function fondSessionAccount(
+  deps: FondRouteDeps,
+  header: string | undefined,
+): Promise<{ account: Account } | { status: 401 | 403; error: string }> {
+  const account = await sessionAccount(deps, header);
+  if (account === undefined) {
+    return { status: 401, error: 'Unauthorized' };
+  }
+  if (!canSignFondPayouts(account, deps.fondUsername)) {
+    return { status: 403, error: FOND_ONLY };
+  }
+  return { account };
+}
+
 /** Open row projection for `GET /fond/payouts`. */
 function listRow(row: FondPayoutRow): FondPayoutListRow {
   const paymentHash =
@@ -304,43 +335,62 @@ function utcDay(nowMs: number): string {
   return new Date(nowMs).toISOString().slice(0, 10);
 }
 
-/** Positive decimal text accepted for the spot and committed USD strings. */
-const DECIMAL_RE = /^(?:0|[1-9]\d*)(?:\.\d+)?$/;
+/** `PUT /fond/deposit-address` body. */
+const depositAddressBody = z.object({ address: z.string() });
 
-/** Split decimal text into an integer numerator and a power-of-ten scale. */
-function decimalParts(text: string): { numerator: bigint; scale: number } | null {
-  const value = text.trim();
-  if (!DECIMAL_RE.test(value)) {
-    return null;
+/** `400` body when the deposit address is missing or not a Bitcoin mainnet address. */
+const DEPOSIT_ADDRESS_INVALID =
+  'Expected a JSON body with an "address" that is a Bitcoin mainnet address';
+
+/** True for a Base58Check P2PKH (version `0x00`) or P2SH (`0x05`) mainnet address. */
+function isBase58MainnetAddress(address: string): boolean {
+  let bytes: Uint8Array;
+  try {
+    bytes = base58.decode(address);
+  } catch {
+    return false;
   }
-  const dot = value.indexOf('.');
-  const whole = dot < 0 ? value : value.slice(0, dot);
-  const fraction = dot < 0 ? '' : value.slice(dot + 1);
-  return { numerator: BigInt(`${whole}${fraction}`), scale: fraction.length };
+  if (bytes.length !== 25 || (bytes[0] !== 0x00 && bytes[0] !== 0x05)) {
+    return false;
+  }
+  const payload = bytes.subarray(0, 21);
+  const check = createHash('sha256').update(createHash('sha256').update(payload).digest()).digest();
+  return check.subarray(0, 4).equals(bytes.subarray(21));
 }
 
-/** Round a non-negative fraction half up, using integer division only. */
-function roundHalfUp(numerator: bigint, denominator: bigint): bigint {
-  const quotient = numerator / denominator;
-  return (numerator % denominator) * 2n >= denominator ? quotient + 1n : quotient;
+/**
+ * True for a segwit mainnet address: `bc1q` v0 in bech32 with a 20- or
+ * 32-byte program, or `bc1p` v1 (taproot) in bech32m with a 32-byte program.
+ */
+function isSegwitMainnetAddress(address: string): boolean {
+  const lower = address.toLowerCase();
+  const version = lower.startsWith('bc1q') ? 0 : lower.startsWith('bc1p') ? 1 : null;
+  if (version === null) {
+    return false;
+  }
+  const decoded = (version === 0 ? bech32 : bech32m).decodeUnsafe(address);
+  if (decoded === undefined || decoded.prefix !== 'bc') {
+    return false;
+  }
+  const program = bech32.fromWordsUnsafe(decoded.words.slice(1));
+  if (program === undefined) {
+    return false;
+  }
+  return version === 0 ? program.length === 20 || program.length === 32 : program.length === 32;
 }
 
-/** Convert a USD amount string at the spot to millisatoshis, or `null` when unusable. */
-function usdToMsat(amountUsd: string, spot: string): number | null {
-  const usd = decimalParts(amountUsd);
-  const btc = decimalParts(spot);
-  if (usd === null || btc === null || usd.numerator <= 0n || btc.numerator <= 0n) {
-    return null;
+/**
+ * Canonical form of a Bitcoin mainnet address with a verified checksum.
+ *
+ * @param address - Address as sent by the client.
+ * @returns The address (a segwit address lower-cased), or `null` when it is
+ *   not a valid mainnet P2PKH, P2SH, P2WPKH, P2WSH, or P2TR address.
+ */
+function mainnetAddress(address: string): string | null {
+  if (isSegwitMainnetAddress(address)) {
+    return address.toLowerCase();
   }
-  const scale = Math.max(usd.scale, btc.scale);
-  const usdScaled = usd.numerator * 10n ** BigInt(scale - usd.scale);
-  const spotScaled = btc.numerator * 10n ** BigInt(scale - btc.scale);
-  const sats = roundHalfUp(usdScaled * 100_000_000n, spotScaled);
-  const amountMsat = sats * 1000n;
-  if (amountMsat > BigInt(Number.MAX_SAFE_INTEGER)) {
-    return null;
-  }
-  return Number(amountMsat);
+  return isBase58MainnetAddress(address) ? address : null;
 }
 
 /**
@@ -373,7 +423,11 @@ async function refusedInvoice(
   deps: FondRouteDeps,
   id: string,
   result: Extract<IssueGiftInvoiceResult, { ok: false }>,
-): Promise<{ status: 400 | 403 | 409 | 502 | 503; error: string }> {
+): Promise<{
+  status: 400 | 403 | 409 | 502 | 503;
+  error: string;
+  code?: 'credit_closed';
+}> {
   if (result.status < 500) {
     try {
       const failed = await deps.fondPayoutStore.markFailed(id, result.error);
@@ -385,7 +439,11 @@ async function refusedInvoice(
       logEvent('fond.invoice.failed');
       return { status: 503, error: PAYOUTS_UNAVAILABLE };
     }
-    return { status: 409, error: result.error };
+    return {
+      status: 409,
+      error: result.error,
+      ...(result.code === undefined ? {} : { code: result.code }),
+    };
   }
   if (!(await releaseClaim(deps, id))) {
     logEvent('fond.invoice.failed');
@@ -457,14 +515,8 @@ export function fondRoutes(deps: FondRouteDeps): Hono {
   const authGate = async (
     header: string | undefined,
   ): Promise<{ status: 401 | 403; error: string } | null> => {
-    const account = await sessionAccount(deps, header);
-    if (account === undefined) {
-      return { status: 401, error: 'Unauthorized' };
-    }
-    if (!canSignFondPayouts(account, deps.fondUsername)) {
-      return { status: 403, error: FOND_ONLY };
-    }
-    return null;
+    const gate = await fondSessionAccount(deps, header);
+    return 'account' in gate ? null : gate;
   };
 
   return new Hono()
@@ -510,15 +562,20 @@ export function fondRoutes(deps: FondRouteDeps): Hono {
               balanceSyncedAt: null,
               payoutsPaid: 0,
               payoutsPaidUsd: '0.00',
+              onchainAddress: null,
             },
             200,
             FOND_NO_STORE,
           );
         }
-        const [payments, balance, payouts] = await Promise.all([
+        const [payments, balance, payouts, onchainAddress] = await Promise.all([
           deps.walletStore.paymentTotals(account.id),
-          deps.walletStore.latestBalance(account.id),
+          deps.walletStore.latestBalance(
+            account.id,
+            typeof account.sparkPubkeyVerifiedAt === 'number' ? account.sparkPubkey! : null,
+          ),
           deps.fondPayoutStore.paidTotals(),
+          deps.fondPayoutStore.depositAddress(account.id),
         ]);
         return c.json(
           {
@@ -530,6 +587,7 @@ export function fondRoutes(deps: FondRouteDeps): Hono {
             balanceSyncedAt: balance === undefined ? null : balance.syncedAt.toISOString(),
             payoutsPaid: payouts.payoutsPaid,
             payoutsPaidUsd: payouts.payoutsPaidUsd,
+            onchainAddress,
           },
           200,
           FOND_NO_STORE,
@@ -541,17 +599,11 @@ export function fondRoutes(deps: FondRouteDeps): Hono {
     })
     .get('/payments', async (c) => {
       /**
-       * Public by Core Principle 9, “Public applications, private wallet” (CONCEPT.md:129), and
-       * CONTRIBUTING.md:334-336: “The 21.gifts applications are public. The forum and its notes,
-       * gifts, hearts, credit requests and their repayments, shops, and the Fond are public. Anyone
-       * can see every such activity and every transaction that belongs to it.” CONTRIBUTING.md:355
-       * says, “A payment that belongs to a
-       * 21.gifts activity (for example a gift to a note or a credit repayment) is public as part of
-       * that activity,” and CONTRIBUTING.md:360 says, “The Fond account is a 21.gifts application,
-       * not a member, so its wallet totals are public (`GET /fond/summary`).” A member's transfer to
-       * or from the Fond belongs to the Fond. No fee is returned: it is not part of the Fond's public
-       * transaction record, and CONTRIBUTING.md:348 protects “wallet data of an individual member,”
-       * expressly including “a fee.”
+       * Public by the Wallet data rule (CONTRIBUTING.md, Wallet data) and Core Principle 9
+       * (CONCEPT.md): the Fond is a 21.gifts application, so its transactions are public, and a
+       * member's direct transfer to or from the Fond belongs to the Fond. A payment that came through
+       * a conversation stays private, so only a `member` row names the other side. No fee, invoice,
+       * hash, destination, description, method, or category is returned.
        */
       if (deps.payoutSigner !== 'fond') {
         return c.json({ error: 'Not found' }, 404, FOND_NO_STORE);
@@ -801,9 +853,11 @@ export function fondRoutes(deps: FondRouteDeps): Hono {
           address: row.address,
           amountMsat,
           comment: row.comment,
-          ...(row.messageId === null ? {} : { messageId: row.messageId }),
+          ...(row.messageId === null || row.kind === 'welcome' ? {} : { messageId: row.messageId }),
           ...(row.groupMessageId === null ? {} : { groupMessageId: row.groupMessageId }),
           amountUsd: row.amountUsd,
+          ...(row.kind === 'welcome' ? { serverPayoutKind: 'welcome' as const } : {}),
+          shopPaymentUtcDay: row.utcDay,
         });
       } catch {
         await releaseClaim(deps, row.id);
@@ -812,7 +866,12 @@ export function fondRoutes(deps: FondRouteDeps): Hono {
       }
       if (!result.ok) {
         const refusal = await refusedInvoice(deps, row.id, result);
-        return c.json({ error: refusal.error }, refusal.status);
+        return c.json(
+          refusal.code === undefined
+            ? { error: refusal.error }
+            : { error: refusal.error, code: refusal.code },
+          refusal.status,
+        );
       }
       const sparkInvoice = await payoutSparkInvoice(
         deps,
@@ -845,5 +904,28 @@ export function fondRoutes(deps: FondRouteDeps): Hono {
         },
         200,
       );
+    })
+    .put('/deposit-address', async (c) => {
+      if (deps.payoutSigner !== 'fond') {
+        return c.json({ error: 'Not found' }, 404);
+      }
+      const gate = await fondSessionAccount(deps, c.req.header('authorization'));
+      if (!('account' in gate)) {
+        return c.json({ error: gate.error }, gate.status);
+      }
+      const parsed = depositAddressBody.safeParse(await c.req.json().catch(() => null));
+      const address = parsed.success ? mainnetAddress(parsed.data.address) : null;
+      if (address === null) {
+        return c.json({ error: DEPOSIT_ADDRESS_INVALID }, 400);
+      }
+      try {
+        if (await deps.fondPayoutStore.setDepositAddress(gate.account.id, address)) {
+          logEvent('fond.deposit_address.changed');
+        }
+      } catch {
+        logEvent('fond.deposit_address.failed');
+        return c.json({ error: 'Wallet data is unavailable' }, 503);
+      }
+      return c.json({ address }, 200);
     });
 }

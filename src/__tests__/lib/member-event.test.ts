@@ -43,6 +43,7 @@ describe('MEMBER_EVENT_NAMES', () => {
         'shop_opened',
         'signup_completed',
         'wallet_open_failed',
+        'wallet_opened',
         'wallet_tour_shown',
         'wallet_tour_step',
         'wallet_tour_done',
@@ -109,6 +110,23 @@ describe('parseMemberEventBatch', () => {
       ],
       ['wallet_open_failed', { reason: 'prf_unsupported' }],
     ]);
+  });
+
+  it('keeps wallet_opened with its numeric, boolean, null, and string props', () => {
+    const props = {
+      elapsedMs: 41200,
+      connectMs: 1800,
+      syncMs: 38000,
+      receivedCount: 13,
+      firstOpen: false,
+      cachedCount: null,
+      visibility: 'visible',
+    };
+    expect(parse({ events: [event({ name: 'wallet_opened', props })] })).toEqual({
+      ok: true,
+      events: [{ name: 'wallet_opened', at: new Date(AT_MS), path: null, props }],
+      dropped: 0,
+    });
   });
 
   it('rejects a non-object body, a missing events array, and an oversized batch', () => {

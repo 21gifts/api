@@ -7,6 +7,13 @@ import {
   type DebugDbTable,
 } from '@/lib/debug-db';
 import { debugDbRoutes } from '@/routes/debug-db';
+import { InMemoryAuthStore } from '@/lib/auth/store';
+import { OperatorLogin } from '@/lib/operator-login';
+import { InMemoryOperatorLoginStore } from '@/lib/operator-login-store';
+import { seededOperatorLogin } from '@/__tests__/helpers/operator-key-token';
+
+const OP_KEYS = await seededOperatorLogin();
+const OP_READ = OP_KEYS.tokens.read;
 
 function parsedEvents(warn: ReturnType<typeof vi.spyOn>): Array<Record<string, unknown>> {
   return warn.mock.calls
@@ -29,11 +36,7 @@ function store(partial: Partial<DebugDbStore> = {}): DebugDbStore {
   };
 }
 
-function app(deps: {
-  store: DebugDbStore | undefined;
-  debugToken: string | undefined;
-  debugReadToken?: string;
-}): Hono {
+function app(deps: { store: DebugDbStore | undefined; operatorLogin?: OperatorLogin }): Hono {
   return new Hono().route('/debug/db', debugDbRoutes(deps));
 }
 
@@ -49,39 +52,61 @@ describe('debugDbRoutes', () => {
   });
 
   it('returns 503 when debug is not configured', async () => {
-    const res = await app({ store: store(), debugToken: undefined }).request('/debug/db');
+    const res = await app({ store: store() }).request('/debug/db');
     expect(res.status).toBe(503);
     await expect(res.json()).resolves.toEqual({ error: 'Debug is not configured' });
   });
 
-  it('returns 503 when the debug token is blank', async () => {
-    const res = await app({ store: store(), debugToken: '   ' }).request('/debug/db', {
-      headers: { authorization: 'Bearer    ' },
+  it('returns 503 when the key login has no signers loaded', async () => {
+    const operatorLogin = new OperatorLogin({
+      signers: null,
+      store: new InMemoryOperatorLoginStore(),
+      now: Date.now,
+    });
+    const res = await app({ store: store(), operatorLogin }).request('/debug/db', {
+      headers: { authorization: `Bearer ${OP_READ}` },
     });
     expect(res.status).toBe(503);
   });
 
-  it('returns 401 when the bearer does not match', async () => {
-    const res = await app({ store: store(), debugToken: 'secret' }).request('/debug/db', {
-      headers: { authorization: 'Bearer other' },
-    });
+  it('returns 401 when the bearer is no key token', async () => {
+    const res = await app({ store: store(), operatorLogin: OP_KEYS.operatorLogin }).request(
+      '/debug/db',
+      {
+        headers: { authorization: 'Bearer other' },
+      },
+    );
+    expect(res.status).toBe(401);
+    await expect(res.json()).resolves.toEqual({ error: 'Unauthorized' });
+  });
+
+  it('returns 401 when the bearer token is empty', async () => {
+    const res = await app({ store: store(), operatorLogin: OP_KEYS.operatorLogin }).request(
+      '/debug/db',
+      {
+        headers: { authorization: 'Bearer \u00a0' },
+      },
+    );
     expect(res.status).toBe(401);
     await expect(res.json()).resolves.toEqual({ error: 'Unauthorized' });
   });
 
   it('returns 400 when a cursor is sent without a table', async () => {
-    const res = await app({ store: store(), debugToken: 'secret' }).request(
+    const res = await app({ store: store(), operatorLogin: OP_KEYS.operatorLogin }).request(
       '/debug/db?cursor=abc',
-      { headers: { authorization: 'Bearer secret' } },
+      { headers: { authorization: `Bearer ${OP_READ}` } },
     );
     expect(res.status).toBe(400);
     await expect(res.json()).resolves.toEqual({ error: 'Invalid cursor' });
   });
 
   it('returns 503 when no database is configured', async () => {
-    const res = await app({ store: undefined, debugToken: 'secret' }).request('/debug/db', {
-      headers: { authorization: 'Bearer secret' },
-    });
+    const res = await app({ store: undefined, operatorLogin: OP_KEYS.operatorLogin }).request(
+      '/debug/db',
+      {
+        headers: { authorization: `Bearer ${OP_READ}` },
+      },
+    );
     expect(res.status).toBe(503);
     await expect(res.json()).resolves.toEqual({ error: 'Database is not configured' });
   });
@@ -90,8 +115,8 @@ describe('debugDbRoutes', () => {
     const tables: DebugDbTable[] = [{ name: 'message', rowCount: 3 }];
     const res = await app({
       store: store({ listTables: () => Promise.resolve(tables) }),
-      debugToken: 'secret',
-    }).request('/debug/db', { headers: { authorization: 'Bearer secret' } });
+      operatorLogin: OP_KEYS.operatorLogin,
+    }).request('/debug/db', { headers: { authorization: `Bearer ${OP_READ}` } });
     expect(res.status).toBe(200);
     await expect(res.json()).resolves.toEqual({ tables });
     expect(parsedEvents(warn)).toContainEqual(
@@ -99,45 +124,127 @@ describe('debugDbRoutes', () => {
     );
   });
 
-  it('lists tables when only the read token is configured and matches', async () => {
-    const tables: DebugDbTable[] = [{ name: 'message', rowCount: 3 }];
-    const res = await app({
-      store: store({ listTables: () => Promise.resolve(tables) }),
-      debugToken: undefined,
-      debugReadToken: 'read-secret',
-    }).request('/debug/db', { headers: { authorization: 'Bearer read-secret' } });
-    expect(res.status).toBe(200);
-    await expect(res.json()).resolves.toEqual({ tables });
+  it('limits a software-developer session to the wallet history tables and the Fond deposit address', async () => {
+    const authStore = new InMemoryAuthStore();
+    await authStore.createAccount({
+      id: '00000000-0000-4000-8000-000000000001',
+      linkingKey: null,
+      role: 'software_developer',
+      name: 'Dev',
+      forumLawsDismissed: true,
+      location: null,
+      viewKey: 'a'.repeat(64),
+      createdAt: 1,
+      rulesAgreedAt: 1,
+    });
+    await authStore.createSession({
+      token: 'member-session',
+      accountId: '00000000-0000-4000-8000-000000000001',
+      createdAt: 1,
+    });
+    const listTables = vi.fn((allowlist?: readonly string[]) =>
+      Promise.resolve(
+        [
+          { name: 'account', rowCount: 1 },
+          { name: 'wallet_balance_snapshot', rowCount: 2 },
+          { name: 'wallet_payment', rowCount: 3 },
+          { name: 'wallet_transfer', rowCount: 4 },
+          { name: 'wallet_token_transaction', rowCount: 5 },
+          { name: 'fond_deposit_address', rowCount: 1 },
+        ].filter((table) => allowlist === undefined || allowlist.includes(table.name)),
+      ),
+    );
+    const readPage = vi.fn(store().readPage);
+    const debugStore = store({ listTables, readPage });
+    const client = new Hono().route(
+      '/debug/db',
+      debugDbRoutes({
+        store: debugStore,
+        operatorLogin: OP_KEYS.operatorLogin,
+        authStore,
+        now: () => 1,
+      }),
+    );
+    const listed = await client.request('/debug/db', {
+      headers: { authorization: 'Bearer member-session' },
+    });
+    expect((await listed.json()) as unknown).toEqual({
+      tables: [
+        { name: 'wallet_balance_snapshot', rowCount: 2 },
+        { name: 'wallet_payment', rowCount: 3 },
+        { name: 'wallet_transfer', rowCount: 4 },
+        { name: 'wallet_token_transaction', rowCount: 5 },
+        { name: 'fond_deposit_address', rowCount: 1 },
+      ],
+    });
+    expect(listTables).toHaveBeenCalledWith([
+      'wallet_balance_snapshot',
+      'wallet_payment',
+      'wallet_transfer',
+      'wallet_token_transaction',
+      'fond_deposit_address',
+    ]);
+    const refused = await client.request('/debug/db?table=account', {
+      headers: { authorization: 'Bearer member-session' },
+    });
+    expect(refused.status).toBe(404);
+    const wallet = await client.request('/debug/db?table=wallet_transfer', {
+      headers: { authorization: 'Bearer member-session' },
+    });
+    expect(wallet.status).toBe(200);
+    expect(readPage).toHaveBeenCalledWith('wallet_transfer', null, [
+      'wallet_balance_snapshot',
+      'wallet_payment',
+      'wallet_transfer',
+      'wallet_token_transaction',
+      'fond_deposit_address',
+    ]);
   });
 
-  it('lists tables when the write token matches and a read token is also set', async () => {
-    const tables: DebugDbTable[] = [{ name: 'message', rowCount: 3 }];
-    const res = await app({
-      store: store({ listTables: () => Promise.resolve(tables) }),
-      debugToken: 'secret',
-      debugReadToken: 'read-secret',
-    }).request('/debug/db', { headers: { authorization: 'Bearer secret' } });
-    expect(res.status).toBe(200);
-    await expect(res.json()).resolves.toEqual({ tables });
+  it('rejects lower member roles, expired sessions, and non-GET member access', async () => {
+    const authStore = new InMemoryAuthStore();
+    const now = Date.now();
+    for (const [id, role, token] of [
+      ['00000000-0000-4000-8000-000000000002', 'verified', 'verified-session'],
+      ['00000000-0000-4000-8000-000000000003', 'software_developer', 'dev-session'],
+    ] as const) {
+      await authStore.createAccount({
+        id,
+        linkingKey: null,
+        role,
+        name: role,
+        forumLawsDismissed: true,
+        location: null,
+        viewKey: role === 'verified' ? 'b'.repeat(64) : 'c'.repeat(64),
+        createdAt: now,
+        rulesAgreedAt: now,
+      });
+      await authStore.createSession({ token, accountId: id, createdAt: now });
+    }
+    const client = new Hono().route(
+      '/debug/db',
+      debugDbRoutes({ store: store(), operatorLogin: OP_KEYS.operatorLogin, authStore }),
+    );
+    const lower = await client.request('/debug/db', {
+      headers: { authorization: 'Bearer verified-session' },
+    });
+    expect(lower.status).toBe(401);
+    const missing = await client.request('/debug/db', {
+      headers: { authorization: 'Bearer missing-session' },
+    });
+    expect(missing.status).toBe(401);
+    const head = await client.request('/debug/db', {
+      method: 'HEAD',
+      headers: { authorization: 'Bearer dev-session' },
+    });
+    expect(head.status).toBe(401);
   });
 
-  it('lists tables when both tokens are set and the read bearer matches', async () => {
-    const tables: DebugDbTable[] = [{ name: 'message', rowCount: 3 }];
-    const res = await app({
-      store: store({ listTables: () => Promise.resolve(tables) }),
-      debugToken: 'secret',
-      debugReadToken: 'read-secret',
-    }).request('/debug/db', { headers: { authorization: 'Bearer read-secret' } });
-    expect(res.status).toBe(200);
-    await expect(res.json()).resolves.toEqual({ tables });
-  });
-
-  it('returns 401 when only the read token is set and the bearer does not match', async () => {
+  it('returns 401 when the bearer header is missing', async () => {
     const res = await app({
       store: store(),
-      debugToken: undefined,
-      debugReadToken: 'read-secret',
-    }).request('/debug/db', { headers: { authorization: 'Bearer other' } });
+      operatorLogin: OP_KEYS.operatorLogin,
+    }).request('/debug/db');
     expect(res.status).toBe(401);
     await expect(res.json()).resolves.toEqual({ error: 'Unauthorized' });
   });
@@ -155,9 +262,9 @@ describe('debugDbRoutes', () => {
           : undefined,
       ),
     );
-    const client = app({ store: store({ readPage }), debugToken: 'secret' });
+    const client = app({ store: store({ readPage }), operatorLogin: OP_KEYS.operatorLogin });
     const ok = await client.request('/debug/db?table=message', {
-      headers: { authorization: 'Bearer secret' },
+      headers: { authorization: `Bearer ${OP_READ}` },
     });
     expect(ok.status).toBe(200);
     await expect(ok.json()).resolves.toEqual({
@@ -169,7 +276,7 @@ describe('debugDbRoutes', () => {
       expect.objectContaining({ event: 'debug.db.page', table: 'message', count: 1 }),
     );
     const missing = await client.request('/debug/db?table=nope', {
-      headers: { authorization: 'Bearer secret' },
+      headers: { authorization: `Bearer ${OP_READ}` },
     });
     expect(missing.status).toBe(404);
     await expect(missing.json()).resolves.toEqual({ error: 'Not found' });
@@ -184,9 +291,9 @@ describe('debugDbRoutes', () => {
     };
     const res = await app({
       store: store({ readPage: () => Promise.resolve(page) }),
-      debugToken: 'secret',
+      operatorLogin: OP_KEYS.operatorLogin,
     }).request('/debug/db?table=message&cursor=prev', {
-      headers: { authorization: 'Bearer secret' },
+      headers: { authorization: `Bearer ${OP_READ}` },
     });
     expect(res.status).toBe(200);
     await expect(res.json()).resolves.toEqual(page);
@@ -197,10 +304,10 @@ describe('debugDbRoutes', () => {
       store: store({
         readPage: () => Promise.reject(new DebugDbCursorError()),
       }),
-      debugToken: 'secret',
+      operatorLogin: OP_KEYS.operatorLogin,
     });
     const cursor = await bad.request('/debug/db?table=message&cursor=nope', {
-      headers: { authorization: 'Bearer secret' },
+      headers: { authorization: `Bearer ${OP_READ}` },
     });
     expect(cursor.status).toBe(400);
     await expect(cursor.json()).resolves.toEqual({ error: 'Invalid cursor' });
@@ -210,15 +317,15 @@ describe('debugDbRoutes', () => {
         listTables: () => Promise.reject(new Error('down')),
         readPage: () => Promise.reject(new Error('down')),
       }),
-      debugToken: 'secret',
+      operatorLogin: OP_KEYS.operatorLogin,
     });
     const listed = await broken.request('/debug/db', {
-      headers: { authorization: 'Bearer secret' },
+      headers: { authorization: `Bearer ${OP_READ}` },
     });
     expect(listed.status).toBe(503);
     await expect(listed.json()).resolves.toEqual({ error: 'Database is unavailable' });
     const paged = await broken.request('/debug/db?table=message', {
-      headers: { authorization: 'Bearer secret' },
+      headers: { authorization: `Bearer ${OP_READ}` },
     });
     expect(paged.status).toBe(503);
     expect(parsedEvents(warn).filter((event) => event['event'] === 'debug.db.failed')).toHaveLength(

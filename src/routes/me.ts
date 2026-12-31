@@ -3,18 +3,30 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { buildAccountActivity } from '@/lib/account-activity';
 import { serializeOwnerAccountWithPosts, type OwnerAccountResponse } from '@/lib/auth/account-json';
+import { InMemoryWalletTransferStore, type WalletTransferStore } from '@/lib/wallet-transfer-store';
 import { InMemoryFundingStore, type FundingStore } from '@/lib/funding-store';
+import { loadFundingPayoutToday, type FundingPayoutToday } from '@/lib/funding-payout-today';
 import { ensureProfileMessage } from '@/lib/auth/profile-message';
 import { encryptRecoveryShare, RECOVERY_SHARE_TEXT } from '@/lib/auth/recovery-share';
 import { MISSING_REQUIREMENTS_ERROR } from '@/lib/auth/requirements';
+import { roleAtLeast } from '@/lib/auth/roles';
 import { resolveSession } from '@/lib/auth/service';
-import type { Account, AuthStore, HeldShareBoxPutResult, PreviousWallet } from '@/lib/auth/store';
+import type {
+  Account,
+  AuthStore,
+  HeldShareBoxLabelResult,
+  HeldShareBoxPutResult,
+  PreviousWallet,
+} from '@/lib/auth/store';
 import { isWrongAccount, WRONG_ACCOUNT_ERROR } from '@/lib/auth/wrong-account';
 import { HEART_SATS_MAX, SESSION_TTL_MS, type LnurlServerConfig } from '@/lib/config';
 import { InMemoryBtcUsdStore, type BtcUsdRateBook } from '@/lib/btc-usd-store';
 import { InMemoryGiftStore, type GiftStore } from '@/lib/gift-store';
+import { InMemoryDailyRosterStore, type DailyRosterStore } from '@/lib/daily-roster-store';
 import { InMemoryFiatStore, type FiatRateBook } from '@/lib/usd-fiat-store';
-import { effectiveStatus, eligibleToday, recoveryShareRequired } from '@/lib/funding';
+import { InMemoryFxSpotStore, type FxSpotStore } from '@/lib/fx-spot-store';
+import { effectiveStatus, eligibleToday, recoveryShareRequired, utcDayKey } from '@/lib/funding';
+import { addUtcDays } from '@/lib/member-habit';
 import { pingTodayMedia } from '@/lib/funding-ping';
 import { normalizeLocation } from '@/lib/location';
 import type { FetchFn } from '@/lib/lnurlp';
@@ -31,7 +43,10 @@ import {
   type MessageRow,
 } from '@/lib/message';
 import type { MessageStore } from '@/lib/message-store';
+import { receivingAddress } from '@/lib/receiving-address';
+import { dailyShopSatsRequiredForGrant } from '@/lib/shop-spend-minimum';
 import type { SpendPing } from '@/lib/spend-ping';
+import type { SpendGrantStatus } from '@/lib/spend-instruction';
 import type { ShopIdentityStore } from '@/lib/shop-identity';
 import { syncWelcomePing } from '@/lib/welcome-media';
 import { normalizeDisplayName } from '@/lib/name';
@@ -53,7 +68,7 @@ import type { PushStore } from '@/lib/push-store';
  * previous wallets of a social recovery (`GET /previous-wallets`,
  * `DELETE /previous-wallets/:sparkPubkey`); always, the holder's own encrypted
  * held-share boxes (`GET /held-shares`, `PUT /held-shares/:id`,
- * `DELETE /held-shares/:id`). The verified wallet is the
+ * `PUT /held-shares/:id/owner`, `DELETE /held-shares/:id`). The verified wallet is the
  * member's only receiving address. Shares the {@link AuthStore} instance with
  * `/auth`.
  */
@@ -94,6 +109,17 @@ export interface MeRouteDeps {
    * recovery share (default: empty {@link InMemoryFundingStore}).
    */
   fundingStore?: FundingStore;
+  /** Daily roster: the payout switch and the grant amount that prices the shop minimum. */
+  rosterStore?: Pick<DailyRosterStore, 'get'>;
+  /** Stored BTC-USD spot for the daily grant's 50 % shop-spend minimum. */
+  fxSpotStore?: Pick<FxSpotStore, 'latest'>;
+  /** Server-verified Spark transfers for funding eligibility and owner due status. */
+  walletTransfers?: Pick<
+    WalletTransferStore,
+    'hasShopPayment' | 'shopPaymentSats' | 'shopPaymentPendingSats'
+  >;
+  /** Deployment viewer identity key that the owner wallet grants. */
+  walletViewerPublicKey?: string | null;
   /** First UTC day the 21.gifts recovery share is required for a payout (`RECOVERY_SHARE_REQUIRED_FROM`). Omitted or `null` → not required yet. */
   recoveryShareRequiredFrom?: string | null;
   /**
@@ -218,14 +244,58 @@ const HELD_SHARE_VERSION = 0x01;
 /** Unpadded base64url of at most {@link HELD_SHARE_MAX_BYTES} bytes. */
 const HELD_SHARE_BASE64URL = /^[A-Za-z0-9_-]{1,1366}$/;
 
-/** Body schema for storing a held-share box. Unknown keys are 400. */
-const heldShareBody = z.object({ ciphertext: z.string() }).strict();
+/**
+ * Body schema for storing a held-share box, with the optional owner account
+ * id the holder's app reports. Unknown keys are 400. The owner id is checked
+ * by {@link heldShareOwner}, so a present value of another type gets the
+ * owner error, as on the label route.
+ */
+const heldShareBody = z
+  .object({ ciphertext: z.string(), ownerAccountId: z.unknown().optional() })
+  .strict();
 
 /** Single 400 copy for a missing or invalid held-share box body. */
 const HELD_SHARE_BODY_ERROR = 'Expected a JSON body with a held share ciphertext';
 
 /** 503 copy when the held-share store fails. */
 const HELD_SHARES_UNAVAILABLE = 'Held shares are unavailable';
+
+/** An account id (UUID); the same pattern as `MESSAGE_ID_RE`, which `@/routes/messages` cannot lend here (it imports this module). */
+const HELD_SHARE_OWNER_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Body schema for labelling a stored held-share box with its owner. Unknown keys are 400. */
+const heldShareOwnerBody = z.object({ ownerAccountId: z.string() }).strict();
+
+/** 400 copy for a missing or malformed owner account id. */
+const HELD_SHARE_OWNER_ERROR = 'Expected an owner account id';
+
+/** 400 copy when the owner account id is the caller's own. */
+const HELD_SHARE_OWNER_SELF_ERROR = 'The owner must be another account';
+
+/** 404 copy when the owner account does not exist (as `No account with that username`). */
+const HELD_SHARE_OWNER_UNKNOWN_ERROR = 'No account with that id';
+
+/**
+ * Check an owner account id the holder's app reports for one of its boxes.
+ *
+ * @param ownerAccountId - The reported value.
+ * @param holderAccountId - The caller's account id.
+ * @returns The id in lowercase, or the 400 copy for a value that is not a
+ *   UUID string or for the caller's own id.
+ */
+function heldShareOwner(
+  ownerAccountId: unknown,
+  holderAccountId: string,
+): { ok: true; ownerAccountId: string } | { ok: false; error: string } {
+  if (typeof ownerAccountId !== 'string' || !HELD_SHARE_OWNER_ID.test(ownerAccountId)) {
+    return { ok: false, error: HELD_SHARE_OWNER_ERROR };
+  }
+  const owner = ownerAccountId.toLowerCase();
+  if (owner === holderAccountId.toLowerCase()) {
+    return { ok: false, error: HELD_SHARE_OWNER_SELF_ERROR };
+  }
+  return { ok: true, ownerAccountId: owner };
+}
 
 /**
  * Decode a held-share ciphertext from canonical unpadded base64url and check
@@ -339,17 +409,269 @@ const PASSKEY_RENEW_REPORT_ERROR =
   'Expected a JSON body with stage, outcome, errorName, errorCode, httpStatus, and message';
 
 /** Owner JSON including the live funding grant. */
-function ownerJson(deps: MeRouteDeps, account: Account): Promise<OwnerAccountResponse> {
-  return serializeOwnerAccountWithPosts(
-    account,
-    deps.messages,
-    {
-      store: deps.fundingStore ?? new InMemoryFundingStore(),
-      nowMs: deps.now(),
-      authStore: deps.store,
+type MeOwnerResponse = Omit<OwnerAccountResponse, 'funding'> & {
+  funding:
+    | (NonNullable<OwnerAccountResponse['funding']> & {
+        shopPaymentDue: boolean | null;
+        shopPaymentSats: number | null;
+        shopPaymentPendingSats: number | null;
+        shopPaymentRequiredSats: number | null;
+        payoutToday: FundingPayoutToday | null;
+      })
+    | null;
+  grantPayoutToday: FundingPayoutToday | null;
+  walletViewerPublicKey: string | null;
+};
+
+async function ownerJson(
+  deps: MeRouteDeps,
+  account: Account,
+  shop?: ShopRequestMemo,
+): Promise<MeOwnerResponse> {
+  const nowMs = deps.now();
+  let payoutReadFailed = false;
+  let ownerFundingReadFailed = false;
+  let owner: OwnerAccountResponse;
+  try {
+    owner = await serializeOwnerAccountWithPosts(
+      account,
+      deps.messages,
+      {
+        store: deps.fundingStore ?? new InMemoryFundingStore(),
+        nowMs,
+        authStore: deps.store,
+      },
+      deps.lnurlServer,
+    );
+  } catch {
+    // A funding/auth fact used by payoutToday must not take down owner JSON.
+    // Retrying without the funding lookup still propagates a forum-store error.
+    owner = await serializeOwnerAccountWithPosts(
+      account,
+      deps.messages,
+      undefined,
+      deps.lnurlServer,
+    );
+    payoutReadFailed = true;
+    ownerFundingReadFailed = true;
+    if (roleAtLeast(account.role, 'verified')) {
+      owner = {
+        ...owner,
+        funding: {
+          status: 'unknown',
+          trialUtcDate: null,
+          admittedAt: null,
+          reviewedByName: null,
+          dailyPayoutStoppedNotice: false,
+        },
+      };
+    }
+  }
+  let fundingPromise: Promise<Awaited<ReturnType<FundingStore['getByAccountId']>>> | undefined;
+  const fundingStore: Pick<FundingStore, 'getByAccountId'> = {
+    getByAccountId: (accountId) => {
+      fundingPromise ??= (deps.fundingStore ?? new InMemoryFundingStore()).getByAccountId(
+        accountId,
+      );
+      return fundingPromise;
     },
-    deps.lnurlServer,
-  );
+  };
+  const shopMemo = shop ?? memoizedShopRequest(deps, account.id, nowMs);
+  const {
+    dailyShop,
+    transfers: cachedWalletTransfers,
+    readShopSats,
+    readShopPendingSats,
+  } = shopMemo;
+  let shopMinimumPromise: Promise<number | null> | undefined;
+  const readShopMinimum = (): Promise<number | null> => {
+    shopMinimumPromise ??= (async () => {
+      const grant = await fundingStore.getByAccountId(account.id);
+      return storedDailyMinimum(deps, account, effectiveStatus(grant, nowMs), dailyShop);
+    })();
+    return shopMinimumPromise;
+  };
+  let payoutToday: FundingPayoutToday | null = null;
+  if (!payoutReadFailed) {
+    try {
+      payoutToday = await loadFundingPayoutToday(
+        {
+          gifts: deps.giftStore ?? new InMemoryGiftStore(),
+          funding: fundingStore,
+          auth: deps.store,
+          transfers: cachedWalletTransfers,
+          messages: deps.messages,
+          roster: dailyShop.roster,
+          fxSpot: dailyShop.fxSpot,
+          recoveryShareRequiredFrom: deps.recoveryShareRequiredFrom ?? null,
+        },
+        account,
+        nowMs,
+      );
+    } catch {
+      payoutReadFailed = true;
+    }
+  }
+  if (payoutReadFailed) {
+    logEvent('funding.payout_today.failed', { accountId: account.id });
+  }
+  const inProgram =
+    owner.funding?.status === 'admitted' ||
+    (owner.funding?.status === 'trial' && owner.funding.trialUtcDate === utcDayKey(nowMs));
+  let shopPaymentDue: boolean | null = ownerFundingReadFailed ? null : inProgram;
+  // The owner's own shop spending and the daily minimum, so the grant page can
+  // show what is still missing; all stay null outside the program. Sent but not
+  // completed payments are shown apart: they never count toward the minimum.
+  let shopPaymentSats: number | null = null;
+  let shopPaymentPendingSats: number | null = null;
+  let shopPaymentRequiredSats: number | null = null;
+  if (!ownerFundingReadFailed && inProgram) {
+    // Read separately, so a missing minimum still fails closed as due when
+    // the shop sum cannot be read.
+    let minimum: number | null | undefined;
+    let sats: number | undefined;
+    try {
+      minimum = await readShopMinimum();
+    } catch {
+      minimum = undefined;
+    }
+    try {
+      sats = await readShopSats();
+      shopPaymentPendingSats = await readShopPendingSats();
+    } catch {
+      // A failed sum read leaves `sats` undefined and the pending sum null; a
+      // failed pending read leaves only the pending sum null.
+    }
+    shopPaymentRequiredSats = minimum ?? null;
+    shopPaymentSats = sats ?? null;
+    shopPaymentDue =
+      minimum === undefined
+        ? null
+        : minimum === null
+          ? true
+          : sats === undefined
+            ? null
+            : sats < minimum;
+  }
+  return {
+    ...owner,
+    funding:
+      owner.funding === null
+        ? null
+        : {
+            ...owner.funding,
+            shopPaymentDue,
+            shopPaymentSats,
+            shopPaymentPendingSats,
+            shopPaymentRequiredSats,
+            payoutToday,
+          },
+    grantPayoutToday: owner.funding === null ? payoutToday : null,
+    walletViewerPublicKey: deps.walletViewerPublicKey ?? null,
+  };
+}
+
+/** Memoized daily roster and stored spot reads for one owner response. */
+interface DailyShopStores {
+  roster: Pick<DailyRosterStore, 'get'>;
+  fxSpot: Pick<FxSpotStore, 'latest'>;
+}
+
+/** One request's memoized shop sums, roster, and stored-spot reads. */
+interface ShopRequestMemo {
+  dailyShop: DailyShopStores;
+  transfers: Pick<WalletTransferStore, 'hasShopPayment'>;
+  readShopSats: () => Promise<number>;
+  readShopPendingSats: () => Promise<number>;
+}
+
+/**
+ * Build the shop reads for one `/me` request. The completed and the pending
+ * transfer sum, daily roster, and stored spot are each read at most once, including across a recovery-share
+ * ping and the owner JSON that follows it.
+ *
+ * @param deps - `/me` collaborators with optional transfers, roster, and spot.
+ * @param accountId - Paying account id.
+ * @param nowMs - Epoch milliseconds whose UTC day and preceding day are the window.
+ * @returns Memoized transfer, roster, and spot views for this request.
+ */
+function memoizedShopRequest(deps: MeRouteDeps, accountId: string, nowMs: number): ShopRequestMemo {
+  const walletTransfers = deps.walletTransfers ?? new InMemoryWalletTransferStore();
+  const dailyShop = memoizedDailyShopStores(deps);
+  const shopPaymentFrom = addUtcDays(utcDayKey(nowMs), -1);
+  const shopPaymentTo = utcDayKey(nowMs);
+  let shopSatsPromise: Promise<number> | undefined;
+  const readShopSats = (): Promise<number> => {
+    shopSatsPromise ??= walletTransfers.shopPaymentSats(accountId, shopPaymentFrom, shopPaymentTo);
+    return shopSatsPromise;
+  };
+  let shopPendingPromise: Promise<number> | undefined;
+  const readShopPendingSats = (): Promise<number> => {
+    shopPendingPromise ??= walletTransfers.shopPaymentPendingSats(
+      accountId,
+      shopPaymentFrom,
+      shopPaymentTo,
+    );
+    return shopPendingPromise;
+  };
+  return {
+    dailyShop,
+    transfers: {
+      hasShopPayment: async (_accountId, _from, _to, minSats = 1) =>
+        (await readShopSats()) >= minSats,
+    },
+    readShopSats,
+    readShopPendingSats,
+  };
+}
+
+/**
+ * Wrap the live daily roster and stored spot stores so one request reads each
+ * at most once.
+ *
+ * @param deps - `/me` collaborators with the optional roster and spot stores.
+ * @returns Memoized store views; an omitted store contributes its empty
+ *   in-memory default, which fails closed because no spot is stored.
+ */
+function memoizedDailyShopStores(deps: MeRouteDeps): DailyShopStores {
+  const baseRoster = deps.rosterStore ?? new InMemoryDailyRosterStore();
+  const baseFxSpot = deps.fxSpotStore ?? new InMemoryFxSpotStore();
+  let rosterPromise: ReturnType<typeof baseRoster.get> | undefined;
+  let fxSpotPromise: ReturnType<typeof baseFxSpot.latest> | undefined;
+  return {
+    roster: {
+      get: () => (rosterPromise ??= baseRoster.get()),
+    },
+    fxSpot: {
+      latest: () => (fxSpotPromise ??= baseFxSpot.latest()),
+    },
+  };
+}
+
+/**
+ * The daily grant's required shop sats from the stored roster and spot.
+ *
+ * @param deps - `/me` collaborators with the optional roster and spot stores.
+ * @param account - Paying account.
+ * @param grantStatus - Effective daily grant status.
+ * @param dailyShop - Memoized roster and spot views for this request.
+ * @returns The required whole sats, or `null` when it cannot be computed.
+ * @throws Whatever the roster or spot store throws.
+ */
+async function storedDailyMinimum(
+  deps: MeRouteDeps,
+  account: Account,
+  grantStatus: SpendGrantStatus,
+  dailyShop: DailyShopStores,
+): Promise<number | null> {
+  const address = receivingAddress(account, deps.lnurlServer);
+  return dailyShopSatsRequiredForGrant({
+    roster: await dailyShop.roster.get(),
+    spot: await dailyShop.fxSpot.latest(),
+    accountId: account.id,
+    ...(address === null ? {} : { address: address.address }),
+    grantStatus,
+  });
 }
 
 /**
@@ -357,19 +679,22 @@ function ownerJson(deps: MeRouteDeps, account: Account): Promise<OwnerAccountRes
  * from the share's start day on, reads the grant and, when the account is
  * eligible today with that share, pings today's newest media post through
  * {@link pingTodayMedia} (no second share read). Before that day the share
- * made nobody payable, so nothing is read or pinged. No-op without a spend ping. A grant read failure logs
- * `funding.daily_ping.failed`; the route's answer never depends on this.
+ * made nobody payable, so nothing is read or pinged. No-op without a spend ping. A grant, roster,
+ * stored-spot, or shop-sum read failure logs `funding.daily_ping.failed`; the route's answer never
+ * depends on this.
  *
  * @param deps - `/me` collaborators.
  * @param lnurlServer - LNURL server config (the share routes exist only with it).
  * @param account - The account, read before the share write.
  * @param nowMs - Clock of the share write.
+ * @param shop - Memoized shop sum, roster, and stored spot for this request.
  */
 async function pingAfterShareStored(
   deps: MeRouteDeps,
   lnurlServer: LnurlServerConfig,
   account: Account,
   nowMs: number,
+  shop: ShopRequestMemo,
 ): Promise<void> {
   const spendPing = deps.spendPing;
   const requiredFrom = deps.recoveryShareRequiredFrom ?? null;
@@ -380,11 +705,32 @@ async function pingAfterShareStored(
     const grant = await (deps.fundingStore ?? new InMemoryFundingStore()).getByAccountId(
       account.id,
     );
-    if (!eligibleToday(account.role, grant, nowMs, true, requiredFrom)) {
+    const { dailyShop, transfers, readShopSats } = shop;
+    if (deps.walletTransfers !== undefined) {
+      const minimum = await storedDailyMinimum(
+        deps,
+        account,
+        effectiveStatus(grant, nowMs),
+        dailyShop,
+      );
+      const shopPaymentSats = await readShopSats();
+      if (minimum === null || shopPaymentSats < minimum) {
+        return;
+      }
+    }
+    if (!eligibleToday(account.role, grant, nowMs, true, requiredFrom, true)) {
       return;
     }
     await pingTodayMedia(
-      { spendPing, lnurlServer, messageStore: deps.messages, authStore: deps.store },
+      {
+        spendPing,
+        lnurlServer,
+        messageStore: deps.messages,
+        authStore: deps.store,
+        ...(deps.walletTransfers === undefined ? {} : { walletTransfers: transfers }),
+        roster: dailyShop.roster,
+        fxSpot: dailyShop.fxSpot,
+      },
       account,
       nowMs,
       effectiveStatus(grant, nowMs),
@@ -1247,10 +1593,11 @@ export function meRoutes(deps: MeRouteDeps): Hono {
           accountId: current.id,
           replaced: result === 'replaced',
         });
-        if (result === 'stored') {
-          await pingAfterShareStored(deps, lnurlServer, current, nowMs);
+        const shop = result === 'stored' ? memoizedShopRequest(deps, current.id, nowMs) : undefined;
+        if (shop !== undefined) {
+          await pingAfterShareStored(deps, lnurlServer, current, nowMs, shop);
         }
-        return c.json(await ownerJson(deps, current), 200);
+        return c.json(await ownerJson(deps, current, shop), 200);
       } catch (error) {
         logEvent('account.recovery_share.failed', {
           accountId: account.id,
@@ -1313,8 +1660,9 @@ export function meRoutes(deps: MeRouteDeps): Hono {
   }
 
   // Held-share boxes need no LNURL server: the api keeps opaque bytes for the
-  // holder and never learns whose share a box holds. Logs carry neither a box
-  // id nor a ciphertext.
+  // holder, plus the owner account id the holder's app reports, which the api
+  // cannot check against the ciphertext. Logs carry neither a box id, a
+  // ciphertext, nor the owner account id.
   app.get('/held-shares', async (c) => {
     const account = await authedAccount(deps, c.req.header('authorization'));
     if (account === null) {
@@ -1327,6 +1675,7 @@ export function meRoutes(deps: MeRouteDeps): Hono {
           boxes: boxes.map((box) => ({
             id: box.id,
             ciphertext: Buffer.from(box.ciphertext).toString('base64url'),
+            ownerAccountId: box.ownerAccountId,
             updatedAt: new Date(box.updatedAt).toISOString(),
           })),
         },
@@ -1349,8 +1698,14 @@ export function meRoutes(deps: MeRouteDeps): Hono {
     }
     const parsed = heldShareBody.safeParse(await c.req.json().catch(() => null));
     const ciphertext = parsed.success ? decodeHeldShareCiphertext(parsed.data.ciphertext) : null;
-    if (ciphertext === null) {
+    if (!parsed.success || ciphertext === null) {
       return c.json({ error: HELD_SHARE_BODY_ERROR }, 400);
+    }
+    const reportedOwner = parsed.data.ownerAccountId;
+    const owner =
+      reportedOwner === undefined ? undefined : heldShareOwner(reportedOwner, account.id);
+    if (owner !== undefined && !owner.ok) {
+      return c.json({ error: owner.error }, 400);
     }
     const nowMs = deps.now();
     let result: HeldShareBoxPutResult;
@@ -1361,6 +1716,7 @@ export function meRoutes(deps: MeRouteDeps): Hono {
         ciphertext,
         now: nowMs,
         limit: HELD_SHARE_BOX_LIMIT,
+        ...(owner === undefined ? {} : { ownerAccountId: owner.ownerAccountId }),
       });
     } catch (error) {
       logEvent('account.held_shares.failed', { accountId: account.id, ...errorLogFields(error) });
@@ -1372,6 +1728,9 @@ export function meRoutes(deps: MeRouteDeps): Hono {
     if (result === 'full') {
       return c.json({ error: 'Too many held shares' }, 409);
     }
+    if (result === 'unknown_owner') {
+      return c.json({ error: HELD_SHARE_OWNER_UNKNOWN_ERROR }, 404);
+    }
     logEvent('account.held_share.stored', {
       accountId: account.id,
       replaced: result === 'replaced',
@@ -1380,6 +1739,54 @@ export function meRoutes(deps: MeRouteDeps): Hono {
       { id, updatedAt: new Date(nowMs).toISOString() },
       result === 'created' ? 201 : 200,
     );
+  });
+
+  // Labels a box the caller already stores with the owner account id its app
+  // read from inside the box. It writes only that label, never the ciphertext
+  // or `updatedAt`, so an app can label its existing boxes in the background,
+  // one request per box.
+  app.put('/held-shares/:id/owner', async (c) => {
+    const account = await authedAccount(deps, c.req.header('authorization'));
+    if (account === null) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+    const id = c.req.param('id');
+    if (!HELD_SHARE_BOX_ID.test(id)) {
+      return c.json({ error: HELD_SHARE_BOX_ID_ERROR }, 400);
+    }
+    const parsed = heldShareOwnerBody.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json({ error: HELD_SHARE_OWNER_ERROR }, 400);
+    }
+    const owner = heldShareOwner(parsed.data.ownerAccountId, account.id);
+    if (!owner.ok) {
+      return c.json({ error: owner.error }, 400);
+    }
+    let result: HeldShareBoxLabelResult;
+    try {
+      result = await deps.store.labelHeldShareBox({
+        accountId: account.id,
+        id,
+        ownerAccountId: owner.ownerAccountId,
+      });
+    } catch (error) {
+      logEvent('account.held_shares.failed', { accountId: account.id, ...errorLogFields(error) });
+      return c.json({ error: HELD_SHARES_UNAVAILABLE }, 503);
+    }
+    if (result === 'missing') {
+      return c.json({ error: 'Not found' }, 404);
+    }
+    if (result === 'unknown_owner') {
+      return c.json({ error: HELD_SHARE_OWNER_UNKNOWN_ERROR }, 404);
+    }
+    if (result === 'labeled_other') {
+      return c.json({ error: 'Box has another owner' }, 409);
+    }
+    logEvent('account.held_share.labeled', {
+      accountId: account.id,
+      changed: result === 'labeled',
+    });
+    return c.json({ id, ownerAccountId: owner.ownerAccountId }, 200);
   });
 
   app.delete('/held-shares/:id', async (c) => {

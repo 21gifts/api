@@ -1,11 +1,12 @@
 import { Hono } from 'hono';
+import type { OperatorLogin } from '@/lib/operator-login';
 import { z } from 'zod';
 import type { AuthStore } from '@/lib/auth/store';
 import { parseClientInstant } from '@/lib/client-instant';
 import type { LnurlServerConfig } from '@/lib/config';
 import type { ConversationStore } from '@/lib/conversation-store';
 import { replayPayoutWindow } from '@/lib/cutover-replay';
-import { bearerMatchesDebugToken } from '@/lib/debug-token';
+import { requireOperator } from '@/lib/operator';
 import { logEvent } from '@/lib/log';
 import type { MessageInvoiceAttempt, MessageStore, ZapIngestRow } from '@/lib/message-store';
 import type { NotificationStore } from '@/lib/notification-store';
@@ -14,22 +15,27 @@ import type { PushStore } from '@/lib/push-store';
 import { receivingAddress } from '@/lib/receiving-address';
 import { effectiveStatus, utcDayKey } from '@/lib/funding';
 import { InMemoryFundingStore, type FundingStore } from '@/lib/funding-store';
+import type { DailyRosterStore } from '@/lib/daily-roster-store';
+import type { FxSpotStore } from '@/lib/fx-spot-store';
 import { loadPayoutEligibility } from '@/lib/payout-eligibility';
+import type { WalletTransferStore } from '@/lib/wallet-transfer-store';
 import type { GiftStore } from '@/lib/gift-store';
 import type { SpendPing } from '@/lib/spend-ping';
 import type { TrustStore } from '@/lib/trust-store';
 import { welcomeSweepCandidates, type WelcomeSweepSwitch } from '@/lib/welcome-media';
-import { MESSAGE_ID_RE } from '@/routes/messages';
+import { MESSAGE_ID_RE, SHOWN_CREDIT_CURRENCY_ERROR } from '@/routes/messages';
 
 /**
  * Operator debug surface for `message_invoice` attempts (forum and
  * conversation invoices, including `conversationId` and
  * `conversationMessageId`) and zap ingest rows.
- * Authenticated by `DEBUG_TOKEN` (Bearer), not by an end-user session.
+ * Authenticated by an operator key token of the SSH key login (Bearer), not by an end-user session.
  */
 
 /** Collaborators the debug payment routes need. */
 export interface DebugPaymentsRouteDeps {
+  /** Server-verified wallet transfers for replay and manual payout eligibility. */
+  walletTransfers?: Pick<WalletTransferStore, 'hasShopPayment'>;
   /** Forum persistence port. */
   store: MessageStore;
   /** Shared account persistence for payer attribution and notifications. */
@@ -46,6 +52,10 @@ export interface DebugPaymentsRouteDeps {
   fundingStore?: FundingStore;
   /** First UTC day the 21.gifts recovery share is required for a payout (`RECOVERY_SHARE_REQUIRED_FROM`). Omitted or `null` → not required yet. */
   recoveryShareRequiredFrom?: string | null;
+  /** Daily payout roster for the daily grant's 50 % shop-spend minimum. */
+  rosterStore?: Pick<DailyRosterStore, 'get'>;
+  /** Stored BTC-USD spot for the daily grant's 50 % shop-spend minimum. */
+  fxSpotStore?: Pick<FxSpotStore, 'latest'>;
   /** LNURL server config for the spend ping's receiving address; omitted → none. */
   lnurlServer?: LnurlServerConfig;
   /** Moderator group messages for the window replay. */
@@ -57,13 +67,23 @@ export interface DebugPaymentsRouteDeps {
    * check of the welcome sweep dry-run.
    */
   giftStore: Pick<GiftStore, 'listOutbound' | 'listLegacyWelcomeAccountIds'>;
-  /** Configured operator token, or `undefined` when debug is disabled. */
-  debugToken: string | undefined;
+  /** SSH key login whose short-lived tokens this route accepts. */
+  operatorLogin?: OperatorLogin | undefined;
   /** Switch of the 15-minute welcome sweep that `GET` and `PUT /welcome-sweep` read and set. */
   welcomeSweep: WelcomeSweepSwitch;
 }
 
 const DEBUG_LIST_LIMIT = 200;
+
+/**
+ * 409 of `POST /debug/invoices/settle` when a gift to a fiat credit that is
+ * still collecting has no amount in the credit currency that the server
+ * checked: an invoice pinned with amounts the server never checked
+ * (`fiat_unchecked`), or an unpinned invoice (`spot_unavailable`), which a
+ * manual settle never prices because the payment time is not known.
+ * `GET /debug/invoices` shows both marks (`fiatPinned`, `fiatSpotChecked`).
+ */
+const SETTLE_UNCHECKED_AMOUNT_ERROR = 'A gift to this credit needs a checked amount';
 
 /** Longest window `POST /spend-ping` replays in one call. */
 const REPLAY_WINDOW_MAX_MS = 48 * 60 * 60 * 1000;
@@ -97,20 +117,6 @@ function parseReplayWindow(
 }
 const welcomeSweepBody = z.object({ enabled: z.boolean() }).strict();
 
-/** Shared 503/401 gate matching `/debug/accounts`. */
-function gateDebugToken(
-  debugToken: string | undefined,
-  authorization: string | undefined,
-): { ok: true } | { ok: false; status: 503 | 401; body: { error: string } } {
-  if (debugToken === undefined || debugToken.trim() === '') {
-    return { ok: false, status: 503, body: { error: 'Debug is not configured' } };
-  }
-  if (!bearerMatchesDebugToken(debugToken, authorization)) {
-    return { ok: false, status: 401, body: { error: 'Unauthorized' } };
-  }
-  return { ok: true };
-}
-
 /** Public JSON for one invoice attempt (ISO dates; no secrets). */
 function serializeInvoice(row: MessageInvoiceAttempt): Record<string, unknown> {
   return {
@@ -133,6 +139,7 @@ function serializeInvoice(row: MessageInvoiceAttempt): Record<string, unknown> {
     conversationId: row.conversationId ?? null,
     conversationMessageId: row.conversationMessageId ?? null,
     fiatPinned: row.fiatPinned === true,
+    fiatSpotChecked: row.fiatSpotChecked === true,
     amountUsd: row.amountUsd ?? null,
     amountChf: row.amountChf ?? null,
     amountEur: row.amountEur ?? null,
@@ -159,11 +166,11 @@ function serializeIngest(row: ZapIngestRow): Record<string, unknown> {
 /**
  * Build the `/debug` payment debug routes.
  *
- * @param deps - Stores, clock, optional debug token, and optional `spendPing` /
+ * @param deps - Stores, clock, optional key login, and optional `spendPing` /
  *   `fundingStore` forwarded into `settleInvoiceManually` for platform-note
  *   compose (same `eligibleToday` gate as `POST /messages`) and used by
  *   `POST /spend-ping`; `conversationStore`, `trustStore`, and `giftStore`
- *   for the window replay. Does not take `postLimiter` or `replyLimiter`; DEBUG_TOKEN settle
+ *   for the window replay. Does not take `postLimiter` or `replyLimiter`; the operator settle
  *   is not the shared top-level or reply note limiter.
  * @returns A Hono app exposing invoice list/manual settle (including whether a
  *   successful settle resumed), zap-ingest list, and `POST /spend-ping`: with
@@ -171,17 +178,13 @@ function serializeIngest(row: ZapIngestRow): Record<string, unknown> {
  *   day (202 `{ messageId, status: 'accepted' }` or 200
  *   `{ messageId, status: 'skipped', reason }`); with `{ from, to, dryRun? }`,
  *   replay every payout trigger of that window through `replayPayoutWindow`
- *   (200 `{ from, to, dryRun, events, totals }`); and `GET` / `PUT
- *   /welcome-sweep` (the sweep switch and the accounts the sweep would ping
+ *   (200 `{ from, to, dryRun, events, totals }`); and `GET /welcome-sweep` /
+ *   `PUT /welcome-sweep` (the sweep switch and the accounts the sweep would ping
  *   now, without pinging). Never returns the Lightning address.
  */
 export function debugPaymentsRoutes(deps: DebugPaymentsRouteDeps): Hono {
   return new Hono()
-    .get('/invoices', async (c) => {
-      const gate = gateDebugToken(deps.debugToken, c.req.header('authorization'));
-      if (!gate.ok) {
-        return c.json(gate.body, gate.status);
-      }
+    .get('/invoices', requireOperator('read', deps), async (c) => {
       try {
         const invoices = await deps.store.listInvoiceAttempts(DEBUG_LIST_LIMIT);
         logEvent('debug.invoices.listed', { count: invoices.length });
@@ -191,11 +194,7 @@ export function debugPaymentsRoutes(deps: DebugPaymentsRouteDeps): Hono {
         return c.json({ error: 'Messages are unavailable' }, 503);
       }
     })
-    .post('/invoices/settle', async (c) => {
-      const gate = gateDebugToken(deps.debugToken, c.req.header('authorization'));
-      if (!gate.ok) {
-        return c.json(gate.body, gate.status);
-      }
+    .post('/invoices/settle', requireOperator('admin', deps), async (c) => {
       const body: unknown = await c.req.json().catch(() => null);
       if (body === null || typeof body !== 'object' || Array.isArray(body)) {
         return c.json({ error: 'Invalid body' }, 400);
@@ -224,6 +223,9 @@ export function debugPaymentsRoutes(deps: DebugPaymentsRouteDeps): Hono {
             : { notificationStore: deps.notificationStore }),
           ...(deps.spendPing === undefined ? {} : { spendPing: deps.spendPing }),
           ...(deps.fundingStore === undefined ? {} : { fundingStore: deps.fundingStore }),
+          ...(deps.walletTransfers === undefined ? {} : { walletTransfers: deps.walletTransfers }),
+          ...(deps.rosterStore === undefined ? {} : { roster: deps.rosterStore }),
+          ...(deps.fxSpotStore === undefined ? {} : { fxSpot: deps.fxSpotStore }),
           ...(deps.recoveryShareRequiredFrom === undefined
             ? {}
             : { recoveryShareRequiredFrom: deps.recoveryShareRequiredFrom }),
@@ -259,17 +261,18 @@ export function debugPaymentsRoutes(deps: DebugPaymentsRouteDeps): Hono {
             return c.json({ error: 'Message not found' }, 404);
           case 'duplicate':
             return c.json({ error: 'Already settled' }, 409);
+          case 'spot_unavailable':
+          case 'fiat_unchecked':
+            return c.json({ error: SETTLE_UNCHECKED_AMOUNT_ERROR }, 409);
+          case 'credit_currency':
+            return c.json({ error: SHOWN_CREDIT_CURRENCY_ERROR }, 409);
         }
       } catch {
         logEvent('debug.invoices.settle_failed');
         return c.json({ error: 'Messages are unavailable' }, 503);
       }
     })
-    .post('/spend-ping', async (c) => {
-      const gate = gateDebugToken(deps.debugToken, c.req.header('authorization'));
-      if (!gate.ok) {
-        return c.json(gate.body, gate.status);
-      }
+    .post('/spend-ping', requireOperator('write', deps), async (c) => {
       if (deps.spendPing === undefined) {
         return c.json({ error: 'Spend ping is not configured' }, 503);
       }
@@ -293,7 +296,12 @@ export function debugPaymentsRoutes(deps: DebugPaymentsRouteDeps): Hono {
               messages: deps.store,
               conversations: deps.conversationStore,
               funding: deps.fundingStore ?? new InMemoryFundingStore(),
+              ...(deps.walletTransfers === undefined
+                ? {}
+                : { walletTransfers: deps.walletTransfers }),
               recoveryShareRequiredFrom: deps.recoveryShareRequiredFrom ?? null,
+              ...(deps.rosterStore === undefined ? {} : { roster: deps.rosterStore }),
+              ...(deps.fxSpotStore === undefined ? {} : { fxSpot: deps.fxSpotStore }),
               trust: deps.trustStore,
               gifts: deps.giftStore,
               spendPing: deps.spendPing,
@@ -358,6 +366,7 @@ export function debugPaymentsRoutes(deps: DebugPaymentsRouteDeps): Hono {
       if (address === null) {
         return c.json({ error: 'No Lightning address' }, 409);
       }
+      const day = utcDayKey(message.createdAt.getTime());
       let payout;
       try {
         payout = await loadPayoutEligibility(
@@ -366,6 +375,14 @@ export function debugPaymentsRoutes(deps: DebugPaymentsRouteDeps): Hono {
           account,
           deps.now(),
           deps.recoveryShareRequiredFrom ?? null,
+          deps.walletTransfers,
+          day,
+          undefined,
+          {
+            ...(deps.rosterStore === undefined ? {} : { roster: deps.rosterStore }),
+            ...(deps.fxSpotStore === undefined ? {} : { fxSpot: deps.fxSpotStore }),
+            address,
+          },
         );
       } catch {
         logEvent('debug.spend_ping.failed', { messageId });
@@ -384,7 +401,6 @@ export function debugPaymentsRoutes(deps: DebugPaymentsRouteDeps): Hono {
         logEvent('debug.spend_ping.skipped', { messageId, reason: 'no_media' });
         return c.json({ error: 'Message has no media' }, 409);
       }
-      const day = utcDayKey(message.createdAt.getTime());
       if (day > utcDayKey(deps.now())) {
         return c.json({ error: 'Message is not from today' }, 409);
       }
@@ -414,11 +430,7 @@ export function debugPaymentsRoutes(deps: DebugPaymentsRouteDeps): Hono {
         return c.json({ error: 'Messages are unavailable' }, 503);
       }
     })
-    .get('/welcome-sweep', async (c) => {
-      const gate = gateDebugToken(deps.debugToken, c.req.header('authorization'));
-      if (!gate.ok) {
-        return c.json(gate.body, gate.status);
-      }
+    .get('/welcome-sweep', requireOperator('read', deps), async (c) => {
       try {
         const candidates = await welcomeSweepCandidates({
           auth: deps.auth,
@@ -444,11 +456,7 @@ export function debugPaymentsRoutes(deps: DebugPaymentsRouteDeps): Hono {
         return c.json({ error: 'Messages are unavailable' }, 503);
       }
     })
-    .put('/welcome-sweep', async (c) => {
-      const gate = gateDebugToken(deps.debugToken, c.req.header('authorization'));
-      if (!gate.ok) {
-        return c.json(gate.body, gate.status);
-      }
+    .put('/welcome-sweep', requireOperator('write', deps), async (c) => {
       const parsed = welcomeSweepBody.safeParse(await c.req.json().catch(() => null));
       if (!parsed.success) {
         return c.json({ error: 'Expected a JSON body with an "enabled" boolean' }, 400);
@@ -457,11 +465,7 @@ export function debugPaymentsRoutes(deps: DebugPaymentsRouteDeps): Hono {
       logEvent('debug.welcome_sweep.set', { enabled: parsed.data.enabled });
       return c.json({ enabled: deps.welcomeSweep.enabled }, 200);
     })
-    .get('/zap-ingests', async (c) => {
-      const gate = gateDebugToken(deps.debugToken, c.req.header('authorization'));
-      if (!gate.ok) {
-        return c.json(gate.body, gate.status);
-      }
+    .get('/zap-ingests', requireOperator('read', deps), async (c) => {
       try {
         const ingests = await deps.store.listZapIngests(DEBUG_LIST_LIMIT);
         logEvent('debug.zap_ingests.listed', { count: ingests.length });

@@ -14,6 +14,11 @@ import {
   decodeWalletPaymentCursor,
   encodeWalletPaymentCursor,
 } from '@/routes/debug-wallet';
+import type { OperatorLogin } from '@/lib/operator-login';
+import { seededOperatorLogin } from '@/__tests__/helpers/operator-key-token';
+
+const OP_KEYS = await seededOperatorLogin();
+const OP_READ = OP_KEYS.tokens.read;
 
 const ACCOUNT_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const OTHER_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
@@ -59,7 +64,10 @@ class FailingWalletStore implements WalletStore {
     return Promise.reject(new Error('sql failed'));
   }
 
-  latestBalance(_accountId: string): Promise<WalletBalanceSnapshot | undefined> {
+  latestBalance(
+    _accountId: string,
+    _walletPubkey: string | null,
+  ): Promise<WalletBalanceSnapshot | undefined> {
     return Promise.reject(new Error('sql failed'));
   }
 
@@ -78,15 +86,25 @@ class FailingWalletStore implements WalletStore {
   ): Promise<WalletPaymentRecord[]> {
     return Promise.reject(new Error('sql failed'));
   }
+
+  findCompletedPayments(
+    _accountId: string,
+    _keys: readonly {
+      id: string;
+      direction: 'in' | 'out';
+    }[],
+  ): Promise<Set<string>> {
+    return Promise.reject(new Error('sql failed'));
+  }
 }
 
 async function walletApp(
   options: {
-    debugToken?: string | undefined;
-    debugReadToken?: string;
+    operatorLogin?: OperatorLogin | null;
     now?: () => number;
     walletStore?: WalletStore;
     withAccount?: boolean;
+    walletPubkey?: string;
   } = {},
 ): Promise<Hono> {
   const authStore = new InMemoryAuthStore();
@@ -102,15 +120,26 @@ async function walletApp(
       createdAt: T1.getTime(),
       rulesAgreedAt: T1.getTime(),
       username: 'ada',
+      walletRequired: true,
     });
+    if (options.walletPubkey !== undefined) {
+      await authStore.claimSparkPubkey(ACCOUNT_ID, options.walletPubkey);
+      await authStore.markSparkPubkeyVerified(
+        ACCOUNT_ID,
+        options.walletPubkey,
+        'ada',
+        T1.getTime(),
+      );
+    }
   }
   return new Hono().route(
     '/debug/accounts',
     debugWalletRoutes({
       walletStore: options.walletStore ?? new InMemoryWalletStore(),
       authStore,
-      debugToken: options.debugToken,
-      ...(options.debugReadToken === undefined ? {} : { debugReadToken: options.debugReadToken }),
+      ...(options.operatorLogin === null
+        ? {}
+        : { operatorLogin: options.operatorLogin ?? OP_KEYS.operatorLogin }),
       ...(options.now === undefined ? {} : { now: options.now }),
     }),
   );
@@ -162,83 +191,75 @@ describe('debugWalletRoutes', () => {
     warn.mockRestore();
   });
 
-  it('returns 503 when debug is not configured or both tokens are blank', async () => {
-    const app = await walletApp({ debugToken: undefined });
-    const res = await app.request(`/debug/accounts/${ACCOUNT_ID}/wallet`);
+  it('returns 503 when the key login is not configured', async () => {
+    const app = await walletApp({ operatorLogin: null });
+    const res = await app.request(`/debug/accounts/${ACCOUNT_ID}/wallet`, {
+      headers: { authorization: `Bearer ${OP_READ}` },
+    });
     expect(res.status).toBe(503);
     await expect(res.json()).resolves.toEqual({ error: 'Debug is not configured' });
-    const blank = await walletApp({ debugToken: '   ', debugReadToken: '  ' });
-    const blankRes = await blank.request(`/debug/accounts/${ACCOUNT_ID}/wallet`);
-    expect(blankRes.status).toBe(503);
   });
 
-  it('returns 401 when the bearer matches neither token', async () => {
-    const app = await walletApp({ debugToken: 'secret' });
-    const res = await app.request(`/debug/accounts/${ACCOUNT_ID}/wallet`, {
-      headers: { authorization: 'Bearer other' },
-    });
-    expect(res.status).toBe(401);
-    await expect(res.json()).resolves.toEqual({ error: 'Unauthorized' });
-  });
-
-  it('accepts the write and read tokens', async () => {
-    const app = await walletApp({ debugToken: 'write-secret', debugReadToken: 'read-secret' });
-    for (const token of ['write-secret', 'read-secret']) {
-      const res = await app.request(`/debug/accounts/${ACCOUNT_ID}/wallet`, {
-        headers: { authorization: `Bearer ${token}` },
-      });
-      expect(res.status).toBe(200);
+  it('returns 401 for a missing or unknown bearer', async () => {
+    const app = await walletApp();
+    for (const headers of [{}, { authorization: 'Bearer secret' }]) {
+      const res = await app.request(`/debug/accounts/${ACCOUNT_ID}/wallet`, { headers });
+      expect(res.status).toBe(401);
+      await expect(res.json()).resolves.toEqual({ error: 'Unauthorized' });
     }
-    const readOnly = await walletApp({ debugToken: undefined, debugReadToken: 'read-only' });
-    const res = await readOnly.request(`/debug/accounts/${ACCOUNT_ID}/wallet`, {
-      headers: { authorization: 'Bearer read-only' },
+  });
+
+  it('accepts a read key token', async () => {
+    const app = await walletApp();
+    const res = await app.request(`/debug/accounts/${ACCOUNT_ID}/wallet`, {
+      headers: { authorization: `Bearer ${OP_READ}` },
     });
     expect(res.status).toBe(200);
   });
 
   it('returns 404 for a malformed or unknown account id', async () => {
-    const app = await walletApp({ debugToken: 'secret' });
+    const app = await walletApp();
     for (const path of [
       '/debug/accounts/not-a-uuid/wallet',
       '/debug/accounts/cccccccc-cccc-4ccc-8ccc-cccccccccccc/wallet',
     ]) {
-      const res = await app.request(path, { headers: { authorization: 'Bearer secret' } });
+      const res = await app.request(path, { headers: { authorization: `Bearer ${OP_READ}` } });
       expect(res.status).toBe(404);
       await expect(res.json()).resolves.toEqual({ error: 'Not found' });
     }
   });
 
   it('returns 400 for a limit outside canonical decimal 1..500', async () => {
-    const app = await walletApp({ debugToken: 'secret' });
+    const app = await walletApp();
     for (const limit of ['', '0', '501', '1000', '+1', '1e2', ' 1', '1 ', 'abc', '1.0']) {
       const res = await app.request(
         `/debug/accounts/${ACCOUNT_ID}/wallet?limit=${encodeURIComponent(limit)}`,
-        { headers: { authorization: 'Bearer secret' } },
+        { headers: { authorization: `Bearer ${OP_READ}` } },
       );
       expect(res.status).toBe(400);
       await expect(res.json()).resolves.toEqual({ error: 'Invalid limit' });
     }
     for (const limit of ['050', '500']) {
       const ok = await app.request(`/debug/accounts/${ACCOUNT_ID}/wallet?limit=${limit}`, {
-        headers: { authorization: 'Bearer secret' },
+        headers: { authorization: `Bearer ${OP_READ}` },
       });
       expect(ok.status).toBe(200);
     }
   });
 
   it('returns 400 for a malformed cursor', async () => {
-    const app = await walletApp({ debugToken: 'secret' });
+    const app = await walletApp();
     const res = await app.request(`/debug/accounts/${ACCOUNT_ID}/wallet?cursor=abc`, {
-      headers: { authorization: 'Bearer secret' },
+      headers: { authorization: `Bearer ${OP_READ}` },
     });
     expect(res.status).toBe(400);
     await expect(res.json()).resolves.toEqual({ error: 'Invalid cursor' });
   });
 
   it('returns a null balance and an empty payment page when the account never reported', async () => {
-    const app = await walletApp({ debugToken: 'secret' });
+    const app = await walletApp();
     const res = await app.request(`/debug/accounts/${ACCOUNT_ID}/wallet`, {
-      headers: { authorization: 'Bearer secret' },
+      headers: { authorization: `Bearer ${OP_READ}` },
     });
     expect(res.status).toBe(200);
     await expect(res.json()).resolves.toEqual({
@@ -253,21 +274,23 @@ describe('debugWalletRoutes', () => {
 
   it('returns the newest balance with a floored, non-negative age and serialized payments', async () => {
     const store = new InMemoryWalletStore();
+    const walletPubkey = `02${'d'.repeat(64)}`;
     await store.recordBalance({
       id: 'snapshot-1',
       accountId: ACCOUNT_ID,
+      walletPubkey,
       balanceSats: 1000,
       syncedAt: T1,
       receivedAt: RECEIVED,
     });
     await store.upsertPayments([payment('pay-1', T2)]);
     const app = await walletApp({
-      debugToken: 'secret',
       walletStore: store,
+      walletPubkey,
       now: () => T2.getTime(),
     });
     const res = await app.request(`/debug/accounts/${ACCOUNT_ID}/wallet`, {
-      headers: { authorization: 'Bearer secret' },
+      headers: { authorization: `Bearer ${OP_READ}` },
     });
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
@@ -306,6 +329,38 @@ describe('debugWalletRoutes', () => {
     );
   });
 
+  it('falls back to a legacy balance when the verified wallet has no keyed snapshot', async () => {
+    const store = new InMemoryWalletStore();
+    const walletPubkey = `02${'d'.repeat(64)}`;
+    await store.recordBalance({
+      id: 'legacy-snapshot',
+      accountId: ACCOUNT_ID,
+      walletPubkey: null,
+      balanceSats: 1000,
+      syncedAt: T1,
+      receivedAt: RECEIVED,
+    });
+    const app = await walletApp({
+      walletStore: store,
+      walletPubkey,
+      now: () => T2.getTime(),
+    });
+
+    const res = await app.request(`/debug/accounts/${ACCOUNT_ID}/wallet`, {
+      headers: { authorization: `Bearer ${OP_READ}` },
+    });
+
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toMatchObject({
+      balance: {
+        balanceSats: 1000,
+        syncedAt: T1.toISOString(),
+        receivedAt: RECEIVED.toISOString(),
+        ageSeconds: 192,
+      },
+    });
+  });
+
   it('never reports a negative balance age when the clock is before receivedAt', async () => {
     const store = new InMemoryWalletStore();
     await store.recordBalance({
@@ -316,12 +371,11 @@ describe('debugWalletRoutes', () => {
       receivedAt: T2,
     });
     const app = await walletApp({
-      debugToken: 'secret',
       walletStore: store,
       now: () => T1.getTime(),
     });
     const res = await app.request(`/debug/accounts/${ACCOUNT_ID}/wallet`, {
-      headers: { authorization: 'Bearer secret' },
+      headers: { authorization: `Bearer ${OP_READ}` },
     });
     const body = (await res.json()) as { balance: { ageSeconds: number } };
     expect(body.balance.ageSeconds).toBe(0);
@@ -331,12 +385,11 @@ describe('debugWalletRoutes', () => {
     const store = new InMemoryWalletStore();
     await store.upsertPayments([payment('pay-c', T2), payment('pay-b', T1), payment('pay-a', T1)]);
     const app = await walletApp({
-      debugToken: 'secret',
       walletStore: store,
       now: () => T2.getTime(),
     });
     const first = await app.request(`/debug/accounts/${ACCOUNT_ID}/wallet?limit=2`, {
-      headers: { authorization: 'Bearer secret' },
+      headers: { authorization: `Bearer ${OP_READ}` },
     });
     const firstBody = (await first.json()) as {
       payments: Array<{ paymentId: string }>;
@@ -346,7 +399,7 @@ describe('debugWalletRoutes', () => {
     expect(firstBody.nextCursor).toBeDefined();
     const second = await app.request(
       `/debug/accounts/${ACCOUNT_ID}/wallet?limit=2&cursor=${encodeURIComponent(firstBody.nextCursor ?? '')}`,
-      { headers: { authorization: 'Bearer secret' } },
+      { headers: { authorization: `Bearer ${OP_READ}` } },
     );
     const secondBody = (await second.json()) as {
       payments: Array<{ paymentId: string }>;
@@ -362,9 +415,9 @@ describe('debugWalletRoutes', () => {
 
   it('returns 503 and logs no amounts when the wallet store fails', async () => {
     const walletStore = new FailingWalletStore();
-    const app = await walletApp({ debugToken: 'secret', walletStore });
+    const app = await walletApp({ walletStore });
     const res = await app.request(`/debug/accounts/${ACCOUNT_ID}/wallet`, {
-      headers: { authorization: 'Bearer secret' },
+      headers: { authorization: `Bearer ${OP_READ}` },
     });
     expect(res.status).toBe(503);
     await expect(res.json()).resolves.toEqual({ error: 'Wallet data is unavailable' });

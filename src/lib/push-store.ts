@@ -495,9 +495,10 @@ export class InMemoryPushStore implements PushStore {
   }
 
   /**
-   * Append a copy of the outbox row unless `paymentHash` is already claimed.
+   * Append a copy of the outbox row unless the payment key is already claimed.
    *
-   * @param paymentHash - Payment hash.
+   * @param paymentHash - Payment key, 64 lowercase hex: a BOLT11 payment hash,
+   *   or the SHA-256 of a member Spark invoice string.
    * @param row - Outbox row.
    * @returns Whether the row was appended.
    */
@@ -869,9 +870,10 @@ export class PostgresPushStore implements PushStore {
   }
 
   /**
-   * Claim `paymentHash` and insert the outbox row in one statement.
+   * Claim the payment key and insert the outbox row in one statement.
    *
-   * @param paymentHash - Payment hash.
+   * @param paymentHash - Payment key, 64 lowercase hex: a BOLT11 payment hash,
+   *   or the SHA-256 of a member Spark invoice string.
    * @param row - Outbox row.
    * @returns Whether the row was inserted.
    */

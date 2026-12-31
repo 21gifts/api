@@ -4,6 +4,7 @@ import type { MiddlewareHandler } from 'hono';
 import type { ApiLogStore } from '@/lib/api-log';
 import type { AuthStore } from '@/lib/auth/store';
 import { resolveRequestAuth } from '@/lib/request-auth';
+import type { OperatorKeyGrant, OperatorLogin } from '@/lib/operator-login';
 import { presentClientFields, readClientRequestMeta } from '@/lib/request-meta';
 
 /** JSON-serialisable event fields. No nested objects. */
@@ -46,7 +47,7 @@ let addressRefKey: string | null = null;
  * The key is trimmed. `undefined`, `null`, and a blank value clear it; the
  * console line then prints the fixed marker `[address]` for `address`.
  *
- * @param key - Server secret (`SPEND_API_TOKEN`), or nothing to clear.
+ * @param key - Log reference key (`SPEND_API_TOKEN`), or nothing to clear.
  * @returns void
  */
 export function setAddressRefKey(key: string | null | undefined): void {
@@ -180,10 +181,8 @@ export interface RequestLogDeps {
   apiLogStore: ApiLogStore;
   /** Auth persistence for session classification. */
   authStore: AuthStore;
-  /** Configured operator token, or `undefined` when debug is disabled. */
-  debugToken: string | undefined;
-  /** Spend-worker shared secret, or `undefined` when spend auth is disabled. */
-  spendApiToken: string | undefined;
+  /** SSH key login whose key tokens are logged with their operator name. */
+  operatorLogin?: OperatorLogin | undefined;
   /** Clock returning epoch milliseconds (default: `Date.now`). */
   now?: () => number;
   /**
@@ -206,6 +205,13 @@ interface RequestLogCapture {
   ms: number;
   /** Authorization header, or `undefined`. */
   authorizationHeader: string | undefined;
+  /** Clock reading when the request arrived; the bearer is classified at this instant. */
+  requestAt: number;
+  /**
+   * Key-token grant resolved when the request arrived (`null`: no key token,
+   * or that lookup failed), or `undefined` when there is no key login.
+   */
+  keyGrant: OperatorKeyGrant | null | undefined;
   /** Validated client metadata. */
   meta: ReturnType<typeof readClientRequestMeta>;
 }
@@ -216,7 +222,7 @@ interface RequestLogCapture {
  * Auth failure still stores `authKind: 'none'`. A store failure logs
  * `api_log.write.failed` and does not throw.
  *
- * @param deps - Audit store, auth store, tokens, and optional clock.
+ * @param deps - Audit store, auth store, optional key login, and optional clock.
  * @param captured - Method, path, status, duration, and client metadata.
  * @returns Resolves when the write has finished or failed.
  */
@@ -224,19 +230,22 @@ async function writeRequestLog(deps: RequestLogDeps, captured: RequestLogCapture
   const clock = deps.now ?? Date.now;
   let accountId: string | null = null;
   let authKind: 'session' | 'debug' | 'spend' | 'none' = 'none';
+  let operator: string | null = null;
   try {
     const auth = await resolveRequestAuth({
       authorizationHeader: captured.authorizationHeader,
-      debugToken: deps.debugToken,
-      spendApiToken: deps.spendApiToken,
+      operatorLogin: deps.operatorLogin,
+      keyGrant: captured.keyGrant,
       authStore: deps.authStore,
-      now: clock(),
+      now: captured.requestAt,
     });
     accountId = auth.accountId;
     authKind = auth.authKind;
+    operator = auth.operator;
   } catch {
     accountId = null;
     authKind = 'none';
+    operator = null;
   }
   try {
     await deps.apiLogStore.append({
@@ -248,6 +257,7 @@ async function writeRequestLog(deps: RequestLogDeps, captured: RequestLogCapture
       ms: captured.ms,
       accountId,
       authKind,
+      operator,
       clientIp: captured.meta.clientIp,
       clientCountry: captured.meta.clientCountry,
       cfRay: captured.meta.cfRay,
@@ -267,9 +277,13 @@ async function writeRequestLog(deps: RequestLogDeps, captured: RequestLogCapture
  * `/view/<segment>` and `/me/held-shares/<segment>` via {@link requestLogPath}. The audit write does not
  * delay the response unless {@link RequestLogDeps.awaitWrite} is set, so a
  * stuck insert cannot hold the client open. A store write failure logs
- * `api_log.write.failed` and does not replace the response.
+ * `api_log.write.failed` and does not replace the response. With
+ * `operatorLogin`, the grant of a key token is resolved once before the
+ * handler and carried to the audit write; a bearer that is no key token
+ * costs no lookup there. A failed lookup logs `api_log.key_lookup.failed`
+ * and is not repeated: the row is then classified without a key token.
  *
- * @param deps - Audit store, auth store, tokens, and optional clock.
+ * @param deps - Audit store, auth store, optional key login, and optional clock.
  * @returns Middleware that emits `http.request` with method, path, status, and ms.
  */
 export function requestLog(deps: RequestLogDeps): MiddlewareHandler {
@@ -277,6 +291,22 @@ export function requestLog(deps: RequestLogDeps): MiddlewareHandler {
     const meta = readClientRequestMeta(c.req.raw.headers);
     return requestClientFields.run(presentClientFields(meta), async () => {
       const started = Date.now();
+      const requestAt = (deps.now ?? Date.now)();
+      // The operator of a key token is resolved once, when the request arrives, and carried to
+      // the audit write, so the row keeps it even if the token row is gone by then.
+      let keyGrant: OperatorKeyGrant | null | undefined;
+      if (deps.operatorLogin !== undefined) {
+        try {
+          keyGrant = await deps.operatorLogin.resolveBearer(
+            c.req.header('authorization'),
+            requestAt,
+          );
+        } catch (error) {
+          // Not looked up again at write time: the row is classified without a key token.
+          keyGrant = null;
+          logEvent('api_log.key_lookup.failed', errorLogFields(error));
+        }
+      }
       await next();
       if (c.req.method === 'OPTIONS' || c.req.path === '/healthz') {
         return;
@@ -288,6 +318,8 @@ export function requestLog(deps: RequestLogDeps): MiddlewareHandler {
         status: c.res.status,
         ms,
         authorizationHeader: c.req.header('authorization'),
+        requestAt,
+        keyGrant,
         meta,
       };
       logEvent('http.request', {

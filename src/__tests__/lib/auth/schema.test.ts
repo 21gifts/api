@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { describe, it, expect } from 'vitest';
 import { HEART_SATS_MAX } from '@/lib/config';
 import { AUTH_SCHEMA_SQL } from '@/lib/auth/schema';
+import { WELCOME_INVOICE_RESERVATION_SCHEMA_SQL } from '@/lib/welcome-reservation';
 
 describe('AUTH_SCHEMA_SQL', () => {
   it('creates the auth tables and backfills account.name idempotently', () => {
@@ -148,7 +149,7 @@ describe('AUTH_SCHEMA_SQL', () => {
       'ALTER TABLE account ADD COLUMN IF NOT EXISTS notify_hearts boolean NOT NULL DEFAULT true',
     );
     const tail = AUTH_SCHEMA_SQL.slice(notifyHeartsAt + 1);
-    expect(tail).toHaveLength(15);
+    expect(tail).toHaveLength(19);
     expect(tail.slice(0, 6)).toEqual([
       'ALTER TABLE account ADD COLUMN IF NOT EXISTS heart_sats integer NOT NULL DEFAULT 1',
       'ALTER TABLE account DROP CONSTRAINT IF EXISTS account_heart_sats_chk',
@@ -166,10 +167,24 @@ describe('AUTH_SCHEMA_SQL', () => {
       'CREATE UNIQUE INDEX IF NOT EXISTS pending_recovery_credential_id_uidx ON pending_recovery (credential_id)',
       'CREATE TABLE IF NOT EXISTS previous_wallet (',
       'CREATE INDEX IF NOT EXISTS previous_wallet_spark_pubkey_idx ON previous_wallet (spark_pubkey)',
+      'ALTER TABLE account ADD COLUMN IF NOT EXISTS spark_pubkey_current_since timestamptz',
+      'UPDATE account',
       'CREATE TABLE IF NOT EXISTS held_share_box (',
       'CREATE INDEX IF NOT EXISTS held_share_box_account_idx ON held_share_box (account_id)',
+      'ALTER TABLE held_share_box ADD COLUMN IF NOT EXISTS owner_account_id uuid REFERENCES account (id) ON DELETE SET NULL',
       'CREATE INDEX IF NOT EXISTS passkey_challenge_open_account_type_idx',
+      'CREATE TABLE IF NOT EXISTS welcome_invoice_reservation (',
     ]);
+    const currentSince = tail.find((statement) => statement.startsWith('UPDATE account'));
+    expect(currentSince).toContain(
+      'SET spark_pubkey_current_since = GREATEST(spark_pubkey_verified_at,',
+    );
+    expect(currentSince).toContain(
+      '(SELECT max(p.replaced_at) FROM previous_wallet p WHERE p.account_id = account.id))',
+    );
+    expect(currentSince).toContain(
+      'WHERE spark_pubkey_current_since IS NULL AND spark_pubkey_verified_at IS NOT NULL',
+    );
     const migrationAt = AUTH_SCHEMA_SQL.findIndex((statement) => statement.includes('DO $'));
     expect(migrationAt).toBeGreaterThan(
       AUTH_SCHEMA_SQL.indexOf(
@@ -231,6 +246,12 @@ describe('AUTH_SCHEMA_SQL', () => {
     expect(boxes).toMatch(/held_share_box_id_chk CHECK \(id ~ '\^\[0-9a-f\]\{32\}\$'\)/);
     expect(boxes).toMatch(/octet_length\(ciphertext\) BETWEEN 29 AND 1024/);
     expect(boxes).toContain("substring(ciphertext FROM 1 FOR 1) = '\\x01'::bytea");
+    // The owner label is a nullable addition: no NOT NULL, no default, no
+    // value backfill, and the box stays when the owner account is deleted.
+    expect(AUTH_SCHEMA_SQL).toContain(
+      'ALTER TABLE held_share_box ADD COLUMN IF NOT EXISTS owner_account_id uuid REFERENCES account (id) ON DELETE SET NULL',
+    );
+    expect(joined).not.toMatch(/UPDATE held_share_box|owner_account_id uuid (NOT NULL|DEFAULT)/);
     expect(joined).not.toMatch(/composite|REFERENCES account \(id, /i);
   });
 
@@ -241,14 +262,14 @@ describe('AUTH_SCHEMA_SQL', () => {
     const statementsOf = (table: string): string[] =>
       AUTH_SCHEMA_SQL.filter((statement) =>
         new RegExp(
-          `^CREATE (TABLE IF NOT EXISTS|(UNIQUE )?INDEX IF NOT EXISTS \\w+ ON) ${table} `,
+          `^(CREATE (TABLE IF NOT EXISTS|(UNIQUE )?INDEX IF NOT EXISTS \\w+ ON)|ALTER TABLE) ${table} `,
         ).test(statement),
       );
     for (const [table, count] of [
       ['recovery_share', 1],
       ['pending_recovery', 3],
       ['previous_wallet', 2],
-      ['held_share_box', 2],
+      ['held_share_box', 3],
     ] as const) {
       const statements = statementsOf(table);
       expect(statements).toHaveLength(count);
@@ -256,5 +277,16 @@ describe('AUTH_SCHEMA_SQL', () => {
         expect(docs(table)).toContain(flat(statement));
       }
     }
+  });
+
+  it('includes the merge-owned welcome reservation table and its exact schema reference', () => {
+    const flat = (text: string): string => text.replace(/\s+/g, ' ').trim();
+    const docs = readFileSync(
+      join(process.cwd(), 'docs/schema/welcome_invoice_reservation.sql'),
+      'utf8',
+    );
+
+    expect(AUTH_SCHEMA_SQL).toContain(WELCOME_INVOICE_RESERVATION_SCHEMA_SQL);
+    expect(flat(docs)).toContain(flat(WELCOME_INVOICE_RESERVATION_SCHEMA_SQL));
   });
 });

@@ -8,18 +8,22 @@
 import { earnsModeratorGroupPay } from '@/lib/auth/roles';
 import type { Account, AuthStore } from '@/lib/auth/store';
 import type { LnurlServerConfig } from '@/lib/config';
+import type { ConversationMessageRow } from '@/lib/conversation';
 import type { ConversationStore } from '@/lib/conversation-store';
 import { effectiveStatus, eligibleToday, utcDayKey, type FundingGrant } from '@/lib/funding';
 import type { FundingStore } from '@/lib/funding-store';
+import type { FxSpotStore } from '@/lib/fx-spot-store';
 import type { GiftKind, GiftRow } from '@/lib/gift';
 import type { GiftStore } from '@/lib/gift-store';
 import { MESSAGE_LIST_LIMIT, type MessageRow } from '@/lib/message';
 import type { MessageListRow, MessageStore } from '@/lib/message-store';
 import { loadPayoutEligibility } from '@/lib/payout-eligibility';
+import type { DailyRosterStore } from '@/lib/daily-roster-store';
+import type { WalletTransferStore } from '@/lib/wallet-transfer-store';
 import { receivingAddress } from '@/lib/receiving-address';
 import type { SpendPing } from '@/lib/spend-ping';
 import type { TrustStore } from '@/lib/trust-store';
-import { syncWelcomePing } from '@/lib/welcome-media';
+import { isWelcomeRecipient, syncWelcomePing } from '@/lib/welcome-media';
 
 /** What triggered a replayed payout. */
 export type ReplayTrigger = 'post' | 'moderator' | 'trial' | 'admit' | 'welcome';
@@ -75,6 +79,8 @@ export interface ReplayResult {
 
 /** Collaborators of {@link replayPayoutWindow}. */
 export interface ReplayDeps {
+  /** Server-verified transfers for the shop-payment payout gate. */
+  walletTransfers?: Pick<WalletTransferStore, 'hasShopPayment'>;
   auth: AuthStore;
   messages: MessageStore;
   conversations: ConversationStore;
@@ -87,6 +93,10 @@ export interface ReplayDeps {
   lnurlServer?: LnurlServerConfig;
   /** First UTC day the 21.gifts recovery share is required for a payout; `null` → not required yet. */
   recoveryShareRequiredFrom: string | null;
+  /** Daily payout roster for a daily event's 50 % shop-spend minimum. */
+  roster?: Pick<DailyRosterStore, 'get'>;
+  /** Stored BTC-USD spot for a daily event's 50 % shop-spend minimum. */
+  fxSpot?: Pick<FxSpotStore, 'latest'>;
   now: () => number;
 }
 
@@ -137,6 +147,29 @@ async function windowPosts(
   }
 }
 
+/**
+ * Whether a group row is a paid gift/stipend line rather than a member's own
+ * message. `attachSpendGroupGift` sets `giftForMessageId` on the stipend row;
+ * the live moderator ping never fires for such a row, so replay must not
+ * either, whatever account authored it.
+ *
+ * @param row - Conversation row from `listThreadPage`.
+ * @returns `true` when `giftForMessageId` is a non-empty string.
+ */
+function isGiftLine(row: ConversationMessageRow): boolean {
+  return typeof row.giftForMessageId === 'string' && row.giftForMessageId !== '';
+}
+
+/**
+ * Moderator-group messages in `[fromMs, toMs)`, paging back from `toMs`.
+ * Rows without a sender and gift/stipend lines (see {@link isGiftLine}) are
+ * not triggers.
+ *
+ * @param conversations - Conversation store.
+ * @param fromMs - Window start, inclusive.
+ * @param toMs - Window end, exclusive.
+ * @returns One `moderator` trigger per member message, oldest page last.
+ */
 async function windowGroupMessages(
   conversations: ConversationStore,
   fromMs: number,
@@ -155,7 +188,11 @@ async function windowGroupMessages(
       cursor,
     });
     for (const row of page) {
-      if (row.senderAccountId !== null && inWindow(row.createdAt.getTime(), fromMs, toMs)) {
+      if (
+        row.senderAccountId !== null &&
+        !isGiftLine(row) &&
+        inWindow(row.createdAt.getTime(), fromMs, toMs)
+      ) {
         triggers.push({
           trigger: 'moderator',
           eventId: row.id,
@@ -266,9 +303,13 @@ function notEligibleDetail(
   eligible: boolean,
   nowMs: number,
   recoveryShareRequiredFrom: string | null,
+  shopReason: 'no_shop_payment' | null,
 ): string | null {
   if (eligible) {
     return null;
+  }
+  if (shopReason !== null) {
+    return shopReason;
   }
   if (
     account.role !== 'basis' &&
@@ -298,9 +339,10 @@ function notEligibleDetail(
  * and has no payout of that kind on the event's UTC day: neither in the gift
  * ledger under its username or its legacy external address, nor earlier in
  * this run. Daily and moderator payouts go
- * through `SpendPing.pingOnDay` on the event's UTC day; spend's own record per
- * day and address makes a repeated run skip what it already booked. Welcome
- * triggers are handed to `syncWelcomePing`, which pays once per account.
+ * through `SpendPing.pingOnDay` on the event's UTC day; the payout queue keeps
+ * one row per day, kind, and address, so a repeated run adds no second row (a
+ * row already paid comes back as skipped `paid`). Welcome triggers are handed to `syncWelcomePing`, which pays once
+ * per account.
  * `dryRun` reports `would_pay` / `would_send` and pings nothing.
  *
  * @param deps - Stores, spend ping (with `pingOnDay`), LNURL server config, and clock.
@@ -344,9 +386,14 @@ export async function replayPayoutWindow(
         : trigger.trigger === 'welcome'
           ? 'welcome'
           : 'daily';
-    // Only a verified account earns a welcome, once; other welcome triggers are not events.
+    // Only an exactly verified non-platform account earns a welcome, once;
+    // other welcome triggers are not events.
     if (payout === 'welcome') {
-      if (account?.role !== 'verified' || booked.has(`${account.id}|welcome`)) {
+      if (
+        account === undefined ||
+        !isWelcomeRecipient(account) ||
+        booked.has(`${account.id}|welcome`)
+      ) {
         continue;
       }
       booked.add(`${account.id}|welcome`);
@@ -398,12 +445,22 @@ export async function replayPayoutWindow(
       skip('no_wallet', 'no_verified_wallet');
       continue;
     }
-    const { grant, eligible } = await loadPayoutEligibility(
+    const { grant, eligible, reason } = await loadPayoutEligibility(
       deps.funding,
       deps.auth,
       account,
       nowMs,
       deps.recoveryShareRequiredFrom,
+      deps.walletTransfers,
+      day,
+      undefined,
+      payout === 'daily'
+        ? {
+            ...(deps.roster === undefined ? {} : { roster: deps.roster }),
+            ...(deps.fxSpot === undefined ? {} : { fxSpot: deps.fxSpot }),
+            address,
+          }
+        : undefined,
     );
     const ineligible = notEligibleDetail(
       account,
@@ -411,6 +468,7 @@ export async function replayPayoutWindow(
       eligible,
       nowMs,
       deps.recoveryShareRequiredFrom,
+      reason ?? null,
     );
     if (ineligible !== null) {
       skip('not_eligible', ineligible);

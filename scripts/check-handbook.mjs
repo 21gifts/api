@@ -43,8 +43,18 @@ function handbookText() {
   return files.map((f) => fs.readFileSync(f, 'utf8')).join('\n');
 }
 
-function extractFunctions(srcRoot) {
-  const names = new Set();
+/**
+ * The exported functions and classes below a folder, each with its file.
+ * @param {string} srcRoot
+ * @returns {Map<string, string>}
+ */
+function functionFiles(srcRoot) {
+  const names = new Map();
+  const add = (name, file) => {
+    if (!names.has(name)) {
+      names.set(name, file);
+    }
+  };
   if (!fs.existsSync(srcRoot)) {
     return names;
   }
@@ -67,22 +77,40 @@ function extractFunctions(srcRoot) {
     let m;
     reFn.lastIndex = 0;
     while ((m = reFn.exec(t))) {
-      names.add(m[2]);
+      add(m[2], f);
     }
     reDefault.lastIndex = 0;
     while ((m = reDefault.exec(t))) {
-      names.add(m[2]);
+      add(m[2], f);
     }
     reConstFn.lastIndex = 0;
     while ((m = reConstFn.exec(t))) {
-      names.add(m[1]);
+      add(m[1], f);
     }
     reClass.lastIndex = 0;
     while ((m = reClass.exec(t))) {
-      names.add(m[1]);
+      add(m[1], f);
     }
   }
   return names;
+}
+
+function extractFunctions(srcRoot) {
+  return new Set(functionFiles(srcRoot).keys());
+}
+
+/**
+ * The exported functions and classes of `src/`, each with its file relative to the root.
+ * @param {string} [root]
+ * @returns {Map<string, string>}
+ */
+function exportedFunctions(root = ROOT) {
+  return new Map(
+    [...functionFiles(path.join(root, 'src'))].map(([name, file]) => [
+      name,
+      path.relative(root, file).split(path.sep).join('/'),
+    ]),
+  );
 }
 
 function extractScreens() {
@@ -114,10 +142,74 @@ function extractScreens() {
   return screens;
 }
 
-function extractEndpoints() {
-  const endpoints = new Set();
-  const server = path.join(ROOT, 'src', 'server.ts');
-  const routeDir = path.join(ROOT, 'src', 'routes');
+/** Finds `.get('/path'` and `.get(PATH_CONSTANT,`, also with the path on the next line. */
+const ROUTE_RE =
+  /\.(get|post|delete|put|patch)\(\s*(?:(['"])(\/[-A-Za-z0-9_./:]*)\2|([A-Z][A-Z0-9_]*)\s*,)/g;
+
+const MOUNT_BY_FILE = {
+  'health.ts': '/healthz',
+  'member-habits.ts': '/habits',
+  'info.ts': '/info',
+  'auth.ts': '/auth',
+  'me.ts': '/me',
+  'banner.ts': '/banners',
+  'lightning-address.ts': '/lightning-address',
+  'stats.ts': '/gifts/stats',
+  'shop-activity.ts': '/shops/activity',
+  'grant-continuation.ts': '/funding/goal',
+  'brand.ts': '',
+  'push.ts': '',
+  'member-events.ts': '',
+  'wallet-report.ts': '',
+  'wallet-hearts.ts': '',
+  'wallet-counterparties.ts': '',
+  'repayment.ts': '',
+  'debug.ts': '/debug/accounts',
+  'debug-wallet.ts': '/debug/accounts',
+  'debug-contacts.ts': '/debug/contacts',
+  'debug-api-log.ts': '/debug/api-log',
+  'debug-diagnostics.ts': '/debug/diagnostics',
+  'debug-db.ts': '/debug/db',
+  'debug-external.ts': '/debug/external-pubkeys',
+  'debug-messages.ts': '/debug/messages',
+  'debug-payments.ts': '/debug',
+  'debug-push.ts': '/debug/push-ping',
+  'debug-push-broadcast.ts': '/debug/push-broadcast',
+  'debug-passkey-renew.ts': '/debug/passkey-renew',
+  'debug-shop-keys.ts': '/debug/shop-keys',
+  'debug-shop-notes.ts': '/debug/shop-notes',
+  'debug-trust.ts': '/debug/trust-edges',
+  'debug-catalog.ts': '/debug/dump',
+  'debug-shop-proofs.ts': '/debug/shop-proofs',
+  'debug-logins.ts': '/debug',
+  'debug-auth.ts': '/debug/auth',
+  'well-known.ts': '/.well-known',
+  'lnurl-server.ts': '',
+};
+
+/**
+ * The name of an endpoint: `GET /messages/:id`.
+ * @param {string} file The name of its route file.
+ * @param {string} method
+ * @param {string} route The path as the route file registers it.
+ * @returns {string}
+ */
+function endpointName(file, method, route) {
+  const mount = Object.hasOwn(MOUNT_BY_FILE, file)
+    ? MOUNT_BY_FILE[file]
+    : `/${file.replace(/\.ts$/, '')}`;
+  return `${method.toUpperCase()} ${`${mount}${route === '/' ? '' : route}` || '/'}`;
+}
+
+/**
+ * Every HTTP endpoint of the code with its route file, relative to the root.
+ * @param {string} [root]
+ * @returns {Map<string, string>}
+ */
+function endpointFiles(root = ROOT) {
+  const endpoints = new Map();
+  const server = path.join(root, 'src', 'server.ts');
+  const routeDir = path.join(root, 'src', 'routes');
   if (!fs.existsSync(server)) {
     return endpoints;
   }
@@ -125,57 +217,17 @@ function extractEndpoints() {
     console.error('HANDBOOK: src/server.ts exists but src/routes/ is missing');
     process.exit(1);
   }
-  const mountByFile = {
-    'health.ts': '/healthz',
-    'member-habits.ts': '/habits',
-    'info.ts': '/info',
-    'auth.ts': '/auth',
-    'me.ts': '/me',
-    'banner.ts': '/banners',
-    'lightning-address.ts': '/lightning-address',
-    'stats.ts': '/gifts/stats',
-    'shop-activity.ts': '/shops/activity',
-    'grant-continuation.ts': '/funding/goal',
-    'brand.ts': '',
-    'push.ts': '',
-    'member-events.ts': '',
-    'wallet-report.ts': '',
-    'wallet-hearts.ts': '',
-    'repayment.ts': '',
-    'debug.ts': '/debug/accounts',
-    'debug-contacts.ts': '/debug/contacts',
-    'debug-api-log.ts': '/debug/api-log',
-    'debug-diagnostics.ts': '/debug/diagnostics',
-    'debug-db.ts': '/debug/db',
-    'debug-external.ts': '/debug/external-pubkeys',
-    'debug-messages.ts': '/debug/messages',
-    'debug-payments.ts': '/debug',
-    'debug-push.ts': '/debug/push-ping',
-    'debug-push-broadcast.ts': '/debug/push-broadcast',
-    'debug-passkey-renew.ts': '/debug/passkey-renew',
-    'debug-shop-keys.ts': '/debug/shop-keys',
-    'debug-shop-notes.ts': '/debug/shop-notes',
-    'debug-trust.ts': '/debug/trust-edges',
-    'debug-catalog.ts': '/debug/dump',
-    'debug-shop-proofs.ts': '/debug/shop-proofs',
-    'debug-logins.ts': '/debug',
-    'well-known.ts': '/.well-known',
-    'spend-instruction-route.ts': '/spend',
-    'lnurl-server.ts': '',
-  };
-  const methodRe = /\.(get|post|delete|put|patch)\((['"])(\/[-A-Za-z0-9_./:]*)\2/g;
   for (const file of fs.readdirSync(routeDir).filter((n) => n.endsWith('.ts'))) {
-    const mount = Object.hasOwn(mountByFile, file)
-      ? mountByFile[file]
-      : `/${file.replace(/\.ts$/, '')}`;
     const t = fs.readFileSync(path.join(routeDir, file), 'utf8');
     let m;
-    methodRe.lastIndex = 0;
-    while ((m = methodRe.exec(t))) {
-      const method = m[1].toUpperCase();
-      const sub = m[3] === '/' ? '' : m[3];
-      const full = `${mount}${sub}` || '/';
-      endpoints.add(`${method} ${full}`);
+    ROUTE_RE.lastIndex = 0;
+    while ((m = ROUTE_RE.exec(t))) {
+      const route = m[3] ?? new RegExp(`^const ${m[4]} = '(/[^']*)';`, 'm').exec(t)?.[1];
+      if (route === undefined) {
+        // A lookup by a constant (`map.get(KEY, …)`), no route.
+        continue;
+      }
+      endpoints.set(endpointName(file, m[1], route), `src/routes/${file}`);
     }
   }
   if (endpoints.size === 0) {
@@ -183,6 +235,10 @@ function extractEndpoints() {
     process.exit(1);
   }
   return endpoints;
+}
+
+function extractEndpoints() {
+  return new Set(endpointFiles().keys());
 }
 
 function headingRe(kind, name) {
@@ -216,9 +272,19 @@ function sectionComplete(body) {
   return bullets >= 3 && body.trim().length >= 80;
 }
 
-export { extractScreens, extractEndpoints, extractFunctions, walk };
+export {
+  endpointFiles,
+  endpointName,
+  exportedFunctions,
+  extractEndpoints,
+  extractFunctions,
+  extractScreens,
+  walk,
+};
 
-const isMain = import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+const isMain =
+  process.argv[1] !== undefined &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
 if (isMain) {
   const text = handbookText();

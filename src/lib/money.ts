@@ -1,11 +1,57 @@
 /**
- * Satoshi / BTC / USD / fiat money helpers for gift statistics.
+ * Satoshi / BTC / USD / fiat money helpers.
  *
  * All USD and fiat math uses BigInt scaled integers — no IEEE division for money.
  */
 
 /** Satoshis in one bitcoin. */
 export const SATS_PER_BTC = 100_000_000;
+
+/** Positive decimal text accepted for a USD amount and a BTC-USD spot. */
+const POSITIVE_DECIMAL_RE = /^(?:0|[1-9]\d*)(?:\.\d+)?$/;
+
+/** Split decimal text into an integer numerator and a power-of-ten scale. */
+function decimalParts(text: string): { numerator: bigint; scale: number } | null {
+  const value = text.trim();
+  if (!POSITIVE_DECIMAL_RE.test(value)) {
+    return null;
+  }
+  const dot = value.indexOf('.');
+  const whole = dot < 0 ? value : value.slice(0, dot);
+  const fraction = dot < 0 ? '' : value.slice(dot + 1);
+  return { numerator: BigInt(`${whole}${fraction}`), scale: fraction.length };
+}
+
+/** Round a non-negative fraction half up, using integer division only. */
+function roundHalfUp(numerator: bigint, denominator: bigint): bigint {
+  const quotient = numerator / denominator;
+  return (numerator % denominator) * 2n >= denominator ? quotient + 1n : quotient;
+}
+
+/**
+ * Convert a USD decimal amount at a BTC-USD spot to millisatoshis.
+ *
+ * @param amountUsd - Positive USD decimal text.
+ * @param spot - Positive USD-per-BTC decimal text.
+ * @returns Whole-satoshi, half-up conversion in millisatoshis, or `null` for
+ * unusable input or overflow.
+ */
+export function usdToMsat(amountUsd: string, spot: string): number | null {
+  const usd = decimalParts(amountUsd);
+  const btc = decimalParts(spot);
+  if (usd === null || btc === null || usd.numerator <= 0n || btc.numerator <= 0n) {
+    return null;
+  }
+  const scale = Math.max(usd.scale, btc.scale);
+  const usdScaled = usd.numerator * 10n ** BigInt(scale - usd.scale);
+  const spotScaled = btc.numerator * 10n ** BigInt(scale - btc.scale);
+  const sats = roundHalfUp(usdScaled * BigInt(SATS_PER_BTC), spotScaled);
+  const amountMsat = sats * 1000n;
+  if (amountMsat > BigInt(Number.MAX_SAFE_INTEGER)) {
+    return null;
+  }
+  return Number(amountMsat);
+}
 
 /** `sats * usd_scaled_8 / 10^14` yields USD cents before rounding. */
 const CENTS_DIVISOR = 100_000_000_000_000n; // 10^14
@@ -312,7 +358,7 @@ export function quoteFromLargestSibling(
 }
 
 /**
- * Normalize a spend-worker USD amount to two decimals.
+ * Normalize a decided payout USD amount to two decimals.
  *
  * Accepts `"5"` / `"5.1"` / `"5.00"` with value `> 0` and `<= 100000`.
  * Integer cents only — no IEEE float.
@@ -328,7 +374,7 @@ export function normalizeAmountUsd(raw: string): string | null {
   return usdCentsToString(cents);
 }
 
-/** Two-decimal shown CHF/EUR/PHP. Not capped at the spend-worker USD ceiling. */
+/** Two-decimal shown CHF/EUR/PHP. Not capped at the payout USD ceiling. */
 function normalizeShownCross(raw: string): string | null {
   const cents = centsFromAmount(raw);
   if (cents === null || cents <= 0 || !Number.isSafeInteger(cents)) {
@@ -385,6 +431,100 @@ export function shownFiatFromBody(
 }
 
 /**
+ * How far a shown amount may sit above the server's spot value of the same
+ * sats. It absorbs spot movement between the payer's price and the server's
+ * stored quote (the same 10 % as the welcome exception in `routes/invoices.ts`).
+ */
+export const SHOWN_FIAT_SPOT_TOLERANCE_PERCENT = 10;
+
+/** Result of {@link checkShownFiatAgainstSpot}. */
+export type ShownFiatSpotCheck = 'within' | 'above' | 'unchecked';
+
+/**
+ * Check the amounts a payer was shown against the server's spot value of the
+ * invoice sats.
+ *
+ * A shown amount of 0 or null claims nothing and needs no rate. Any other
+ * amount, in cents, may be at most the exact spot value of `sats` in that
+ * currency plus {@link SHOWN_FIAT_SPOT_TOLERANCE_PERCENT}. The limit is not
+ * rounded to a cent in the payer's favour, so a gift worth less than a cent
+ * may only show 0.00, and many tiny gifts cannot add up to more than their
+ * sats are worth plus the tolerance. Integer math only.
+ *
+ * @param fiat - Normalized shown amounts ({@link shownFiatFromBody}).
+ * @param sats - Invoice sats.
+ * @param rates - Fiat per 1 BTC from the stored spot quote, or null without a
+ *   usable quote.
+ * @returns `above` when any amount is over that limit; otherwise `unchecked`
+ *   when any amount that claims something has no usable rate (or no quote);
+ *   otherwise `within`.
+ */
+export function checkShownFiatAgainstSpot(
+  fiat: FiatAmounts,
+  sats: number,
+  rates: Partial<Record<'USD' | 'CHF' | 'EUR' | 'PHP', string>> | null,
+): ShownFiatSpotCheck {
+  const shown = [
+    [fiat.usd, 'USD'],
+    [fiat.chf, 'CHF'],
+    [fiat.eur, 'EUR'],
+    [fiat.php, 'PHP'],
+  ] as const;
+  let unchecked = false;
+  for (const [amount, code] of shown) {
+    const cents = amount === null ? null : centsFromAmount(amount);
+    if (cents === null || cents <= 0) {
+      continue;
+    }
+    const rate = rates?.[code];
+    const parts = rate === undefined ? null : decimalParts(rate);
+    if (parts === null || parts.numerator <= 0n) {
+      unchecked = true;
+      continue;
+    }
+    // Exact limit in cents: sats * rate * (100 + tolerance) / 10^8, rate = numerator / 10^scale.
+    // Over it exactly when cents * 10^8 * 10^scale > sats * numerator * (100 + tolerance).
+    if (
+      BigInt(cents) * BigInt(SATS_PER_BTC) * 10n ** BigInt(parts.scale) >
+      BigInt(sats) * parts.numerator * BigInt(100 + SHOWN_FIAT_SPOT_TOLERANCE_PERCENT)
+    ) {
+      return 'above';
+    }
+  }
+  return unchecked ? 'unchecked' : 'within';
+}
+
+/**
+ * Price invoice sats at the stored spot quote, for a gift whose amounts the
+ * server pins itself because the payer sent none.
+ *
+ * Each currency is the exact spot value of `sats` in cents, rounded down
+ * (`floor(sats × fiatPerBtc × 100 / 10^8)`), so it never favours the payer
+ * and always passes {@link checkShownFiatAgainstSpot} at the same rates. A
+ * currency without a usable rate is null. Integer math only.
+ *
+ * @param sats - Invoice sats (non-negative whole number).
+ * @param rates - Fiat per 1 BTC from a fresh stored spot quote.
+ * @returns The four amounts as two-decimal strings, or null per currency.
+ */
+export function spotFiatFromSats(
+  sats: number,
+  rates: Partial<Record<'USD' | 'CHF' | 'EUR' | 'PHP', string>>,
+): FiatAmounts {
+  const price = (code: 'USD' | 'CHF' | 'EUR' | 'PHP'): string | null => {
+    const rate = rates[code];
+    const parts = rate === undefined ? null : decimalParts(rate);
+    if (parts === null || parts.numerator <= 0n) {
+      return null;
+    }
+    const value = BigInt(sats) * parts.numerator * 100n;
+    const cents = value / (BigInt(SATS_PER_BTC) * 10n ** BigInt(parts.scale));
+    return `${String(cents / 100n)}.${String(cents % 100n).padStart(2, '0')}`;
+  };
+  return { usd: price('USD'), chf: price('CHF'), eur: price('EUR'), php: price('PHP') };
+}
+
+/**
  * Convert one quote, or `null` when that cross is missing.
  *
  * @param usdCents - Integer USD cents.
@@ -402,7 +542,7 @@ function quoteFromUsdCents(usdCents: number, rate: string | undefined): string |
  * Freeze CHF/EUR/PHP from an already-normalized USD amount.
  *
  * The USD string is the value stored at payment time (the caller-supplied
- * spend amount), not a later UTC-day close. A missing cross is `null`; this
+ * amount), not a later UTC-day close. A missing cross is `null`; this
  * function does not throw when a cross is missing.
  *
  * @param amountUsd - Already-normalized two-decimal USD (e.g. `"5.00"`).

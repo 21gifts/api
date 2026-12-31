@@ -2,7 +2,16 @@ import { createHash } from 'node:crypto';
 import { describe, expect, it, vi, type MockInstance } from 'vitest';
 import { InMemoryAuthStore, type Account } from '@/lib/auth/store';
 import { decodeBolt11, inspectBolt11 } from '@/lib/bolt11';
-import { repaymentDescription } from '@/lib/credit-repayment';
+import type { SqlClient } from '@/lib/auth/sql';
+import {
+  parseRepaymentDescription,
+  payerDebtUnits,
+  repaymentDescription,
+  repaymentPartDescription,
+} from '@/lib/credit-repayment';
+import type { SpotRates } from '@/lib/fx-spot';
+import type { FxSpotStore } from '@/lib/fx-spot-store';
+import type { FiatAmounts } from '@/lib/money';
 import { LN_ADDRESS_CACHE_TTL_MS } from '@/lib/config';
 import type { FetchFn } from '@/lib/lnurlp';
 import { unsignedConversationDefaults } from '@/lib/conversation';
@@ -16,12 +25,15 @@ import { InMemoryConversationStore } from '@/lib/conversation-store';
 import { InMemoryFundingStore } from '@/lib/funding-store';
 import {
   InMemoryMessageStore,
+  PostgresMessageStore,
   type MessageFeedQuery,
   type MessageInvoiceAttempt,
   type MessageListRow,
+  type MessageStore,
   type UnattributedIndexedReceipt,
   type ZapIngestRow,
   type ZapReceiptGiftRow,
+  type ZapReceiptGiftState,
 } from '@/lib/message-store';
 import { InMemoryNotificationStore } from '@/lib/notification-store';
 import { verifiedExternalZapRequest } from '@/lib/nostr/external';
@@ -42,7 +54,13 @@ import { InMemoryPushStore } from '@/lib/push-store';
 import { InMemoryFiatStore } from '@/lib/usd-fiat-store';
 import type { LnurlServerConfig } from '@/lib/config';
 import { buildZapReceipt, zapReceiptSecretKey } from '@/lib/nostr/zap-receipt';
-import { storeRecoveryShare } from '@/__tests__/helpers/recovery';
+import {
+  PINNED,
+  RECOVERY_USERNAME,
+  replacePinnedWallet,
+  seedPinnedAccount,
+  storeRecoveryShare,
+} from '@/__tests__/helpers/recovery';
 import { LNURL_SERVER } from '@/__tests__/helpers/wallet-lnurl';
 
 vi.mock('@/lib/bolt11', () => ({
@@ -85,6 +103,7 @@ async function seedStore(args: {
   lightningAddress?: string | null;
   messageId?: string;
   createAccount?: boolean;
+  repayable?: boolean;
 }): Promise<string> {
   const messageId = args.messageId ?? `m-${args.accountId}`;
   if (args.createAccount !== false) {
@@ -116,6 +135,7 @@ async function seedStore(args: {
     hasPhoto: false,
     ...unsignedNostrDefaults(),
     eventId: args.eventId === undefined ? NOTE_EVENT_ID : args.eventId,
+    ...(args.repayable === true ? { goalSats: 100, goalRepayable: true, goalTermDays: 1 } : {}),
   });
   return messageId;
 }
@@ -466,12 +486,13 @@ async function seedManualInvoice(
   paymentHash: string,
   overrides: Partial<MessageInvoiceAttempt> = {},
 ): Promise<void> {
+  const repayment = parseRepaymentDescription(overrides.description ?? null);
   await store.recordInvoiceAttempt({
     id: `manual-invoice-${paymentHash.slice(0, 4)}`,
     createdAt: new Date('2026-09-18T11:00:00.000Z'),
     messageId: 'manual-message',
     payerAccountId: 'manual-payer',
-    authorAccountId: 'manual-author',
+    authorAccountId: repayment?.recipientAccountId ?? 'manual-author',
     amountSats: 210_000,
     lightningAddress: 'author@example.com',
     zapRequest: { content: 'manual gift' },
@@ -683,7 +704,14 @@ describe('backfillExternalZappers', () => {
       }),
     );
 
-    await expect(backfillExternalZappers(store, deps)).resolves.toBe(0);
+    const summaries: unknown[] = [];
+    await expect(
+      backfillExternalZappers(store, {
+        ...deps,
+        onComplete: (summary) => summaries.push(summary),
+      }),
+    ).resolves.toBe(0);
+    expect(summaries).toEqual([{ scanned: 450, reachedCeiling: false }]);
     expect(await store.listReplies(parentId)).toHaveLength(1);
     expect(loggedEvents(warn)).toContainEqual(
       expect.objectContaining({
@@ -695,6 +723,25 @@ describe('backfillExternalZappers', () => {
       }),
     );
     warn.mockRestore();
+  });
+
+  it('does not report completion when the scan throws', async () => {
+    const store = new BackfillRowsStore([]);
+    store.listUnattributedIndexedReceipts = async () => {
+      throw new Error('receipts unavailable');
+    };
+    const summaries: unknown[] = [];
+    await expect(
+      backfillExternalZappers(store, {
+        auth: new InMemoryAuthStore(),
+        querier: new RecordingQuerier(),
+        urls: URLS,
+        timeoutMs: 50,
+        now: () => 1_800_000_000_000,
+        onComplete: (summary) => summaries.push(summary),
+      }),
+    ).rejects.toThrow('receipts unavailable');
+    expect(summaries).toEqual([]);
   });
 
   it('stops and logs after scanning the 10,000-receipt ceiling', async () => {
@@ -709,6 +756,7 @@ describe('backfillExternalZappers', () => {
     const store = new BackfillRowsStore(rows);
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 
+    const summaries: unknown[] = [];
     await expect(
       backfillExternalZappers(store, {
         auth: new InMemoryAuthStore(),
@@ -716,9 +764,11 @@ describe('backfillExternalZappers', () => {
         urls: URLS,
         timeoutMs: 50,
         now: () => 1_800_000_000_000,
+        onComplete: (summary) => summaries.push(summary),
       }),
     ).resolves.toBe(0);
 
+    expect(summaries).toEqual([{ scanned: 10_000, reachedCeiling: true }]);
     expect(store.backfillCalls).toHaveLength(50);
     expect(store.backfillCalls[0]).toEqual({ limit: 200, before: undefined });
     expect(store.backfillCalls.at(-1)?.limit).toBe(200);
@@ -1192,6 +1242,67 @@ describe('backfillExternalZappers', () => {
     );
     warn.mockRestore();
   });
+
+  it('keeps a zap request signed by a retired member key (KEK rotation) out of the external backfill', async () => {
+    const fixture = externalZapFixture({
+      receiptId: 'retired-key-backfill-receipt',
+      bolt11: 'lnbc-retired-key-backfill',
+    });
+    // The signer is no current account key, but a member's key retired by a
+    // KEK rotation: 21.gifts' own key, never an outside zapper.
+    class RetiredSignerAuthStore extends InMemoryAuthStore {
+      readonly retiredLookups: string[] = [];
+
+      override async isRetiredNostrPubkey(pubkey: string): Promise<boolean> {
+        this.retiredLookups.push(pubkey);
+        return pubkey === fixture.pubkey;
+      }
+    }
+    const auth = new RetiredSignerAuthStore();
+    const row = backfillRow(
+      fixture.receipt.id,
+      { ...fixture.receipt },
+      'retired-key-backfill-parent',
+    );
+    const store = new BackfillRowsStore([row]);
+    const parentId = await seedStore({
+      store,
+      auth,
+      accountId: 'retired-key-backfill-owner',
+      messageId: row.messageId,
+    });
+    await store.recordZapReceipt(fixture.receipt.id, parentId, 21, null);
+    mockedDecode.mockReturnValue({ paymentHash: '97'.repeat(32), amountMsat: 21_000 });
+    mockedInspect.mockReturnValue({
+      paymentHash: '97'.repeat(32),
+      amountMsat: 21_000,
+      description: null,
+      descriptionHash: fixture.descriptionHash,
+      expirySeconds: null,
+    });
+    const recordZapper = vi.spyOn(store, 'recordZapper');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(
+      backfillExternalZappers(store, {
+        auth,
+        querier: new RecordingQuerier(),
+        urls: URLS,
+        timeoutMs: 50,
+        now: () => 1_800_000_000_000,
+      }),
+    ).resolves.toBe(0);
+
+    // The guard itself ran for this signer.
+    expect(auth.retiredLookups).toEqual([fixture.pubkey]);
+    expect(recordZapper).not.toHaveBeenCalled();
+    expect(await store.listZapperPubkeys()).toEqual([]);
+    expect(await store.listReplies(parentId)).toEqual([]);
+    expect(loggedEvents(warn)).toContainEqual(
+      expect.objectContaining({ verified: 0, attributed: 0, gifts: 0 }),
+    );
+    warn.mockRestore();
+  });
 });
 
 describe('manual invoice settlement', () => {
@@ -1271,6 +1382,50 @@ describe('manual invoice settlement', () => {
         }),
       ).resolves.toEqual({ ok: false, reason: 'invoice' });
     }
+  });
+
+  it('rejects when the matched invoice disappears before the locked re-read', async () => {
+    class DisappearingInvoiceStore extends InMemoryMessageStore {
+      lookups = 0;
+
+      override findOkInvoiceByPaymentHash(
+        ...args: Parameters<InMemoryMessageStore['findOkInvoiceByPaymentHash']>
+      ): ReturnType<InMemoryMessageStore['findOkInvoiceByPaymentHash']> {
+        this.lookups += 1;
+        return this.lookups === 1
+          ? super.findOkInvoiceByPaymentHash(...args)
+          : Promise.resolve(undefined);
+      }
+    }
+    const store = new DisappearingInvoiceStore();
+    const auth = new InMemoryAuthStore();
+    await seedStore({
+      store,
+      auth,
+      accountId: 'manual-author',
+      messageId: 'manual-message',
+    });
+    const paymentHash = '30'.repeat(32);
+    await seedManualInvoice(store, paymentHash, {
+      fiatPinned: true,
+      amountUsd: null,
+      amountChf: null,
+      amountEur: null,
+      amountPhp: null,
+    });
+
+    await expect(
+      settleInvoiceManually({
+        store,
+        auth,
+        now: () => 1,
+        paymentHash,
+        note: 'invoice vanished',
+      }),
+    ).resolves.toEqual({ ok: false, reason: 'invoice' });
+    expect(
+      await store.getZapReceiptGift(manualReceiptIdForPaymentHash(paymentHash)),
+    ).toBeUndefined();
   });
 
   it('rejects conversation, missing, and deleted message targets', async () => {
@@ -1360,7 +1515,350 @@ describe('manual invoice settlement', () => {
     expect(note?.amountPhp).toBeNull();
   });
 
-  it('records a repayment invoice as a paid share and does not raise the ask', async () => {
+  it('uses the survivor invoice after a merge completes before manual settlement locks', async () => {
+    class MergedInvoiceStore extends InMemoryMessageStore {
+      lookups = 0;
+
+      override async findOkInvoiceByPaymentHash(
+        ...args: Parameters<InMemoryMessageStore['findOkInvoiceByPaymentHash']>
+      ): Promise<MessageInvoiceAttempt | undefined> {
+        const found = await super.findOkInvoiceByPaymentHash(...args);
+        this.lookups += 1;
+        if (found === undefined) {
+          return undefined;
+        }
+        return {
+          ...found,
+          payerAccountId: this.lookups === 1 ? 'manual-payer' : 'manual-survivor',
+          fiatPinned: true,
+          amountUsd: this.lookups === 1 ? '1.00' : '2.00',
+        };
+      }
+    }
+    const store = new MergedInvoiceStore();
+    const auth = new InMemoryAuthStore();
+    await seedStore({
+      store,
+      auth,
+      accountId: 'manual-author',
+      messageId: 'manual-message',
+    });
+    await auth.createAccount({
+      id: 'manual-survivor',
+      linkingKey: null,
+      role: 'basis',
+      name: 'manual-survivor',
+      forumLawsDismissed: false,
+      location: null,
+      viewKey: viewKeyFor('manual-survivor'),
+      createdAt: 2,
+      rulesAgreedAt: null,
+    });
+    const paymentHash = 'a3'.repeat(32);
+    await seedManualInvoice(store, paymentHash, {
+      fiatPinned: true,
+      amountUsd: '1.00',
+    });
+    const fetchImpl = vi.fn(async () => new Response('no', { status: 500 }));
+
+    await expect(
+      settleInvoiceManually({
+        store,
+        auth,
+        now: () => 1,
+        paymentHash,
+        note: 'merge completed',
+        fetchImpl,
+      }),
+    ).resolves.toMatchObject({ ok: true });
+
+    expect(store.lookups).toBe(2);
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(await store.getZapReceiptGift(manualReceiptIdForPaymentHash(paymentHash))).toMatchObject(
+      {
+        payerAccountId: 'manual-survivor',
+      },
+    );
+    expect((await store.getById('manual-message'))?.amountUsd).toBe('2.00');
+    expect(await store.listReplies('manual-message')).toEqual([
+      expect.objectContaining({ accountId: 'manual-survivor', text: 'manual gift' }),
+    ]);
+  });
+
+  it('resumes a credited manual receipt by restoring attribution and its ingest row', async () => {
+    const store = new InMemoryMessageStore();
+    const auth = new InMemoryAuthStore();
+    const messageId = await seedStore({
+      store,
+      auth,
+      accountId: 'manual-author',
+      messageId: 'manual-message',
+    });
+    const paymentHash = 'a2'.repeat(32);
+    const receiptId = manualReceiptIdForPaymentHash(paymentHash);
+    await seedManualInvoice(store, paymentHash, {
+      zapRequest: { content: 'resume comment' },
+    });
+    await store.recordZapReceipt(receiptId, messageId, 210_000, null);
+
+    await expect(
+      settleInvoiceManually({
+        store,
+        auth,
+        now: () => 2_100,
+        paymentHash,
+        note: 'restore missing ingest',
+      }),
+    ).resolves.toEqual({
+      ok: true,
+      receiptId,
+      messageId,
+      amountSats: 210_000,
+      resumed: true,
+    });
+
+    expect((await store.getById(messageId))?.sats).toBe(210_000);
+    expect(await store.getZapReceiptGift(receiptId)).toMatchObject({
+      payerAccountId: 'manual-payer',
+      comment: 'resume comment',
+    });
+    expect(await store.listIndexedZapIngests()).toEqual([
+      expect.objectContaining({ receiptId, outcome: 'indexed', reason: null }),
+    ]);
+  });
+
+  it('records a legacy repayment invoice as paid without raising the ask', async () => {
+    const store = new InMemoryMessageStore();
+    const auth = new InMemoryAuthStore();
+    const messageId = await seedStore({
+      store,
+      auth,
+      accountId: 'manual-author',
+      messageId: 'manual-message',
+    });
+    const giver = '11111111-1111-4111-8111-111111111111';
+    const paymentHash = 'b1'.repeat(32);
+    await seedManualInvoice(store, paymentHash, {
+      amountSats: 21,
+      description: repaymentDescription(0, giver),
+    });
+
+    const result = await settleInvoiceManually({
+      store,
+      auth,
+      now: () => 1_700,
+      paymentHash,
+      note: 'legacy repayment settled by hand',
+    });
+
+    expect(result).toEqual({
+      ok: true,
+      receiptId: manualReceiptIdForPaymentHash(paymentHash),
+      messageId,
+      amountSats: 21,
+      resumed: false,
+    });
+    expect((await store.getById(messageId))?.sats).toBe(0);
+    expect(await store.listRepayments(messageId)).toEqual([
+      {
+        dayIndex: 0,
+        recipientAccountId: giver,
+        dueSats: 21,
+        paidAt: new Date(1_700),
+      },
+    ]);
+    expect(await store.listRepaymentParts(messageId)).toEqual([]);
+  });
+
+  it('rejects a repayment when its deterministic manual receipt was already indexed', async () => {
+    const store = new InMemoryMessageStore();
+    const auth = new InMemoryAuthStore();
+    const messageId = await seedStore({
+      store,
+      auth,
+      accountId: 'manual-author',
+      messageId: 'manual-message',
+    });
+    const giver = '11111111-1111-4111-8111-111111111111';
+    const paymentHash = 'b3'.repeat(32);
+    const receiptId = manualReceiptIdForPaymentHash(paymentHash);
+    await seedManualInvoice(store, paymentHash, {
+      amountSats: 21,
+      description: repaymentDescription(0, giver),
+    });
+    await store.recordZapIngest({
+      id: 'existing-manual-repayment-ingest',
+      createdAt: new Date(1),
+      receiptId,
+      noteEventId: null,
+      messageId,
+      outcome: 'indexed',
+      reason: null,
+      amountSats: 21,
+      receiptPubkey: PROVIDER_PUBKEY,
+      receipt: { tags: [] },
+    });
+
+    await expect(
+      settleInvoiceManually({
+        store,
+        auth,
+        now: () => 1_750,
+        paymentHash,
+        note: 'repayment receipt recovery race',
+      }),
+    ).resolves.toEqual({ ok: false, reason: 'duplicate' });
+    expect(await store.listZapIngests(10)).toHaveLength(1);
+  });
+
+  it('rejects a repayment when its payment hash is claimed without crediting it', async () => {
+    const store = new InMemoryMessageStore();
+    const auth = new InMemoryAuthStore();
+    const messageId = await seedStore({
+      store,
+      auth,
+      accountId: 'manual-author',
+      messageId: 'manual-message',
+    });
+    const giver = '11111111-1111-4111-8111-111111111111';
+    const paymentHash = 'b4'.repeat(32);
+    const receiptId = manualReceiptIdForPaymentHash(paymentHash);
+    await seedManualInvoice(store, paymentHash, {
+      amountSats: 21,
+      description: repaymentDescription(0, giver),
+    });
+    await store.claimZapPayment(paymentHash, 'foreign-receipt', new Date(1));
+    const settleRepayment = vi.spyOn(store, 'settleRepaymentPaymentLocked');
+
+    await expect(
+      settleInvoiceManually({
+        store,
+        auth,
+        now: () => 1_775,
+        paymentHash,
+        note: 'repayment payment-hash conflict',
+      }),
+    ).resolves.toEqual({ ok: false, reason: 'duplicate' });
+    expect(settleRepayment).toHaveBeenCalledWith(
+      paymentHash,
+      receiptId,
+      new Date(1_775),
+      {
+        kind: 'legacy',
+        messageId,
+        dayIndex: 0,
+        recipientAccountId: giver,
+        dueSats: 21,
+        paidAt: new Date(1_775),
+      },
+      false,
+    );
+    expect(await settleRepayment.mock.results[0]!.value).toBe(false);
+    expect((await store.getById(messageId))?.sats).toBe(0);
+    expect(await store.listRepayments(messageId)).toEqual([]);
+    expect(await store.listRepaymentParts(messageId)).toEqual([]);
+    expect(await store.getZapReceiptGift(receiptId)).toBeUndefined();
+    expect(await store.listZapIngests(10)).toEqual([]);
+    expect(await store.zapPaymentReceiptId(paymentHash)).toBe('foreign-receipt');
+  });
+
+  it('manual repayment settlement uses the survivor from the invoice read under lock', async () => {
+    const mergedSource = '11111111-1111-4111-8111-111111111111';
+    const mergeSurvivor = '22222222-2222-4222-8222-222222222222';
+    class MergedRepaymentStore extends InMemoryMessageStore {
+      lookups = 0;
+
+      override async findOkInvoiceByPaymentHash(
+        ...args: Parameters<InMemoryMessageStore['findOkInvoiceByPaymentHash']>
+      ): Promise<MessageInvoiceAttempt | undefined> {
+        const found = await super.findOkInvoiceByPaymentHash(...args);
+        this.lookups += 1;
+        return found === undefined
+          ? undefined
+          : {
+              ...found,
+              authorAccountId: this.lookups === 1 ? mergedSource : mergeSurvivor,
+            };
+      }
+    }
+    const store = new MergedRepaymentStore();
+    const auth = new InMemoryAuthStore();
+    const messageId = await seedStore({
+      store,
+      auth,
+      accountId: 'manual-author',
+      messageId: 'manual-message',
+    });
+    const paymentHash = 'b5'.repeat(32);
+    await seedManualInvoice(store, paymentHash, {
+      amountSats: 21,
+      description: repaymentDescription(0, mergedSource),
+    });
+
+    await expect(
+      settleInvoiceManually({
+        store,
+        auth,
+        now: () => 1_790,
+        paymentHash,
+        note: 'merge completed before settlement lock',
+      }),
+    ).resolves.toMatchObject({ ok: true, messageId, amountSats: 21 });
+    expect(store.lookups).toBe(2);
+    expect(await store.listRepayments(messageId)).toEqual([
+      {
+        dayIndex: 0,
+        recipientAccountId: mergeSurvivor,
+        dueSats: 21,
+        paidAt: new Date(1_790),
+      },
+    ]);
+  });
+
+  it('rejects a manual repayment that is no longer a repayment under the message lock', async () => {
+    class ChangedRepaymentInvoiceStore extends InMemoryMessageStore {
+      lookups = 0;
+
+      override async findOkInvoiceByPaymentHash(
+        ...args: Parameters<InMemoryMessageStore['findOkInvoiceByPaymentHash']>
+      ): Promise<MessageInvoiceAttempt | undefined> {
+        const found = await super.findOkInvoiceByPaymentHash(...args);
+        this.lookups += 1;
+        if (found === undefined || this.lookups === 1) {
+          return found;
+        }
+        return { ...found, description: null };
+      }
+    }
+    const store = new ChangedRepaymentInvoiceStore();
+    const auth = new InMemoryAuthStore();
+    await seedStore({
+      store,
+      auth,
+      accountId: 'manual-author',
+      messageId: 'manual-message',
+    });
+    const paymentHash = 'b6'.repeat(32);
+    await seedManualInvoice(store, paymentHash, {
+      amountSats: 21,
+      description: repaymentDescription(0, '33333333-3333-4333-8333-333333333333'),
+    });
+
+    await expect(
+      settleInvoiceManually({
+        store,
+        auth,
+        now: () => 1_800,
+        paymentHash,
+        note: 'locked invoice changed',
+      }),
+    ).resolves.toEqual({ ok: false, reason: 'invoice' });
+    expect(store.lookups).toBe(2);
+    expect(await store.zapPaymentReceiptId(paymentHash)).toBeUndefined();
+    expect(await store.listRepayments('manual-message')).toEqual([]);
+  });
+
+  it('records a repayment-part invoice as a paid part and does not raise the ask', async () => {
     const store = new InMemoryMessageStore();
     const auth = new InMemoryAuthStore();
     const messageId = await seedStore({
@@ -1373,7 +1871,7 @@ describe('manual invoice settlement', () => {
     const paymentHash = 'b2'.repeat(32);
     await seedManualInvoice(store, paymentHash, {
       amountSats: 21,
-      description: repaymentDescription(0, giver),
+      description: repaymentPartDescription(0, giver, 2, 21n, 30n),
     });
     const result = await settleInvoiceManually({
       store,
@@ -1390,11 +1888,17 @@ describe('manual invoice settlement', () => {
       resumed: false,
     });
     expect((await store.getById(messageId))?.sats).toBe(0);
-    expect(await store.listRepayments(messageId)).toEqual([
+    expect(await store.listRepayments(messageId)).toEqual([]);
+    expect(await store.listRepaymentParts(messageId)).toEqual([
       {
+        kind: 'part',
+        messageId,
         dayIndex: 0,
         recipientAccountId: giver,
-        dueSats: 21,
+        partIndex: 2,
+        units: 21n,
+        sats: 21,
+        shareUnits: 30n,
         paidAt: new Date(1_800),
       },
     ]);
@@ -1407,7 +1911,7 @@ describe('manual invoice settlement', () => {
         note: 'repayment settled by hand',
       }),
     ).resolves.toEqual({ ok: false, reason: 'duplicate' });
-    expect(await store.listRepayments(messageId)).toHaveLength(1);
+    expect(await store.listRepaymentParts(messageId)).toHaveLength(1);
   });
 
   it('settles with verified preimage, receipt evidence, notification, and gift reply', async () => {
@@ -1624,6 +2128,19 @@ describe('manual invoice settlement', () => {
       rulesAgreedAt: 1,
     });
     await verifyWallet(auth, 'eligible-payer', 'ada-eligible');
+    const mediaPostId = '77777777-7777-4777-8777-777777777777';
+    await store.create(
+      {
+        id: mediaPostId,
+        accountId: 'eligible-payer',
+        name: 'Ada',
+        text: 'Today',
+        createdAt: new Date(1_700),
+        hasPhoto: true,
+        ...unsignedNostrDefaults(),
+      },
+      { contentType: 'image/jpeg', bytes: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]) },
+    );
     const fundingStore = new InMemoryFundingStore([
       {
         accountId: 'eligible-payer',
@@ -1666,7 +2183,7 @@ describe('manual invoice settlement', () => {
     expect(spendPing.ping).toHaveBeenCalledTimes(1);
     expect(spendPing.ping).toHaveBeenCalledWith(
       'ada-eligible@example.test',
-      created?.id,
+      mediaPostId,
       'daily',
       'admitted',
     );
@@ -1679,6 +2196,7 @@ describe('manual invoice settlement', () => {
     async function settleGated(
       share: boolean,
       requiredFrom: string | null = '2026-10-29',
+      hasTodayMedia = true,
     ): Promise<{
       ping: ReturnType<typeof vi.fn>;
       createdId: string | undefined;
@@ -1708,6 +2226,21 @@ describe('manual invoice settlement', () => {
         rulesAgreedAt: 1,
       });
       await verifyWallet(auth, 'gated-payer', 'ada-gated');
+      const mediaPostId = '88888888-8888-4888-8888-888888888888';
+      if (hasTodayMedia) {
+        await store.create(
+          {
+            id: mediaPostId,
+            accountId: 'gated-payer',
+            name: 'Ada',
+            text: 'Today',
+            createdAt: new Date(GATE_NOW - 1),
+            hasPhoto: true,
+            ...unsignedNostrDefaults(),
+          },
+          { contentType: 'image/jpeg', bytes: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]) },
+        );
+      }
       if (share) {
         const payer = await auth.getAccount('gated-payer');
         await storeRecoveryShare(auth, 'gated-payer', payer!.sparkPubkey!);
@@ -1760,16 +2293,26 @@ describe('manual invoice settlement', () => {
     }
 
     it('pings an admitted payer with a recovery share', async () => {
-      const { ping, createdId } = await settleGated(true);
-      expect(ping).toHaveBeenCalledWith('ada-gated@example.test', createdId, 'daily', 'admitted');
+      const { ping } = await settleGated(true);
+      expect(ping).toHaveBeenCalledWith(
+        'ada-gated@example.test',
+        '88888888-8888-4888-8888-888888888888',
+        'daily',
+        'admitted',
+      );
     });
 
     it.each([
       ['the day before the start day', '2026-10-30'],
       ['an unset start day', null],
     ])('pings an admitted payer without a share on %s', async (_label, requiredFrom) => {
-      const { ping, createdId } = await settleGated(false, requiredFrom);
-      expect(ping).toHaveBeenCalledWith('ada-gated@example.test', createdId, 'daily', 'admitted');
+      const { ping } = await settleGated(false, requiredFrom);
+      expect(ping).toHaveBeenCalledWith(
+        'ada-gated@example.test',
+        '88888888-8888-4888-8888-888888888888',
+        'daily',
+        'admitted',
+      );
     });
 
     it('skips an admitted payer without a recovery share as not eligible', async () => {
@@ -1777,6 +2320,14 @@ describe('manual invoice settlement', () => {
       expect(ping).not.toHaveBeenCalled();
       expect(events).toContainEqual(
         expect.objectContaining({ event: 'spend.ping.skipped', reason: 'not_eligible' }),
+      );
+    });
+
+    it('skips an eligible compose payer without a media post today', async () => {
+      const { ping, events } = await settleGated(true, '2026-10-29', false);
+      expect(ping).not.toHaveBeenCalled();
+      expect(events).toContainEqual(
+        expect.objectContaining({ event: 'spend.ping.skipped', reason: 'media_post' }),
       );
     });
   });
@@ -2000,6 +2551,7 @@ describe('manual invoice settlement', () => {
     });
     const limiter = new PostRateLimiter();
     vi.spyOn(limiter, 'allow').mockReturnValue(false);
+    const patches = vi.spyOn(store, 'updateZapReceiptGift');
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const result = await settleInvoiceManually({
       store,
@@ -2015,6 +2567,14 @@ describe('manual invoice settlement', () => {
     expect((await store.listLatest(20)).filter((row) => row.accountId === 'manual-payer')).toEqual(
       [],
     );
+    // A refused reply never sets the payer first and clears it again: that pair
+    // of writes repeated on every later ingest pass.
+    expect(patches.mock.calls.map(([, patch]) => patch.payerAccountId)).toEqual([null]);
+    const receiptId = patches.mock.calls[0]?.[0] ?? '';
+    expect(await store.getZapReceiptGift(receiptId)).toMatchObject({
+      payerAccountId: null,
+      comment: 'Rate limited',
+    });
   });
 
   it('still creates a platform-note post when notify or spendPing throw', async () => {
@@ -2668,7 +3228,7 @@ describe('manual invoice settlement', () => {
     });
   });
 
-  it('resumes a half-recorded settle on a note hidden in the meantime without notifying', async () => {
+  it('does not expose a half-recorded manual settle when indexed fiat persistence fails', async () => {
     const paymentHash = '3a'.repeat(32);
     class FailOnceIngestStore extends InMemoryMessageStore {
       failIngest = true;
@@ -2702,39 +3262,30 @@ describe('manual invoice settlement', () => {
       rulesAgreedAt: null,
     });
     await seedManualInvoice(store, paymentHash);
-    const notifications = new InMemoryNotificationStore();
     const args = {
       store,
       auth,
       now: () => 2_000,
       paymentHash,
       note: 'wallet evidence',
-      notificationStore: notifications,
     };
 
     await expect(settleInvoiceManually(args)).rejects.toThrow('ingest persist boom');
-    await store.markDeleted('manual-message', new Date(3_000), 'moderator');
+    expect(
+      await store.getZapReceiptGift(manualReceiptIdForPaymentHash(paymentHash)),
+    ).toBeUndefined();
+    expect((await store.getById('manual-message'))?.sats).toBe(0);
 
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    await expect(settleInvoiceManually(args)).resolves.toMatchObject({ ok: true, resumed: true });
-    // The gift-reply is not even attempted on a hidden note (an attempt would log a failure).
-    const resumeEvents = loggedEvents(warn).map((event) => event['event']);
-    warn.mockRestore();
-    expect(resumeEvents).toContain('nostr.zap.settled_manually');
-    expect(resumeEvents).not.toContain('nostr.zap.gift_reply.failed');
+    await expect(settleInvoiceManually(args)).resolves.toMatchObject({ ok: true, resumed: false });
     expect((await store.getById('manual-message'))?.sats).toBe(210_000);
     expect(
       (await store.listIndexedZapIngests()).filter(
         (row) => row.receiptId === manualReceiptIdForPaymentHash(paymentHash),
       ),
     ).toHaveLength(1);
-    expect(await store.listReplies('manual-message')).toEqual([]);
-    for (const account of await auth.listAccounts()) {
-      expect(await notifications.listByRecipient(account.id, 10)).toEqual([]);
-    }
   });
 
-  it('propagates a failed ingest write and resumes without crediting twice', async () => {
+  it('propagates a failed atomic ingest write and credits once on retry', async () => {
     const paymentHash = '39'.repeat(32);
     class FailingIngestStore extends InMemoryMessageStore {
       receiptCalls = 0;
@@ -2775,7 +3326,7 @@ describe('manual invoice settlement', () => {
     };
 
     await expect(settleInvoiceManually(args)).rejects.toThrow('ingest persist boom');
-    expect((await store.getById('manual-message'))?.sats).toBe(210_000);
+    expect((await store.getById('manual-message'))?.sats).toBe(0);
     expect(await store.listZapIngests(10)).toEqual([]);
 
     await expect(settleInvoiceManually(args)).resolves.toEqual({
@@ -2783,9 +3334,9 @@ describe('manual invoice settlement', () => {
       receiptId: manualReceiptIdForPaymentHash(paymentHash),
       messageId: 'manual-message',
       amountSats: 210_000,
-      resumed: true,
+      resumed: false,
     });
-    expect(store.receiptCalls).toBe(1);
+    expect(store.receiptCalls).toBe(2);
     expect((await store.getById('manual-message'))?.sats).toBe(210_000);
     expect(
       (await store.listZapIngests(10)).some(
@@ -2795,7 +3346,7 @@ describe('manual invoice settlement', () => {
     ).toBe(true);
   });
 
-  it('keeps settlement successful when payer lookup throws after crediting', async () => {
+  it('keeps settlement successful when payer lookup throws before crediting', async () => {
     class ThrowingPayerAuthStore extends InMemoryAuthStore {
       override getAccount(id: string): Promise<Account | undefined> {
         if (id === 'manual-payer') {
@@ -2902,6 +3453,403 @@ describe('manual invoice settlement', () => {
 });
 
 describe('indexZapReceipt', () => {
+  it('logs and suppresses a rejected-decision persistence failure', async () => {
+    class FailingDecisionStore extends InMemoryMessageStore {
+      override recordZapIngest(): Promise<void> {
+        return Promise.reject(new Error('decision write failed'));
+      }
+    }
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(
+      indexZapReceipt({
+        store: new FailingDecisionStore(),
+        messageId: 'm-rejected-decision',
+        receipt: { id: 'r-rejected-decision', pubkey: 'bb'.repeat(32), tags: [] },
+        providerPubkey: PROVIDER_PUBKEY,
+        amountSats: 21,
+      }),
+    ).resolves.toBe(false);
+
+    expect(loggedEvents(warn)).toContainEqual(
+      expect.objectContaining({ event: 'nostr.zap.ingest.record_failed' }),
+    );
+    warn.mockRestore();
+  });
+
+  it('claims the payment hash after taking the message lock and credits under that lock', async () => {
+    const store = new InMemoryMessageStore();
+    const row = await store.create({
+      id: 'm-locked-settlement',
+      accountId: 'acc',
+      name: 'Ada',
+      text: 'hi',
+      createdAt: new Date('2026-08-28T00:00:00.000Z'),
+      hasPhoto: false,
+      ...unsignedNostrDefaults(),
+    });
+    const order: string[] = [];
+    const withMessageLock = store.withMessageLock.bind(store);
+    const claimZapPayment = store.claimZapPayment.bind(store);
+    const recordZapReceipt = store.recordZapReceipt.bind(store);
+    vi.spyOn(store, 'withMessageLock').mockImplementation((messageId, run) => {
+      order.push('lock');
+      return withMessageLock(messageId, async (locked) => {
+        order.push('locked');
+        return run(locked);
+      });
+    });
+    vi.spyOn(store, 'claimZapPayment').mockImplementation((...args) => {
+      order.push('claim');
+      return claimZapPayment(...args);
+    });
+    const record = vi.spyOn(store, 'recordZapReceipt').mockImplementation((...args) => {
+      order.push('record');
+      return recordZapReceipt(...args);
+    });
+
+    const ok = await indexZapReceipt({
+      store,
+      messageId: row.id,
+      receipt: { id: 'r-locked-settlement', pubkey: PROVIDER_PUBKEY, tags: [] },
+      providerPubkey: PROVIDER_PUBKEY,
+      amountSats: 21,
+      paymentHash: '20'.repeat(32),
+    });
+
+    expect(ok).toBe(true);
+    expect(order).toEqual(['lock', 'locked', 'claim', 'record']);
+    expect(record).toHaveBeenCalledWith(
+      'r-locked-settlement',
+      row.id,
+      21,
+      { usd: '0.01', chf: null, eur: null, php: null },
+      true,
+      expect.objectContaining({
+        ingest: expect.objectContaining({
+          receiptId: 'r-locked-settlement',
+          outcome: 'indexed',
+        }),
+      }),
+    );
+    expect((await store.getById(row.id))?.sats).toBe(21);
+
+    expect(
+      await indexZapReceipt({
+        store,
+        messageId: row.id,
+        receipt: { id: 'r-locked-settlement', pubkey: PROVIDER_PUBKEY, tags: [] },
+        providerPubkey: PROVIDER_PUBKEY,
+        amountSats: 21,
+        paymentHash: '20'.repeat(32),
+      }),
+    ).toBe(false);
+    expect(record).toHaveBeenCalledTimes(2);
+    expect((await store.getById(row.id))?.sats).toBe(21);
+    expect(await store.listZapIngests(2)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          receiptId: 'r-locked-settlement',
+          outcome: 'indexed',
+          reason: null,
+        }),
+        expect.objectContaining({
+          receiptId: 'r-locked-settlement',
+          outcome: 'rejected',
+          reason: 'duplicate',
+        }),
+      ]),
+    );
+  });
+
+  it('attributes an indexed receipt to the survivor read after the message lock', async () => {
+    class MergedInvoiceStore extends InMemoryMessageStore {
+      lookups = 0;
+
+      override async findOkInvoiceByPaymentHash(
+        ...args: Parameters<InMemoryMessageStore['findOkInvoiceByPaymentHash']>
+      ): Promise<MessageInvoiceAttempt | undefined> {
+        const found = await super.findOkInvoiceByPaymentHash(...args);
+        this.lookups += 1;
+        if (found === undefined) {
+          return undefined;
+        }
+        return {
+          ...found,
+          payerAccountId: this.lookups === 1 ? 'merged-source' : 'merge-survivor',
+          heart: this.lookups > 1,
+          fiatPinned: true,
+          amountUsd: this.lookups === 1 ? '1.00' : '2.00',
+        };
+      }
+    }
+    const store = new MergedInvoiceStore();
+    const messageId = 'm-merge-before-receipt-lock';
+    const paymentHash = '25'.repeat(32);
+    await store.create({
+      id: messageId,
+      accountId: 'author',
+      name: 'Ada',
+      text: 'loan',
+      createdAt: new Date('2026-11-13T00:00:00.000Z'),
+      hasPhoto: false,
+      ...unsignedNostrDefaults(),
+      goalSats: 100,
+      goalRepayable: true,
+    });
+    await store.recordInvoiceAttempt({
+      id: 'inv-merge-before-receipt-lock',
+      createdAt: new Date('2026-11-13T00:00:00.000Z'),
+      messageId,
+      payerAccountId: 'merged-source',
+      authorAccountId: 'author',
+      amountSats: 21,
+      lightningAddress: null,
+      zapRequest: { content: 'merged gift' },
+      result: 'ok',
+      httpStatus: 200,
+      pr: 'lnbc-merge-before-receipt-lock',
+      paymentHash,
+      description: null,
+      descriptionHash: null,
+      isNip57Invoice: true,
+      lnurlResponse: null,
+      fiatPinned: true,
+      amountUsd: '1.00',
+    });
+    expect((await store.findOkInvoiceByPaymentHash(paymentHash))?.payerAccountId).toBe(
+      'merged-source',
+    );
+
+    await expect(
+      indexZapReceipt({
+        store,
+        messageId,
+        receipt: { id: 'r-merge-before-receipt-lock', pubkey: PROVIDER_PUBKEY, tags: [] },
+        providerPubkey: PROVIDER_PUBKEY,
+        amountSats: 21,
+        paymentHash,
+        fiat: null,
+        rereadInvoice: true,
+      }),
+    ).resolves.toBe(true);
+
+    expect(store.lookups).toBe(2);
+    expect(await store.getZapReceiptGift('r-merge-before-receipt-lock')).toMatchObject({
+      payerAccountId: 'merge-survivor',
+    });
+    expect((await store.getById(messageId))?.amountUsd).toBe('2.00');
+    expect(await store.listZapReceiptsAwaitingGiftReply(10)).toEqual([]);
+  });
+
+  it('does not use a locked invoice that belongs to another message', async () => {
+    const store = new InMemoryMessageStore();
+    for (const id of ['m-locked-target', 'm-locked-other']) {
+      await store.create({
+        id,
+        accountId: 'author',
+        name: 'Ada',
+        text: id,
+        createdAt: new Date('2026-11-13T00:00:00.000Z'),
+        hasPhoto: false,
+        ...unsignedNostrDefaults(),
+      });
+    }
+    const paymentHash = '26'.repeat(32);
+    await store.recordInvoiceAttempt({
+      id: 'inv-locked-other',
+      createdAt: new Date('2026-11-13T00:00:00.000Z'),
+      messageId: 'm-locked-other',
+      payerAccountId: 'wrong-payer',
+      authorAccountId: 'author',
+      amountSats: 21,
+      lightningAddress: null,
+      zapRequest: null,
+      result: 'ok',
+      httpStatus: 200,
+      pr: 'lnbc-locked-other',
+      paymentHash,
+      description: null,
+      descriptionHash: null,
+      isNip57Invoice: true,
+      lnurlResponse: null,
+    });
+
+    await expect(
+      indexZapReceipt({
+        store,
+        messageId: 'm-locked-target',
+        receipt: { id: 'r-locked-target', pubkey: PROVIDER_PUBKEY, tags: [] },
+        providerPubkey: PROVIDER_PUBKEY,
+        amountSats: 21,
+        paymentHash,
+        payerAccountId: 'fallback-payer',
+        fiat: null,
+        rereadInvoice: true,
+      }),
+    ).resolves.toBe(true);
+
+    expect(await store.getZapReceiptGift('r-locked-target')).toMatchObject({
+      payerAccountId: 'fallback-payer',
+    });
+  });
+
+  it('keeps close behind the locked payer and fiat receipt snapshot', async () => {
+    let releaseCredit = (): void => undefined;
+    const creditGate = new Promise<void>((resolve) => {
+      releaseCredit = resolve;
+    });
+    let creditStored = (): void => undefined;
+    const started = new Promise<void>((resolve) => {
+      creditStored = resolve;
+    });
+    class PausedCreditStore extends InMemoryMessageStore {
+      override async recordZapReceipt(
+        ...args: Parameters<InMemoryMessageStore['recordZapReceipt']>
+      ): Promise<boolean> {
+        const added = await super.recordZapReceipt(...args);
+        if (args[0] === 'r-atomic-close') {
+          creditStored();
+          await creditGate;
+        }
+        return added;
+      }
+    }
+    const store = new PausedCreditStore();
+    const row = await store.create({
+      id: 'm-atomic-close',
+      accountId: 'author',
+      name: 'Ada',
+      text: 'loan',
+      createdAt: new Date('2026-11-12T00:00:00.000Z'),
+      hasPhoto: false,
+      ...unsignedNostrDefaults(),
+      goalSats: 100,
+      goalRepayable: true,
+      goalTermDays: 1,
+      goalFundedAt: null,
+      goalCurrency: 'USD',
+      goalAmount: '1.00',
+    });
+    const indexing = indexZapReceipt({
+      store,
+      messageId: row.id,
+      receipt: { id: 'r-atomic-close', pubkey: PROVIDER_PUBKEY, tags: [] },
+      providerPubkey: PROVIDER_PUBKEY,
+      amountSats: 21,
+      paymentHash: '24'.repeat(32),
+      payerAccountId: 'giver',
+      fiat: { usd: '0.21', chf: null, eur: null, php: null },
+    });
+    await started;
+
+    let closeEntered = false;
+    const closeSnapshot = store.withMessageLock(row.id, async (locked) => {
+      closeEntered = true;
+      const closed = await locked.closeCredit(row.id, new Date('2026-11-12T12:00:00.000Z'), true);
+      return { closed, payers: await locked.previewCreditPayerSnapshot(row.id, 'USD') };
+    });
+    await Promise.resolve();
+    const enteredBeforeRelease = closeEntered;
+
+    releaseCredit();
+    await expect(indexing).resolves.toBe(true);
+    expect(enteredBeforeRelease).toBe(false);
+    await expect(closeSnapshot).resolves.toMatchObject({
+      closed: { fundedAt: expect.any(Date), closedAt: expect.any(Date) },
+      payers: [{ accountId: 'giver', sats: 21, units: 21n }],
+    });
+  });
+
+  it('does not credit a payment hash claimed by another receipt', async () => {
+    const store = new InMemoryMessageStore();
+    const row = await store.create({
+      id: 'm-foreign-settlement',
+      accountId: 'acc',
+      name: 'Ada',
+      text: 'hi',
+      createdAt: new Date('2026-08-28T00:00:00.000Z'),
+      hasPhoto: false,
+      ...unsignedNostrDefaults(),
+    });
+    const paymentHash = '21'.repeat(32);
+    await store.claimZapPayment(paymentHash, 'another-receipt', new Date(0));
+    const record = vi.spyOn(store, 'recordZapReceipt');
+
+    const ok = await indexZapReceipt({
+      store,
+      messageId: row.id,
+      receipt: { id: 'r-foreign-settlement', pubkey: PROVIDER_PUBKEY, tags: [] },
+      providerPubkey: PROVIDER_PUBKEY,
+      amountSats: 21,
+      paymentHash,
+    });
+
+    expect(ok).toBe(false);
+    expect(record).not.toHaveBeenCalled();
+    expect((await store.getById(row.id))?.sats).toBe(0);
+    expect((await store.listZapIngests(1))[0]?.reason).toBe('settled');
+  });
+
+  it('returns false for rejected settlements with and without a locked payer id', async () => {
+    const results: boolean[] = [];
+
+    for (const [index, lockedPayerAccountId] of ['locked-payer', undefined].entries()) {
+      const store = new InMemoryMessageStore();
+      const messageId = `m-rejected-locked-payer-${index}`;
+      const paymentHash = `${27 + index}`.repeat(32);
+      await store.create({
+        id: messageId,
+        accountId: 'author',
+        name: 'Ada',
+        text: 'hi',
+        createdAt: new Date('2026-11-13T00:00:00.000Z'),
+        hasPhoto: false,
+        ...unsignedNostrDefaults(),
+      });
+      if (lockedPayerAccountId !== undefined) {
+        await store.recordInvoiceAttempt({
+          id: 'inv-rejected-locked-payer',
+          createdAt: new Date('2026-11-13T00:00:00.000Z'),
+          messageId,
+          payerAccountId: lockedPayerAccountId,
+          authorAccountId: 'author',
+          amountSats: 21,
+          lightningAddress: null,
+          zapRequest: null,
+          result: 'ok',
+          httpStatus: 200,
+          pr: 'lnbc-rejected-locked-payer',
+          paymentHash,
+          description: null,
+          descriptionHash: null,
+          isNip57Invoice: true,
+          lnurlResponse: null,
+        });
+      }
+      await store.claimZapPayment(paymentHash, 'another-receipt', new Date(0));
+
+      results.push(
+        await indexZapReceipt({
+          store,
+          messageId,
+          receipt: {
+            id: `r-rejected-locked-payer-${index}`,
+            pubkey: PROVIDER_PUBKEY,
+            tags: [],
+          },
+          providerPubkey: PROVIDER_PUBKEY,
+          amountSats: 21,
+          paymentHash,
+          fiat: null,
+          rereadInvoice: true,
+        }),
+      );
+    }
+
+    expect(results).toEqual([false, false]);
+  });
+
   it('adds sats when the provider pubkey matches', async () => {
     const store = new InMemoryMessageStore();
     const row = await store.create({
@@ -2932,9 +3880,7 @@ describe('indexZapReceipt', () => {
       });
   }
 
-  it('the omitted snapshot stays null on the zapped note and the ingest row', async () => {
-    let spotCalls = 0;
-    let rateCalls = 0;
+  it('freezes spot crosses onto the zapped note and the ingest row', async () => {
     const store = new InMemoryMessageStore();
     const row = await store.create({
       id: 'm-spot',
@@ -2951,32 +3897,20 @@ describe('indexZapReceipt', () => {
       receipt: { id: 'r-spot', pubkey: PROVIDER_PUBKEY, tags: [] },
       providerPubkey: PROVIDER_PUBKEY,
       amountSats: 1000,
-      fetchImpl: async () => {
-        spotCalls += 1;
-        return spotFetch('100000')('https://example.invalid');
-      },
+      fetchImpl: spotFetch('100000'),
       now: () => Date.parse('2026-06-01T12:00:00.000Z'),
-      fiatRates: {
-        ensureDays: async () => {
-          rateCalls += 1;
-          return new Map([['2026-06-01', { CHF: '0.80', EUR: '0.90', PHP: '50' }]]);
-        },
-      },
+      fiatRates: new InMemoryFiatStore({
+        '2026-06-01': { CHF: '0.80', EUR: '0.90', PHP: '50' },
+      }),
     });
     expect(ok).toBe(true);
-    expect((await store.getById(row.id))?.amountUsd).toBeNull();
-    expect((await store.getById(row.id))?.amountChf).toBeNull();
-    expect((await store.getById(row.id))?.amountEur).toBeNull();
-    expect((await store.getById(row.id))?.amountPhp).toBeNull();
-    expect((await store.listZapIngests(5))[0]?.amountUsd).toBeNull();
-    expect((await store.listZapIngests(5))[0]?.amountChf).toBeNull();
-    expect(spotCalls).toBe(0);
-    expect(rateCalls).toBe(0);
+    expect((await store.getById(row.id))?.amountUsd).toBe('1.00');
+    expect((await store.getById(row.id))?.amountChf).toBe('0.80');
+    expect((await store.listZapIngests(5))[0]?.amountUsd).toBe('1.00');
+    expect((await store.listZapIngests(5))[0]?.amountChf).toBe('0.80');
   });
 
-  it('the omitted snapshot stays null when the rate book has no day', async () => {
-    let spotCalls = 0;
-    let rateCalls = 0;
+  it('freezes USD with empty crosses when the rate book has no day', async () => {
     const store = new InMemoryMessageStore();
     const row = await store.create({
       id: 'm-empty-cross',
@@ -2993,28 +3927,16 @@ describe('indexZapReceipt', () => {
       receipt: { id: 'r-empty-cross', pubkey: PROVIDER_PUBKEY, tags: [] },
       providerPubkey: PROVIDER_PUBKEY,
       amountSats: 1000,
-      fetchImpl: async () => {
-        spotCalls += 1;
-        return spotFetch('100000')('https://example.invalid');
-      },
+      fetchImpl: spotFetch('100000'),
       now: () => Date.parse('2026-06-01T12:00:00.000Z'),
-      fiatRates: {
-        ensureDays: async () => {
-          rateCalls += 1;
-          return new Map();
-        },
-      },
+      fiatRates: new InMemoryFiatStore(),
     });
     expect(ok).toBe(true);
-    expect((await store.getById(row.id))?.amountUsd).toBeNull();
+    expect((await store.getById(row.id))?.amountUsd).toBe('1.00');
     expect((await store.getById(row.id))?.amountChf).toBeNull();
-    expect(spotCalls).toBe(0);
-    expect(rateCalls).toBe(0);
   });
 
-  it('the omitted snapshot stays null when ensureDays throws', async () => {
-    let spotCalls = 0;
-    let rateCalls = 0;
+  it('still freezes USD when ensureDays throws', async () => {
     const store = new InMemoryMessageStore();
     const row = await store.create({
       id: 'm-fx-down',
@@ -3031,22 +3953,16 @@ describe('indexZapReceipt', () => {
       receipt: { id: 'r-fx-down', pubkey: PROVIDER_PUBKEY, tags: [] },
       providerPubkey: PROVIDER_PUBKEY,
       amountSats: 1000,
-      fetchImpl: async () => {
-        spotCalls += 1;
-        return spotFetch('100000')('https://example.invalid');
-      },
+      fetchImpl: spotFetch('100000'),
       fiatRates: {
         ensureDays: async () => {
-          rateCalls += 1;
           throw new Error('frankfurter down');
         },
       },
     });
     expect(ok).toBe(true);
-    expect((await store.getById(row.id))?.amountUsd).toBeNull();
+    expect((await store.getById(row.id))?.amountUsd).toBe('1.00');
     expect((await store.getById(row.id))?.amountChf).toBeNull();
-    expect(spotCalls).toBe(0);
-    expect(rateCalls).toBe(0);
   });
 
   it('indexes the zap with null fiat when the spot text cannot be priced', async () => {
@@ -3230,6 +4146,61 @@ describe('indexOpenZapReceipts', () => {
       first.requestId,
     );
     expect(await store.getZapReceiptGift('external-receipt-two')).toMatchObject({
+      payerPubkey: null,
+      zapRequestId: null,
+      giftReplyId: null,
+    });
+  });
+
+  it('credits the sats of a zap signed by a retired member key (KEK rotation) without an outside zapper', async () => {
+    const fixture = externalZapFixture({
+      receiptId: 'retired-key-live-receipt',
+      bolt11: 'lnbc-retired-key-live',
+      createdAt: 1_800_000_000,
+    });
+    class RetiredSignerAuthStore extends InMemoryAuthStore {
+      readonly retiredLookups: string[] = [];
+
+      override async isRetiredNostrPubkey(pubkey: string): Promise<boolean> {
+        this.retiredLookups.push(pubkey);
+        return pubkey === fixture.pubkey;
+      }
+    }
+    const store = new InMemoryMessageStore();
+    const auth = new RetiredSignerAuthStore();
+    const parentId = await seedStore({
+      store,
+      auth,
+      accountId: 'retired-key-live-author',
+      lightningAddress: 'retired-key-live-author@example.com',
+      messageId: 'retired-key-live-parent',
+    });
+    mockedDecode.mockReturnValue({ paymentHash: '98'.repeat(32), amountMsat: 21_000 });
+    mockedInspect.mockReturnValue({
+      paymentHash: '98'.repeat(32),
+      amountMsat: 21_000,
+      description: null,
+      descriptionHash: fixture.descriptionHash,
+      expirySeconds: null,
+    });
+    const querier = new RecordingQuerier();
+    querier.events = [fixture.receipt];
+    await ingest({
+      store,
+      auth,
+      querier,
+      urls: URLS,
+      timeoutMs: 50,
+      now: () => 1_700_000_200_000,
+      fetchImpl: lnurlFetch(PROVIDER_PUBKEY),
+      fiatRates: new InMemoryFiatStore(),
+    });
+    expect(auth.retiredLookups).toContain(fixture.pubkey);
+    expect((await store.getById(parentId))?.sats).toBe(21);
+    expect(await store.listZapperPubkeys()).toEqual([]);
+    expect(await store.listReplies(parentId)).toEqual([]);
+    expect(await store.getZapReceiptGift('retired-key-live-receipt')).toMatchObject({
+      payerAccountId: null,
       payerPubkey: null,
       zapRequestId: null,
       giftReplyId: null,
@@ -4807,7 +5778,7 @@ describe('indexOpenZapReceipts', () => {
     ).toBe(true);
   });
 
-  it('keeps a real-receipt claim after its indexed ingest write fails', async () => {
+  it('does not expose a real-receipt credit when its locked indexed ingest write fails', async () => {
     class FailingReceiptIngestStore extends InMemoryMessageStore {
       failReceiptIngest = true;
 
@@ -4854,20 +5825,19 @@ describe('indexOpenZapReceipts', () => {
     };
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     await ingest(args);
-    expect((await store.getById('manual-message'))?.sats).toBe(21);
+    expect((await store.getById('manual-message'))?.sats).toBe(0);
     expect(await store.listZapIngests(10)).toEqual([]);
 
     await ingest(args);
     warn.mockRestore();
     expect((await store.getById('manual-message'))?.sats).toBe(21);
-    expect(
-      (await store.listZapIngests(10)).some(
-        (row) =>
-          row.receiptId === 'real-receipt-ingest-failure' &&
-          row.outcome === 'rejected' &&
-          row.reason === 'duplicate',
-      ),
-    ).toBe(true);
+    expect(await store.listZapIngests(10)).toEqual([
+      expect.objectContaining({
+        receiptId: 'real-receipt-ingest-failure',
+        outcome: 'indexed',
+        reason: null,
+      }),
+    ]);
 
     await expect(
       settleInvoiceManually({
@@ -5030,7 +6000,7 @@ describe('indexOpenZapReceipts', () => {
     });
     await base.recordZapReceipt('r-known-dup', messageId, 21, null);
     let getByEventIdCalls = 0;
-    const store = {
+    const store: MessageStore = {
       listLatest: (limit: number) => base.listLatest(limit),
       listFeed: (query: MessageFeedQuery) => base.listFeed(query),
       listDebug: (limit: number) => base.listDebug(limit),
@@ -5038,6 +6008,7 @@ describe('indexOpenZapReceipts', () => {
       listHidden: (limit: number) => base.listHidden(limit),
       listIdsByPrefix: (prefix: string) => base.listIdsByPrefix(prefix),
       listPlaces: (limit: number) => base.listPlaces(limit),
+      listShopPins: (limit: number) => base.listShopPins(limit),
       listLiveAssignedShops: () => base.listLiveAssignedShops(),
       listDirectChildren: (parentId: string) => base.listDirectChildren(parentId),
       listChildIds: (parentId: string) => base.listChildIds(parentId),
@@ -5143,11 +6114,29 @@ describe('indexOpenZapReceipts', () => {
       addReceivedSats: (...args: Parameters<InMemoryMessageStore['addReceivedSats']>) =>
         base.addReceivedSats(...args),
       listCreditPayers: (messageId: string) => base.listCreditPayers(messageId),
+      previewCreditPayerSnapshot: (
+        ...args: Parameters<InMemoryMessageStore['previewCreditPayerSnapshot']>
+      ) => base.previewCreditPayerSnapshot(...args),
       sumUnassignedCreditSats: (messageId: string) => base.sumUnassignedCreditSats(messageId),
       listRepayments: (messageId: string) => base.listRepayments(messageId),
       listLoanLedger: (accountId: string) => base.listLoanLedger(accountId),
       markRepaymentPaid: (row: Parameters<InMemoryMessageStore['markRepaymentPaid']>[0]) =>
         base.markRepaymentPaid(row),
+      listRepaymentParts: (messageId: string) => base.listRepaymentParts(messageId),
+      withAccountLocks: (accountIds, run) => base.withAccountLocks(accountIds, run),
+      withMessageLock: (messageId, run) => base.withMessageLock(messageId, run),
+      withRepaymentLock: (messageId, dayIndex, recipientAccountId, run) =>
+        base.withRepaymentLock(messageId, dayIndex, recipientAccountId, run),
+      markRepaymentPartPaid: (...args: Parameters<InMemoryMessageStore['markRepaymentPartPaid']>) =>
+        base.markRepaymentPartPaid(...args),
+      isClaimOnlyRepaymentInvoice: (paymentHash, identity) =>
+        base.isClaimOnlyRepaymentInvoice(paymentHash, identity),
+      settleRepaymentPayment: (paymentHash, receiptEventId, claimedAt, settlement) =>
+        base.settleRepaymentPayment(paymentHash, receiptEventId, claimedAt, settlement),
+      settleRepaymentPaymentLocked: (paymentHash, receiptEventId, claimedAt, settlement) =>
+        base.settleRepaymentPaymentLocked(paymentHash, receiptEventId, claimedAt, settlement),
+      closeCredit: (...args: Parameters<InMemoryMessageStore['closeCredit']>) =>
+        base.closeCredit(...args),
       claimZapPayment: (...args: Parameters<InMemoryMessageStore['claimZapPayment']>) =>
         base.claimZapPayment(...args),
       zapPaymentReceiptId: (hash: string) => base.zapPaymentReceiptId(hash),
@@ -5158,6 +6147,8 @@ describe('indexOpenZapReceipts', () => {
       heartStats: (ids: readonly string[], viewer: string | null) => base.heartStats(ids, viewer),
       heartSenders: (id: string) => base.heartSenders(id),
       listInvoiceAttempts: (limit: number) => base.listInvoiceAttempts(limit),
+      listInvoiceAttemptsForMessage: (messageId: string) =>
+        base.listInvoiceAttemptsForMessage(messageId),
       listRecentOkInvoiceAttempts: (since: Date, limit: number) =>
         base.listRecentOkInvoiceAttempts(since, limit),
       recordZapIngest: (...args: Parameters<InMemoryMessageStore['recordZapIngest']>) =>
@@ -5201,6 +6192,7 @@ describe('indexOpenZapReceipts', () => {
         base.listInvoiceAttemptsForPayer(payerAccountId),
       listIndexedZapIngests: () => base.listIndexedZapIngests(),
       listAuthoredMessages: (accountId: string) => base.listAuthoredMessages(accountId),
+      listFundedCredits: () => base.listFundedCredits(),
       listOpenConversationZapEventIds: () => base.listOpenConversationZapEventIds(),
       replacePhotos: (...args: Parameters<InMemoryMessageStore['replacePhotos']>) =>
         base.replacePhotos(...args),
@@ -5320,7 +6312,7 @@ describe('indexOpenZapReceipts', () => {
         lightningAddress: 'zap-remember-fail@example.com',
       });
       let ingestCalls = 0;
-      const store = {
+      const store: MessageStore = {
         listLatest: (limit: number) => base.listLatest(limit),
         listFeed: (query: MessageFeedQuery) => base.listFeed(query),
         listDebug: (limit: number) => base.listDebug(limit),
@@ -5328,6 +6320,7 @@ describe('indexOpenZapReceipts', () => {
         listHidden: (limit: number) => base.listHidden(limit),
         listIdsByPrefix: (prefix: string) => base.listIdsByPrefix(prefix),
         listPlaces: (limit: number) => base.listPlaces(limit),
+        listShopPins: (limit: number) => base.listShopPins(limit),
         listLiveAssignedShops: () => base.listLiveAssignedShops(),
         listDirectChildren: (parentId: string) => base.listDirectChildren(parentId),
         listChildIds: (parentId: string) => base.listChildIds(parentId),
@@ -5432,11 +6425,30 @@ describe('indexOpenZapReceipts', () => {
         addReceivedSats: (...args: Parameters<InMemoryMessageStore['addReceivedSats']>) =>
           base.addReceivedSats(...args),
         listCreditPayers: (messageId: string) => base.listCreditPayers(messageId),
+        previewCreditPayerSnapshot: (
+          ...args: Parameters<InMemoryMessageStore['previewCreditPayerSnapshot']>
+        ) => base.previewCreditPayerSnapshot(...args),
         sumUnassignedCreditSats: (messageId: string) => base.sumUnassignedCreditSats(messageId),
         listRepayments: (messageId: string) => base.listRepayments(messageId),
         listLoanLedger: (accountId: string) => base.listLoanLedger(accountId),
         markRepaymentPaid: (row: Parameters<InMemoryMessageStore['markRepaymentPaid']>[0]) =>
           base.markRepaymentPaid(row),
+        listRepaymentParts: (messageId: string) => base.listRepaymentParts(messageId),
+        withAccountLocks: (accountIds, run) => base.withAccountLocks(accountIds, () => run(store)),
+        withMessageLock: (messageId, run) => base.withMessageLock(messageId, () => run(store)),
+        withRepaymentLock: (messageId, dayIndex, recipientAccountId, run) =>
+          base.withRepaymentLock(messageId, dayIndex, recipientAccountId, run),
+        markRepaymentPartPaid: (
+          ...args: Parameters<InMemoryMessageStore['markRepaymentPartPaid']>
+        ) => base.markRepaymentPartPaid(...args),
+        isClaimOnlyRepaymentInvoice: (paymentHash, identity) =>
+          base.isClaimOnlyRepaymentInvoice(paymentHash, identity),
+        settleRepaymentPayment: (paymentHash, receiptEventId, claimedAt, settlement) =>
+          base.settleRepaymentPayment(paymentHash, receiptEventId, claimedAt, settlement),
+        settleRepaymentPaymentLocked: (paymentHash, receiptEventId, claimedAt, settlement) =>
+          base.settleRepaymentPaymentLocked(paymentHash, receiptEventId, claimedAt, settlement),
+        closeCredit: (...args: Parameters<InMemoryMessageStore['closeCredit']>) =>
+          base.closeCredit(...args),
         claimZapPayment: (...args: Parameters<InMemoryMessageStore['claimZapPayment']>) =>
           base.claimZapPayment(...args),
         zapPaymentReceiptId: (hash: string) => base.zapPaymentReceiptId(hash),
@@ -5447,6 +6459,8 @@ describe('indexOpenZapReceipts', () => {
         heartStats: (ids: readonly string[], viewer: string | null) => base.heartStats(ids, viewer),
         heartSenders: (id: string) => base.heartSenders(id),
         listInvoiceAttempts: (limit: number) => base.listInvoiceAttempts(limit),
+        listInvoiceAttemptsForMessage: (messageId: string) =>
+          base.listInvoiceAttemptsForMessage(messageId),
         listRecentOkInvoiceAttempts: (since: Date, limit: number) =>
           base.listRecentOkInvoiceAttempts(since, limit),
         recordZapIngest: async (...args: Parameters<InMemoryMessageStore['recordZapIngest']>) => {
@@ -5496,6 +6510,7 @@ describe('indexOpenZapReceipts', () => {
           base.listInvoiceAttemptsForPayer(payerAccountId),
         listIndexedZapIngests: () => base.listIndexedZapIngests(),
         listAuthoredMessages: (accountId: string) => base.listAuthoredMessages(accountId),
+        listFundedCredits: () => base.listFundedCredits(),
         listOpenConversationZapEventIds: () => base.listOpenConversationZapEventIds(),
         replacePhotos: (...args: Parameters<InMemoryMessageStore['replacePhotos']>) =>
           base.replacePhotos(...args),
@@ -5535,8 +6550,8 @@ describe('indexOpenZapReceipts', () => {
       expect(ingestCalls).toBe(2);
       const ingests = await store.listZapIngests(10);
       expect(ingests).toHaveLength(1);
-      expect(ingests[0]?.outcome).toBe('rejected');
-      expect(ingests[0]?.reason).toBe('duplicate');
+      expect(ingests[0]?.outcome).toBe('indexed');
+      expect(ingests[0]?.reason).toBeNull();
     } finally {
       warn.mockRestore();
     }
@@ -5745,7 +6760,7 @@ describe('indexOpenZapReceipts', () => {
     expect(await store.claimZapPayment(paymentHash, 'r-real', new Date(2))).toBe(true);
   });
 
-  it('records a repayment to the giver without increasing the ask', async () => {
+  it('records a repayment part to the giver without increasing the ask', async () => {
     const store = new InMemoryMessageStore();
     const auth = new InMemoryAuthStore();
     const messageId = await seedStore({ store, auth, accountId: 'acc-repay' });
@@ -5778,7 +6793,7 @@ describe('indexOpenZapReceipts', () => {
       httpStatus: 200,
       pr: 'lnbc-repay',
       paymentHash,
-      description: repaymentDescription(0, giver),
+      description: repaymentPartDescription(0, giver, 3, 21n, 30n),
       descriptionHash: null,
       isNip57Invoice: true,
       lnurlResponse: null,
@@ -5810,11 +6825,17 @@ describe('indexOpenZapReceipts', () => {
         ),
     });
     expect((await store.getByEventId(NOTE_EVENT_ID))?.sats).toBe(0);
-    expect(await store.listRepayments(messageId)).toEqual([
+    expect(await store.listRepayments(messageId)).toEqual([]);
+    expect(await store.listRepaymentParts(messageId)).toEqual([
       {
+        kind: 'part',
+        messageId,
         dayIndex: 0,
         recipientAccountId: giver,
-        dueSats: 21,
+        partIndex: 3,
+        units: 21n,
+        sats: 21,
+        shareUnits: 30n,
         paidAt: new Date(5),
       },
     ]);
@@ -6109,7 +7130,7 @@ describe('indexOpenZapReceipts', () => {
       createdAt: new Date(1),
       messageId,
       payerAccountId: 'acc-nogiver',
-      authorAccountId: 'acc-nogiver',
+      authorAccountId: giver,
       amountSats: 21,
       lightningAddress: 'gone@example.com',
       zapRequest: null,
@@ -6149,6 +7170,243 @@ describe('indexOpenZapReceipts', () => {
     expect(await store.claimZapPayment(paymentHash, 'r-after-missing', new Date(11))).toBe(true);
   });
 
+  it('repairs a claim-only repayment onto the survivor without looking up the merged-away giver', async () => {
+    const store = new InMemoryMessageStore();
+    const auth = new InMemoryAuthStore();
+    const messageId = await seedStore({ store, auth, accountId: 'acc-repay-repair' });
+    const mergedAway = '77777777-7777-4777-8777-777777777777';
+    const survivor = '88888888-8888-4888-8888-888888888888';
+    const paymentHash = '19'.repeat(32);
+    const receiptId = 'r-repay-repair';
+    await store.recordInvoiceAttempt({
+      id: 'inv-repay-repair',
+      createdAt: new Date(1),
+      messageId,
+      payerAccountId: 'acc-repay-repair',
+      authorAccountId: survivor,
+      amountSats: 21,
+      lightningAddress: 'gone@example.test',
+      zapRequest: null,
+      result: 'ok',
+      httpStatus: 200,
+      pr: 'lnbc-repay-repair',
+      paymentHash,
+      description: repaymentDescription(0, mergedAway),
+      descriptionHash: null,
+      isNip57Invoice: true,
+      lnurlResponse: null,
+    });
+    // The claim committed, the settlement insert failed, and a historical
+    // merge moved the invoice recipient while its description stayed frozen.
+    expect(await store.claimZapPayment(paymentHash, receiptId, new Date(1))).toBe(true);
+    const querier = new RecordingQuerier();
+    querier.events = [
+      {
+        id: receiptId,
+        pubkey: PROVIDER_PUBKEY,
+        kind: 9735,
+        tags: [
+          ['e', NOTE_EVENT_ID],
+          ['bolt11', 'lnbc-repay-repair'],
+        ],
+      },
+    ];
+    mockedDecode.mockReturnValue({ paymentHash, amountMsat: 21_000 });
+    const fetchImpl = vi.fn<typeof fetch>();
+
+    await ingest({
+      store,
+      auth,
+      querier,
+      urls: URLS,
+      timeoutMs: 50,
+      now: () => 12,
+      fetchImpl,
+    });
+
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(await store.listRepayments(messageId)).toEqual([
+      {
+        dayIndex: 0,
+        recipientAccountId: survivor,
+        dueSats: 21,
+        paidAt: new Date(12),
+      },
+    ]);
+    expect(await store.listIndexedZapIngests()).toEqual([
+      expect.objectContaining({ receiptId, outcome: 'indexed', reason: null }),
+    ]);
+  });
+
+  it('receipt settlement keeps part index 3 and uses the survivor read under lock', async () => {
+    const mergedSource = '77777777-7777-4777-8777-777777777777';
+    const mergeSurvivor = '88888888-8888-4888-8888-888888888888';
+    class MergedPartInvoiceStore extends InMemoryMessageStore {
+      lookups = 0;
+
+      override async findOkInvoiceByPaymentHash(
+        ...args: Parameters<InMemoryMessageStore['findOkInvoiceByPaymentHash']>
+      ): Promise<MessageInvoiceAttempt | undefined> {
+        const found = await super.findOkInvoiceByPaymentHash(...args);
+        this.lookups += 1;
+        return found === undefined
+          ? undefined
+          : {
+              ...found,
+              authorAccountId: this.lookups === 1 ? mergedSource : mergeSurvivor,
+            };
+      }
+    }
+    const store = new MergedPartInvoiceStore();
+    const auth = new InMemoryAuthStore();
+    const messageId = await seedStore({ store, auth, accountId: 'acc-part-repair' });
+    const paymentHash = '1a'.repeat(32);
+    const receiptId = 'r-part-repair';
+    await store.recordInvoiceAttempt({
+      id: 'inv-part-repair',
+      createdAt: new Date(1),
+      messageId,
+      payerAccountId: 'acc-part-repair',
+      authorAccountId: mergedSource,
+      amountSats: 21,
+      lightningAddress: 'gone@example.test',
+      zapRequest: null,
+      result: 'ok',
+      httpStatus: 200,
+      pr: 'lnbc-part-repair',
+      paymentHash,
+      description: repaymentPartDescription(0, mergedSource, 3, 21n, 21n),
+      descriptionHash: null,
+      isNip57Invoice: true,
+      lnurlResponse: null,
+    });
+    expect(await store.claimZapPayment(paymentHash, receiptId, new Date(1))).toBe(true);
+    const settleRepayment = vi.spyOn(store, 'settleRepaymentPaymentLocked');
+    const querier = new RecordingQuerier();
+    querier.events = [
+      {
+        id: receiptId,
+        pubkey: PROVIDER_PUBKEY,
+        kind: 9735,
+        tags: [
+          ['e', NOTE_EVENT_ID],
+          ['bolt11', 'lnbc-part-repair'],
+        ],
+      },
+    ];
+    mockedDecode.mockReturnValue({ paymentHash, amountMsat: 21_000 });
+
+    await ingest({
+      store,
+      auth,
+      querier,
+      urls: URLS,
+      timeoutMs: 50,
+      now: () => 13,
+      fetchImpl: vi.fn<typeof fetch>(),
+    });
+
+    expect(store.lookups).toBe(3);
+    expect(settleRepayment).toHaveBeenCalledTimes(1);
+    expect(settleRepayment).toHaveBeenCalledWith(
+      paymentHash,
+      receiptId,
+      new Date(13),
+      {
+        kind: 'part',
+        messageId,
+        dayIndex: 0,
+        recipientAccountId: mergeSurvivor,
+        partIndex: 3,
+        units: 21n,
+        sats: 21,
+        shareUnits: 21n,
+        paidAt: new Date(13),
+      },
+      true,
+    );
+    expect(await store.listRepaymentParts(messageId)).toEqual([
+      expect.objectContaining({
+        recipientAccountId: mergeSurvivor,
+        partIndex: 3,
+        units: 21n,
+        sats: 21,
+      }),
+    ]);
+    expect(await store.listIndexedZapIngests()).toEqual([
+      expect.objectContaining({ receiptId, outcome: 'indexed', reason: null }),
+    ]);
+  });
+
+  it('rejects a repayment receipt when the invoice disappears before the message lock', async () => {
+    const vanishingGiver = '99999999-9999-4999-8999-999999999999';
+    class VanishingRepaymentInvoiceStore extends InMemoryMessageStore {
+      lookups = 0;
+
+      override async findOkInvoiceByPaymentHash(
+        ...args: Parameters<InMemoryMessageStore['findOkInvoiceByPaymentHash']>
+      ): Promise<MessageInvoiceAttempt | undefined> {
+        const found = await super.findOkInvoiceByPaymentHash(...args);
+        this.lookups += 1;
+        return this.lookups < 3 ? found : undefined;
+      }
+    }
+    const store = new VanishingRepaymentInvoiceStore();
+    const auth = new InMemoryAuthStore();
+    const messageId = await seedStore({ store, auth, accountId: 'acc-vanishing-repayment' });
+    const paymentHash = '1b'.repeat(32);
+    const receiptId = 'r-vanishing-repayment';
+    await store.recordInvoiceAttempt({
+      id: 'inv-vanishing-repayment',
+      createdAt: new Date(1),
+      messageId,
+      payerAccountId: 'acc-vanishing-repayment',
+      authorAccountId: vanishingGiver,
+      amountSats: 21,
+      lightningAddress: 'gone@example.test',
+      zapRequest: null,
+      result: 'ok',
+      httpStatus: 200,
+      pr: 'lnbc-vanishing-repayment',
+      paymentHash,
+      description: repaymentDescription(0, vanishingGiver),
+      descriptionHash: null,
+      isNip57Invoice: true,
+      lnurlResponse: null,
+    });
+    const querier = new RecordingQuerier();
+    querier.events = [
+      {
+        id: receiptId,
+        pubkey: PROVIDER_PUBKEY,
+        kind: 9735,
+        tags: [
+          ['e', NOTE_EVENT_ID],
+          ['bolt11', 'lnbc-vanishing-repayment'],
+        ],
+      },
+    ];
+    mockedDecode.mockReturnValue({ paymentHash, amountMsat: 21_000 });
+
+    await ingest({
+      store,
+      auth,
+      querier,
+      urls: URLS,
+      timeoutMs: 50,
+      now: () => 14,
+      fetchImpl: vi.fn<typeof fetch>(),
+    });
+
+    expect(store.lookups).toBe(3);
+    expect(await store.listZapIngests(10)).toEqual([
+      expect.objectContaining({ receiptId, outcome: 'rejected', reason: 'settled' }),
+    ]);
+    expect(await store.zapPaymentReceiptId(paymentHash)).toBeUndefined();
+    expect(await store.listZapReceipts(10)).toEqual([]);
+    expect(await store.listRepayments(messageId)).toEqual([]);
+  });
+
   it('logs nostr.zap.ingest.record_failed when recordZapIngest throws', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
@@ -6160,7 +7418,9 @@ describe('indexOpenZapReceipts', () => {
         accountId: 'acc-record-fail',
         lightningAddress: 'zap-record-fail@example.com',
       });
-      const store = {
+      const unrelatedHash = '22'.repeat(32);
+      await base.claimZapPayment(unrelatedHash, 'unrelated-receipt', new Date(0));
+      const store: MessageStore = {
         listLatest: (limit: number) => base.listLatest(limit),
         listFeed: (query: MessageFeedQuery) => base.listFeed(query),
         listDebug: (limit: number) => base.listDebug(limit),
@@ -6168,6 +7428,7 @@ describe('indexOpenZapReceipts', () => {
         listHidden: (limit: number) => base.listHidden(limit),
         listIdsByPrefix: (prefix: string) => base.listIdsByPrefix(prefix),
         listPlaces: (limit: number) => base.listPlaces(limit),
+        listShopPins: (limit: number) => base.listShopPins(limit),
         listLiveAssignedShops: () => base.listLiveAssignedShops(),
         listDirectChildren: (parentId: string) => base.listDirectChildren(parentId),
         listChildIds: (parentId: string) => base.listChildIds(parentId),
@@ -6272,11 +7533,30 @@ describe('indexOpenZapReceipts', () => {
         addReceivedSats: (...args: Parameters<InMemoryMessageStore['addReceivedSats']>) =>
           base.addReceivedSats(...args),
         listCreditPayers: (messageId: string) => base.listCreditPayers(messageId),
+        previewCreditPayerSnapshot: (
+          ...args: Parameters<InMemoryMessageStore['previewCreditPayerSnapshot']>
+        ) => base.previewCreditPayerSnapshot(...args),
         sumUnassignedCreditSats: (messageId: string) => base.sumUnassignedCreditSats(messageId),
         listRepayments: (messageId: string) => base.listRepayments(messageId),
         listLoanLedger: (accountId: string) => base.listLoanLedger(accountId),
         markRepaymentPaid: (row: Parameters<InMemoryMessageStore['markRepaymentPaid']>[0]) =>
           base.markRepaymentPaid(row),
+        listRepaymentParts: (messageId: string) => base.listRepaymentParts(messageId),
+        withAccountLocks: (accountIds, run) => base.withAccountLocks(accountIds, () => run(store)),
+        withMessageLock: (messageId, run) => base.withMessageLock(messageId, () => run(store)),
+        withRepaymentLock: (messageId, dayIndex, recipientAccountId, run) =>
+          base.withRepaymentLock(messageId, dayIndex, recipientAccountId, run),
+        markRepaymentPartPaid: (
+          ...args: Parameters<InMemoryMessageStore['markRepaymentPartPaid']>
+        ) => base.markRepaymentPartPaid(...args),
+        isClaimOnlyRepaymentInvoice: (paymentHash, identity) =>
+          base.isClaimOnlyRepaymentInvoice(paymentHash, identity),
+        settleRepaymentPayment: (paymentHash, receiptEventId, claimedAt, settlement) =>
+          base.settleRepaymentPayment(paymentHash, receiptEventId, claimedAt, settlement),
+        settleRepaymentPaymentLocked: (paymentHash, receiptEventId, claimedAt, settlement) =>
+          base.settleRepaymentPaymentLocked(paymentHash, receiptEventId, claimedAt, settlement),
+        closeCredit: (...args: Parameters<InMemoryMessageStore['closeCredit']>) =>
+          base.closeCredit(...args),
         claimZapPayment: (...args: Parameters<InMemoryMessageStore['claimZapPayment']>) =>
           base.claimZapPayment(...args),
         zapPaymentReceiptId: (hash: string) => base.zapPaymentReceiptId(hash),
@@ -6287,6 +7567,8 @@ describe('indexOpenZapReceipts', () => {
         heartStats: (ids: readonly string[], viewer: string | null) => base.heartStats(ids, viewer),
         heartSenders: (id: string) => base.heartSenders(id),
         listInvoiceAttempts: (limit: number) => base.listInvoiceAttempts(limit),
+        listInvoiceAttemptsForMessage: (messageId: string) =>
+          base.listInvoiceAttemptsForMessage(messageId),
         listRecentOkInvoiceAttempts: (since: Date, limit: number) =>
           base.listRecentOkInvoiceAttempts(since, limit),
         recordZapIngest: async () => {
@@ -6332,6 +7614,7 @@ describe('indexOpenZapReceipts', () => {
           base.listInvoiceAttemptsForPayer(payerAccountId),
         listIndexedZapIngests: () => base.listIndexedZapIngests(),
         listAuthoredMessages: (accountId: string) => base.listAuthoredMessages(accountId),
+        listFundedCredits: () => base.listFundedCredits(),
         listOpenConversationZapEventIds: () => base.listOpenConversationZapEventIds(),
         replacePhotos: (...args: Parameters<InMemoryMessageStore['replacePhotos']>) =>
           base.replacePhotos(...args),
@@ -6348,7 +7631,8 @@ describe('indexOpenZapReceipts', () => {
           ],
         },
       ];
-      mockedDecode.mockReturnValue({ paymentHash: '11'.repeat(32), amountMsat: 21_000 });
+      const paymentHash = '11'.repeat(32);
+      mockedDecode.mockReturnValue({ paymentHash, amountMsat: 21_000 });
       await expect(
         ingest({
           store,
@@ -6360,13 +7644,15 @@ describe('indexOpenZapReceipts', () => {
           fetchImpl: lnurlFetch(PROVIDER_PUBKEY),
         }),
       ).resolves.toBeUndefined();
-      expect((await store.getByEventId(NOTE_EVENT_ID))?.sats).toBe(21);
+      expect((await store.getByEventId(NOTE_EVENT_ID))?.sats).toBe(0);
+      expect(await store.zapPaymentReceiptId(paymentHash)).toBeUndefined();
+      expect(await store.zapPaymentReceiptId(unrelatedHash)).toBe('unrelated-receipt');
       const events = warn.mock.calls
         .map((call) => call[0])
         .filter((arg): arg is string => typeof arg === 'string' && arg.startsWith('{'))
         .map((arg) => JSON.parse(arg) as Record<string, unknown>);
       expect(events.some((e) => e['event'] === 'nostr.zap.ingest.record_failed')).toBe(true);
-      expect(events.some((e) => e['event'] === 'nostr.zap.indexed')).toBe(true);
+      expect(events.some((e) => e['event'] === 'nostr.zap.indexed')).toBe(false);
     } finally {
       warn.mockRestore();
     }
@@ -8485,6 +9771,352 @@ describe('indexOpenZapReceipts', () => {
     expect(replies[0]?.text).toBe('from damus');
   });
 
+  it('restarts a paused A-to-B payer resolution after a concurrent B-to-C merge', async () => {
+    const sourceId = 'payer-zap-merge-source';
+    const intermediateId = 'payer-zap-merge-intermediate';
+    const survivorId = 'payer-zap-merge-survivor';
+    const fixture = externalZapFixture({
+      receiptId: 'r-member-merge-before-insert',
+      bolt11: 'lnbc-member-merge-before-insert',
+      content: 'merged member gift',
+    });
+    let resumeIntermediateResolution = (): void => undefined;
+    const intermediateResolutionGate = new Promise<void>((resolve) => {
+      resumeIntermediateResolution = resolve;
+    });
+    let intermediateResolved = (): void => undefined;
+    const intermediateResolvedGate = new Promise<void>((resolve) => {
+      intermediateResolved = resolve;
+    });
+    class MergeDuringSettlementAuthStore extends InMemoryAuthStore {
+      readonly payerLookups: string[] = [];
+      mergedToIntermediate = false;
+      mergedToSurvivor = false;
+
+      override async getAccountByPubkey(pubkey: string): Promise<Account | undefined> {
+        const payer = await super.getAccountByPubkey(pubkey);
+        if (pubkey === fixture.pubkey) {
+          this.payerLookups.push(payer?.id ?? 'missing');
+          if (payer?.id === intermediateId && this.payerLookups.length === 2) {
+            intermediateResolved();
+            await intermediateResolutionGate;
+          }
+        }
+        return payer;
+      }
+
+      async mergeToIntermediate(): Promise<void> {
+        if (this.mergedToIntermediate) {
+          return;
+        }
+        this.mergedToIntermediate = true;
+        await this.deleteAccount(sourceId);
+        await this.setNostrKeyIfAbsent(intermediateId, {
+          pubkey: fixture.pubkey,
+          ciphertext: new Uint8Array(8),
+          kekId: 1,
+          custody: 'custodial',
+        });
+      }
+
+      async mergeToSurvivor(): Promise<void> {
+        if (this.mergedToSurvivor) {
+          return;
+        }
+        this.mergedToSurvivor = true;
+        await this.deleteAccount(intermediateId);
+        await this.setNostrKeyIfAbsent(survivorId, {
+          pubkey: fixture.pubkey,
+          ciphertext: new Uint8Array(8),
+          kekId: 1,
+          custody: 'custodial',
+        });
+      }
+    }
+    const auth = new MergeDuringSettlementAuthStore();
+    class MergeBeforePayerLockStore extends InMemoryMessageStore {
+      readonly settlementOrder: string[] = [];
+
+      override async withAccountLocks<T>(
+        accountIds: readonly string[],
+        run: (store: MessageStore) => Promise<T>,
+      ): Promise<T> {
+        this.settlementOrder.push(`account:${accountIds.join(',')}`);
+        if (accountIds[0] === sourceId) {
+          await auth.mergeToIntermediate();
+        }
+        return super.withAccountLocks(accountIds, run);
+      }
+
+      completeConcurrentMerge(): Promise<void> {
+        return super.withAccountLocks([intermediateId], () => auth.mergeToSurvivor());
+      }
+
+      override withMessageLock<T>(
+        messageId: string,
+        run: (store: MessageStore) => Promise<T>,
+      ): Promise<T> {
+        if (messageId === 'm-member-merge-before-insert') {
+          this.settlementOrder.push('message');
+        }
+        return super.withMessageLock(messageId, run);
+      }
+
+      override recordZapReceipt(
+        ...args: Parameters<InMemoryMessageStore['recordZapReceipt']>
+      ): ReturnType<InMemoryMessageStore['recordZapReceipt']> {
+        if (args[0] === fixture.receipt.id) {
+          this.settlementOrder.push('receipt');
+        }
+        return super.recordZapReceipt(...args);
+      }
+    }
+    const store = new MergeBeforePayerLockStore();
+    const parentId = await seedStore({
+      store,
+      auth,
+      accountId: 'acc-member-merge-parent',
+      lightningAddress: 'member-merge-parent@example.com',
+      messageId: 'm-member-merge-before-insert',
+      repayable: true,
+    });
+    for (const [id, name, createdAt] of [
+      [sourceId, 'Source', 2],
+      [intermediateId, 'Intermediate', 3],
+      [survivorId, 'Survivor', 4],
+    ] as const) {
+      await auth.createAccount({
+        id,
+        linkingKey: null,
+        role: 'basis',
+        name,
+        location: null,
+        forumLawsDismissed: false,
+        viewKey: viewKeyFor(id),
+        createdAt,
+        rulesAgreedAt: null,
+      });
+    }
+    await auth.setNostrKeyIfAbsent(sourceId, {
+      pubkey: fixture.pubkey,
+      ciphertext: new Uint8Array(8),
+      kekId: 1,
+      custody: 'custodial',
+    });
+    mockedDecode.mockReturnValue({ paymentHash: '67'.repeat(32), amountMsat: 21_000 });
+    const querier = new RecordingQuerier();
+    querier.events = [fixture.receipt];
+
+    const indexing = ingest({
+      store,
+      auth,
+      querier,
+      urls: URLS,
+      timeoutMs: 50,
+      now: () => 1_700_000_200_000,
+      fetchImpl: lnurlFetch(PROVIDER_PUBKEY),
+    });
+    await intermediateResolvedGate;
+    await store.completeConcurrentMerge();
+    resumeIntermediateResolution();
+    await indexing;
+
+    expect(auth.payerLookups).toEqual([sourceId, intermediateId, survivorId, survivorId]);
+    expect(store.settlementOrder).toEqual([
+      `account:${sourceId}`,
+      `account:${intermediateId}`,
+      `account:${survivorId}`,
+      'message',
+      'receipt',
+    ]);
+    expect(await store.getZapReceiptGift(fixture.receipt.id)).toMatchObject({
+      payerAccountId: survivorId,
+    });
+    expect(await store.listCreditPayers(parentId)).toEqual([
+      expect.objectContaining({ accountId: survivorId, sats: 21 }),
+    ]);
+    expect((await store.listReplies(parentId))[0]?.accountId).toBe(survivorId);
+  });
+
+  it('records no receipt when invoice-less payer lock restarts reach the limit', async () => {
+    const payerIds = [
+      'payer-zap-restart-a',
+      'payer-zap-restart-b',
+      'payer-zap-restart-c',
+      'payer-zap-restart-d',
+    ] as const;
+    const fixture = externalZapFixture({
+      receiptId: 'r-member-restart-limit',
+      bolt11: 'lnbc-member-restart-limit',
+    });
+    class AlwaysMergedAuthStore extends InMemoryAuthStore {
+      readonly payerLookups: string[] = [];
+
+      override async getAccountByPubkey(pubkey: string): Promise<Account | undefined> {
+        const payer = await super.getAccountByPubkey(pubkey);
+        if (pubkey === fixture.pubkey) {
+          this.payerLookups.push(payer?.id ?? 'missing');
+        }
+        return payer;
+      }
+
+      async mergeFrom(accountId: string): Promise<void> {
+        const survivorBySource: Record<string, string> = {
+          [payerIds[0]]: payerIds[1],
+          [payerIds[1]]: payerIds[2],
+          [payerIds[2]]: payerIds[3],
+        };
+        const survivorId = survivorBySource[accountId]!;
+        await this.deleteAccount(accountId);
+        await this.setNostrKeyIfAbsent(survivorId, {
+          pubkey: fixture.pubkey,
+          ciphertext: new Uint8Array(8),
+          kekId: 1,
+          custody: 'custodial',
+        });
+      }
+    }
+    const auth = new AlwaysMergedAuthStore();
+    class RestartLimitStore extends InMemoryMessageStore {
+      readonly settlementOrder: string[] = [];
+
+      override async withAccountLocks<T>(
+        accountIds: readonly string[],
+        run: (store: MessageStore) => Promise<T>,
+      ): Promise<T> {
+        const accountId = accountIds[0]!;
+        this.settlementOrder.push(`account:${accountId}`);
+        await auth.mergeFrom(accountId);
+        return super.withAccountLocks(accountIds, run);
+      }
+
+      override withMessageLock<T>(
+        messageId: string,
+        run: (store: MessageStore) => Promise<T>,
+      ): Promise<T> {
+        this.settlementOrder.push(`message:${messageId}`);
+        return super.withMessageLock(messageId, run);
+      }
+    }
+    const store = new RestartLimitStore();
+    const parentId = await seedStore({
+      store,
+      auth,
+      accountId: 'acc-member-restart-limit-parent',
+      lightningAddress: 'member-restart-limit-parent@example.com',
+      messageId: 'm-member-restart-limit',
+      repayable: true,
+    });
+    for (const [createdAt, id] of payerIds.entries()) {
+      await auth.createAccount({
+        id,
+        linkingKey: null,
+        role: 'basis',
+        name: id,
+        location: null,
+        forumLawsDismissed: false,
+        viewKey: viewKeyFor(id),
+        createdAt: createdAt + 2,
+        rulesAgreedAt: null,
+      });
+    }
+    await auth.setNostrKeyIfAbsent(payerIds[0], {
+      pubkey: fixture.pubkey,
+      ciphertext: new Uint8Array(8),
+      kekId: 1,
+      custody: 'custodial',
+    });
+    mockedDecode.mockReturnValue({ paymentHash: '69'.repeat(32), amountMsat: 21_000 });
+    const querier = new RecordingQuerier();
+    querier.events = [fixture.receipt];
+
+    await ingest({
+      store,
+      auth,
+      querier,
+      urls: URLS,
+      timeoutMs: 50,
+      now: () => 1_700_000_200_000,
+      fetchImpl: lnurlFetch(PROVIDER_PUBKEY),
+    });
+
+    expect(auth.payerLookups).toEqual(payerIds);
+    expect(store.settlementOrder).toEqual(payerIds.slice(0, 3).map((id) => `account:${id}`));
+    expect(await store.getZapReceiptGift(fixture.receipt.id)).toBeUndefined();
+    expect((await store.getById(parentId))?.sats).toBe(0);
+    expect(await store.listZapIngests(10)).toEqual([
+      expect.objectContaining({
+        receiptId: fixture.receipt.id,
+        outcome: 'rejected',
+        reason: 'error',
+      }),
+    ]);
+  });
+
+  it('does not retain an invoice-less payer mapping that vanished under its account lock', async () => {
+    const payerId = 'payer-zap-vanished-under-lock';
+    const fixture = externalZapFixture({
+      receiptId: 'r-member-vanished-under-lock',
+      bolt11: 'lnbc-member-vanished-under-lock',
+    });
+    const auth = new InMemoryAuthStore();
+    class DeleteBeforePayerLockStore extends InMemoryMessageStore {
+      override async withAccountLocks<T>(
+        accountIds: readonly string[],
+        run: (store: MessageStore) => Promise<T>,
+      ): Promise<T> {
+        expect(accountIds).toEqual([payerId]);
+        await auth.deleteAccount(payerId);
+        return super.withAccountLocks(accountIds, run);
+      }
+    }
+    const store = new DeleteBeforePayerLockStore();
+    await seedStore({
+      store,
+      auth,
+      accountId: 'acc-member-vanished-parent',
+      lightningAddress: 'member-vanished-parent@example.com',
+      messageId: 'm-member-vanished-under-lock',
+      repayable: true,
+    });
+    await auth.createAccount({
+      id: payerId,
+      linkingKey: null,
+      role: 'basis',
+      name: 'Vanishing payer',
+      location: null,
+      forumLawsDismissed: false,
+      viewKey: viewKeyFor(payerId),
+      createdAt: 2,
+      rulesAgreedAt: null,
+    });
+    await auth.setNostrKeyIfAbsent(payerId, {
+      pubkey: fixture.pubkey,
+      ciphertext: new Uint8Array(8),
+      kekId: 1,
+      custody: 'custodial',
+    });
+    mockedDecode.mockReturnValue({ paymentHash: '68'.repeat(32), amountMsat: 21_000 });
+    mockedInspect.mockReturnValue(null);
+    const querier = new RecordingQuerier();
+    querier.events = [fixture.receipt];
+
+    await ingest({
+      store,
+      auth,
+      querier,
+      urls: URLS,
+      timeoutMs: 50,
+      now: () => 1_700_000_200_000,
+      fetchImpl: lnurlFetch(PROVIDER_PUBKEY),
+    });
+
+    expect(await store.getZapReceiptGift(fixture.receipt.id)).toMatchObject({
+      payerAccountId: null,
+      payerPubkey: null,
+    });
+  });
+
   it('keeps parent sats when gift-reply create throws', async () => {
     class BoomStore extends InMemoryMessageStore {
       override create(
@@ -8987,7 +10619,463 @@ describe('indexOpenZapReceipts', () => {
     expect(await store.listReplies(parentId)).toHaveLength(1);
   });
 
-  it('credits a heart receipt, skips gift-reply and living-room notifyZap, and notifies the author', async () => {
+  it('freezes a PR-only invoice payer and pinned cents before gift-reply repair', async () => {
+    // Close the credit at the first read that finds the stored receipt, i.e. the
+    // gift-reply repair read. Earlier reads (payer resolution, the collecting-credit
+    // check under the message lock) happen before the receipt is stored.
+    class CloseBeforeGiftRepairStore extends InMemoryMessageStore {
+      closed = false;
+      frozenPayers:
+        Awaited<ReturnType<InMemoryMessageStore['previewCreditPayerSnapshot']>> | undefined;
+
+      override async getZapReceiptGift(
+        ...args: Parameters<InMemoryMessageStore['getZapReceiptGift']>
+      ): Promise<ZapReceiptGiftState | undefined> {
+        const gift = await super.getZapReceiptGift(...args);
+        if (args[0] === 'r-known-payer-close' && gift !== undefined) {
+          if (!this.closed) {
+            this.closed = true;
+            const closedAt = new Date('2100-01-01T00:00:00.000Z');
+            await this.closeCredit('m-known-payer-close', closedAt);
+            this.frozenPayers = await this.previewCreditPayerSnapshot(
+              'm-known-payer-close',
+              'USD',
+              closedAt,
+            );
+          }
+        }
+        return gift;
+      }
+    }
+    const store = new CloseBeforeGiftRepairStore();
+    const auth = new InMemoryAuthStore();
+    await auth.createAccount({
+      id: 'acc-known-payer-close',
+      linkingKey: null,
+      role: 'basis',
+      name: 'Ada',
+      username: 'known-payer-close',
+      walletRequired: true,
+      location: null,
+      forumLawsDismissed: false,
+      viewKey: viewKeyFor('acc-known-payer-close'),
+      createdAt: 1,
+      rulesAgreedAt: null,
+    });
+    await verifyWallet(auth, 'acc-known-payer-close', 'known-payer-close');
+    await auth.createAccount({
+      id: 'payer-known-payer-close',
+      linkingKey: null,
+      role: 'basis',
+      name: 'Pat',
+      location: null,
+      forumLawsDismissed: false,
+      viewKey: viewKeyFor('payer-known-payer-close'),
+      createdAt: 2,
+      rulesAgreedAt: null,
+    });
+    await store.create({
+      id: 'm-known-payer-close',
+      accountId: 'acc-known-payer-close',
+      name: 'Ada',
+      text: 'loan',
+      createdAt: new Date('2026-11-12T00:00:00.000Z'),
+      hasPhoto: false,
+      ...unsignedNostrDefaults(),
+      eventId: NOTE_EVENT_ID,
+      goalSats: 100,
+      goalRepayable: true,
+      goalTermDays: 1,
+      goalFundedAt: null,
+      goalCurrency: 'USD',
+      goalAmount: '1.00',
+    });
+    await store.recordInvoiceAttempt({
+      id: 'inv-known-payer-close',
+      createdAt: new Date('2026-11-12T00:00:00.000Z'),
+      messageId: 'm-known-payer-close',
+      payerAccountId: 'payer-known-payer-close',
+      authorAccountId: 'acc-known-payer-close',
+      amountSats: 21,
+      lightningAddress: null,
+      zapRequest: { content: 'known giver' },
+      result: 'ok',
+      httpStatus: 200,
+      pr: 'lnbc-known-payer-close',
+      paymentHash: null,
+      description: null,
+      descriptionHash: null,
+      isNip57Invoice: true,
+      lnurlResponse: null,
+      fiatPinned: true,
+      fiatSpotChecked: true,
+      amountUsd: '0.21',
+      amountChf: null,
+      amountEur: null,
+      amountPhp: null,
+    });
+    const querier = new RecordingQuerier();
+    querier.events = [
+      {
+        id: 'r-known-payer-close',
+        pubkey: PROVIDER_PUBKEY,
+        kind: 9735,
+        tags: [
+          ['e', NOTE_EVENT_ID],
+          ['bolt11', 'lnbc-known-payer-close'],
+        ],
+      },
+    ];
+    mockedDecode.mockReturnValue({ paymentHash: 'cd'.repeat(32), amountMsat: 21_000 });
+
+    await ingest({
+      store,
+      auth,
+      querier,
+      urls: URLS,
+      timeoutMs: 50,
+      now: () => Date.parse('2026-11-12T12:00:00.000Z'),
+      fetchImpl: lnurlFetch(PROVIDER_PUBKEY),
+    });
+
+    expect(store.frozenPayers).toEqual([
+      { accountId: 'payer-known-payer-close', sats: 21, units: 21n },
+    ]);
+    expect(await store.listCreditPayers('m-known-payer-close')).toEqual([
+      {
+        accountId: 'payer-known-payer-close',
+        sats: 21,
+        usd: '0.21',
+        chf: null,
+        eur: null,
+        php: null,
+      },
+    ]);
+  });
+
+  it('aborts when the PR invoice found before locking no longer validates', async () => {
+    class RepricedPrStore extends InMemoryMessageStore {
+      prReads = 0;
+
+      override async findOkInvoiceByPr(
+        ...args: Parameters<InMemoryMessageStore['findOkInvoiceByPr']>
+      ): Promise<MessageInvoiceAttempt | undefined> {
+        const found = await super.findOkInvoiceByPr(...args);
+        this.prReads += 1;
+        return found === undefined || this.prReads === 1
+          ? found
+          : { ...found, amountSats: found.amountSats + 1 };
+      }
+    }
+    const store = new RepricedPrStore();
+    const auth = new InMemoryAuthStore();
+    const parentId = await seedStore({
+      store,
+      auth,
+      accountId: 'acc-pr-repriced',
+      lightningAddress: 'zap-pr-repriced@example.com',
+      messageId: 'm-pr-repriced',
+    });
+    await store.recordInvoiceAttempt({
+      id: 'inv-pr-repriced',
+      createdAt: new Date('2026-11-12T00:00:00.000Z'),
+      messageId: parentId,
+      payerAccountId: 'payer-pr-repriced',
+      authorAccountId: 'acc-pr-repriced',
+      amountSats: 21,
+      lightningAddress: null,
+      zapRequest: null,
+      result: 'ok',
+      httpStatus: 200,
+      pr: 'lnbc-pr-repriced',
+      paymentHash: null,
+      description: null,
+      descriptionHash: null,
+      isNip57Invoice: true,
+      lnurlResponse: null,
+      fiatPinned: true,
+      amountUsd: '0.21',
+    });
+    const paymentHash = 'cf'.repeat(32);
+    const querier = new RecordingQuerier();
+    querier.events = [
+      {
+        id: 'r-pr-repriced',
+        pubkey: PROVIDER_PUBKEY,
+        kind: 9735,
+        tags: [
+          ['e', NOTE_EVENT_ID],
+          ['bolt11', 'lnbc-pr-repriced'],
+        ],
+      },
+    ];
+    mockedDecode.mockReturnValue({ paymentHash, amountMsat: 21_000 });
+
+    await ingest({
+      store,
+      auth,
+      querier,
+      urls: URLS,
+      timeoutMs: 50,
+      now: () => Date.parse('2026-11-12T12:00:00.000Z'),
+      fetchImpl: lnurlFetch(PROVIDER_PUBKEY),
+    });
+
+    expect(store.prReads).toBe(2);
+    expect(await store.getZapReceiptGift('r-pr-repriced')).toBeUndefined();
+    expect(await store.zapPaymentReceiptId(paymentHash)).toBeUndefined();
+    expect((await store.getById(parentId))?.sats).toBe(0);
+    expect(await store.listZapIngests(1)).toEqual([
+      expect.objectContaining({
+        receiptId: 'r-pr-repriced',
+        outcome: 'rejected',
+        reason: 'invoice',
+      }),
+    ]);
+  });
+
+  it('freezes an unpinned invoice gift at its settlement-time fiat value on early close', async () => {
+    const store = new InMemoryMessageStore();
+    const auth = new InMemoryAuthStore();
+    await auth.createAccount({
+      id: 'acc-unpinned-close',
+      linkingKey: null,
+      role: 'basis',
+      name: 'Ada',
+      username: 'unpinned-close',
+      walletRequired: true,
+      location: null,
+      forumLawsDismissed: false,
+      viewKey: viewKeyFor('acc-unpinned-close'),
+      createdAt: 1,
+      rulesAgreedAt: null,
+    });
+    await verifyWallet(auth, 'acc-unpinned-close', 'unpinned-close');
+    await auth.createAccount({
+      id: 'payer-unpinned-close',
+      linkingKey: null,
+      role: 'basis',
+      name: 'Pat',
+      location: null,
+      forumLawsDismissed: false,
+      viewKey: viewKeyFor('payer-unpinned-close'),
+      createdAt: 2,
+      rulesAgreedAt: null,
+    });
+    await store.create({
+      id: 'm-unpinned-close',
+      accountId: 'acc-unpinned-close',
+      name: 'Ada',
+      text: 'loan',
+      createdAt: new Date('2026-11-12T00:00:00.000Z'),
+      hasPhoto: false,
+      ...unsignedNostrDefaults(),
+      eventId: NOTE_EVENT_ID,
+      goalSats: 100,
+      goalRepayable: true,
+      goalTermDays: 1,
+      goalFundedAt: null,
+      goalCurrency: 'USD',
+      goalAmount: '1.00',
+    });
+    await store.recordInvoiceAttempt({
+      id: 'inv-unpinned-close',
+      createdAt: new Date('2026-11-12T00:00:00.000Z'),
+      messageId: 'm-unpinned-close',
+      payerAccountId: 'payer-unpinned-close',
+      authorAccountId: 'acc-unpinned-close',
+      amountSats: 21,
+      lightningAddress: null,
+      zapRequest: { content: 'normal gift' },
+      result: 'ok',
+      httpStatus: 200,
+      pr: 'lnbc-unpinned-close',
+      paymentHash: 'ce'.repeat(32),
+      description: null,
+      descriptionHash: null,
+      isNip57Invoice: true,
+      lnurlResponse: null,
+      fiatPinned: false,
+    });
+    const querier = new RecordingQuerier();
+    querier.events = [
+      {
+        id: 'r-unpinned-close',
+        pubkey: PROVIDER_PUBKEY,
+        kind: 9735,
+        tags: [
+          ['e', NOTE_EVENT_ID],
+          ['bolt11', 'lnbc-unpinned-close'],
+        ],
+      },
+    ];
+    mockedDecode.mockReturnValue({ paymentHash: 'ce'.repeat(32), amountMsat: 21_000 });
+    const fetchImpl: FetchFn = async (input, init) => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('coinbase.com')) {
+        return new Response(JSON.stringify({ data: { amount: '1000000.00' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return lnurlFetch(PROVIDER_PUBKEY)(input, init);
+    };
+
+    // An unpinned invoice to a collecting fiat credit is priced at the fresh
+    // stored spot, not at the Coinbase snapshot of the settlement.
+    await ingest({
+      store,
+      auth,
+      querier,
+      urls: URLS,
+      timeoutMs: 50,
+      now: () => Date.parse('2026-11-12T12:00:00.000Z'),
+      fetchImpl,
+      fxSpot: storedSpot(FRESH_SPOT_AS_OF, { USD: '1000000' }),
+    });
+    await expect(
+      store.closeCredit('m-unpinned-close', new Date('2100-01-01T00:00:00.000Z')),
+    ).resolves.toMatchObject({ fundedAt: expect.any(Date), closedAt: expect.any(Date) });
+
+    expect(await store.previewCreditPayerSnapshot('m-unpinned-close', 'USD', 'closed')).toEqual([
+      { accountId: 'payer-unpinned-close', sats: 21, units: 21n },
+    ]);
+    expect(await store.listCreditPayers('m-unpinned-close')).toEqual([
+      {
+        accountId: 'payer-unpinned-close',
+        sats: 21,
+        usd: '0.21',
+        chf: null,
+        eur: null,
+        php: null,
+      },
+    ]);
+  });
+
+  it('does not fund a fiat credit from the amounts of an unpinned ok row (legacy or defensive)', async () => {
+    // POST /messages/:id/invoice no longer mints an ok row with unpinned
+    // amounts: unchecked amounts are refused. An ok row minted before that,
+    // built here by hand, must still not count its amounts as a snapshot, so
+    // a 1-sat gift carrying PHP 999999.00 adds no PHP and leaves the loan open.
+    const store = new InMemoryMessageStore();
+    const auth = new InMemoryAuthStore();
+    await auth.createAccount({
+      id: 'acc-unchecked-pin',
+      linkingKey: null,
+      role: 'basis',
+      name: 'Ada',
+      username: 'unchecked-pin',
+      walletRequired: true,
+      location: null,
+      forumLawsDismissed: false,
+      viewKey: viewKeyFor('acc-unchecked-pin'),
+      createdAt: 1,
+      rulesAgreedAt: null,
+    });
+    await verifyWallet(auth, 'acc-unchecked-pin', 'unchecked-pin');
+    await auth.createAccount({
+      id: 'payer-unchecked-pin',
+      linkingKey: null,
+      role: 'basis',
+      name: 'Pat',
+      location: null,
+      forumLawsDismissed: false,
+      viewKey: viewKeyFor('payer-unchecked-pin'),
+      createdAt: 2,
+      rulesAgreedAt: null,
+    });
+    await store.create({
+      id: 'm-unchecked-pin',
+      accountId: 'acc-unchecked-pin',
+      name: 'Ada',
+      text: 'loan',
+      createdAt: new Date('2026-11-12T00:00:00.000Z'),
+      hasPhoto: false,
+      ...unsignedNostrDefaults(),
+      eventId: NOTE_EVENT_ID,
+      goalSats: 100,
+      goalRepayable: true,
+      goalTermDays: 1,
+      goalFundedAt: null,
+      goalCurrency: 'PHP',
+      goalAmount: '100.00',
+    });
+    await store.recordInvoiceAttempt({
+      id: 'inv-unchecked-pin',
+      createdAt: new Date('2026-11-12T00:00:00.000Z'),
+      messageId: 'm-unchecked-pin',
+      payerAccountId: 'payer-unchecked-pin',
+      authorAccountId: 'acc-unchecked-pin',
+      amountSats: 1,
+      lightningAddress: null,
+      zapRequest: { content: 'claimed gift' },
+      result: 'ok',
+      httpStatus: 200,
+      pr: 'lnbc-unchecked-pin',
+      paymentHash: 'c7'.repeat(32),
+      description: null,
+      descriptionHash: null,
+      isNip57Invoice: true,
+      lnurlResponse: null,
+      fiatPinned: false,
+      amountUsd: null,
+      amountChf: null,
+      amountEur: null,
+      amountPhp: '999999.00',
+    });
+    const querier = new RecordingQuerier();
+    querier.events = [
+      {
+        id: 'r-unchecked-pin',
+        pubkey: PROVIDER_PUBKEY,
+        kind: 9735,
+        tags: [
+          ['e', NOTE_EVENT_ID],
+          ['bolt11', 'lnbc-unchecked-pin'],
+        ],
+      },
+    ];
+    mockedDecode.mockReturnValue({ paymentHash: 'c7'.repeat(32), amountMsat: 1_000 });
+    const fetchImpl: FetchFn = async (input, init) => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('coinbase.com')) {
+        return new Response(JSON.stringify({ data: { amount: '1000000.00' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return lnurlFetch(PROVIDER_PUBKEY)(input, init);
+    };
+
+    // Without a fresh stored spot the gift is not stored yet, and its hash stays free.
+    const ingestAt = (fxSpot: Pick<FxSpotStore, 'latest'>): Promise<void> =>
+      ingest({
+        store,
+        auth,
+        querier,
+        urls: URLS,
+        timeoutMs: 50,
+        now: () => Date.parse('2026-11-12T12:00:00.000Z'),
+        fetchImpl,
+        fxSpot,
+      });
+    await ingestAt(storedSpot(STALE_SPOT_AS_OF, { PHP: '5600000' }));
+    expect((await store.getById('m-unchecked-pin'))?.sats).toBe(0);
+    expect(await store.zapPaymentReceiptId('c7'.repeat(32))).toBeUndefined();
+    expect(await rejectionOf(store, 'r-unchecked-pin')).toBe('spot_unavailable');
+
+    // The next ingest pass with a fresh spot stores it at the spot value of
+    // its one sat (5.6 PHP cents, rounded down), never the 999999.00 claimed.
+    await ingestAt(storedSpot(FRESH_SPOT_AS_OF, { PHP: '5600000' }));
+    const loan = await store.getById('m-unchecked-pin');
+    expect(loan?.sats).toBe(1);
+    expect(loan?.amountPhp).toBe('0.05');
+    expect(loan?.goalFundedAt).toBeNull();
+  });
+
+  it('credits a heart receipt to repayable debt, skips gift-reply and notifyZap, and notifies the author', async () => {
     const store = new InMemoryMessageStore();
     const auth = new InMemoryAuthStore();
     const parentId = await seedStore({
@@ -8996,6 +11084,7 @@ describe('indexOpenZapReceipts', () => {
       accountId: 'acc-heart-parent',
       lightningAddress: 'zap-heart-parent@example.com',
       messageId: 'm-heart-parent',
+      repayable: true,
     });
     await auth.createAccount({
       id: 'payer-heart',
@@ -9063,7 +11152,18 @@ describe('indexOpenZapReceipts', () => {
       notificationStore: notifications,
     });
     expect((await store.getById(parentId))?.sats).toBe(21);
+    expect(await store.listCreditPayers(parentId)).toEqual([
+      {
+        accountId: 'payer-heart',
+        sats: 21,
+        usd: null,
+        chf: null,
+        eur: null,
+        php: null,
+      },
+    ]);
     expect(await store.listReplies(parentId)).toHaveLength(0);
+    expect(await store.listZapReceiptsAwaitingGiftReply(10)).toEqual([]);
     const forAuthor = await notifications.listByRecipient('acc-heart-parent', 10);
     expect(forAuthor).toHaveLength(1);
     expect(forAuthor[0]?.type).toBe('heart');
@@ -9071,6 +11171,216 @@ describe('indexOpenZapReceipts', () => {
     expect(forAuthor[0]?.actorAccountId).toBe('payer-heart');
     expect(await notifications.listByRecipient('bystander-heart', 10)).toEqual([]);
     expect(await notifications.listByRecipient('payer-heart', 10)).toEqual([]);
+  });
+
+  it('notifies a heart with the survivor read after the message lock', async () => {
+    class MergedPayerStore extends InMemoryMessageStore {
+      merged = false;
+
+      override async withMessageLock<T>(
+        messageId: string,
+        run: (store: MessageStore) => Promise<T>,
+      ): Promise<T> {
+        return super.withMessageLock(messageId, async (lockedStore) => {
+          this.merged = true;
+          return run(lockedStore);
+        });
+      }
+
+      override async findOkInvoiceByPaymentHash(
+        ...args: Parameters<InMemoryMessageStore['findOkInvoiceByPaymentHash']>
+      ): Promise<MessageInvoiceAttempt | undefined> {
+        const found = await super.findOkInvoiceByPaymentHash(...args);
+        return found === undefined
+          ? undefined
+          : { ...found, payerAccountId: this.merged ? 'heart-survivor' : 'heart-source' };
+      }
+    }
+    const store = new MergedPayerStore();
+    const auth = new InMemoryAuthStore();
+    const parentId = await seedStore({
+      store,
+      auth,
+      accountId: 'heart-merge-author',
+      lightningAddress: 'heart-merge@example.com',
+      messageId: 'heart-merge-message',
+    });
+    await auth.createAccount({
+      id: 'heart-survivor',
+      linkingKey: null,
+      role: 'basis',
+      name: 'Survivor',
+      location: null,
+      forumLawsDismissed: false,
+      viewKey: viewKeyFor('heart-survivor'),
+      createdAt: 2,
+      rulesAgreedAt: null,
+    });
+    const paymentHash = 'd1'.repeat(32);
+    await store.recordInvoiceAttempt({
+      id: 'heart-merge-invoice',
+      createdAt: new Date('2026-11-13T00:00:00.000Z'),
+      messageId: parentId,
+      payerAccountId: 'heart-source',
+      authorAccountId: 'heart-merge-author',
+      amountSats: 21,
+      lightningAddress: null,
+      zapRequest: { content: 'heart' },
+      result: 'ok',
+      httpStatus: 200,
+      pr: 'lnbc-heart-merge',
+      paymentHash,
+      description: null,
+      descriptionHash: null,
+      isNip57Invoice: true,
+      lnurlResponse: null,
+      heart: true,
+    });
+    const notifications = new InMemoryNotificationStore();
+    const querier = new RecordingQuerier();
+    querier.events = [
+      {
+        id: 'heart-merge-receipt',
+        pubkey: PROVIDER_PUBKEY,
+        kind: 9735,
+        tags: [
+          ['e', NOTE_EVENT_ID],
+          ['bolt11', 'lnbc-heart-merge'],
+        ],
+      },
+    ];
+    mockedDecode.mockReturnValue({ paymentHash, amountMsat: 21_000 });
+
+    await ingest({
+      store,
+      auth,
+      querier,
+      urls: URLS,
+      timeoutMs: 50,
+      now: () => 1,
+      fetchImpl: lnurlFetch(PROVIDER_PUBKEY),
+      notificationStore: notifications,
+    });
+
+    expect(await store.getZapReceiptGift('heart-merge-receipt')).toMatchObject({
+      payerAccountId: 'heart-survivor',
+    });
+    expect(await notifications.listByRecipient('heart-merge-author', 10)).toEqual([
+      expect.objectContaining({
+        type: 'heart',
+        actorAccountId: 'heart-survivor',
+        name: 'Survivor',
+      }),
+    ]);
+  });
+
+  it('uses a heart found only by the locked invoice reread for every later effect', async () => {
+    class LockedHeartStore extends InMemoryMessageStore {
+      inMessageLock = false;
+      prelockLookups = 0;
+      lockedLookups = 0;
+
+      override async withMessageLock<T>(
+        messageId: string,
+        run: (store: MessageStore) => Promise<T>,
+      ): Promise<T> {
+        return super.withMessageLock(messageId, async (lockedStore) => {
+          this.inMessageLock = true;
+          try {
+            return await run(lockedStore);
+          } finally {
+            this.inMessageLock = false;
+          }
+        });
+      }
+
+      override findOkInvoiceByPaymentHash(
+        ...args: Parameters<InMemoryMessageStore['findOkInvoiceByPaymentHash']>
+      ): ReturnType<InMemoryMessageStore['findOkInvoiceByPaymentHash']> {
+        if (!this.inMessageLock) {
+          this.prelockLookups += 1;
+          return Promise.reject(new Error('pre-lock invoice lookup failed'));
+        }
+        this.lockedLookups += 1;
+        return super.findOkInvoiceByPaymentHash(...args);
+      }
+    }
+    const store = new LockedHeartStore();
+    const auth = new InMemoryAuthStore();
+    const parentId = await seedStore({
+      store,
+      auth,
+      accountId: 'locked-heart-author',
+      lightningAddress: 'locked-heart@example.com',
+      messageId: 'locked-heart-message',
+    });
+    await auth.createAccount({
+      id: 'locked-heart-payer',
+      linkingKey: null,
+      role: 'basis',
+      name: 'Pat',
+      location: null,
+      forumLawsDismissed: false,
+      viewKey: viewKeyFor('locked-heart-payer'),
+      createdAt: 2,
+      rulesAgreedAt: null,
+    });
+    const paymentHash = 'd2'.repeat(32);
+    await store.recordInvoiceAttempt({
+      id: 'locked-heart-invoice',
+      createdAt: new Date('2026-11-13T00:00:00.000Z'),
+      messageId: parentId,
+      payerAccountId: 'locked-heart-payer',
+      authorAccountId: 'locked-heart-author',
+      amountSats: 21,
+      lightningAddress: null,
+      zapRequest: { content: 'heart' },
+      result: 'ok',
+      httpStatus: 200,
+      pr: 'lnbc-locked-heart',
+      paymentHash,
+      description: null,
+      descriptionHash: null,
+      isNip57Invoice: true,
+      lnurlResponse: null,
+      heart: true,
+    });
+    const notifications = new InMemoryNotificationStore();
+    const querier = new RecordingQuerier();
+    querier.events = [
+      {
+        id: 'locked-heart-receipt',
+        pubkey: PROVIDER_PUBKEY,
+        kind: 9735,
+        tags: [
+          ['e', NOTE_EVENT_ID],
+          ['bolt11', 'lnbc-locked-heart'],
+        ],
+      },
+    ];
+    mockedDecode.mockReturnValue({ paymentHash, amountMsat: 21_000 });
+
+    await ingest({
+      store,
+      auth,
+      querier,
+      urls: URLS,
+      timeoutMs: 50,
+      now: () => 1,
+      fetchImpl: lnurlFetch(PROVIDER_PUBKEY),
+      notificationStore: notifications,
+    });
+
+    expect(store.prelockLookups).toBeGreaterThan(0);
+    expect(store.lockedLookups).toBe(1);
+    expect(await notifications.listByRecipient('locked-heart-author', 10)).toEqual([
+      expect.objectContaining({
+        type: 'heart',
+        actorAccountId: 'locked-heart-payer',
+      }),
+    ]);
+    expect(await store.listReplies(parentId)).toEqual([]);
+    expect(await store.listZapReceiptsAwaitingGiftReply(10)).toEqual([]);
   });
 
   it('credits a heart when notifyHearts is false and does not notify', async () => {
@@ -9232,7 +11542,7 @@ describe('indexOpenZapReceipts', () => {
     expect(forAuthor[0]?.type).toBe('heart');
   });
 
-  it('returns before a gift-reply when a later heart lookup succeeds after a thrown lookup', async () => {
+  it('returns before a gift-reply when the retry heart lookup succeeds', async () => {
     class HeartLookupStore extends InMemoryMessageStore {
       armed = false;
       lookups = 0;
@@ -9309,17 +11619,111 @@ describe('indexOpenZapReceipts', () => {
       fetchImpl: lnurlFetch(PROVIDER_PUBKEY),
     };
     await ingest(ingestArgs);
+    await store.updateZapReceiptGift('r-heart-lookup', { payerAccountId: null });
     store.armed = true;
     store.lookups = 0;
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     await ingest(ingestArgs);
     const events = loggedEvents(warn);
     warn.mockRestore();
-    expect(store.lookups).toBeGreaterThanOrEqual(3);
+    expect(store.lookups).toBe(3);
     expect(await store.listReplies(parentId)).toHaveLength(0);
     expect((await store.getById(parentId))?.sats).toBe(1);
     expect(await store.listIndexedZapIngests()).toHaveLength(1);
     expect(events.some((event) => event['event'] === 'nostr.zap.rejected')).toBe(false);
+  });
+
+  it('returns before resolving a gift-reply when the later heart lookup succeeds', async () => {
+    class LaterHeartLookupStore extends InMemoryMessageStore {
+      armed = false;
+      lookups = 0;
+
+      override findOkInvoiceByPaymentHash(
+        ...args: Parameters<InMemoryMessageStore['findOkInvoiceByPaymentHash']>
+      ): ReturnType<InMemoryMessageStore['findOkInvoiceByPaymentHash']> {
+        this.lookups += 1;
+        if (this.armed && this.lookups === 2) {
+          return Promise.resolve(undefined);
+        }
+        return super.findOkInvoiceByPaymentHash(...args);
+      }
+    }
+    const store = new LaterHeartLookupStore();
+    const auth = new InMemoryAuthStore();
+    const parentId = await seedStore({
+      store,
+      auth,
+      accountId: 'acc-later-heart-lookup',
+      lightningAddress: 'zap-later-heart-lookup@example.com',
+      messageId: 'm-later-heart-lookup',
+    });
+    await auth.createAccount({
+      id: 'payer-later-heart-lookup',
+      linkingKey: null,
+      role: 'basis',
+      name: 'Pat',
+      location: null,
+      forumLawsDismissed: false,
+      viewKey: viewKeyFor('payer-later-heart-lookup'),
+      createdAt: 2,
+      rulesAgreedAt: null,
+    });
+    await store.recordInvoiceAttempt({
+      id: 'inv-later-heart-lookup',
+      createdAt: new Date('2026-08-28T00:00:00.000Z'),
+      messageId: parentId,
+      payerAccountId: 'payer-later-heart-lookup',
+      authorAccountId: 'acc-later-heart-lookup',
+      amountSats: 1,
+      lightningAddress: null,
+      zapRequest: { content: 'heart' },
+      result: 'ok',
+      httpStatus: 200,
+      pr: 'lnbc-later-heart-lookup',
+      paymentHash: 'c2'.repeat(32),
+      description: null,
+      descriptionHash: null,
+      isNip57Invoice: true,
+      lnurlResponse: null,
+      heart: true,
+    });
+    const querier = new RecordingQuerier();
+    querier.events = [
+      {
+        id: 'r-later-heart-lookup',
+        pubkey: PROVIDER_PUBKEY,
+        kind: 9735,
+        tags: [
+          ['e', NOTE_EVENT_ID],
+          ['bolt11', 'lnbc-later-heart-lookup'],
+        ],
+      },
+    ];
+    mockedDecode.mockReturnValue({ paymentHash: 'c2'.repeat(32), amountMsat: 1000 });
+    const ingestArgs = {
+      store,
+      auth,
+      querier,
+      urls: URLS,
+      timeoutMs: 50,
+      now: () => 1,
+      fetchImpl: lnurlFetch(PROVIDER_PUBKEY),
+    };
+    await ingest(ingestArgs);
+    await store.updateZapReceiptGift('r-later-heart-lookup', { payerAccountId: null });
+    store.armed = true;
+    store.lookups = 0;
+    await ingest(ingestArgs);
+    expect(store.lookups).toBe(3);
+    expect(await store.getZapReceiptGift('r-later-heart-lookup')).toMatchObject({
+      payerAccountId: null,
+      payerPubkey: null,
+      zapRequestId: null,
+      giftReplyId: null,
+    });
+    expect(await store.listReplies(parentId)).toHaveLength(0);
+    expect((await store.getById(parentId))?.sats).toBe(1);
+    expect(await store.listIndexedZapIngests()).toHaveLength(1);
   });
 
   it('notifies a heart when the notice lookup rejects once and the retry resolves the stored heart invoice', async () => {
@@ -9406,7 +11810,7 @@ describe('indexOpenZapReceipts', () => {
     expect(forAuthor[0]?.type).toBe('heart');
   });
 
-  it('treats a heart as a normal gift for the notice when both notice lookups reject', async () => {
+  it('keeps a repayable heart payer when both initial invoice lookups reject', async () => {
     class HeartNoticeFailStore extends InMemoryMessageStore {
       lookups = 0;
 
@@ -9428,6 +11832,7 @@ describe('indexOpenZapReceipts', () => {
       accountId: 'acc-heart-notice-fail',
       lightningAddress: 'zap-heart-notice-fail@example.com',
       messageId: 'm-heart-notice-fail',
+      repayable: true,
     });
     await auth.createAccount({
       id: 'payer-heart-notice-fail',
@@ -9484,9 +11889,19 @@ describe('indexOpenZapReceipts', () => {
       notificationStore: notifications,
     });
     expect((await store.getById(parentId))?.sats).toBe(1);
+    expect(await store.listCreditPayers(parentId)).toEqual([
+      {
+        accountId: 'payer-heart-notice-fail',
+        sats: 1,
+        usd: null,
+        chf: null,
+        eur: null,
+        php: null,
+      },
+    ]);
     expect(await store.listReplies(parentId)).toHaveLength(0);
     const forAuthor = await notifications.listByRecipient('acc-heart-notice-fail', 10);
-    expect(forAuthor.map((row) => row.type)).toEqual(['zap']);
+    expect(forAuthor.map((row) => row.type)).toEqual(['heart']);
     expect(store.lookups).toBe(6);
   });
 
@@ -9570,7 +11985,7 @@ describe('indexOpenZapReceipts', () => {
     expect(await store.listReplies(parentId)).toHaveLength(1);
     const forAuthor = await notifications.listByRecipient('acc-gift-notice-fail', 10);
     expect(forAuthor.map((row) => row.type)).toEqual(['zap']);
-    expect(store.lookups).toBe(8);
+    expect(store.lookups).toBe(7);
   });
 
   it('settles a heart invoice with notifyHeart and skips the gift-reply', async () => {
@@ -10305,8 +12720,126 @@ describe('indexOpenZapReceipts', () => {
     expect(replies[0]?.text).toBe('later');
   });
 
-  it('copies pinned invoice amounts onto the note instead of a new spot', async () => {
-    const store = new InMemoryMessageStore();
+  it('keeps a receipt resolved from its invoice queued when a read before its gift reply fails', async () => {
+    // The first pass cannot read the invoice, so the receipt is stored without
+    // a payer; the next pass resolves the payer from the invoice
+    // (`ensureGiftReplyFromReceipt`), where the payer is not stored yet.
+    let blows = true;
+    class LookupBoomStore extends InMemoryMessageStore {
+      override findOkInvoiceByPaymentHash(
+        ...args: Parameters<InMemoryMessageStore['findOkInvoiceByPaymentHash']>
+      ): ReturnType<InMemoryMessageStore['findOkInvoiceByPaymentHash']> {
+        if (blows) {
+          return Promise.reject(new Error('lookup boom'));
+        }
+        return super.findOkInvoiceByPaymentHash(...args);
+      }
+    }
+    const store = new LookupBoomStore();
+    const auth = new InMemoryAuthStore();
+    const parentId = await seedStore({
+      store,
+      auth,
+      accountId: 'acc-queue-parent',
+      lightningAddress: 'zap-queue-parent@example.com',
+      messageId: 'm-queue-parent',
+    });
+    await auth.createAccount({
+      id: 'payer-queue',
+      linkingKey: null,
+      role: 'basis',
+      name: 'Quinn',
+      location: null,
+      forumLawsDismissed: false,
+      viewKey: viewKeyFor('payer-queue'),
+      createdAt: 2,
+      rulesAgreedAt: null,
+    });
+    await store.recordInvoiceAttempt({
+      id: 'inv-queue',
+      createdAt: new Date('2026-08-28T00:00:00.000Z'),
+      messageId: parentId,
+      payerAccountId: 'payer-queue',
+      authorAccountId: 'acc-queue-parent',
+      amountSats: 21,
+      lightningAddress: null,
+      zapRequest: { content: 'queued' },
+      result: 'ok',
+      httpStatus: 200,
+      pr: 'lnbc-queue',
+      paymentHash: 'e1'.repeat(32),
+      description: null,
+      descriptionHash: null,
+      isNip57Invoice: true,
+      lnurlResponse: null,
+    });
+    const querier = new RecordingQuerier();
+    querier.events = [
+      {
+        id: 'r-queue',
+        pubkey: PROVIDER_PUBKEY,
+        kind: 9735,
+        tags: [
+          ['e', NOTE_EVENT_ID],
+          ['bolt11', 'lnbc-queue'],
+        ],
+      },
+    ];
+    mockedDecode.mockReturnValue({ paymentHash: 'e1'.repeat(32), amountMsat: 21_000 });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const run = () =>
+      ingest({
+        store,
+        auth,
+        querier,
+        urls: URLS,
+        timeoutMs: 50,
+        now: () => 1,
+        fetchImpl: lnurlFetch(PROVIDER_PUBKEY),
+      });
+    await run();
+    expect(await store.getZapReceiptGift('r-queue')).toMatchObject({ payerAccountId: null });
+    expect(await store.listReplies(parentId)).toEqual([]);
+    // The payer's key read of the gift reply fails once on the next pass.
+    blows = false;
+    const readKey = auth.getNostrPublicKey.bind(auth);
+    let failed = false;
+    vi.spyOn(auth, 'getNostrPublicKey').mockImplementation(async (accountId) => {
+      if (accountId === 'payer-queue' && !failed) {
+        failed = true;
+        throw new Error('auth down');
+      }
+      return readKey(accountId);
+    });
+    await run();
+    warn.mockRestore();
+    expect(failed).toBe(true);
+    // The failed read left the payer and comment, so the retry of the same pass
+    // (`retryGiftReplies`) found the receipt in its queue and created the reply.
+    const replies = await store.listReplies(parentId);
+    expect(replies).toHaveLength(1);
+    expect(replies[0]?.text).toBe('queued');
+    expect(await store.getZapReceiptGift('r-queue')).toMatchObject({
+      payerAccountId: 'payer-queue',
+      giftReplyId: replies[0]?.id,
+    });
+  });
+
+  it('keeps later-resolved pinned invoice amounts instead of current spot rates', async () => {
+    class LaterPinnedInvoiceStore extends InMemoryMessageStore {
+      lookups = 0;
+
+      override findOkInvoiceByPaymentHash(
+        ...args: Parameters<InMemoryMessageStore['findOkInvoiceByPaymentHash']>
+      ): ReturnType<InMemoryMessageStore['findOkInvoiceByPaymentHash']> {
+        this.lookups += 1;
+        if (this.lookups === 3 || this.lookups === 4) {
+          return Promise.reject(new Error('pinned invoice lookup boom'));
+        }
+        return super.findOkInvoiceByPaymentHash(...args);
+      }
+    }
+    const store = new LaterPinnedInvoiceStore();
     const auth = new InMemoryAuthStore();
     const parentId = await seedStore({
       store,
@@ -10314,6 +12847,7 @@ describe('indexOpenZapReceipts', () => {
       accountId: 'acc-pin-parent',
       lightningAddress: 'zap-pin-parent@example.com',
       messageId: 'm-pin-parent',
+      repayable: true,
     });
     await store.recordInvoiceAttempt({
       id: 'inv-pin-note',
@@ -10355,9 +12889,19 @@ describe('indexOpenZapReceipts', () => {
     const fetchImpl: FetchFn = async (input, init) => {
       const url =
         typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.includes('coinbase.com') || url.includes('frankfurter.app')) {
+      if (url.includes('coinbase.com')) {
         spotUrls.push(url);
-        return new Response('no', { status: 500 });
+        return new Response(JSON.stringify({ data: { amount: '100000.00' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.includes('frankfurter.app')) {
+        spotUrls.push(url);
+        return new Response(JSON.stringify({ rates: { CHF: 0.8, EUR: 0.9, PHP: 50 } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
       }
       return lnurlFetch(PROVIDER_PUBKEY)(input, init);
     };
@@ -10376,6 +12920,17 @@ describe('indexOpenZapReceipts', () => {
     expect(note?.amountChf).toBeNull();
     expect(note?.amountEur).toBe('4.50');
     expect(note?.amountPhp).toBeNull();
+    expect(await store.listCreditPayers(parentId)).toEqual([
+      {
+        accountId: 'acc-pin-parent',
+        sats: 21,
+        usd: '5.00',
+        chf: null,
+        eur: '4.50',
+        php: null,
+      },
+    ]);
+    expect(store.lookups).toBe(7);
     expect(spotUrls).toEqual([]);
   });
 
@@ -11219,6 +13774,92 @@ describe('indexOpenZapReceipts', () => {
       fetchImpl: lnurlFetch(PROVIDER_PUBKEY),
     });
     expect((await store.getZapReceiptGift('r-missing-parent'))?.payerAccountId).toBeNull();
+    expect(await store.listReplies(parentId)).toEqual([]);
+  });
+
+  it('clears a late-resolved member payer when the parent row is gone', async () => {
+    class MissingParentStore extends InMemoryMessageStore {
+      readonly payerClears: string[] = [];
+
+      override getById(): ReturnType<InMemoryMessageStore['getById']> {
+        return Promise.resolve(undefined);
+      }
+
+      override updateZapReceiptGift(
+        ...args: Parameters<InMemoryMessageStore['updateZapReceiptGift']>
+      ): ReturnType<InMemoryMessageStore['updateZapReceiptGift']> {
+        if (args[1].payerAccountId === null) {
+          this.payerClears.push(args[0]);
+        }
+        return super.updateZapReceiptGift(...args);
+      }
+    }
+    class LatePayerAuthStore extends InMemoryAuthStore {
+      pubkeyLookups = 0;
+
+      override getAccountByPubkey(pubkey: string): Promise<Account | undefined> {
+        this.pubkeyLookups += 1;
+        if (this.pubkeyLookups === 1) {
+          return Promise.resolve(undefined);
+        }
+        return super.getAccountByPubkey(pubkey);
+      }
+    }
+    const store = new MissingParentStore();
+    const auth = new LatePayerAuthStore();
+    const parentId = await seedStore({
+      store,
+      auth,
+      accountId: 'acc-late-payer-parent',
+      lightningAddress: 'zap-late-payer-parent@example.com',
+      messageId: 'm-late-payer-parent',
+    });
+    const fixture = externalZapFixture({
+      receiptId: 'r-late-payer-parent',
+      bolt11: 'lnbc-late-payer-parent',
+      content: 'late member gift',
+    });
+    await auth.createAccount({
+      id: 'payer-late-parent',
+      linkingKey: null,
+      role: 'basis',
+      name: 'Late',
+      location: null,
+      forumLawsDismissed: false,
+      viewKey: viewKeyFor('payer-late-parent'),
+      createdAt: 2,
+      rulesAgreedAt: null,
+    });
+    await auth.setNostrKeyIfAbsent('payer-late-parent', {
+      pubkey: fixture.pubkey,
+      ciphertext: new Uint8Array(8),
+      kekId: 1,
+      custody: 'custodial',
+    });
+    mockedDecode.mockReturnValue({ paymentHash: 'c3'.repeat(32), amountMsat: 21_000 });
+    mockedInspect.mockReturnValue({
+      paymentHash: 'c3'.repeat(32),
+      amountMsat: 21_000,
+      description: null,
+      descriptionHash: fixture.descriptionHash,
+      expirySeconds: null,
+    });
+    const querier = new RecordingQuerier();
+    querier.events = [fixture.receipt];
+
+    await ingest({
+      store,
+      auth,
+      querier,
+      urls: URLS,
+      timeoutMs: 50,
+      now: () => 1_800_000_000_000,
+      fetchImpl: lnurlFetch(PROVIDER_PUBKEY),
+    });
+
+    expect(auth.pubkeyLookups).toBe(2);
+    expect(store.payerClears).toEqual([fixture.receipt.id]);
+    expect((await store.getZapReceiptGift(fixture.receipt.id))?.payerAccountId).toBeNull();
     expect(await store.listReplies(parentId)).toEqual([]);
   });
 
@@ -13343,8 +15984,12 @@ describe('wallet-backed receipt ingest', () => {
     expect(await auth.markSparkPubkeyVerified(id, OWNER, username, 2)).toBe(true);
   }
 
-  /** Signed receipt for `bolt11` from the member's derived receipt key. */
-  function signedReceipt(bolt11: string, createdAt: number): NostrEventFrame {
+  /** Signed receipt for `bolt11` from the receipt key derived for `receiverPubkey`. */
+  function signedReceipt(
+    bolt11: string,
+    createdAt: number,
+    receiverPubkey: string = OWNER,
+  ): NostrEventFrame {
     const payer = generateSecretKey();
     const zapRequest = finalizeEvent(
       {
@@ -13360,7 +16005,7 @@ describe('wallet-backed receipt ingest', () => {
       payer,
     );
     const built = buildZapReceipt({
-      secretKey: zapReceiptSecretKey(NSEC, OWNER),
+      secretKey: zapReceiptSecretKey(NSEC, receiverPubkey),
       bolt11,
       zapRequestJson: JSON.stringify(zapRequest),
     });
@@ -13610,6 +16255,411 @@ describe('wallet-backed receipt ingest', () => {
       { dayIndex: 0, recipientAccountId: giver, dueSats: 21, paidAt: new Date(5) },
     ]);
   });
+
+  describe('a receipt the Spark invoice worker built after a wallet replacement', () => {
+    const PAYMENT_HASH = 'd1'.repeat(32);
+    const FOREIGN_KEY = `02${'9'.repeat(64)}`;
+    const BILLED_AT = 10_000;
+    const REPLACED_AT = 20_000;
+    const NOW = 50_000;
+
+    /**
+     * The same rows behind a new store instance. Ingest decisions are remembered
+     * per instance, so this one starts without any, like a restarted process.
+     */
+    function afterRestart(store: InMemoryMessageStore): MessageStore {
+      return new Proxy(store, {
+        get: (target, property) => {
+          const value: unknown = Reflect.get(target, property, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+    }
+
+    /** A forum gift to the pinned account, billed before its wallet was replaced at `REPLACED_AT`. */
+    async function giftSetup() {
+      const store = new InMemoryMessageStore();
+      const auth = new InMemoryAuthStore();
+      await seedPinnedAccount(auth);
+      await replacePinnedWallet(auth, REPLACED_AT);
+      const messageId = await seedStore({
+        store,
+        auth,
+        accountId: PINNED.accountId,
+        createAccount: false,
+      });
+      await store.recordInvoiceAttempt({
+        id: 'inv-replaced-gift',
+        createdAt: new Date(BILLED_AT),
+        messageId,
+        payerAccountId: 'acc-replaced-payer',
+        authorAccountId: PINNED.accountId,
+        amountSats: 21,
+        lightningAddress: `${RECOVERY_USERNAME}@gifts.test`,
+        zapRequest: null,
+        result: 'ok',
+        httpStatus: 200,
+        pr: 'lnbc-replaced-gift',
+        paymentHash: PAYMENT_HASH,
+        description: null,
+        descriptionHash: null,
+        isNip57Invoice: true,
+        lnurlResponse: null,
+      });
+      mockedDecode.mockReturnValue({ paymentHash: PAYMENT_HASH, amountMsat: 21_000 });
+      const args = {
+        store,
+        auth,
+        querier: new RecordingQuerier(),
+        urls: URLS,
+        timeoutMs: 50,
+        now: () => NOW,
+        fetchImpl: walletFetch([]),
+        lnurlServer: LNURL,
+      };
+      const workerReceipt = {
+        paymentHash: PAYMENT_HASH,
+        receiverPubkey: PINNED.oldSparkPubkey,
+        paidAt: null,
+      };
+      return { store, messageId, args, workerReceipt };
+    }
+
+    /** A repayment bill of `issuedAt` for the pinned giver, whose wallet was replaced at `REPLACED_AT`. */
+    async function repaymentSetup(issuedAt: number) {
+      const store = new InMemoryMessageStore();
+      const auth = new InMemoryAuthStore();
+      const messageId = await seedStore({ store, auth, accountId: 'acc-replaced-repay' });
+      await seedPinnedAccount(auth);
+      await replacePinnedWallet(auth, REPLACED_AT);
+      await store.recordInvoiceAttempt({
+        id: 'inv-replaced-repay',
+        createdAt: new Date(issuedAt),
+        messageId,
+        payerAccountId: 'acc-replaced-repay',
+        authorAccountId: PINNED.accountId,
+        amountSats: 21,
+        lightningAddress: `${RECOVERY_USERNAME}@gifts.test`,
+        zapRequest: null,
+        result: 'ok',
+        httpStatus: 200,
+        pr: 'lnbc-replaced-repay',
+        paymentHash: PAYMENT_HASH,
+        description: repaymentDescription(0, PINNED.accountId),
+        descriptionHash: null,
+        isNip57Invoice: true,
+        lnurlResponse: null,
+      });
+      mockedDecode.mockReturnValue({ paymentHash: PAYMENT_HASH, amountMsat: 21_000 });
+      const args = {
+        store,
+        auth,
+        querier: new RecordingQuerier(),
+        urls: URLS,
+        timeoutMs: 50,
+        now: () => NOW,
+        fetchImpl: walletFetch([]),
+        lnurlServer: LNURL,
+      };
+      return { store, auth, messageId, args };
+    }
+
+    it('credits a repayment whose bill was issued before the replacement, once, at the time it was paid', async () => {
+      const { store, messageId, args } = await repaymentSetup(BILLED_AT);
+      const receipt = signedReceipt('lnbc-replaced-repay', 100, PINNED.oldSparkPubkey);
+      const workerReceipt = {
+        paymentHash: PAYMENT_HASH,
+        receiverPubkey: PINNED.oldSparkPubkey,
+        paidAt: new Date(30_000),
+      };
+      expect(await ingestZapReceipt(receipt, args, workerReceipt)).toBe(true);
+      expect(await ingestZapReceipt(receipt, args, workerReceipt)).toBe(true);
+      expect(await store.listRepayments(messageId)).toEqual([
+        {
+          dayIndex: 0,
+          recipientAccountId: PINNED.accountId,
+          dueSats: 21,
+          paidAt: new Date(30_000),
+        },
+      ]);
+      expect(await store.zapPaymentReceiptId(PAYMENT_HASH)).toBe(receipt.id);
+    });
+
+    it('credits a repayment once through the payment hash claim after a restart', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const { store, messageId, args } = await repaymentSetup(BILLED_AT);
+      const settle = vi.spyOn(store, 'settleRepaymentPaymentLocked');
+      const receipt = signedReceipt('lnbc-replaced-repay', 100, PINNED.oldSparkPubkey);
+      const receiptJson = JSON.stringify(receipt);
+      const workerReceipt = {
+        paymentHash: PAYMENT_HASH,
+        receiverPubkey: PINNED.oldSparkPubkey,
+        paidAt: new Date(30_000),
+      };
+      expect(await ingestZapReceipt(receipt, args, workerReceipt)).toBe(true);
+      const credited = await store.listRepayments(messageId);
+      expect(credited).toHaveLength(1);
+
+      // The process ended before the row was marked settled: the worker builds the same event again.
+      expect(
+        await ingestZapReceipt(
+          JSON.parse(receiptJson) as NostrEventFrame,
+          { ...args, store: afterRestart(store) },
+          { ...workerReceipt, paidAt: null },
+        ),
+      ).toBe(true);
+      // The claim itself was asked both times, not the remembered decision.
+      expect(settle).toHaveBeenCalledTimes(2);
+      expect(await store.listRepayments(messageId)).toEqual(credited);
+
+      // Another receipt for the same payment hash is refused by the claim.
+      expect(
+        await ingestZapReceipt(
+          signedReceipt('lnbc-replaced-repay', 100, PINNED.oldSparkPubkey),
+          { ...args, store: afterRestart(store) },
+          workerReceipt,
+        ),
+      ).toBe(false);
+      expect(settle).toHaveBeenCalledTimes(3);
+      expect(loggedEvents(warn)).toContainEqual(
+        expect.objectContaining({ event: 'nostr.zap.rejected', reason: 'settled' }),
+      );
+      expect(await store.listRepayments(messageId)).toEqual(credited);
+      expect(await store.zapPaymentReceiptId(PAYMENT_HASH)).toBe(receipt.id);
+      warn.mockRestore();
+    });
+
+    it('stores the current time for an unknown payment time and never a later one', async () => {
+      for (const paidAt of [null, new Date(NOW + 1)]) {
+        const { store, messageId, args } = await repaymentSetup(BILLED_AT);
+        expect(
+          await ingestZapReceipt(
+            signedReceipt('lnbc-replaced-repay', 100, PINNED.oldSparkPubkey),
+            args,
+            { paymentHash: PAYMENT_HASH, receiverPubkey: PINNED.oldSparkPubkey, paidAt },
+          ),
+        ).toBe(true);
+        expect((await store.listRepayments(messageId))[0]?.paidAt).toEqual(new Date(NOW));
+      }
+    });
+
+    it('credits a receipt for the current wallet without asking the LNURL server', async () => {
+      const { store, messageId, args } = await repaymentSetup(BILLED_AT);
+      expect(
+        await ingestZapReceipt(
+          signedReceipt('lnbc-replaced-repay', 100, PINNED.newSparkPubkey),
+          { ...args, fetchImpl: failFetch() },
+          { paymentHash: PAYMENT_HASH, receiverPubkey: PINNED.newSparkPubkey, paidAt: null },
+        ),
+      ).toBe(true);
+      expect(await store.listRepayments(messageId)).toHaveLength(1);
+    });
+
+    it('refuses a bill issued after the replacement, a foreign key, another payment, and a relay receipt', async () => {
+      const own = {
+        paymentHash: PAYMENT_HASH,
+        receiverPubkey: PINNED.oldSparkPubkey,
+        paidAt: null,
+      };
+      const cases = [
+        { issuedAt: REPLACED_AT + 1, key: PINNED.oldSparkPubkey, workerReceipt: own },
+        {
+          issuedAt: BILLED_AT,
+          key: FOREIGN_KEY,
+          workerReceipt: { ...own, receiverPubkey: FOREIGN_KEY },
+        },
+        {
+          issuedAt: BILLED_AT,
+          key: PINNED.oldSparkPubkey,
+          workerReceipt: { ...own, paymentHash: 'd2'.repeat(32) },
+        },
+        { issuedAt: BILLED_AT, key: PINNED.oldSparkPubkey, workerReceipt: undefined },
+      ];
+      for (const { issuedAt, key, workerReceipt } of cases) {
+        const { store, messageId, args } = await repaymentSetup(issuedAt);
+        const receipt = signedReceipt('lnbc-replaced-repay', 100, key);
+        expect(await ingestZapReceipt(receipt, args, workerReceipt)).toBe(false);
+        expect(await store.listRepayments(messageId)).toEqual([]);
+        expect(await store.zapPaymentReceiptId(PAYMENT_HASH)).toBeUndefined();
+        expect((await store.listZapIngests(10))[0]).toMatchObject({
+          outcome: 'rejected',
+          reason: 'pubkey',
+        });
+      }
+    });
+
+    it('credits a forum gift and refuses the same receipt from a relay', async () => {
+      const { store, messageId, args, workerReceipt } = await giftSetup();
+      const receipt = signedReceipt('lnbc-replaced-gift', 100, PINNED.oldSparkPubkey);
+      expect(await ingestZapReceipt(receipt, args)).toBe(false);
+      expect((await store.getById(messageId))?.sats).toBe(0);
+      expect(await ingestZapReceipt(receipt, args, workerReceipt)).toBe(true);
+      expect(await ingestZapReceipt(receipt, args, workerReceipt)).toBe(true);
+      expect((await store.getById(messageId))?.sats).toBe(21);
+    });
+
+    it('credits a forum gift once through the payment hash claim after a restart', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const { store, messageId, args, workerReceipt } = await giftSetup();
+      const claim = vi.spyOn(store, 'claimZapPayment');
+      const record = vi.spyOn(store, 'recordZapReceipt');
+      const receipt = signedReceipt('lnbc-replaced-gift', 100, PINNED.oldSparkPubkey);
+      const receiptJson = JSON.stringify(receipt);
+      expect(await ingestZapReceipt(receipt, args, workerReceipt)).toBe(true);
+
+      expect(
+        await ingestZapReceipt(
+          JSON.parse(receiptJson) as NostrEventFrame,
+          { ...args, store: afterRestart(store) },
+          workerReceipt,
+        ),
+      ).toBe(true);
+      // Both guards were asked again: the claim holds this receipt, the receipt row exists.
+      expect(claim).toHaveBeenCalledTimes(2);
+      expect(record).toHaveBeenCalledTimes(2);
+      expect((await store.listZapIngests(10)).map((row) => row.reason)).toContain('duplicate');
+      expect((await store.getById(messageId))?.sats).toBe(21);
+
+      expect(
+        await ingestZapReceipt(
+          signedReceipt('lnbc-replaced-gift', 100, PINNED.oldSparkPubkey),
+          { ...args, store: afterRestart(store) },
+          workerReceipt,
+        ),
+      ).toBe(false);
+      expect(claim).toHaveBeenCalledTimes(3);
+      expect(record).toHaveBeenCalledTimes(2);
+      expect(loggedEvents(warn)).toContainEqual(
+        expect.objectContaining({ event: 'nostr.zap.rejected', reason: 'settled' }),
+      );
+      expect((await store.getById(messageId))?.sats).toBe(21);
+      expect(await store.zapPaymentReceiptId(PAYMENT_HASH)).toBe(receipt.id);
+      warn.mockRestore();
+    });
+
+    it('reads the invoice of a forum gift again when the read before the provider check throws', async () => {
+      // Reads 1 and 2 look for a conversation gift and a repayment.
+      for (const { throwing, credited } of [
+        { throwing: [3], credited: true },
+        { throwing: [3, 4], credited: false },
+      ]) {
+        const { store, messageId, args, workerReceipt } = await giftSetup();
+        const read = store.findOkInvoiceByPaymentHash.bind(store);
+        let reads = 0;
+        vi.spyOn(store, 'findOkInvoiceByPaymentHash').mockImplementation(async (paymentHash) => {
+          reads += 1;
+          if (throwing.includes(reads)) {
+            throw new Error('lookup boom');
+          }
+          return read(paymentHash);
+        });
+        expect(
+          await ingestZapReceipt(
+            signedReceipt('lnbc-replaced-gift', 100, PINNED.oldSparkPubkey),
+            args,
+            workerReceipt,
+          ),
+        ).toBe(credited);
+        expect((await store.getById(messageId))?.sats).toBe(credited ? 21 : 0);
+        // Without the invoice the unchanged provider check decides, not an `error`.
+        expect((await store.listZapIngests(10))[0]).toMatchObject(
+          credited
+            ? { outcome: 'indexed', reason: null }
+            : { outcome: 'rejected', reason: 'pubkey' },
+        );
+      }
+    });
+
+    it('refuses a forum gift for the replaced wallet when no bill is stored', async () => {
+      const store = new InMemoryMessageStore();
+      const auth = new InMemoryAuthStore();
+      await seedPinnedAccount(auth);
+      await replacePinnedWallet(auth, REPLACED_AT);
+      const messageId = await seedStore({
+        store,
+        auth,
+        accountId: PINNED.accountId,
+        createAccount: false,
+      });
+      mockedDecode.mockReturnValue({ paymentHash: PAYMENT_HASH, amountMsat: 21_000 });
+      expect(
+        await ingestZapReceipt(
+          signedReceipt('lnbc-replaced-gift', 100, PINNED.oldSparkPubkey),
+          {
+            store,
+            auth,
+            querier: new RecordingQuerier(),
+            urls: URLS,
+            timeoutMs: 50,
+            now: () => NOW,
+            fetchImpl: walletFetch([]),
+            lnurlServer: LNURL,
+          },
+          { paymentHash: PAYMENT_HASH, receiverPubkey: PINNED.oldSparkPubkey, paidAt: null },
+        ),
+      ).toBe(false);
+      expect((await store.getById(messageId))?.sats).toBe(0);
+    });
+
+    it('credits a conversation gift and refuses the same receipt from a relay', async () => {
+      const store = new InMemoryMessageStore();
+      const auth = new InMemoryAuthStore();
+      await seedPinnedAccount(auth);
+      await replacePinnedWallet(auth, REPLACED_AT);
+      const conversations = new InMemoryConversationStore();
+      const thread = await conversations.openMemberMember(
+        'acc-replaced-payer',
+        PINNED.accountId,
+        new Date(1),
+      );
+      const giftId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+      await store.recordInvoiceAttempt({
+        id: 'inv-replaced-pn',
+        createdAt: new Date(BILLED_AT),
+        messageId: 'm-replaced-pn-profile',
+        payerAccountId: 'acc-replaced-payer',
+        authorAccountId: PINNED.accountId,
+        amountSats: 21,
+        lightningAddress: `${RECOVERY_USERNAME}@gifts.test`,
+        zapRequest: { tags: [['e', NOTE_EVENT_ID]], content: 'thanks' },
+        result: 'ok',
+        httpStatus: 200,
+        pr: 'lnbc-replaced-pn',
+        paymentHash: PAYMENT_HASH,
+        description: null,
+        descriptionHash: null,
+        isNip57Invoice: true,
+        lnurlResponse: null,
+        conversationId: thread.id,
+        conversationMessageId: giftId,
+      });
+      mockedDecode.mockReturnValue({ paymentHash: PAYMENT_HASH, amountMsat: 21_000 });
+      const args = {
+        store,
+        auth,
+        querier: new RecordingQuerier(),
+        urls: URLS,
+        timeoutMs: 50,
+        now: () => NOW,
+        fetchImpl: walletFetch([]),
+        conversations,
+        lnurlServer: LNURL,
+      };
+      const receipt = signedReceipt('lnbc-replaced-pn', 100, PINNED.oldSparkPubkey);
+      expect(await ingestZapReceipt(receipt, args)).toBe(false);
+      expect(await conversations.listMessages(thread.id, 10)).toEqual([]);
+      expect(
+        await ingestZapReceipt(receipt, args, {
+          paymentHash: PAYMENT_HASH,
+          receiverPubkey: PINNED.oldSparkPubkey,
+          paidAt: null,
+        }),
+      ).toBe(true);
+      expect((await conversations.listMessages(thread.id, 10)).map((row) => row.id)).toEqual([
+        giftId,
+      ]);
+    });
+  });
 });
 
 describe('platform-note compose fee picks the note limiter', () => {
@@ -13811,4 +16861,971 @@ describe('platform-note compose fee picks the note limiter', () => {
       expect(texts).not.toContain('Limited');
     },
   );
+});
+
+/** Clock of the collecting-credit settlement tests. */
+const CREDIT_NOW = Date.parse('2026-11-12T12:00:00.000Z');
+/** A stored quote one minute old: fresh. */
+const FRESH_SPOT_AS_OF = CREDIT_NOW - 60_000;
+/** A stored quote exactly `FX_SPOT_MAX_AGE_MS` old: too old to price a gift. */
+const STALE_SPOT_AS_OF = CREDIT_NOW - 600_000;
+
+/** Stored-quote reader that returns one quote. */
+function storedSpot(asOfMs: number, rates: SpotRates): Pick<FxSpotStore, 'latest'> {
+  return {
+    latest: async () => ({ asOf: new Date(asOfMs).toISOString(), source: 'test', rates }),
+  };
+}
+
+/** Amounts with only a CHF figure. */
+function chfOnly(chf: string): FiatAmounts {
+  return { usd: null, chf, eur: null, php: null };
+}
+
+/** A CHF credit of 100.00 that is still collecting. */
+async function createChfCredit(
+  store: MessageStore,
+  id: string,
+  accountId = 'credit-author',
+): Promise<void> {
+  await store.create({
+    id,
+    accountId,
+    name: 'Ada',
+    text: 'loan',
+    createdAt: new Date('2026-11-12T00:00:00.000Z'),
+    hasPhoto: false,
+    ...unsignedNostrDefaults(),
+    goalSats: 100,
+    goalRepayable: true,
+    goalTermDays: 1,
+    goalFundedAt: null,
+    goalCurrency: 'CHF',
+    goalAmount: '100.00',
+  });
+}
+
+/** Reason of the rejected ingest row of one receipt (rows of one millisecond have no order). */
+async function rejectionOf(store: MessageStore, receiptId: string): Promise<string | null> {
+  const row = (await store.listZapIngests(100)).find(
+    (ingest) => ingest.receiptId === receiptId && ingest.outcome === 'rejected',
+  );
+  return row?.reason ?? null;
+}
+
+/** One member gift through {@link indexZapReceipt}, without an invoice. */
+function creditGift(
+  store: MessageStore,
+  args: {
+    messageId: string;
+    receiptId: string;
+    paymentHash?: string;
+    payer: string;
+    sats: number;
+    fiat?: FiatAmounts;
+    unpinnedFiat?: FiatAmounts | null;
+    fxSpot?: Pick<FxSpotStore, 'latest'>;
+    /** Receipt `created_at` in seconds (the payment time); omitted → no frame. */
+    createdAt?: number;
+  },
+): Promise<boolean> {
+  return indexZapReceipt({
+    store,
+    messageId: args.messageId,
+    receipt: { id: args.receiptId, pubkey: PROVIDER_PUBKEY, tags: [] },
+    providerPubkey: PROVIDER_PUBKEY,
+    amountSats: args.sats,
+    payerAccountId: args.payer,
+    now: () => CREDIT_NOW,
+    ...(args.createdAt === undefined
+      ? {}
+      : {
+          receiptEvent: {
+            id: args.receiptId,
+            pubkey: PROVIDER_PUBKEY,
+            kind: 9735,
+            tags: [],
+            created_at: args.createdAt,
+            content: '',
+            sig: '',
+          },
+        }),
+    ...(args.paymentHash === undefined ? {} : { paymentHash: args.paymentHash }),
+    ...(args.fiat === undefined ? {} : { fiat: args.fiat }),
+    ...(args.unpinnedFiat === undefined ? {} : { unpinnedFiat: args.unpinnedFiat }),
+    ...(args.fxSpot === undefined ? {} : { fxSpot: args.fxSpot }),
+  });
+}
+
+describe('gifts to a fiat credit that is still collecting', () => {
+  it('does not store a gift without a pinned CHF amount, so it cannot split the plan of the others', async () => {
+    // Review example: goal 100 CHF. A zaps without an invoice and the
+    // settlement has no CHF amount; B and C give 50.00 CHF each. Stored with a
+    // named giver and no CHF, A would make payerDebtUnits split the 100 by sat
+    // weight (33.33 each). A is not stored while the credit collects.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(CREDIT_NOW);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const store = new InMemoryMessageStore();
+      await createChfCredit(store, 'credit-split');
+      // delta = null: the settlement spot fetch failed, and the stored quote is too old.
+      await expect(
+        creditGift(store, {
+          messageId: 'credit-split',
+          receiptId: 'r-split-a',
+          paymentHash: 'a0'.repeat(32),
+          payer: 'giver-a',
+          sats: 50_000,
+          unpinnedFiat: null,
+          fxSpot: storedSpot(STALE_SPOT_AS_OF, { CHF: '100000' }),
+        }),
+      ).resolves.toBe(false);
+      expect(await rejectionOf(store, 'r-split-a')).toBe('spot_unavailable');
+      // chf = null: a USD snapshot without the CHF cross, and a fresh quote without a CHF rate.
+      await expect(
+        creditGift(store, {
+          messageId: 'credit-split',
+          receiptId: 'r-split-a2',
+          paymentHash: 'a2'.repeat(32),
+          payer: 'giver-a',
+          sats: 50_000,
+          unpinnedFiat: { usd: '55.00', chf: null, eur: null, php: null },
+          fxSpot: storedSpot(FRESH_SPOT_AS_OF, { USD: '110000' }),
+        }),
+      ).resolves.toBe(false);
+      expect(await rejectionOf(store, 'r-split-a2')).toBe('spot_unavailable');
+      expect(loggedEvents(warn)).toContainEqual(
+        expect.objectContaining({ event: 'nostr.zap.rejected', reason: 'spot_unavailable' }),
+      );
+      // Not stored, and the payment hashes stay free for a later settlement.
+      expect(await store.getZapReceiptGift('r-split-a')).toBeUndefined();
+      expect(await store.getZapReceiptGift('r-split-a2')).toBeUndefined();
+      expect(await store.zapPaymentReceiptId('a0'.repeat(32))).toBeUndefined();
+      expect(await store.zapPaymentReceiptId('a2'.repeat(32))).toBeUndefined();
+      expect((await store.getById('credit-split'))?.sats).toBe(0);
+
+      for (const [receiptId, paymentHash, payer] of [
+        ['r-split-b', 'b0'.repeat(32), 'giver-b'],
+        ['r-split-c', 'c0'.repeat(32), 'giver-c'],
+      ] as const) {
+        vi.setSystemTime(Date.now() + 1_000);
+        await expect(
+          creditGift(store, {
+            messageId: 'credit-split',
+            receiptId,
+            paymentHash,
+            payer,
+            sats: 50_000,
+            fiat: chfOnly('50.00'),
+          }),
+        ).resolves.toBe(true);
+      }
+      expect((await store.getById('credit-split'))?.goalFundedAt).toBeInstanceOf(Date);
+      const plan = payerDebtUnits('CHF', '100.00', await store.listCreditPayers('credit-split'));
+      expect(plan).toEqual([
+        { accountId: 'giver-b', units: 5000n },
+        { accountId: 'giver-c', units: 5000n },
+      ]);
+
+      // A's receipt comes again after the credit stopped collecting. It is
+      // stored like a gift to any other note, past goal_funded_at, so it is no
+      // giver of the plan and the plan of B and C does not change.
+      vi.setSystemTime(Date.now() + 60_000);
+      await expect(
+        creditGift(store, {
+          messageId: 'credit-split',
+          receiptId: 'r-split-a',
+          paymentHash: 'a0'.repeat(32),
+          payer: 'giver-a',
+          sats: 50_000,
+          unpinnedFiat: null,
+          fxSpot: storedSpot(STALE_SPOT_AS_OF, { CHF: '100000' }),
+        }),
+      ).resolves.toBe(true);
+      expect((await store.getById('credit-split'))?.sats).toBe(150_000);
+      const after = await store.listCreditPayers('credit-split');
+      expect(payerDebtUnits('CHF', '100.00', after)).toEqual(plan);
+    } finally {
+      warn.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('prices a gift without committed amounts at the fresh stored spot, rounded down', async () => {
+    const store = new InMemoryMessageStore();
+    await createChfCredit(store, 'credit-priced');
+    // The settlement snapshot (99.99 USD) is not committed: the stored spot replaces it.
+    await expect(
+      creditGift(store, {
+        messageId: 'credit-priced',
+        receiptId: 'r-priced-a',
+        paymentHash: 'd0'.repeat(32),
+        payer: 'giver-a',
+        sats: 50_000,
+        unpinnedFiat: { usd: '99.99', chf: null, eur: null, php: null },
+        fxSpot: storedSpot(FRESH_SPOT_AS_OF, { USD: '110000', CHF: '100000' }),
+      }),
+    ).resolves.toBe(true);
+    expect(await store.listCreditPayers('credit-priced')).toEqual([
+      { accountId: 'giver-a', sats: 50_000, usd: '55.00', chf: '50.00', eur: null, php: null },
+    ]);
+    await expect(
+      creditGift(store, {
+        messageId: 'credit-priced',
+        receiptId: 'r-priced-b',
+        paymentHash: 'd1'.repeat(32),
+        payer: 'giver-b',
+        sats: 50_000,
+        fiat: chfOnly('50.00'),
+      }),
+    ).resolves.toBe(true);
+    expect((await store.getById('credit-priced'))?.goalFundedAt).toBeInstanceOf(Date);
+    const payers = await store.listCreditPayers('credit-priced');
+    expect(payerDebtUnits('CHF', '100.00', payers)).toEqual([
+      { accountId: 'giver-a', units: 5000n },
+      { accountId: 'giver-b', units: 5000n },
+    ]);
+  });
+
+  it('refuses committed amounts without CHF and keeps the settled and duplicate outcomes', async () => {
+    const store = new InMemoryMessageStore();
+    await createChfCredit(store, 'credit-committed');
+    const fresh = storedSpot(FRESH_SPOT_AS_OF, { CHF: '100000' });
+    // Committed amounts are never filled from a spot.
+    await expect(
+      creditGift(store, {
+        messageId: 'credit-committed',
+        receiptId: 'r-committed-usd',
+        paymentHash: 'e0'.repeat(32),
+        payer: 'giver-a',
+        sats: 21,
+        fiat: { usd: '0.21', chf: null, eur: null, php: null },
+        fxSpot: fresh,
+      }),
+    ).resolves.toBe(false);
+    expect(await rejectionOf(store, 'r-committed-usd')).toBe('credit_currency');
+    expect(await store.zapPaymentReceiptId('e0'.repeat(32))).toBeUndefined();
+
+    // A payment hash another receipt owns stays `settled`.
+    await store.claimZapPayment('e1'.repeat(32), 'another-receipt', new Date(0));
+    await expect(
+      creditGift(store, {
+        messageId: 'credit-committed',
+        receiptId: 'r-committed-other',
+        paymentHash: 'e1'.repeat(32),
+        payer: 'giver-a',
+        sats: 21,
+        unpinnedFiat: null,
+      }),
+    ).resolves.toBe(false);
+    expect(await rejectionOf(store, 'r-committed-other')).toBe('settled');
+
+    // A hash this receipt claimed without storing it is still held to the rule.
+    await store.claimZapPayment('e2'.repeat(32), 'r-committed-own', new Date(0));
+    await expect(
+      creditGift(store, {
+        messageId: 'credit-committed',
+        receiptId: 'r-committed-own',
+        paymentHash: 'e2'.repeat(32),
+        payer: 'giver-a',
+        sats: 21,
+        unpinnedFiat: null,
+      }),
+    ).resolves.toBe(false);
+    expect(await rejectionOf(store, 'r-committed-own')).toBe('spot_unavailable');
+
+    // A stored receipt that comes again stays a duplicate.
+    const stored = {
+      messageId: 'credit-committed',
+      receiptId: 'r-committed-ok',
+      paymentHash: 'e3'.repeat(32),
+      payer: 'giver-a',
+      sats: 21,
+    };
+    await expect(creditGift(store, { ...stored, fiat: chfOnly('0.02') })).resolves.toBe(true);
+    await expect(creditGift(store, { ...stored, unpinnedFiat: null })).resolves.toBe(false);
+    expect(await rejectionOf(store, 'r-committed-ok')).toBe('duplicate');
+  });
+
+  it('applies the rule without a payment hash, and skips it for a note it cannot find', async () => {
+    const store = new InMemoryMessageStore();
+    await createChfCredit(store, 'credit-unlocked');
+    const gift = {
+      messageId: 'credit-unlocked',
+      receiptId: 'r-unlocked',
+      payer: 'giver-a',
+      sats: 21,
+      unpinnedFiat: null,
+    };
+    await expect(creditGift(store, gift)).resolves.toBe(false);
+    expect(await rejectionOf(store, 'r-unlocked')).toBe('spot_unavailable');
+    expect(await store.getZapReceiptGift('r-unlocked')).toBeUndefined();
+    await expect(
+      creditGift(store, { ...gift, fxSpot: storedSpot(FRESH_SPOT_AS_OF, { CHF: '100000' }) }),
+    ).resolves.toBe(true);
+    expect(await store.listCreditPayers('credit-unlocked')).toEqual([
+      { accountId: 'giver-a', sats: 21, usd: null, chf: '0.02', eur: null, php: null },
+    ]);
+
+    await expect(
+      creditGift(store, {
+        messageId: 'credit-missing',
+        receiptId: 'r-missing',
+        paymentHash: 'e4'.repeat(32),
+        payer: 'giver-a',
+        sats: 21,
+        unpinnedFiat: null,
+      }),
+    ).resolves.toBe(true);
+  });
+
+  it('refuses a manual settle of an unpinned invoice even at a fresh spot, without claiming', async () => {
+    const auth = new InMemoryAuthStore();
+    const store = new InMemoryMessageStore();
+    await seedStore({ store, auth, accountId: 'manual-author', messageId: 'manual-unused' });
+    await createChfCredit(store, 'manual-message', 'manual-author');
+    const paymentHash = 'f0'.repeat(32);
+    await seedManualInvoice(store, paymentHash, { fiatPinned: false });
+    const fetchImpl = vi.fn(async () => new Response('no', { status: 500 }));
+    const settle = (
+      fxSpot: Pick<FxSpotStore, 'latest'>,
+    ): ReturnType<typeof settleInvoiceManually> =>
+      settleInvoiceManually({
+        store,
+        auth,
+        now: () => CREDIT_NOW,
+        paymentHash,
+        note: 'legacy unpinned gift',
+        fetchImpl,
+        fxSpot,
+      });
+
+    // Review example: the operator settles after the receipt window, so the
+    // payment lies some time back. A quote fresh at the settle does not price it.
+    const latest = vi.fn(async () => ({
+      asOf: new Date(FRESH_SPOT_AS_OF).toISOString(),
+      source: 'test',
+      rates: { CHF: '100000' },
+    }));
+    for (const fxSpot of [storedSpot(STALE_SPOT_AS_OF, { CHF: '100000' }), { latest }]) {
+      await expect(settle(fxSpot)).resolves.toEqual({ ok: false, reason: 'spot_unavailable' });
+    }
+    expect(latest).not.toHaveBeenCalled();
+    expect(await store.zapPaymentReceiptId(paymentHash)).toBeUndefined();
+    expect(
+      await store.getZapReceiptGift(manualReceiptIdForPaymentHash(paymentHash)),
+    ).toBeUndefined();
+    expect((await store.getById('manual-message'))?.sats).toBe(0);
+    expect(await store.listCreditPayers('manual-message')).toEqual([]);
+
+    const pinnedStore = new InMemoryMessageStore();
+    await createChfCredit(pinnedStore, 'manual-message', 'manual-author');
+    const pinnedHash = 'f1'.repeat(32);
+    await seedManualInvoice(pinnedStore, pinnedHash, {
+      fiatPinned: true,
+      amountUsd: '2.10',
+      amountChf: null,
+      amountEur: null,
+      amountPhp: null,
+    });
+    await expect(
+      settleInvoiceManually({
+        store: pinnedStore,
+        auth,
+        now: () => CREDIT_NOW,
+        paymentHash: pinnedHash,
+        note: 'legacy pinned gift',
+        fetchImpl,
+        fxSpot: storedSpot(FRESH_SPOT_AS_OF, { CHF: '100000' }),
+      }),
+    ).resolves.toEqual({ ok: false, reason: 'credit_currency' });
+    expect(await pinnedStore.zapPaymentReceiptId(pinnedHash)).toBeUndefined();
+  });
+
+  it('refuses a manual settle of an invoice pinned before the spot check, and keeps a checked one', async () => {
+    const auth = new InMemoryAuthStore();
+    const fetchImpl = vi.fn(async () => new Response('no', { status: 500 }));
+    const fxSpot = storedSpot(FRESH_SPOT_AS_OF, { CHF: '100000' });
+    const settle = (
+      store: InMemoryMessageStore,
+      paymentHash: string,
+    ): ReturnType<typeof settleInvoiceManually> =>
+      settleInvoiceManually({
+        store,
+        auth,
+        now: () => CREDIT_NOW,
+        paymentHash,
+        note: 'n',
+        fetchImpl,
+        fxSpot,
+      });
+
+    // Checked at mint: its committed CHF counts as it is, not the 210.00 of the spot.
+    const checkedStore = new InMemoryMessageStore();
+    await seedStore({
+      store: checkedStore,
+      auth,
+      accountId: 'manual-author',
+      messageId: 'manual-unused',
+    });
+    await createChfCredit(checkedStore, 'manual-message', 'manual-author');
+    const checkedHash = 'f2'.repeat(32);
+    await seedManualInvoice(checkedStore, checkedHash, {
+      fiatPinned: true,
+      fiatSpotChecked: true,
+      amountUsd: null,
+      amountChf: '50.00',
+      amountEur: null,
+      amountPhp: null,
+    });
+    await expect(settle(checkedStore, checkedHash)).resolves.toMatchObject({ ok: true });
+    expect(await checkedStore.listCreditPayers('manual-message')).toEqual([
+      { accountId: 'manual-payer', sats: 210_000, usd: null, chf: '50.00', eur: null, php: null },
+    ]);
+
+    // Review example: minted before the check (fiat_spot_checked NULL), the payer
+    // chose 999999.00 CHF. It neither funds the credit nor is priced again.
+    const legacyStore = new InMemoryMessageStore();
+    await createChfCredit(legacyStore, 'manual-message', 'manual-author');
+    const legacyHash = 'f3'.repeat(32);
+    await seedManualInvoice(legacyStore, legacyHash, {
+      fiatPinned: true,
+      amountUsd: null,
+      amountChf: '999999.00',
+      amountEur: null,
+      amountPhp: null,
+    });
+    await expect(settle(legacyStore, legacyHash)).resolves.toEqual({
+      ok: false,
+      reason: 'fiat_unchecked',
+    });
+    expect(await legacyStore.zapPaymentReceiptId(legacyHash)).toBeUndefined();
+    const legacyNote = await legacyStore.getById('manual-message');
+    expect(legacyNote?.sats).toBe(0);
+    expect(legacyNote?.goalFundedAt ?? null).toBeNull();
+    expect(await legacyStore.listCreditPayers('manual-message')).toEqual([]);
+  });
+
+  it('resumes a stored manual receipt on a collecting credit only with a checked pin', async () => {
+    const auth = new InMemoryAuthStore();
+    // The settle-time Coinbase spot would snapshot 210000 sats at 210.00 USD.
+    const fetchImpl = vi.fn(async () => Response.json({ data: { amount: '100000' } }));
+    const fxSpot = storedSpot(FRESH_SPOT_AS_OF, { USD: '100000', CHF: '100000' });
+    interface Resumed {
+      store: InMemoryMessageStore;
+      result: Awaited<ReturnType<typeof settleInvoiceManually>>;
+    }
+    const resume = async (
+      overrides: Partial<MessageInvoiceAttempt>,
+      paymentHash: string,
+    ): Promise<Resumed> => {
+      const store = new InMemoryMessageStore();
+      await seedStore({ store, auth, accountId: 'manual-author', messageId: 'manual-unused' });
+      await createChfCredit(store, 'manual-message', 'manual-author');
+      await seedManualInvoice(store, paymentHash, overrides);
+      // Legacy partial state: receipt credited, payer and ingest row missing.
+      await store.recordZapReceipt(
+        manualReceiptIdForPaymentHash(paymentHash),
+        'manual-message',
+        210_000,
+        null,
+      );
+      const result = await settleInvoiceManually({
+        store,
+        auth,
+        now: () => CREDIT_NOW,
+        paymentHash,
+        note: 'restore missing ingest',
+        fetchImpl,
+        fxSpot,
+      });
+      return { store, result };
+    };
+
+    // Review example: a pin the server never checked (999999.00 CHF chosen by
+    // the payer) and an unpinned invoice (only the settle-time spot) give the
+    // giver no amount. Their resume is refused and writes nothing: no claim,
+    // no payer, no ingest row that `listCreditPayers` would read.
+    const refusals: [Partial<MessageInvoiceAttempt>, string, string][] = [
+      [
+        {
+          fiatPinned: true,
+          amountUsd: null,
+          amountChf: '999999.00',
+          amountEur: null,
+          amountPhp: null,
+        },
+        'f7'.repeat(32),
+        'fiat_unchecked',
+      ],
+      [{ fiatPinned: false }, 'f8'.repeat(32), 'spot_unavailable'],
+      [
+        {
+          fiatPinned: true,
+          fiatSpotChecked: true,
+          amountUsd: '2.10',
+          amountChf: null,
+          amountEur: null,
+          amountPhp: null,
+        },
+        'f9'.repeat(32),
+        'credit_currency',
+      ],
+    ];
+    for (const [overrides, paymentHash, reason] of refusals) {
+      const { store, result } = await resume(overrides, paymentHash);
+      expect(result).toEqual({ ok: false, reason });
+      const receiptId = manualReceiptIdForPaymentHash(paymentHash);
+      expect(await store.zapPaymentReceiptId(paymentHash)).toBeUndefined();
+      expect(await store.getZapReceiptGift(receiptId)).toMatchObject({ payerAccountId: null });
+      expect(await store.listIndexedZapIngests()).toEqual([]);
+      expect(await store.listCreditPayers('manual-message')).toEqual([]);
+    }
+
+    // Checked at mint: the row gets the committed CHF, not the 210.00 of the spot.
+    const checkedHash = 'fa'.repeat(32);
+    const { store, result } = await resume(
+      {
+        fiatPinned: true,
+        fiatSpotChecked: true,
+        amountUsd: null,
+        amountChf: '50.00',
+        amountEur: null,
+        amountPhp: null,
+      },
+      checkedHash,
+    );
+    expect(result).toMatchObject({ ok: true, resumed: true });
+    expect(await store.listIndexedZapIngests()).toEqual([
+      expect.objectContaining({
+        receiptId: manualReceiptIdForPaymentHash(checkedHash),
+        amountUsd: null,
+        amountChf: '50.00',
+      }),
+    ]);
+    expect(await store.listCreditPayers('manual-message')).toEqual([
+      { accountId: 'manual-payer', sats: 210_000, usd: null, chf: '50.00', eur: null, php: null },
+    ]);
+  });
+
+  it('does not count a receipt of an invoice pinned before the spot check while the credit collects', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(CREDIT_NOW);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const store = new InMemoryMessageStore();
+      await createChfCredit(store, 'credit-legacy');
+      const legacyHash = 'f4'.repeat(32);
+      await store.recordInvoiceAttempt({
+        id: 'inv-legacy',
+        createdAt: new Date('2026-11-01T00:00:00.000Z'),
+        messageId: 'credit-legacy',
+        payerAccountId: 'legacy-payer',
+        authorAccountId: 'credit-author',
+        amountSats: 1,
+        lightningAddress: null,
+        zapRequest: null,
+        result: 'ok',
+        httpStatus: 200,
+        pr: 'lnbc-legacy',
+        paymentHash: legacyHash,
+        description: null,
+        descriptionHash: null,
+        isNip57Invoice: true,
+        lnurlResponse: null,
+        fiatPinned: true,
+        amountUsd: null,
+        amountChf: '999999.00',
+        amountEur: null,
+        amountPhp: null,
+      });
+      const ingest = (): Promise<boolean> =>
+        indexZapReceipt({
+          store,
+          messageId: 'credit-legacy',
+          receipt: { id: 'r-legacy', pubkey: PROVIDER_PUBKEY, tags: [] },
+          providerPubkey: PROVIDER_PUBKEY,
+          amountSats: 1,
+          now: () => Date.now(),
+          paymentHash: legacyHash,
+          unpinnedFiat: null,
+          fxSpot: storedSpot(FRESH_SPOT_AS_OF, { CHF: '100000' }),
+          rereadInvoice: true,
+        });
+
+      await expect(ingest()).resolves.toBe(false);
+      expect(await rejectionOf(store, 'r-legacy')).toBe('fiat_unchecked');
+      expect(loggedEvents(warn)).toContainEqual(
+        expect.objectContaining({ event: 'nostr.zap.rejected', reason: 'fiat_unchecked' }),
+      );
+      expect(await store.getZapReceiptGift('r-legacy')).toBeUndefined();
+      expect(await store.zapPaymentReceiptId(legacyHash)).toBeUndefined();
+      expect((await store.getById('credit-legacy'))?.goalFundedAt ?? null).toBeNull();
+
+      // A checked gift funds the credit; the late receipt is then stored like
+      // a gift to any other note, past goal_funded_at, so it is no giver.
+      vi.setSystemTime(Date.now() + 1_000);
+      await expect(
+        creditGift(store, {
+          messageId: 'credit-legacy',
+          receiptId: 'r-legacy-giver',
+          paymentHash: 'f5'.repeat(32),
+          payer: 'giver-b',
+          sats: 100_000,
+          fiat: chfOnly('100.00'),
+        }),
+      ).resolves.toBe(true);
+      expect((await store.getById('credit-legacy'))?.goalFundedAt).toBeInstanceOf(Date);
+      vi.setSystemTime(Date.now() + 60_000);
+      await expect(ingest()).resolves.toBe(true);
+      expect(await store.zapPaymentReceiptId(legacyHash)).toBe('r-legacy');
+      const payers = await store.listCreditPayers('credit-legacy');
+      expect(payerDebtUnits('CHF', '100.00', payers)).toEqual([
+        { accountId: 'giver-b', units: 10_000n },
+      ]);
+    } finally {
+      warn.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('prices a gift without committed amounts only at a spot within 10 minutes of its payment', async () => {
+    const store = new InMemoryMessageStore();
+    await createChfCredit(store, 'credit-paid-at');
+    // The receipt says it was paid an hour before this pass.
+    const paidAtMs = CREDIT_NOW - 3_600_000;
+    const late = {
+      messageId: 'credit-paid-at',
+      receiptId: 'r-paid-late',
+      paymentHash: 'a5'.repeat(32),
+      payer: 'giver-a',
+      sats: 50_000,
+      unpinnedFiat: null,
+      createdAt: paidAtMs / 1000,
+    };
+    const rates = { CHF: '100000' };
+    // Fresh for this pass, but 59 minutes after the payment: a later spot.
+    await expect(
+      creditGift(store, { ...late, fxSpot: storedSpot(FRESH_SPOT_AS_OF, rates) }),
+    ).resolves.toBe(false);
+    expect(await rejectionOf(store, 'r-paid-late')).toBe('spot_unavailable');
+    // Exactly the window after or before the payment is outside it.
+    for (const asOfMs of [paidAtMs + 600_000, paidAtMs - 600_000]) {
+      await expect(creditGift(store, { ...late, fxSpot: storedSpot(asOfMs, rates) })).resolves.toBe(
+        false,
+      );
+    }
+    expect(await store.getZapReceiptGift('r-paid-late')).toBeUndefined();
+    expect(await store.zapPaymentReceiptId('a5'.repeat(32))).toBeUndefined();
+    expect((await store.getById('credit-paid-at'))?.sats).toBe(0);
+    // A quote taken just inside the window prices it, although this pass runs
+    // 50 minutes after that quote.
+    await expect(
+      creditGift(store, { ...late, fxSpot: storedSpot(paidAtMs + 599_000, rates) }),
+    ).resolves.toBe(true);
+
+    // A created_at after the ingest clock counts as paid now; so does a frame
+    // without a usable created_at.
+    const small = {
+      messageId: 'credit-paid-at',
+      sats: 21,
+      unpinnedFiat: null,
+      fxSpot: storedSpot(FRESH_SPOT_AS_OF, rates),
+    };
+    await expect(
+      creditGift(store, {
+        ...small,
+        receiptId: 'r-paid-future',
+        paymentHash: 'a6'.repeat(32),
+        payer: 'giver-b',
+        createdAt: (CREDIT_NOW + 3_600_000) / 1000,
+      }),
+    ).resolves.toBe(true);
+    await expect(
+      creditGift(store, {
+        ...small,
+        receiptId: 'r-paid-nan',
+        paymentHash: 'a7'.repeat(32),
+        payer: 'giver-c',
+        createdAt: Number.NaN,
+      }),
+    ).resolves.toBe(true);
+    const payers = await store.listCreditPayers('credit-paid-at');
+    expect(payers).toHaveLength(3);
+    expect(payers).toEqual(
+      expect.arrayContaining([
+        { accountId: 'giver-a', sats: 50_000, usd: null, chf: '50.00', eur: null, php: null },
+        { accountId: 'giver-b', sats: 21, usd: null, chf: '0.02', eur: null, php: null },
+        { accountId: 'giver-c', sats: 21, usd: null, chf: '0.02', eur: null, php: null },
+      ]),
+    );
+
+    // A quote that cannot be read, is missing, or has no readable asOf prices nothing.
+    const unreadable: Pick<FxSpotStore, 'latest'>[] = [
+      {
+        latest: async () => {
+          throw new Error('spot store down');
+        },
+      },
+      { latest: async () => null },
+      { latest: async () => ({ asOf: 'not a time', source: 'test', rates }) },
+    ];
+    for (const [index, fxSpot] of unreadable.entries()) {
+      const receiptId = `r-unreadable-${String(index)}`;
+      await expect(
+        creditGift(store, {
+          ...small,
+          receiptId,
+          paymentHash: `b${String(index)}`.repeat(32),
+          payer: 'giver-d',
+          fxSpot,
+        }),
+      ).resolves.toBe(false);
+      expect(await rejectionOf(store, receiptId)).toBe('spot_unavailable');
+    }
+  });
+
+  it('holds the Postgres store to the same rule', async () => {
+    const creditId = '11111111-1111-4111-8111-111111111111';
+    /** Payment hash of an unpinned `ok` invoice the manual settle reads. */
+    const manualHash = 'f6'.repeat(32);
+    /** Payment hash of an `ok` invoice pinned unchecked whose manual receipt is stored without ingest row. */
+    const resumedHash = 'fb'.repeat(32);
+    class RoutedSql implements SqlClient {
+      readonly statements: { text: string; params: readonly unknown[] }[] = [];
+
+      query<T>(text: string, params: readonly unknown[] = []): Promise<T[]> {
+        this.statements.push({ text, params });
+        if (text.includes('FROM message_invoice') && params[0] === resumedHash) {
+          return Promise.resolve([
+            {
+              id: 'inv-pg-resumed',
+              created_at: new Date('2026-11-01T00:00:00.000Z'),
+              message_id: creditId,
+              payer_account_id: 'giver-a',
+              author_account_id: 'credit-author',
+              amount_sats: '21',
+              lightning_address: null,
+              zap_request: null,
+              result: 'ok',
+              http_status: 200,
+              pr: 'lnbc-pg-resumed',
+              payment_hash: resumedHash,
+              description: null,
+              description_hash: null,
+              is_nip57_invoice: true,
+              lnurl_response: null,
+              conversation_id: null,
+              conversation_message_id: null,
+              fiat_pinned: true,
+              fiat_usd: null,
+              fiat_chf: '999999.00',
+              fiat_eur: null,
+              fiat_php: null,
+              heart: false,
+              fiat_spot_checked: null,
+            },
+          ] as T[]);
+        }
+        if (
+          text.includes('FROM nostr_zap_receipt') &&
+          text.includes('gift_reply_id, comment') &&
+          params[0] === manualReceiptIdForPaymentHash(resumedHash)
+        ) {
+          return Promise.resolve([
+            {
+              event_id: params[0],
+              message_id: creditId,
+              sats: '21',
+              payer_account_id: null,
+              payer_pubkey: null,
+              zap_request_id: null,
+              gift_reply_id: null,
+              comment: null,
+            },
+          ] as T[]);
+        }
+        if (text.includes('FROM message_invoice') && params[0] === manualHash) {
+          return Promise.resolve([
+            {
+              id: 'inv-pg-manual',
+              created_at: new Date('2026-11-01T00:00:00.000Z'),
+              message_id: creditId,
+              payer_account_id: 'giver-a',
+              author_account_id: 'credit-author',
+              amount_sats: '21',
+              lightning_address: null,
+              zap_request: null,
+              result: 'ok',
+              http_status: 200,
+              pr: 'lnbc-pg-manual',
+              payment_hash: manualHash,
+              description: null,
+              description_hash: null,
+              is_nip57_invoice: true,
+              lnurl_response: null,
+              conversation_id: null,
+              conversation_message_id: null,
+              fiat_pinned: false,
+              fiat_usd: null,
+              fiat_chf: null,
+              fiat_eur: null,
+              fiat_php: null,
+              heart: false,
+              fiat_spot_checked: null,
+            },
+          ] as T[]);
+        }
+        if (text.includes('FROM message WHERE id = $1')) {
+          return Promise.resolve([
+            {
+              id: creditId,
+              account_id: 'credit-author',
+              name: 'Ada',
+              text: 'loan',
+              created_at: new Date('2026-11-12T00:00:00.000Z'),
+              has_photo: false,
+              sats: '0',
+              goal_sats: '100',
+              goal_repayable: true,
+              goal_term_days: 1,
+              goal_funded_at: null,
+              goal_currency: 'CHF',
+              goal_amount: '100.00',
+              goal_amount_text: '100.00',
+            },
+          ] as T[]);
+        }
+        if (text.includes('INSERT INTO nostr_zap_payment')) {
+          return Promise.resolve([{ receipt_event_id: params[1] }] as T[]);
+        }
+        if (text.includes('INSERT INTO nostr_zap_receipt')) {
+          return Promise.resolve([{ event_id: params[0] }] as T[]);
+        }
+        return Promise.resolve([]);
+      }
+
+      execute(text: string, params: readonly unknown[] = []): Promise<void> {
+        this.statements.push({ text, params });
+        return Promise.resolve();
+      }
+    }
+    const gift = {
+      messageId: creditId,
+      payer: 'giver-a',
+      sats: 21,
+      unpinnedFiat: { usd: '0.21', chf: null, eur: null, php: null },
+    };
+
+    const refusedSql = new RoutedSql();
+    await expect(
+      creditGift(new PostgresMessageStore(refusedSql), {
+        ...gift,
+        receiptId: 'r-pg-refused',
+        paymentHash: 'f2'.repeat(32),
+        fxSpot: storedSpot(FRESH_SPOT_AS_OF, { USD: '100000' }),
+      }),
+    ).resolves.toBe(false);
+    const refusedTexts = refusedSql.statements.map((statement) => statement.text);
+    expect(refusedTexts.some((text) => text.includes('INSERT INTO nostr_zap_payment'))).toBe(false);
+    expect(refusedTexts.some((text) => text.includes('INSERT INTO nostr_zap_receipt'))).toBe(false);
+    const rejected = refusedSql.statements.find((statement) =>
+      statement.text.includes('INSERT INTO nostr_zap_ingest'),
+    );
+    expect(rejected?.params.slice(5, 7)).toEqual(['rejected', 'spot_unavailable']);
+
+    const pricedSql = new RoutedSql();
+    await expect(
+      creditGift(new PostgresMessageStore(pricedSql), {
+        ...gift,
+        receiptId: 'r-pg-priced',
+        paymentHash: 'f3'.repeat(32),
+        fxSpot: storedSpot(FRESH_SPOT_AS_OF, { USD: '100000', CHF: '100000' }),
+      }),
+    ).resolves.toBe(true);
+    const stored = pricedSql.statements.find((statement) =>
+      statement.text.includes('INSERT INTO nostr_zap_receipt'),
+    );
+    // The note delta ($4..$7) and the giver's indexed amounts ($20..$23).
+    expect(stored?.params.slice(3, 7)).toEqual(['0.02', '0.02', null, null]);
+    expect(stored?.params.slice(19, 23)).toEqual(['0.02', '0.02', null, null]);
+
+    // Paid an hour before this pass: a quote fresh now is a later spot, one
+    // just after the payment prices it.
+    const paidAtMs = CREDIT_NOW - 3_600_000;
+    const lateSql = new RoutedSql();
+    await expect(
+      creditGift(new PostgresMessageStore(lateSql), {
+        ...gift,
+        receiptId: 'r-pg-late',
+        paymentHash: 'f4'.repeat(32),
+        createdAt: paidAtMs / 1000,
+        fxSpot: storedSpot(FRESH_SPOT_AS_OF, { USD: '100000', CHF: '100000' }),
+      }),
+    ).resolves.toBe(false);
+    const lateTexts = lateSql.statements.map((statement) => statement.text);
+    expect(lateTexts.some((text) => text.includes('INSERT INTO nostr_zap_payment'))).toBe(false);
+    expect(lateTexts.some((text) => text.includes('INSERT INTO nostr_zap_receipt'))).toBe(false);
+    const lateRejected = lateSql.statements.find((statement) =>
+      statement.text.includes('INSERT INTO nostr_zap_ingest'),
+    );
+    expect(lateRejected?.params.slice(5, 7)).toEqual(['rejected', 'spot_unavailable']);
+
+    const nearSql = new RoutedSql();
+    await expect(
+      creditGift(new PostgresMessageStore(nearSql), {
+        ...gift,
+        receiptId: 'r-pg-near',
+        paymentHash: 'f5'.repeat(32),
+        createdAt: paidAtMs / 1000,
+        fxSpot: storedSpot(paidAtMs + 120_000, { USD: '100000', CHF: '100000' }),
+      }),
+    ).resolves.toBe(true);
+    const nearStored = nearSql.statements.find((statement) =>
+      statement.text.includes('INSERT INTO nostr_zap_receipt'),
+    );
+    expect(nearStored?.params.slice(3, 7)).toEqual(['0.02', '0.02', null, null]);
+
+    // A manual settle of an unpinned invoice is refused even with a fresh
+    // quote, and writes no claim, receipt, or ingest row.
+    const manualSql = new RoutedSql();
+    await expect(
+      settleInvoiceManually({
+        store: new PostgresMessageStore(manualSql),
+        auth: new InMemoryAuthStore(),
+        now: () => CREDIT_NOW,
+        paymentHash: manualHash,
+        note: 'legacy unpinned gift',
+        fetchImpl: vi.fn(async () => new Response('no', { status: 500 })),
+        fxSpot: storedSpot(FRESH_SPOT_AS_OF, { USD: '100000', CHF: '100000' }),
+      }),
+    ).resolves.toEqual({ ok: false, reason: 'spot_unavailable' });
+    const manualTexts = manualSql.statements.map((statement) => statement.text);
+    expect(manualTexts.some((text) => text.includes('FROM message_invoice'))).toBe(true);
+    expect(manualTexts.some((text) => text.includes('INSERT INTO nostr_zap_payment'))).toBe(false);
+    expect(manualTexts.some((text) => text.includes('INSERT INTO nostr_zap_receipt'))).toBe(false);
+    expect(manualTexts.some((text) => text.includes('INSERT INTO nostr_zap_ingest'))).toBe(false);
+
+    // A resume of a stored manual receipt whose invoice is pinned unchecked is
+    // refused as well: no claim, no payer, and no ingest row carrying the
+    // payer's 999999.00 CHF as the giver's amount.
+    const resumedSql = new RoutedSql();
+    await expect(
+      settleInvoiceManually({
+        store: new PostgresMessageStore(resumedSql),
+        auth: new InMemoryAuthStore(),
+        now: () => CREDIT_NOW,
+        paymentHash: resumedHash,
+        note: 'restore missing ingest',
+        fetchImpl: vi.fn(async () => new Response('no', { status: 500 })),
+        fxSpot: storedSpot(FRESH_SPOT_AS_OF, { USD: '100000', CHF: '100000' }),
+      }),
+    ).resolves.toEqual({ ok: false, reason: 'fiat_unchecked' });
+    const resumedTexts = resumedSql.statements.map((statement) => statement.text);
+    expect(resumedTexts.some((text) => text.includes('gift_reply_id, comment'))).toBe(true);
+    expect(resumedTexts.some((text) => text.includes('INSERT INTO nostr_zap_payment'))).toBe(false);
+    expect(resumedTexts.some((text) => text.includes('UPDATE nostr_zap_receipt'))).toBe(false);
+    expect(resumedTexts.some((text) => text.includes('INSERT INTO nostr_zap_ingest'))).toBe(false);
+  });
 });

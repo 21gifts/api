@@ -1,9 +1,9 @@
 /**
  * Outbound ping so a payout signer can pay a listed recipient after a new
- * top-level forum post or a moderator-group conversation message. Whether the
- * decided instruction is POSTed to spend or queued for the Fond member is
- * chosen by `PAYOUT_SIGNER`. Missing env skips the ping; the process still
- * boots. Failures never throw.
+ * top-level forum post or a moderator-group conversation message. With
+ * `PAYOUT_SIGNER=fond` the decided instruction is queued for the Fond member;
+ * unset or blank `PAYOUT_SIGNER` skips the ping and the process still boots.
+ * Failures never throw.
  */
 
 import type { AuthStore } from '@/lib/auth/store';
@@ -11,7 +11,6 @@ import { resolvePayoutSigner, type LnurlServerConfig } from '@/lib/config';
 import type { DailyRosterStore } from '@/lib/daily-roster-store';
 import type { FondPayoutStore } from '@/lib/fond-payout-store';
 import type { GiftStore } from '@/lib/gift-store';
-import type { FetchFn } from '@/lib/lnurlp';
 import { logEvent } from '@/lib/log';
 import { accountByReceivingAddress } from '@/lib/receiving-address';
 import {
@@ -19,9 +18,6 @@ import {
   welcomeGiftPaidOnUtcDay,
   type SpendGrantStatus,
 } from '@/lib/spend-instruction';
-
-/** Default HTTP timeout for {@link HttpPayoutSink}. */
-const DEFAULT_TIMEOUT_MS = 5_000;
 
 /** Result of {@link SpendPing.pingOnDay}; never includes the Lightning address. */
 export type SpendPingOutcome =
@@ -38,91 +34,12 @@ export interface PayoutSink {
   /**
    * Deliver `body` for `address`.
    *
-   * @param address - Recipient Lightning Address. `HttpPayoutSink` ignores it
-   * (the calling `HttpSpendPing` logs it); `FondQueueSink` stores it in `fond_payout`.
+   * @param address - Recipient Lightning Address. `FondQueueSink` stores it in
+   * `fond_payout`.
    * @param body - Decided instruction body.
    * @returns The delivery outcome, including any skip reason. Never throws.
    */
   deliver(address: string, body: Record<string, string | number>): Promise<PayoutDelivery>;
-}
-
-/**
- * POST `{spendUrl}/ping` with Bearer `SPEND_API_TOKEN`, exactly as the legacy
- * ping did.
- *
- * A `ping` body (no `day`) maps any 2xx to `'accepted'` and everything else
- * to `'failed'`. A `pingOnDay` body (with `day`) uses the strict mapping: 202
- * accepted, 200 whose JSON `status` is `accepted` accepted, 200 whose JSON
- * `status` is `skipped` with a non-empty reason skipped with that reason,
- * else failed. Never throws and never logs the token.
- */
-export class HttpPayoutSink implements PayoutSink {
-  readonly #spendUrl: string;
-  readonly #token: string;
-  readonly #fetchImpl: FetchFn;
-  readonly #timeoutMs: number;
-
-  /**
-   * @param opts - Already-trimmed base URL (no trailing slash), Bearer token,
-   *   fetch, and optional timeout (default 5000 ms).
-   */
-  constructor(opts: { spendUrl: string; token: string; fetchImpl: FetchFn; timeoutMs?: number }) {
-    this.#spendUrl = opts.spendUrl;
-    this.#token = opts.token;
-    this.#fetchImpl = opts.fetchImpl;
-    this.#timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  }
-
-  /**
-   * Deliver one instruction. Never throws.
-   *
-   * @param _address - Unused; the caller logs with the address.
-   * @param body - Decided instruction body.
-   * @returns The delivery outcome for this call.
-   */
-  async deliver(_address: string, body: Record<string, string | number>): Promise<PayoutDelivery> {
-    try {
-      const response = await this.#fetchImpl(`${this.#spendUrl}/ping`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${this.#token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(this.#timeoutMs),
-      });
-      if (typeof body['day'] !== 'string') {
-        return response.ok ? { outcome: 'accepted' } : { outcome: 'failed' };
-      }
-      if (response.status === 202) {
-        return { outcome: 'accepted' };
-      }
-      if (response.status !== 200) {
-        return { outcome: 'failed' };
-      }
-      let parsed: unknown;
-      try {
-        parsed = await response.json();
-      } catch {
-        return { outcome: 'failed' };
-      }
-      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-        return { outcome: 'failed' };
-      }
-      const record = parsed as Record<string, unknown>;
-      const status = record['status'];
-      if (status === 'accepted') {
-        return { outcome: 'accepted' };
-      }
-      const reason = record['reason'];
-      if (status === 'skipped' && typeof reason === 'string' && reason !== '') {
-        return { outcome: 'skipped', reason };
-      }
-      return { outcome: 'failed' };
-    } catch {
-      return { outcome: 'failed' };
-    }
-  }
 }
 
 /**
@@ -145,7 +62,9 @@ export class FondQueueSink implements PayoutSink {
   }
 
   /**
-   * Write one row, deduped by spend's keys.
+   * Write one row, deduped as `FondPayoutStore.enqueue` does: per UTC day,
+   * kind, and address for daily and moderator rows, once per address for
+   * welcome.
    *
    * @param address - Recipient Lightning Address.
    * @param body - Decided instruction body.
@@ -160,7 +79,7 @@ export class FondQueueSink implements PayoutSink {
     if (amountUsd === null || typeof comment !== 'string') {
       return { outcome: 'failed' };
     }
-    const messageId = kind === 'moderator' ? null : textOrNull(body['messageId']);
+    const messageId = kind === 'daily' ? textOrNull(body['messageId']) : null;
     const groupMessageId = kind === 'moderator' ? textOrNull(body['groupMessageId']) : null;
     try {
       const result = await this.#store.enqueue({
@@ -220,22 +139,24 @@ export interface SpendPing {
    * Notify the signer that `address` just created a top-level forum post
    * (`kind` omitted or `'daily'`), a moderator-group message
    * (`kind === 'moderator'`), or a verified welcome media post
-   * (`kind === 'welcome'`). Daily JSON uses `messageId`; welcome JSON is
-   * `{ address, messageId, kind: "welcome" }`.
+   * (`kind === 'welcome'`). Daily JSON uses `messageId`; welcome JSON omits
+   * it because the one-time payout is not attached to a forum gift reply.
    *
    * @param address - Recipient Lightning Address.
-   * @param messageId - Forum post id (daily JSON `messageId` / welcome
-   *   JSON `messageId`) or conversation message id (moderator JSON
-   *   `groupMessageId`).
+   * @param messageId - Forum post id (daily JSON `messageId`; only used to
+   *   trigger, not deliver, a welcome) or conversation message id (moderator
+   *   JSON `groupMessageId`).
    * @param kind - `'daily'` (default), `'moderator'`, or `'welcome'`.
    * @param grantStatus - Effective grant status; daily only.
+   * @returns Delivery outcome when the implementation can report it; legacy
+   *   no-op collaborators may resolve void.
    */
   ping(
     address: string,
     messageId: string,
     kind?: 'daily' | 'moderator' | 'welcome',
     grantStatus?: SpendGrantStatus,
-  ): Promise<void>;
+  ): Promise<void | SpendPingOutcome>;
 
   /**
    * Daily or moderator ping booked on `day` (`YYYY-MM-DD`) instead of the
@@ -257,12 +178,12 @@ export interface SpendPing {
 }
 
 /**
- * No-op ping when tests inject a collaborator that must not call HTTP.
+ * No-op ping when tests inject a collaborator that must not deliver.
  */
 export class NoopSpendPing implements SpendPing {
   /**
-   * Ignore the address, message id (daily `messageId` / welcome
-   * `messageId` / moderator `groupMessageId`), optional kind, and
+   * Ignore the address, message id (daily `messageId` / welcome trigger /
+   * moderator `groupMessageId`), optional kind, and
    * optional grant status.
    *
    * @param _address - Unused.
@@ -281,9 +202,7 @@ export class NoopSpendPing implements SpendPing {
 }
 
 /**
- * Until the roster store has been written, `GET {spendUrl}/daily-roster`
- * and decide from that JSON without importing it. After a roster has been
- * stored, read only the store (no GET); its rows are matched by the account
+ * Read the daily roster from the store; its rows are matched by the account
  * that receives on the pinged address (`accountByReceivingAddress`), so an
  * address no verified wallet receives on matches no stored row. Then deliver
  * the decided instruction through the injected {@link PayoutSink}. A decided
@@ -291,19 +210,13 @@ export class NoopSpendPing implements SpendPing {
  * reasons `payments_disabled`, `not_listed`, `undecided`, and `welcome_paid`
  * log `spend.ping.skipped` and do not deliver.
  *
- * With the default {@link HttpPayoutSink}, 2xx logs `spend.ping.ok`.
- * Network, abort, non-2xx, a store read throw, a live GET failure, an
- * account lookup throw, and a gift-ledger throw log `spend.ping.failed` and
- * resolve. A `FondQueueSink` logs the same three events from its delivery
- * outcome. Never throws. Never logs the token. Optional `grantStatus` is
- * passed to {@link decideSpendInstruction} only when the resolved kind is
- * daily.
+ * An accepted delivery logs `spend.ping.ok`, a skipped delivery logs
+ * `spend.ping.skipped`, and a failed delivery, a store read throw, an account
+ * lookup throw, and a gift-ledger throw log `spend.ping.failed` and resolve.
+ * Never throws. Optional `grantStatus` is passed to
+ * {@link decideSpendInstruction} only when the resolved kind is daily.
  */
 export class HttpSpendPing implements SpendPing {
-  readonly #spendUrl: string;
-  readonly #token: string;
-  readonly #fetchImpl: FetchFn;
-  readonly #timeoutMs: number;
   readonly #rosterStore: DailyRosterStore;
   readonly #gifts: Pick<GiftStore, 'listOutbound'> | undefined;
   readonly #now: () => number;
@@ -312,55 +225,36 @@ export class HttpSpendPing implements SpendPing {
   readonly #sink: PayoutSink;
 
   /**
-   * @param opts - Already-trimmed base URL (no trailing slash), Bearer token,
-   *   fetch, roster store, optional timeout (default 5000 ms), optional gift
-   *   ledger, optional clock, optional account lookup and LNURL server config
-   *   (both omitted → no stored row matches), and an optional sink. When the
-   *   sink is omitted, an {@link HttpPayoutSink} posts to `spendUrl`.
+   * @param opts - Roster store, payout sink, optional gift ledger, optional
+   *   clock, and optional account lookup and LNURL server config (both
+   *   omitted → no stored row matches).
    */
   constructor(opts: {
-    spendUrl?: string;
-    token?: string;
-    fetchImpl: FetchFn;
     rosterStore: DailyRosterStore;
-    sink?: PayoutSink;
-    timeoutMs?: number;
+    sink: PayoutSink;
     gifts?: Pick<GiftStore, 'listOutbound'>;
     now?: () => number;
     accounts?: Pick<AuthStore, 'getAccountByUsername'>;
     lnurlServer?: LnurlServerConfig;
   }) {
-    this.#spendUrl = opts.spendUrl ?? '';
-    this.#token = opts.token ?? '';
-    this.#fetchImpl = opts.fetchImpl;
-    this.#timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.#rosterStore = opts.rosterStore;
     this.#gifts = opts.gifts;
     this.#now = opts.now ?? (() => Date.now());
     this.#accounts = opts.accounts;
     this.#lnurlServer = opts.lnurlServer;
-    this.#sink =
-      opts.sink ??
-      new HttpPayoutSink({
-        spendUrl: this.#spendUrl,
-        token: this.#token,
-        fetchImpl: this.#fetchImpl,
-        timeoutMs: this.#timeoutMs,
-      });
+    this.#sink = opts.sink;
   }
 
   /**
-   * A never-written store reads `GET {spendUrl}/daily-roster` (body never
-   * imported). A written store reads the store. Then deliver the decided
-   * instruction through the sink. A skip, including welcome already paid
-   * today, logs `spend.ping.skipped` and does not deliver. A store read throw
-   * or live GET failure logs `spend.ping.failed` and does not deliver.
-   * Resolves on success and failure. Never throws. Never logs the token.
+   * Read the roster store, then deliver the decided instruction through the
+   * sink. A skip, including welcome already paid today, logs
+   * `spend.ping.skipped` and does not deliver. A store read throw logs
+   * `spend.ping.failed` and does not deliver. Resolves with the delivery
+   * outcome on success, skip, and failure. Never throws.
    *
    * @param address - Recipient Lightning Address (JSON body).
-   * @param messageId - Forum post id for daily/welcome pings (JSON
-   *   `messageId`); conversation message id for moderator pings (JSON
-   *   `groupMessageId`).
+   * @param messageId - Forum post id for daily JSON or a welcome trigger;
+   *   conversation message id for moderator JSON (`groupMessageId`).
    * @param kind - `'daily'` (default), `'moderator'`, or `'welcome'`.
    * @param grantStatus - Effective grant status; forwarded only for daily.
    */
@@ -369,21 +263,21 @@ export class HttpSpendPing implements SpendPing {
     messageId: string,
     kind?: 'daily' | 'moderator' | 'welcome',
     grantStatus?: SpendGrantStatus,
-  ): Promise<void> {
+  ): Promise<SpendPingOutcome> {
     const resolvedKind = kind === 'moderator' || kind === 'welcome' ? kind : 'daily';
     const roster = await this.#loadRoster(address);
     if (roster === undefined) {
-      return;
+      return { status: 'failed' };
     }
     const accountId = await this.#recipientId(address);
     if (accountId === 'failed') {
-      return;
+      return { status: 'failed' };
     }
     let welcomePaidOnUtcDay: boolean | undefined;
     if (resolvedKind === 'daily') {
       const welcomePaid = await this.#welcomePaid(address, utcDay(this.#now()));
       if (welcomePaid === 'failed') {
-        return;
+        return { status: 'failed' };
       }
       welcomePaidOnUtcDay = welcomePaid;
     }
@@ -397,7 +291,7 @@ export class HttpSpendPing implements SpendPing {
     );
     if ('skip' in decision) {
       logEvent('spend.ping.skipped', { address, reason: decision.skip });
-      return;
+      return { status: 'skipped', reason: decision.skip };
     }
     const body =
       resolvedKind === 'moderator'
@@ -411,7 +305,6 @@ export class HttpSpendPing implements SpendPing {
         : resolvedKind === 'welcome'
           ? {
               address,
-              messageId,
               kind: 'welcome',
               amountUsd: decision.amountUsd,
               comment: decision.comment,
@@ -425,13 +318,14 @@ export class HttpSpendPing implements SpendPing {
     const outcome = await this.#sink.deliver(address, body);
     if (outcome.outcome === 'accepted') {
       logEvent('spend.ping.ok', { address });
-      return;
+      return { status: 'accepted' };
     }
     if (outcome.outcome === 'skipped') {
       logEvent('spend.ping.skipped', { address, reason: outcome.reason });
-      return;
+      return { status: 'skipped', reason: outcome.reason };
     }
     logEvent('spend.ping.failed', { address });
+    return { status: 'failed' };
   }
 
   /**
@@ -517,45 +411,6 @@ export class HttpSpendPing implements SpendPing {
   }
 
   async #loadRoster(address: string): Promise<unknown> {
-    if (this.#spendUrl === '' || this.#token === '') {
-      try {
-        return await this.#rosterStore.get();
-      } catch {
-        logEvent('spend.ping.failed', { address });
-        return undefined;
-      }
-    }
-    let written: boolean;
-    try {
-      written = await this.#rosterStore.hasBeenWritten();
-    } catch {
-      logEvent('spend.ping.failed', { address });
-      return undefined;
-    }
-    if (!written) {
-      try {
-        const response = await this.#fetchImpl(`${this.#spendUrl}/daily-roster`, {
-          method: 'GET',
-          headers: {
-            Authorization: `Bearer ${this.#token}`,
-          },
-          signal: AbortSignal.timeout(this.#timeoutMs),
-        });
-        if (!response.ok) {
-          logEvent('spend.ping.failed', { address });
-          return undefined;
-        }
-        const parsed: unknown = await response.json();
-        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-          logEvent('spend.ping.failed', { address });
-          return undefined;
-        }
-        return parsed;
-      } catch {
-        logEvent('spend.ping.failed', { address });
-        return undefined;
-      }
-    }
     try {
       return await this.#rosterStore.get();
     } catch {
@@ -611,22 +466,19 @@ export class HttpSpendPing implements SpendPing {
 /**
  * Resolve a spend ping collaborator from the environment.
  *
- * `PAYOUT_SIGNER` unset, blank, or `spend` keeps the legacy HTTP ping: unset
- * or blank `SPEND_URL` or `SPEND_API_TOKEN` → `undefined` (caller skips).
- * `PAYOUT_SIGNER=fond` uses a {@link FondQueueSink} and needs no spend URL or
- * token. Any other value throws `Invalid PAYOUT_SIGNER`.
+ * `PAYOUT_SIGNER` unset or blank → `undefined` (no payout sink; the caller
+ * skips). `PAYOUT_SIGNER=fond` uses a {@link FondQueueSink}. Any other value,
+ * including `spend`, throws `Invalid PAYOUT_SIGNER`.
  *
  * @param env - Process environment slice (injected so tests need not mutate it).
- * @param fetchImpl - HTTP fetch used by {@link HttpPayoutSink}.
- * @param opts - Roster store (required), optional gift ledger, clock, account
- *   lookup, LNURL server config, and the fond payout store (required for
- *   `PAYOUT_SIGNER=fond`).
+ * @param opts - Roster store and fond payout store (both required for
+ *   `PAYOUT_SIGNER=fond`), optional gift ledger, clock, account lookup, and
+ *   LNURL server config.
  * @returns A ping when configured; otherwise `undefined`.
  * @throws Error `Invalid PAYOUT_SIGNER` or a missing required store.
  */
 export function resolveSpendPing(
   env: Record<string, string | undefined>,
-  fetchImpl: FetchFn,
   opts?: {
     rosterStore?: DailyRosterStore;
     fondPayoutStore?: FondPayoutStore;
@@ -636,52 +488,24 @@ export function resolveSpendPing(
     lnurlServer?: LnurlServerConfig;
   },
 ): SpendPing | undefined {
-  const signer = resolvePayoutSigner(env);
-  const now = opts?.now ?? (() => Date.now());
-  if (signer === 'fond') {
-    const rosterStore = opts?.rosterStore;
-    if (rosterStore === undefined) {
-      throw new Error('Daily roster store is required');
-    }
-    const fondPayoutStore = opts?.fondPayoutStore;
-    if (fondPayoutStore === undefined) {
-      throw new Error('Fond payout store is required');
-    }
-    return new HttpSpendPing({
-      fetchImpl,
-      rosterStore,
-      ...(opts?.gifts === undefined ? {} : { gifts: opts.gifts }),
-      now,
-      ...(opts?.accounts === undefined ? {} : { accounts: opts.accounts }),
-      ...(opts?.lnurlServer === undefined ? {} : { lnurlServer: opts.lnurlServer }),
-      sink: new FondQueueSink({ store: fondPayoutStore, now }),
-    });
-  }
-  const rawUrl = env['SPEND_URL'];
-  const rawToken = env['SPEND_API_TOKEN'];
-  if (
-    rawUrl === undefined ||
-    rawUrl.trim() === '' ||
-    rawToken === undefined ||
-    rawToken.trim() === ''
-  ) {
+  if (resolvePayoutSigner(env) === 'none') {
     return undefined;
   }
   const rosterStore = opts?.rosterStore;
   if (rosterStore === undefined) {
     throw new Error('Daily roster store is required');
   }
-  const spendUrl = rawUrl.trim().replace(/\/+$/u, '');
-  const token = rawToken.trim();
+  const fondPayoutStore = opts?.fondPayoutStore;
+  if (fondPayoutStore === undefined) {
+    throw new Error('Fond payout store is required');
+  }
+  const now = opts?.now ?? (() => Date.now());
   return new HttpSpendPing({
-    fetchImpl,
     rosterStore,
     ...(opts?.gifts === undefined ? {} : { gifts: opts.gifts }),
     now,
     ...(opts?.accounts === undefined ? {} : { accounts: opts.accounts }),
     ...(opts?.lnurlServer === undefined ? {} : { lnurlServer: opts.lnurlServer }),
-    spendUrl,
-    token,
-    sink: new HttpPayoutSink({ spendUrl, token, fetchImpl }),
+    sink: new FondQueueSink({ store: fondPayoutStore, now }),
   });
 }

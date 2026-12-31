@@ -2298,17 +2298,31 @@ describe('social recovery routes', () => {
       expect(await res.json()).toEqual({ error: 'Challenge expired' });
     });
 
-    it('answers 409 for a key in use and a pending recovery', async () => {
+    it('answers 409 recovery_key_in_use when the new key is the old key', async () => {
       const store = new InMemoryAuthStore();
       await seedPinnedAccount(store);
       const { app, challengeId } = await begun(store);
+      const storePending = vi.spyOn(store, 'storePendingRecovery');
       const sameKey = await post(
         app,
         '/auth/passkey/recovery/finish',
         finishBody(challengeId, { newSparkPubkey: PINNED.oldSparkPubkey }),
       );
       expect(sameKey.status).toBe(409);
-      expect(await sameKey.json()).toEqual({ error: 'Wallet key is already in use' });
+      expect(await sameKey.json()).toEqual({
+        error: 'Wallet key is already in use',
+        code: 'recovery_key_in_use',
+      });
+      expect(storePending).not.toHaveBeenCalled();
+      expect(recoveryFails().at(-1)).toEqual(
+        expect.objectContaining({ stage: 'finish', error: 'Wallet key is already in use' }),
+      );
+    });
+
+    it('answers 409 A recovery is already pending without a code', async () => {
+      const store = new InMemoryAuthStore();
+      await seedPinnedAccount(store);
+      const { app, challengeId } = await begun(store);
       vi.spyOn(store, 'storePendingRecovery').mockResolvedValueOnce('pending');
       const pending = await post(app, '/auth/passkey/recovery/finish', finishBody(challengeId));
       expect(pending.status).toBe(409);

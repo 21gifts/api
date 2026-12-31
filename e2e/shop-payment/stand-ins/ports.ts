@@ -28,8 +28,12 @@ export const CONTROL_PORT = 3417;
 /** Loopback host of every server. */
 export const HOST = '127.0.0.1';
 
-/** `PUBLIC_BASE_URL` of the shop api. */
-export const PUBLIC_BASE_URL = `https://${HOST}:${FRONT_PORT}`;
+/**
+ * `PUBLIC_BASE_URL` of the shop api: the front, unless the caller names one
+ * (the response times are measured with a host a Lightning address can have).
+ */
+export const PUBLIC_BASE_URL =
+  process.env['E2E_PUBLIC_BASE_URL'] ?? `https://${HOST}:${FRONT_PORT}`;
 /** Base URL of the control endpoint. */
 export const CONTROL_URL = `http://${HOST}:${CONTROL_PORT}`;
 /** Direct api URL (health check, debug routes). */
@@ -39,8 +43,6 @@ export const API_URL = `http://${HOST}:${API_PORT}`;
 export const ORCHESTRA_API_KEY = 'fn_e2e_shop_payment_key';
 /** `SHOP_REFUND_ADDRESS` of the shop api. */
 export const REFUND_ADDRESS = '0x2121212121212121212121212121212121212121';
-/** Debug bearer of the shop api (same value as the default project). */
-export const DEBUG_TOKEN = 'e2e-debug-token';
 /** `LNURL_WEBHOOK_SECRET` of the shop api (the default project leaves it blank). */
 export const WEBHOOK_SECRET = 'e2e-webhook-secret';
 /** Browser origin the passkey ceremony of the fixture uses. */

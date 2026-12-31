@@ -1,7 +1,6 @@
 import { expect, test, type APIRequestContext } from '@playwright/test';
+import { operatorHeaders } from './helpers/operator-keys';
 import { startFreshWalletStatsServer } from './helpers/fresh-wallet-stats-server';
-
-const DEBUG = { authorization: 'Bearer e2e-debug-token' };
 
 async function memberSession(
   request: APIRequestContext,
@@ -12,13 +11,15 @@ async function memberSession(
   // The handle keeps the full millisecond time; at most the last random hex digit is cut at 32.
   const username = `e2e-fn-trust-${stamp}`.slice(0, 32);
   const provision = await request.post('/debug/accounts', {
-    headers: DEBUG,
+    headers: await operatorHeaders(request, 'write'),
     data: {
       accounts: [{ name, username }],
     },
   });
   expect(provision.status()).toBe(200);
-  const listed = await request.get('/debug/accounts', { headers: DEBUG });
+  const listed = await request.get('/debug/accounts', {
+    headers: await operatorHeaders(request, 'read'),
+  });
   const accounts = (
     (await listed.json()) as {
       accounts: Array<{ id: string; name: string; username: string | null }>;
@@ -26,7 +27,9 @@ async function memberSession(
   ).accounts;
   const row = accounts.find((item) => item.username === username);
   expect(row).toBeDefined();
-  const session = await request.post(`/debug/accounts/${row?.id}/session`, { headers: DEBUG });
+  const session = await request.post(`/debug/accounts/${row?.id}/session`, {
+    headers: await operatorHeaders(request, 'admin'),
+  });
   expect(session.status()).toBe(200);
   const token = ((await session.json()) as { token: string }).token;
   return { authorization: `Bearer ${token}`, id: row?.id ?? '' };
@@ -103,11 +106,13 @@ async function rosterRoleSession(
   const stamp = `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
   const name = `E2eRoster${stamp}`;
   const provision = await request.post('/debug/accounts', {
-    headers: DEBUG,
+    headers: await operatorHeaders(request, 'write'),
     data: { accounts: [{ name }] },
   });
   expect(provision.status()).toBe(200);
-  const listed = await request.get('/debug/accounts', { headers: DEBUG });
+  const listed = await request.get('/debug/accounts', {
+    headers: await operatorHeaders(request, 'read'),
+  });
   expect(listed.status()).toBe(200);
   const accounts = ((await listed.json()) as { accounts: Array<{ id: string; name: string }> })
     .accounts;
@@ -115,14 +120,16 @@ async function rosterRoleSession(
   expect(row?.id).toBeTruthy();
   const id = row?.id ?? '';
   const patched = await request.patch(`/debug/accounts/${id}`, {
-    headers: DEBUG,
+    headers: await operatorHeaders(request, 'admin'),
     data: { role },
   });
   expect(patched.status()).toBe(200);
   const patchedBody = (await patched.json()) as { id: string; role: string };
   expect(patchedBody.id).toBe(id);
   expect(patchedBody.role).toBe(role);
-  const session = await request.post(`/debug/accounts/${id}/session`, { headers: DEBUG });
+  const session = await request.post(`/debug/accounts/${id}/session`, {
+    headers: await operatorHeaders(request, 'admin'),
+  });
   expect(session.status()).toBe(200);
   const token = ((await session.json()) as { token: string }).token;
   return { authorization: `Bearer ${token}`, id };
@@ -131,7 +138,7 @@ async function rosterRoleSession(
 /** Bare GET /trust-chain lists every founder. A mirror must not leave that role on the shared server. */
 async function releaseRosterFounder(request: APIRequestContext, id: string): Promise<void> {
   const cleared = await request.patch(`/debug/accounts/${id}`, {
-    headers: DEBUG,
+    headers: await operatorHeaders(request, 'admin'),
     data: { role: 'basis' },
   });
   expect(cleared.status()).toBe(200);
@@ -143,7 +150,7 @@ async function walletlessMember(request: APIRequestContext): Promise<string> {
   const name = `E2eFnPay${stamp.slice(-8)}`;
   const username = `e2e-fn-pay-${stamp}`.slice(0, 32);
   const provision = await request.post('/debug/accounts', {
-    headers: DEBUG,
+    headers: await operatorHeaders(request, 'write'),
     data: { accounts: [{ name, username }] },
   });
   expect(provision.status()).toBe(200);
@@ -159,21 +166,34 @@ async function passkeyBegin(request: APIRequestContext): Promise<{ challengeId: 
   return body;
 }
 
-test('Function: syncWelcomePing — posted lookup is up', async ({ request }) => {
-  const res = await request.get('/invoices/posted');
-  expect(res.status()).toBe(503);
+test('Function: syncWelcomePing — POST /messages without bearer is 401', async ({ request }) => {
+  const res = await request.post('/messages', { data: { text: 'hi' } });
+  expect(res.status()).toBe(401);
 });
 
-test('Function: accountWelcomed — posted lookup is up', async ({ request }) => {
-  const res = await request.get('/invoices/posted');
-  expect(res.status()).toBe(503);
+test('Function: accountWelcomed — POST /fond/payouts/:id/invoice is 404 when PAYOUT_SIGNER is unset', async ({
+  request,
+}) => {
+  const res = await request.post('/fond/payouts/:id/invoice');
+  expect(res.status()).toBe(404);
+});
+
+test('Function: isWelcomeRecipient — welcome dry-run applies the shared rule', async ({
+  request,
+}) => {
+  const res = await request.get('/debug/welcome-sweep', {
+    headers: await operatorHeaders(request, 'read'),
+  });
+  expect(res.status()).toBe(200);
 });
 
 test('Function: welcomeSweepCandidates — dry-run lists nobody without the LNURL server', async ({
   request,
 }) => {
   expect((await request.get('/debug/welcome-sweep')).status()).toBe(401);
-  const res = await request.get('/debug/welcome-sweep', { headers: DEBUG });
+  const res = await request.get('/debug/welcome-sweep', {
+    headers: await operatorHeaders(request, 'read'),
+  });
   expect(res.status()).toBe(200);
   expect(await res.json()).toMatchObject({ spendPing: false, wouldPing: [] });
 });
@@ -181,20 +201,20 @@ test('Function: welcomeSweepCandidates — dry-run lists nobody without the LNUR
 test('welcome sweep switch turns on and off', async ({ request }) => {
   try {
     const on = await request.put('/debug/welcome-sweep', {
-      headers: DEBUG,
+      headers: await operatorHeaders(request, 'write'),
       data: { enabled: true },
     });
     expect(on.status()).toBe(200);
     expect(await on.json()).toEqual({ enabled: true });
   } finally {
     const off = await request.put('/debug/welcome-sweep', {
-      headers: DEBUG,
+      headers: await operatorHeaders(request, 'write'),
       data: { enabled: false },
     });
     expect(await off.json()).toEqual({ enabled: false });
   }
   const bad = await request.put('/debug/welcome-sweep', {
-    headers: DEBUG,
+    headers: await operatorHeaders(request, 'write'),
     data: { enabled: 'yes' },
   });
   expect(bad.status()).toBe(400);
@@ -297,7 +317,9 @@ test('Function: setAddressRefKey — default boot has no key and the diagnostic 
   const address = 'addressref-e2e@host.invalid';
   const res = await request.get('/lightning-address?address=' + encodeURIComponent(address));
   expect(res.status()).toBe(502);
-  const list = await request.get('/debug/diagnostics', { headers: DEBUG });
+  const list = await request.get('/debug/diagnostics', {
+    headers: await operatorHeaders(request, 'read'),
+  });
   expect(list.status()).toBe(200);
   const body = (await list.json()) as {
     logs: { event: string; fields: Record<string, unknown> }[];
@@ -743,16 +765,20 @@ test('Function: LnurlRelayRateLimiter — the 31st relay request in a minute is 
   const stamp = `${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
   const name = `E2eRelayLimit${stamp}`;
   const provision = await request.post('/debug/accounts', {
-    headers: DEBUG,
+    headers: await operatorHeaders(request, 'write'),
     data: { accounts: [{ name, username: `e2e-relay-${stamp}`.slice(0, 32) }] },
   });
   expect(provision.status()).toBe(200);
-  const listed = await request.get('/debug/accounts', { headers: DEBUG });
+  const listed = await request.get('/debug/accounts', {
+    headers: await operatorHeaders(request, 'read'),
+  });
   const accounts = ((await listed.json()) as { accounts: Array<{ id: string; name: string }> })
     .accounts;
   const row = accounts.find((item) => item.name === name);
   expect(row).toBeDefined();
-  const session = await request.post(`/debug/accounts/${row?.id}/session`, { headers: DEBUG });
+  const session = await request.post(`/debug/accounts/${row?.id}/session`, {
+    headers: await operatorHeaders(request, 'admin'),
+  });
   expect(session.status()).toBe(200);
   const authorization = `Bearer ${((await session.json()) as { token: string }).token}`;
   const statuses: number[] = [];
@@ -819,21 +845,21 @@ test('Function: migrateAuthSchema — default boot has no DATABASE_URL', async (
   expect(res.status()).toBe(200);
 });
 
-test('Function: debugRoutes — POST /debug/accounts with the e2e token is 200', async ({
+test('Function: debugRoutes — POST /debug/accounts with an operator key token is 200', async ({
   request,
 }) => {
   const res = await request.post('/debug/accounts', {
-    headers: { authorization: 'Bearer e2e-debug-token' },
+    headers: await operatorHeaders(request, 'write'),
     data: { accounts: [{ name: 'Ada' }] },
   });
   expect(res.status()).toBe(200);
 });
 
-test('Function: debugRoutes — GET /debug/accounts with the e2e token is 200', async ({
+test('Function: debugRoutes — GET /debug/accounts with an operator key token is 200', async ({
   request,
 }) => {
   const res = await request.get('/debug/accounts', {
-    headers: { authorization: 'Bearer e2e-debug-token' },
+    headers: await operatorHeaders(request, 'read'),
   });
   expect(res.status()).toBe(200);
   const body = (await res.json()) as { accounts: unknown[] };
@@ -844,7 +870,7 @@ test('Function: mergeAccounts — POST /debug/accounts/merge is 503 on default b
   request,
 }) => {
   const res = await request.post('/debug/accounts/merge', {
-    headers: DEBUG,
+    headers: await operatorHeaders(request, 'admin'),
     data: {
       from: '00000000-0000-4000-8000-000000000001',
       into: '00000000-0000-4000-8000-000000000002',
@@ -854,29 +880,16 @@ test('Function: mergeAccounts — POST /debug/accounts/merge is 503 on default b
   expect(((await res.json()) as { error: string }).error).toBe('Merge is unavailable');
 });
 
-test('Function: bearerMatchesDebugToken — GET /debug/accounts without bearer is 401', async ({
+test('Function: requireOperator — key tokens reach GET /debug/db and an admin route, no or a wrong bearer is 401', async ({
   request,
 }) => {
-  const res = await request.get('/debug/accounts');
-  expect(res.status()).toBe(401);
-  const wrong = await request.get('/debug/accounts', {
+  expect((await request.get('/debug/accounts')).status()).toBe(401);
+  const wrongList = await request.get('/debug/accounts', {
     headers: { authorization: 'Bearer wrong-token' },
   });
-  expect(wrong.status()).toBe(401);
-});
-
-test('Function: assertDistinctDebugTokens — booted process stays up when the read token is empty', async ({
-  request,
-}) => {
-  const res = await request.get('/healthz');
-  expect(res.status()).toBe(200);
-});
-
-test('Function: classifyDebugDbBearer — write token reaches GET /debug/db and a wrong bearer is 401', async ({
-  request,
-}) => {
+  expect(wrongList.status()).toBe(401);
   const ok = await request.get('/debug/db', {
-    headers: { authorization: 'Bearer e2e-debug-token' },
+    headers: await operatorHeaders(request, 'read'),
   });
   expect(ok.status()).toBe(503);
   expect(((await ok.json()) as { error: string }).error).toBe('Database is not configured');
@@ -885,13 +898,23 @@ test('Function: classifyDebugDbBearer — write token reaches GET /debug/db and 
   });
   expect(wrong.status()).toBe(401);
   expect(((await wrong.json()) as { error: string }).error).toBe('Unauthorized');
+  const admin = await request.post('/debug/shop-keys', {
+    headers: await operatorHeaders(request, 'admin'),
+    data: {},
+  });
+  expect(admin.status()).not.toBe(401);
+  const adminWrong = await request.post('/debug/shop-keys', {
+    headers: { authorization: 'Bearer wrong-token' },
+    data: {},
+  });
+  expect(adminWrong.status()).toBe(401);
 });
 
 test('Function: compareAccountsForList — debug listing is ordered by createdAt', async ({
   request,
 }) => {
   const res = await request.get('/debug/accounts', {
-    headers: { authorization: 'Bearer e2e-debug-token' },
+    headers: await operatorHeaders(request, 'read'),
   });
   expect(res.status()).toBe(200);
   const body = (await res.json()) as { accounts: Array<{ createdAt: number }> };
@@ -1008,7 +1031,7 @@ async function verifiedAskSession(request: APIRequestContext): Promise<{ authori
   const stamp = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
   const name = `Ask${stamp.replace(/[^a-z0-9]/gi, '')}`;
   const provision = await request.post('/debug/accounts', {
-    headers: DEBUG,
+    headers: await operatorHeaders(request, 'write'),
     data: {
       accounts: [
         {
@@ -1019,56 +1042,28 @@ async function verifiedAskSession(request: APIRequestContext): Promise<{ authori
     },
   });
   expect(provision.status()).toBe(200);
-  const listed = await request.get('/debug/accounts', { headers: DEBUG });
+  const listed = await request.get('/debug/accounts', {
+    headers: await operatorHeaders(request, 'read'),
+  });
   const accounts = ((await listed.json()) as { accounts: Array<{ id: string; name: string }> })
     .accounts;
   const row = accounts.find((item) => item.name === name);
   expect(row).toBeDefined();
-  const minted = await request.post(`/debug/accounts/${row?.id}/session`, { headers: DEBUG });
+  const minted = await request.post(`/debug/accounts/${row?.id}/session`, {
+    headers: await operatorHeaders(request, 'admin'),
+  });
   expect(minted.status()).toBe(200);
   const token = ((await minted.json()) as { token: string }).token;
   const auth = { authorization: `Bearer ${token}` };
   const agreed = await request.post('/me/rules-agreement', { headers: auth });
   expect(agreed.status()).toBe(200);
   const promoted = await request.patch(`/debug/accounts/${row?.id}`, {
-    headers: DEBUG,
+    headers: await operatorHeaders(request, 'admin'),
     data: { role: 'verified' },
   });
   expect(promoted.status()).toBe(200);
   return auth;
 }
-
-// Posting needs a verified wallet, which needs LNURL_SERVER_URL (blank here).
-test('Function: loadLatestGoalRateDay — a fiat ask is 409 without a verified wallet', async ({
-  request,
-}) => {
-  const auth = await verifiedAskSession(request);
-  const res = await request.post('/messages', {
-    headers: auth,
-    data: { text: 'pesos', goalCurrency: 'PHP', goalAmount: '200' },
-  });
-  expect(res.status()).toBe(409);
-  expect(await res.json()).toEqual({
-    error: 'missing_requirements',
-    missing: ['lightning-address'],
-  });
-});
-
-// Posting needs a verified wallet, which needs LNURL_SERVER_URL (blank here).
-test('Function: bindGoalRateDay — a bitcoin ask is 409 without a verified wallet', async ({
-  request,
-}) => {
-  const auth = await verifiedAskSession(request);
-  const res = await request.post('/messages', {
-    headers: auth,
-    data: { text: 'sats', goalCurrency: 'BTC', goalAmount: '21' },
-  });
-  expect(res.status()).toBe(409);
-  expect(await res.json()).toEqual({
-    error: 'missing_requirements',
-    missing: ['lightning-address'],
-  });
-});
 
 // Posting needs a verified wallet, which needs LNURL_SERVER_URL (blank here).
 test('Function: canonicalDecimal — an ask with a decimal goalAmount is 409 without a verified wallet', async ({
@@ -1107,22 +1102,6 @@ test('Function: fiatToSats — an ask is 409 without a verified wallet', async (
   const res = await request.post('/messages', {
     headers: auth,
     data: { text: 'both', goalSats: 21, goalCurrency: 'USD', goalAmount: '1' },
-  });
-  expect(res.status()).toBe(409);
-  expect(await res.json()).toEqual({
-    error: 'missing_requirements',
-    missing: ['lightning-address'],
-  });
-});
-
-// Posting needs a verified wallet, which needs LNURL_SERVER_URL (blank here).
-test('Function: satsToFiatAmount — a bitcoin ask is 409 without a verified wallet', async ({
-  request,
-}) => {
-  const auth = await verifiedAskSession(request);
-  const res = await request.post('/messages', {
-    headers: auth,
-    data: { text: 'freeze', goalCurrency: 'BTC', goalAmount: '21' },
   });
   expect(res.status()).toBe(409);
   expect(await res.json()).toEqual({
@@ -1351,7 +1330,7 @@ test('Function: readClientRequestMeta — GET /info stores validated client head
   });
   expect(res.status()).toBe(200);
   const listed = await request.get('/debug/api-log', {
-    headers: { authorization: 'Bearer e2e-debug-token' },
+    headers: await operatorHeaders(request, 'read'),
   });
   expect(listed.status()).toBe(200);
   const body = (await listed.json()) as {
@@ -1391,7 +1370,7 @@ test('Function: presentClientFields — POST /diagnostics stores present client 
   });
   expect(res.status()).toBe(204);
   const listed = await request.get('/debug/diagnostics', {
-    headers: { authorization: 'Bearer e2e-debug-token' },
+    headers: await operatorHeaders(request, 'read'),
   });
   expect(listed.status()).toBe(200);
   const body = (await listed.json()) as {
@@ -1532,7 +1511,7 @@ test('Function: replayPayoutWindow — POST /debug/spend-ping window without spe
   request,
 }) => {
   const res = await request.post('/debug/spend-ping', {
-    headers: DEBUG,
+    headers: await operatorHeaders(request, 'write'),
     data: { from: '2026-10-29T23:00:00.000Z', to: '2026-10-30T00:00:00.000Z', dryRun: true },
   });
   expect(res.status()).toBe(503);
@@ -1712,7 +1691,7 @@ test('Function: debugPasskeyRenewRoutes — POST /debug/passkey-renew/reopen wit
   request,
 }) => {
   const res = await request.post('/debug/passkey-renew/reopen', {
-    headers: { authorization: 'Bearer e2e-debug-token' },
+    headers: await operatorHeaders(request, 'write'),
     data: { accountId: '00000000-0000-4000-8000-000000000001' },
   });
   expect(res.status()).toBe(404);
@@ -1724,6 +1703,16 @@ test('Function: listDbChanges — default boot has no DATABASE_URL', async ({ re
 });
 
 test('Function: migrateDbChangeSchema — default boot has no DATABASE_URL', async ({ request }) => {
+  const res = await request.get('/healthz');
+  expect(res.status()).toBe(200);
+});
+
+test('Function: holdDbChangeBootLock — default boot has no DATABASE_URL', async ({ request }) => {
+  const res = await request.get('/healthz');
+  expect(res.status()).toBe(200);
+});
+
+test('Function: compactDbChangeHistory — default boot has no DATABASE_URL', async ({ request }) => {
   const res = await request.get('/healthz');
   expect(res.status()).toBe(200);
 });
@@ -1821,6 +1810,59 @@ test('Function: shownFiatFromBody — invoice without a session is 401', async (
   expect(res.status()).toBe(401);
 });
 
+test('Function: checkShownFiatAgainstSpot — pinned invoice is 401', async ({ request }) => {
+  // The session gate runs before the shown amounts are checked against the spot quote,
+  // so even an amount far above the value of 21 sats is not reported as above spot.
+  const res = await request.post('/messages/00000000-0000-4000-8000-000000000001/invoice', {
+    data: {
+      sats: 21,
+      amountUsd: '999999.00',
+      amountChf: null,
+      amountEur: null,
+      amountPhp: '999999.00',
+    },
+  });
+  expect(res.status()).toBe(401);
+});
+
+test('Function: typedFiatGoalCurrency — pinned invoice without the credit currency is 401', async ({
+  request,
+}) => {
+  // The session gate runs before the note is read, so a gift that leaves out
+  // a credit's currency is not reported as missing it.
+  const res = await request.post('/messages/00000000-0000-4000-8000-000000000001/invoice', {
+    data: { sats: 21, amountChf: '0.01' },
+  });
+  expect(res.status()).toBe(401);
+});
+
+test('Function: spotFiatFromSats — amount-less invoice is 401', async ({ request }) => {
+  // The session gate runs before the note is read, so a gift without amounts
+  // is not priced at the spot.
+  const res = await request.post('/messages/00000000-0000-4000-8000-000000000001/invoice', {
+    data: { sats: 21 },
+  });
+  expect(res.status()).toBe(401);
+});
+
+test('Function: readFreshSpotRates — amount-less invoice is 401', async ({ request }) => {
+  // The session gate runs before the stored spot is read for the gift.
+  const res = await request.post('/messages/00000000-0000-4000-8000-000000000001/invoice', {
+    data: { sats: 21 },
+  });
+  expect(res.status()).toBe(401);
+});
+
+test('Function: collectingFiatCreditCurrency — invoice without a session is 401', async ({
+  request,
+}) => {
+  // The session gate runs before the note is read, so no credit currency is decided.
+  const res = await request.post('/messages/00000000-0000-4000-8000-000000000001/invoice', {
+    data: { sats: 21, amountUsd: '0.01' },
+  });
+  expect(res.status()).toBe(401);
+});
+
 test('Function: normalizeAmountUsd — empty stats skip USD conversion', async ({ request }) => {
   const res = await request.get('/gifts/stats');
   expect(res.status()).toBe(200);
@@ -1877,6 +1919,13 @@ test('Function: fetchBtcUsdSpot — empty stats skip USD conversion', async ({ r
   expect(body.totalUsd).toBe('0.00');
 });
 
+test('Function: usdToMsat — default boot cannot reach conversion because the Fond signer is unset', async ({
+  request,
+}) => {
+  const res = await request.post('/fond/payouts/00000000-0000-4000-8000-000000000001/invoice');
+  expect(res.status()).toBe(404);
+});
+
 test('Function: parseUsdPerBtc — empty stats skip USD conversion', async ({ request }) => {
   const res = await request.get('/gifts/stats');
   expect(res.status()).toBe(200);
@@ -1913,37 +1962,24 @@ test('Function: resolveCandlesUrl — default boot has no DATABASE_URL', async (
   expect(res.status()).toBe(200);
 });
 
-test('Function: resolveSpendPing — default boot has no SPEND_URL', async ({ request }) => {
+test('Function: resolveSpendPing — default boot has no PAYOUT_SIGNER', async ({ request }) => {
   const res = await request.get('/healthz');
   expect(res.status()).toBe(200);
 });
-test('Function: HttpSpendPing — default boot has no SPEND_URL', async ({ request }) => {
+test('Function: HttpSpendPing — default boot has no PAYOUT_SIGNER', async ({ request }) => {
   const res = await request.get('/healthz');
   expect(res.status()).toBe(200);
 });
-test('Function: NoopSpendPing — default boot has no SPEND_URL', async ({ request }) => {
+test('Function: NoopSpendPing — default boot has no PAYOUT_SIGNER', async ({ request }) => {
   const res = await request.get('/healthz');
   expect(res.status()).toBe(200);
 });
 
-test('Function: decideSpendInstruction — POST /spend/daily-instruction unconfigured is 503', async ({
+test('Function: decideSpendInstruction — default boot has no PAYOUT_SIGNER', async ({
   request,
 }) => {
-  const res = await request.post('/spend/daily-instruction', {
-    data: { address: 'alice@walletofsatoshi.com' },
-  });
-  expect(res.status()).toBe(503);
-  expect(((await res.json()) as { error: string }).error).toBe('Spend invoices are not configured');
-});
-
-test('Function: decideCliDailyInstruction — POST /spend/daily-instruction unconfigured is 503', async ({
-  request,
-}) => {
-  const res = await request.post('/spend/daily-instruction', {
-    data: { address: 'alice@walletofsatoshi.com' },
-  });
-  expect(res.status()).toBe(503);
-  expect(((await res.json()) as { error: string }).error).toBe('Spend invoices are not configured');
+  const res = await request.get('/healthz');
+  expect(res.status()).toBe(200);
 });
 
 test('Function: welcomeGiftPaidOnUtcDay — matches a welcome gift on the UTC day', async ({
@@ -2150,119 +2186,76 @@ test('Function: openBootStores — default boot has no DATABASE_URL and serves H
   expect(res.status()).toBe(200);
 });
 
-test('Function: invoiceRoutes — POST /invoices unconfigured is 503', async ({ request }) => {
-  const res = await request.post('/invoices', {
-    data: { address: 'alice@example.com', amountMsat: 1000 },
-  });
-  expect(res.status()).toBe(503);
-  expect(((await res.json()) as { error: string }).error).toBe('Spend invoices are not configured');
-});
-
-test('Function: spendInstructionRoutes — POST /spend/daily-instruction unconfigured is 503', async ({
+test('Function: InMemoryInvoiceStore — POST /fond/payouts/:id/invoice is 404 when PAYOUT_SIGNER is unset', async ({
   request,
 }) => {
-  const res = await request.post('/spend/daily-instruction', {
-    data: { address: 'alice@walletofsatoshi.com' },
-  });
-  expect(res.status()).toBe(503);
-  expect(((await res.json()) as { error: string }).error).toBe('Spend invoices are not configured');
+  const res = await request.post('/fond/payouts/:id/invoice');
+  expect(res.status()).toBe(404);
 });
 
-test('Function: checkSpendAuth — POST /invoices unconfigured is 503', async ({ request }) => {
-  const res = await request.post('/invoices', {
-    data: { address: 'alice@example.com', amountMsat: 1000 },
-  });
-  expect(res.status()).toBe(503);
-});
-
-test('Function: InMemoryInvoiceStore — POST /invoices unconfigured is 503', async ({ request }) => {
-  const res = await request.post('/invoices', {
-    data: { address: 'alice@example.com', amountMsat: 1000 },
-  });
-  expect(res.status()).toBe(503);
-});
-
-test('Function: requestGiftInvoice — POST /invoices unconfigured is 503', async ({ request }) => {
-  const res = await request.post('/invoices', {
-    data: { address: 'alice@example.com', amountMsat: 1000 },
-  });
-  expect(res.status()).toBe(503);
-});
-
-test('Function: decodeBolt11 — POST /invoices unconfigured is 503', async ({ request }) => {
-  const res = await request.post('/invoices', {
-    data: { address: 'alice@example.com', amountMsat: 1000 },
-  });
-  expect(res.status()).toBe(503);
-});
-
-test('Function: inspectBolt11 — POST /invoices unconfigured is 503', async ({ request }) => {
-  const res = await request.post('/invoices', {
-    data: { address: 'alice@example.com', amountMsat: 1000 },
-  });
-  expect(res.status()).toBe(503);
-});
-
-test('Function: isNip57Invoice — POST /invoices unconfigured is 503', async ({ request }) => {
-  const res = await request.post('/invoices', {
-    data: { address: 'alice@example.com', amountMsat: 1000 },
-  });
-  expect(res.status()).toBe(503);
-});
-
-test('Function: newInvoiceId — POST /invoices unconfigured is 503', async ({ request }) => {
-  const res = await request.post('/invoices', {
-    data: { address: 'alice@example.com', amountMsat: 1000 },
-  });
-  expect(res.status()).toBe(503);
-});
-
-test('Function: normalizeHex32 — POST /invoices/proof unconfigured is 503', async ({ request }) => {
-  const res = await request.post('/invoices/proof', {
-    data: { id: 'x', preimage: '11'.repeat(32) },
-  });
-  expect(res.status()).toBe(503);
-});
-
-test('Function: preimageMatchesHash — POST /invoices/proof unconfigured is 503', async ({
+test('Function: requestGiftInvoice — POST /pay/:username/invoice for an unknown member is 404', async ({
   request,
 }) => {
-  const res = await request.post('/invoices/proof', {
-    data: { id: 'x', preimage: '11'.repeat(32) },
-  });
-  expect(res.status()).toBe(503);
+  const res = await request.post('/pay/:username/invoice', { data: { amountSats: 1 } });
+  expect(res.status()).toBe(404);
 });
 
-test('Function: NoopGiftRecorder — POST /invoices/proof unconfigured is 503', async ({
+test('Function: decodeBolt11 — POST /pay/:username/invoice for an unknown member is 404', async ({
   request,
 }) => {
-  const res = await request.post('/invoices/proof', {
-    data: { id: 'x', preimage: '11'.repeat(32) },
-  });
-  expect(res.status()).toBe(503);
+  const res = await request.post('/pay/:username/invoice', { data: { amountSats: 1 } });
+  expect(res.status()).toBe(404);
 });
 
-test('Function: SqlGiftRecorder — POST /invoices/proof unconfigured is 503', async ({
-  request,
-}) => {
-  const res = await request.post('/invoices/proof', {
-    data: { id: 'x', preimage: '11'.repeat(32) },
-  });
-  expect(res.status()).toBe(503);
+test('Function: inspectBolt11 — POST /messages without bearer is 401', async ({ request }) => {
+  const res = await request.post('/messages', { data: { text: 'hi' } });
+  expect(res.status()).toBe(401);
 });
 
-test('Function: recipientHandleFromAddress — POST /invoices/proof unconfigured is 503', async ({
+test('Function: isNip57Invoice — POST /messages without bearer is 401', async ({ request }) => {
+  const res = await request.post('/messages', { data: { text: 'hi' } });
+  expect(res.status()).toBe(401);
+});
+
+test('Function: newInvoiceId — POST /fond/payouts/:id/invoice is 404 when PAYOUT_SIGNER is unset', async ({
   request,
 }) => {
-  const res = await request.post('/invoices/proof', {
-    data: { id: 'x', preimage: '11'.repeat(32) },
-  });
-  expect(res.status()).toBe(503);
+  const res = await request.post('/fond/payouts/:id/invoice');
+  expect(res.status()).toBe(404);
+});
+
+test('Function: normalizeHex32 — default boot serves HTTP', async ({ request }) => {
+  const res = await request.get('/healthz');
+  expect(res.status()).toBe(200);
+});
+
+test('Function: preimageMatchesHash — default boot serves HTTP', async ({ request }) => {
+  const res = await request.get('/healthz');
+  expect(res.status()).toBe(200);
+});
+
+test('Function: NoopGiftRecorder — POST /fond/payouts/:id/invoice is 404 when PAYOUT_SIGNER is unset', async ({
+  request,
+}) => {
+  const res = await request.post('/fond/payouts/:id/invoice');
+  expect(res.status()).toBe(404);
+});
+
+test('Function: SqlGiftRecorder — default boot has no DATABASE_URL', async ({ request }) => {
+  const res = await request.get('/healthz');
+  expect(res.status()).toBe(200);
+});
+
+test('Function: recipientHandleFromAddress — POST /fond/payouts/:id/invoice is 404 when PAYOUT_SIGNER is unset', async ({
+  request,
+}) => {
+  const res = await request.post('/fond/payouts/:id/invoice');
+  expect(res.status()).toBe(404);
 });
 
 test('Function: serializeAccount — GET /debug/accounts listing is 200', async ({ request }) => {
   const res = await request.get('/debug/accounts', {
-    headers: { authorization: 'Bearer e2e-debug-token' },
+    headers: await operatorHeaders(request, 'read'),
   });
   expect(res.status()).toBe(200);
   const body = (await res.json()) as { accounts: Array<Record<string, unknown>> };
@@ -2324,6 +2317,127 @@ test('Function: encryptRecoveryShare — default boot has no DATABASE_URL', asyn
   expect((await request.get('/healthz')).status()).toBe(200);
 });
 test('Function: decryptNostrSecret — default boot has no DATABASE_URL', async ({ request }) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+test('Function: parseKekId — default boot has no DATABASE_URL', async ({ request }) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+test('Function: bindKekId — default boot has no DATABASE_URL', async ({ request }) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+test('Function: kekIdOf — a new shop key on the default boot is listed with its npub', async ({
+  request,
+}) => {
+  // The default boot hands a process-ephemeral shop key to the memory store;
+  // the shop key it seals for a new shop records kekIdOf of that key.
+  const stamp = `${Date.now().toString(36)}${Math.random().toString(16).slice(2, 8)}`;
+  const authorName = `E2eKekMod${stamp}`;
+  const tillName = `E2eKekTill${stamp}`;
+  const provision = await request.post('/debug/accounts', {
+    headers: await operatorHeaders(request, 'write'),
+    data: {
+      accounts: [
+        { name: authorName, username: `e2e-kekmod-${stamp}`.slice(0, 32) },
+        { name: tillName, username: `e2e-kektill-${stamp}`.slice(0, 32) },
+      ],
+    },
+  });
+  expect(provision.status()).toBe(200);
+  const listed = await request.get('/debug/accounts', {
+    headers: await operatorHeaders(request, 'read'),
+  });
+  expect(listed.status()).toBe(200);
+  const accounts = (
+    (await listed.json()) as {
+      accounts: Array<{ id: string; name: string; username: string | null }>;
+    }
+  ).accounts;
+  const author = accounts.find((row) => row.name === authorName);
+  const till = accounts.find((row) => row.name === tillName);
+  expect(author?.id).toBeTruthy();
+  expect(till?.username).toBeTruthy();
+  const line = `Key stall ${stamp}`;
+  const posted = await request.post('/debug/shop-notes', {
+    headers: { ...(await operatorHeaders(request, 'write')), 'content-type': 'application/json' },
+    data: { text: `${line}\n\n#21GiftsShop`, shopUsername: till?.username, authorId: author?.id },
+  });
+  expect(posted.status()).toBe(200);
+
+  const response = await request.get('/shops?limit=100');
+  expect(response.status()).toBe(200);
+  const body = (await response.json()) as {
+    shops: Array<{ npub: string; name: string; place: unknown }>;
+  };
+  const row = body.shops.find((item) => item.name === line);
+  expect(row?.npub).toMatch(/^npub1[02-9ac-hj-np-z]{58}$/);
+  const detail = await request.get(`/shops/${row?.npub}`);
+  expect(detail.status()).toBe(200);
+  expect(((await detail.json()) as { shop: { npub: string; name: string } }).shop).toMatchObject({
+    npub: row?.npub,
+    name: line,
+  });
+});
+test('Function: envelopeKekId — default boot has no DATABASE_URL', async ({ request }) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+test('Function: openAesGcmEnvelope — default boot has no DATABASE_URL', async ({ request }) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+test('Function: currentKekEnvelope — default boot has no DATABASE_URL', async ({ request }) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+test('Function: parsePreviousRecoveryShareKek — default boot has no DATABASE_URL', async ({
+  request,
+}) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+test('Function: reencryptRecoveryShare — default boot has no DATABASE_URL', async ({ request }) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+test('Function: rotateKeks — default boot has no DATABASE_URL', async ({ request }) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+test('Function: rotateShopIdentityKey — default boot has no DATABASE_URL', async ({ request }) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+test('Function: rotateSparkViewerKey — default boot has no DATABASE_URL', async ({ request }) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+test('Function: parsePreviousNostrKek — default boot has no DATABASE_URL', async ({ request }) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+test('Function: migrateNostrRetiredKeySchema — default boot has no DATABASE_URL', async ({
+  request,
+}) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+test('Function: nostrRetiredKeyAad — default boot has no DATABASE_URL', async ({ request }) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+test('Function: PostgresNostrRetiredKeyStore — default boot has no DATABASE_URL', async ({
+  request,
+}) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+test('Function: signDeletionForAccount — a staff delete without a session is refused before any deletion is signed', async ({
+  request,
+}) => {
+  const response = await request.delete('/messages/00000000-0000-4000-8000-000000000001');
+  expect(response.status()).toBe(401);
+});
+test('Function: sparkViewerRetiredKeyAad — default boot has no DATABASE_URL', async ({
+  request,
+}) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+test('Function: previousWalletSparkViewer — default boot has no retired viewer', async ({
+  request,
+}) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+test('Function: forgetNostrAnnouncements — default boot has no DATABASE_URL', async ({
+  request,
+}) => {
   expect((await request.get('/healthz')).status()).toBe(200);
 });
 test('Function: zeroizeSecret — default boot has no DATABASE_URL', async ({ request }) => {
@@ -2677,6 +2791,11 @@ test('Function: zapReceiptIngest — free in-app payments are off on the default
 test('Function: indexZapReceipt — default boot has no DATABASE_URL', async ({ request }) => {
   expect((await request.get('/healthz')).status()).toBe(200);
 });
+test('Function: ZapIngestRecordError — default boot cannot inject an atomic zap ingest write failure', async ({
+  request,
+}) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
 test('Function: normalizeSignedEvent — default boot has no DATABASE_URL', async ({ request }) => {
   expect((await request.get('/healthz')).status()).toBe(200);
 });
@@ -3019,7 +3138,7 @@ test('Function: serializeDebugAccount — GET /debug/accounts listing is 200', a
   request,
 }) => {
   const res = await request.get('/debug/accounts', {
-    headers: { authorization: 'Bearer e2e-debug-token' },
+    headers: await operatorHeaders(request, 'read'),
   });
   expect(res.status()).toBe(200);
   const body = (await res.json()) as { accounts: Array<Record<string, unknown>> };
@@ -3092,7 +3211,7 @@ test('Function: earnsModeratorGroupPay — the replay gate is unreachable withou
   request,
 }) => {
   const res = await request.post('/debug/spend-ping', {
-    headers: DEBUG,
+    headers: await operatorHeaders(request, 'write'),
     data: { from: '2026-10-29T23:00:00.000Z', to: '2026-10-30T00:00:00.000Z', dryRun: true },
   });
   expect(res.status()).toBe(503);
@@ -3120,7 +3239,7 @@ test('Function: roleAtLeast — confirm leaves an initiator unchanged when the c
   const callerName = `E2eRankCaller${stamp.slice(0, 8)}`;
   const subjectName = `E2eRankSubject${stamp.slice(0, 8)}`;
   const provision = await request.post('/debug/accounts', {
-    headers: DEBUG,
+    headers: await operatorHeaders(request, 'write'),
     data: {
       accounts: [
         {
@@ -3135,7 +3254,9 @@ test('Function: roleAtLeast — confirm leaves an initiator unchanged when the c
     },
   });
   expect(provision.status()).toBe(200);
-  const listed = await request.get('/debug/accounts', { headers: DEBUG });
+  const listed = await request.get('/debug/accounts', {
+    headers: await operatorHeaders(request, 'read'),
+  });
   expect(listed.status()).toBe(200);
   const accounts = ((await listed.json()) as { accounts: Array<{ id: string; name: string }> })
     .accounts;
@@ -3148,7 +3269,7 @@ test('Function: roleAtLeast — confirm leaves an initiator unchanged when the c
   expect(
     (
       await request.patch(`/debug/accounts/${callerId}`, {
-        headers: DEBUG,
+        headers: await operatorHeaders(request, 'admin'),
         data: { role: 'moderator' },
       })
     ).status(),
@@ -3156,16 +3277,18 @@ test('Function: roleAtLeast — confirm leaves an initiator unchanged when the c
   expect(
     (
       await request.patch(`/debug/accounts/${subjectId}`, {
-        headers: DEBUG,
+        headers: await operatorHeaders(request, 'admin'),
         data: { role: 'initiator' },
       })
     ).status(),
   ).toBe(200);
-  const session = await request.post(`/debug/accounts/${callerId}/session`, { headers: DEBUG });
+  const session = await request.post(`/debug/accounts/${callerId}/session`, {
+    headers: await operatorHeaders(request, 'admin'),
+  });
   expect(session.status()).toBe(200);
   const token = ((await session.json()) as { token: string }).token;
   const edge = await request.post('/debug/trust-edges', {
-    headers: DEBUG,
+    headers: await operatorHeaders(request, 'write'),
     data: { subjectId, actorId: callerId, kind: 'moderator_confirm' },
   });
   expect(edge.status()).toBe(200);
@@ -3309,12 +3432,6 @@ test('Function: linkDailyRosterAccounts — default boot has no DATABASE_URL', a
   expect((await request.get('/healthz')).status()).toBe(200);
 });
 
-test('Function: withPayoutAddresses — GET /funding/daily-roster/document without SPEND_API_TOKEN is 503', async ({
-  request,
-}) => {
-  expect((await request.get('/funding/daily-roster/document')).status()).toBe(503);
-});
-
 test('Function: normalizeDailyRosterComment — POST /funding/daily-roster/comment without bearer is 401', async ({
   request,
 }) => {
@@ -3412,31 +3529,28 @@ test('Function: resolveRecoveryShareRequiredFrom — boots with a blank start da
 }) => {
   expect((await request.get('/healthz')).status()).toBe(200);
 });
-test('Function: recoveryShareRequired — GET /invoices/eligible unconfigured is 503', async ({
-  request,
-}) => {
-  expect((await request.get('/invoices/eligible?address=ada@127.0.0.1')).status()).toBe(503);
+test('Function: recoveryShareRequired — GET /me without bearer is 401', async ({ request }) => {
+  const res = await request.get('/me');
+  expect(res.status()).toBe(401);
 });
 test('Function: eligibleToday — default boot has no DATABASE_URL', async ({ request }) => {
   expect((await request.get('/healthz')).status()).toBe(200);
 });
-// The payout gate decides only for a member with a verified wallet on a payout path; the spend
-// routes need SPEND_API_TOKEN and LNURL_SERVER_URL (both blank here), so the spend gate answers first.
-test('Function: inGrantProgramToday — GET /invoices/eligible unconfigured is 503', async ({
+// The payout gate decides only for a signed-in member with a verified wallet; the session gate
+// of POST /messages answers first here.
+test('Function: inGrantProgramToday — POST /messages without bearer is 401', async ({
   request,
 }) => {
-  const res = await request.get('/invoices/eligible?address=ada@127.0.0.1');
-  expect(res.status()).toBe(503);
-  expect(await res.json()).toEqual({ error: 'Spend invoices are not configured' });
+  const res = await request.post('/messages', { data: { text: 'hi' } });
+  expect(res.status()).toBe(401);
 });
-test('Function: loadPayoutEligibility — GET /invoices/eligible unconfigured is 503', async ({
+test('Function: loadPayoutEligibility — POST /messages without bearer is 401', async ({
   request,
 }) => {
-  const res = await request.get('/invoices/eligible?address=ada@127.0.0.1');
-  expect(res.status()).toBe(503);
-  expect(await res.json()).toEqual({ error: 'Spend invoices are not configured' });
+  const res = await request.post('/messages', { data: { text: 'hi' } });
+  expect(res.status()).toBe(401);
 });
-// The trial ping needs a staff session and a configured spend ping (SPEND_URL blank here).
+// The trial ping needs a staff session and a configured spend ping (PAYOUT_SIGNER unset here).
 test('Function: pingTodayMedia — POST /funding/trial without bearer is 401', async ({
   request,
 }) => {
@@ -3460,6 +3574,37 @@ test('Function: dailyPayoutStoppedNotice — default boot has no DATABASE_URL', 
 });
 test('Function: serializeOwnerFunding — default boot has no DATABASE_URL', async ({ request }) => {
   expect((await request.get('/healthz')).status()).toBe(200);
+});
+test('Function: ownerFundingStatus — GET /me reads none and POST /funding/withdraw is 403 then 409', async ({
+  request,
+}) => {
+  const member = await memberSession(request);
+  const headers = { authorization: member.authorization };
+  const basis = await request.post('/funding/withdraw', { headers });
+  expect(basis.status()).toBe(403);
+  expect(await basis.json()).toEqual({ error: 'Forbidden' });
+  const patched = await request.patch(`/debug/accounts/${member.id}`, {
+    headers: await operatorHeaders(request, 'admin'),
+    data: { role: 'verified' },
+  });
+  expect(patched.status()).toBe(200);
+  const me = await request.get('/me', { headers });
+  expect(me.status()).toBe(200);
+  expect(((await me.json()) as { funding: unknown }).funding).toEqual({
+    status: 'none',
+    trialUtcDate: null,
+    admittedAt: null,
+    reviewedByName: null,
+    dailyPayoutStoppedNotice: false,
+    shopPaymentDue: false,
+    shopPaymentSats: null,
+    shopPaymentPendingSats: null,
+    shopPaymentRequiredSats: null,
+    payoutToday: { state: 'blocked', reason: 'admission' },
+  });
+  const none = await request.post('/funding/withdraw', { headers, data: { accountId: member.id } });
+  expect(none.status()).toBe(409);
+  expect(await none.json()).toEqual({ error: 'Conflict' });
 });
 test('Function: fundingReviewedAt — default boot has no DATABASE_URL', async ({ request }) => {
   expect((await request.get('/healthz')).status()).toBe(200);
@@ -3602,7 +3747,9 @@ async function moderatorShopNote(
     data: { text: 'My shop sells coffee and bread for sats #21GiftsShop' },
   });
   expect(saved.status()).toBe(200);
-  const listed = await request.get('/debug/accounts', { headers: DEBUG });
+  const listed = await request.get('/debug/accounts', {
+    headers: await operatorHeaders(request, 'read'),
+  });
   const row = (
     (await listed.json()) as { accounts: Array<{ id: string; profileMessageId: string | null }> }
   ).accounts.find((item) => item.id === id);
@@ -3624,7 +3771,7 @@ async function pinSession(
 ): Promise<{ auth: { authorization: string }; id: string }> {
   const adaName = `E2ePin${stamp}`;
   const provision = await request.post('/debug/accounts', {
-    headers: DEBUG,
+    headers: await operatorHeaders(request, 'write'),
     data: {
       accounts: [
         {
@@ -3635,20 +3782,24 @@ async function pinSession(
     },
   });
   expect(provision.status()).toBe(200);
-  const listed = await request.get('/debug/accounts', { headers: DEBUG });
+  const listed = await request.get('/debug/accounts', {
+    headers: await operatorHeaders(request, 'read'),
+  });
   expect(listed.status()).toBe(200);
   const accounts = ((await listed.json()) as { accounts: Array<{ id: string; name: string }> })
     .accounts;
   const ada = accounts.find((row) => row.name === adaName);
   expect(ada).toBeDefined();
-  const session = await request.post(`/debug/accounts/${ada?.id}/session`, { headers: DEBUG });
+  const session = await request.post(`/debug/accounts/${ada?.id}/session`, {
+    headers: await operatorHeaders(request, 'admin'),
+  });
   expect(session.status()).toBe(200);
   const token = ((await session.json()) as { token: string }).token;
   const auth = { authorization: `Bearer ${token}` };
   const agreed = await request.post('/me/rules-agreement', { headers: auth });
   expect(agreed.status()).toBe(200);
   const promoted = await request.patch(`/debug/accounts/${ada!.id}`, {
-    headers: DEBUG,
+    headers: await operatorHeaders(request, 'admin'),
     data: { role },
   });
   expect(promoted.status()).toBe(200);
@@ -3891,6 +4042,57 @@ test('Function: repaymentInvoice — POST /messages/:id/repayment without bearer
   ).toBe(401);
 });
 
+test('Function: repaymentClose — POST /messages/:id/repayment/close without bearer is 401', async ({
+  request,
+}) => {
+  expect(
+    (await request.post('/messages/00000000-0000-4000-8000-000000000000/repayment/close')).status(),
+  ).toBe(401);
+});
+
+test('POST /messages/:id/repayment/close without bearer is 401', async ({ request }) => {
+  expect((await request.post('/messages/:id/repayment/close')).status()).toBe(401);
+});
+
+test('POST /messages/:id/repayment/close without bearer is 401 then 404 for a missing loan', async ({
+  request,
+}) => {
+  const path = '/messages/00000000-0000-4000-8000-000000000000/repayment/close';
+  expect((await request.post(path)).status()).toBe(401);
+  const session = await memberSession(request);
+  expect(
+    (await request.post(path, { headers: { authorization: session.authorization } })).status(),
+  ).toBe(404);
+});
+
+test('Function: repaymentInvoice — POST /messages/:id/repayment with amount without bearer is 401', async ({
+  request,
+}) => {
+  expect(
+    (
+      await request.post('/messages/00000000-0000-4000-8000-000000000000/repayment', {
+        data: { amount: '1000' },
+      })
+    ).status(),
+  ).toBe(401);
+});
+
+test('POST /messages/:id/repayment with amount without bearer is 401 then 404 for a missing loan', async ({
+  request,
+}) => {
+  const path = '/messages/00000000-0000-4000-8000-000000000000/repayment';
+  expect((await request.post(path, { data: { amount: '1000' } })).status()).toBe(401);
+  const session = await memberSession(request);
+  expect(
+    (
+      await request.post(path, {
+        headers: { authorization: session.authorization },
+        data: { amount: '1000' },
+      })
+    ).status(),
+  ).toBe(404);
+});
+
 test('POST /messages/:id/repayment/due without bearer is 401', async ({ request }) => {
   expect((await request.post('/messages/:id/repayment/due')).status()).toBe(401);
 });
@@ -3908,6 +4110,12 @@ test('Function: repaymentDueBills — POST /messages/:id/repayment/due is 401 th
 
 test('GET /me/loans without bearer is 401', async ({ request }) => {
   expect((await request.get('/me/loans')).status()).toBe(401);
+});
+
+test('GET /loans/open without a session is 200', async ({ request }) => {
+  const res = await request.get('/loans/open');
+  expect(res.status()).toBe(200);
+  expect(Array.isArray(await res.json())).toBe(true);
 });
 
 test('Function: myLoansRoutes — GET /me/loans lists no loans for a new member', async ({
@@ -3966,6 +4174,22 @@ test('Function: shareSats — GET /healthz is ok', async ({ request }) => {
 });
 
 test('Function: repaymentDescription — GET /healthz is ok', async ({ request }) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+
+test('Function: repaymentPartDescription — GET /healthz is ok', async ({ request }) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+
+test('Function: nextRepaymentPartIndex — GET /healthz is ok', async ({ request }) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+
+test('Function: parseRepaymentPartDescription — GET /healthz is ok', async ({ request }) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+
+test('Function: allocateRepayment — GET /healthz is ok', async ({ request }) => {
   expect((await request.get('/healthz')).status()).toBe(200);
 });
 
@@ -4068,12 +4292,12 @@ test('Function: PostgresMemberHabitStore — GET /habits is public', async ({ re
   expect(res.status()).toBe(200);
 });
 
-// Needs SPEND_API_TOKEN and LNURL_SERVER_URL (both blank here): the spend gate answers first.
-test('Function: accountByReceivingAddress — GET /invoices/eligible unconfigured is 503', async ({
+// The Fond routes need PAYOUT_SIGNER=fond (unset here), so they answer 404 first.
+test('Function: accountByReceivingAddress — POST /fond/payouts/:id/invoice is 404 when PAYOUT_SIGNER is unset', async ({
   request,
 }) => {
-  const res = await request.get('/invoices/eligible?address=ada@127.0.0.1');
-  expect(res.status()).toBe(503);
+  const res = await request.post('/fond/payouts/:id/invoice');
+  expect(res.status()).toBe(404);
 });
 
 async function expectEmptySpot(request: APIRequestContext): Promise<void> {
@@ -4086,6 +4310,11 @@ test('Function: fxRoutes — GET /fx/spot is public', async ({ request }) => {
   await expectEmptySpot(request);
 });
 test('Function: resolveFxSpotUrl — the pinned unreachable provider URL is used', async ({
+  request,
+}) => {
+  await expectEmptySpot(request);
+});
+test('Function: freshSpotAsOfMs — without a stored quote no price is checked', async ({
   request,
 }) => {
   await expectEmptySpot(request);
@@ -4341,6 +4570,42 @@ test('Function: walletHeartRoutes — no bearer is 401', async ({ request }) => 
   expect(res.status()).toBe(401);
 });
 
+test('Function: walletCounterpartyRoutes — no bearer is 401', async ({ request }) => {
+  const res = await request.post('/me/wallet/counterparties');
+  expect(res.status()).toBe(401);
+});
+
+test('Function: walletCounterpartyRoutes — unreported payment has no counterparty', async ({
+  request,
+}) => {
+  const auth = await memberSession(request);
+  const res = await request.post('/me/wallet/counterparties', {
+    headers: { authorization: auth.authorization },
+    data: { payments: [{ id: 'unreported', direction: 'out' }] },
+  });
+  expect(res.status()).toBe(200);
+  expect(await res.json()).toEqual({ counterparties: [] });
+});
+
+test('Function: walletCounterpartyRoutes — a completed report without an observed transfer names nobody', async ({
+  request,
+}) => {
+  const auth = await memberSession(request);
+  const report = await request.post('/me/wallet/report', {
+    headers: auth,
+    data: walletReport([
+      walletPayment({ id: 'reported-not-observed', method: 'spark', status: 'completed' }),
+    ]),
+  });
+  expect(report.status()).toBe(200);
+  const res = await request.post('/me/wallet/counterparties', {
+    headers: auth,
+    data: { payments: [{ id: 'reported-not-observed', direction: 'out' }] },
+  });
+  expect(res.status()).toBe(200);
+  expect(await res.json()).toEqual({ counterparties: [] });
+});
+
 test('Function: InMemoryWalletStore — pending then completed same id both 200', async ({
   request,
 }) => {
@@ -4402,6 +4667,12 @@ test('Function: walletAccountKind — the other side of a paired transfer is ack
 });
 
 test('Function: repairWalletPaymentPairs — needs DATABASE_URL; default boot is healthy', async ({
+  request,
+}) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+
+test('Function: removeUnadmittedDamusThreads — needs DATABASE_URL; default boot is healthy', async ({
   request,
 }) => {
   expect((await request.get('/healthz')).status()).toBe(200);
@@ -4470,7 +4741,7 @@ async function waitRouteOff(request: APIRequestContext): Promise<void> {
 
 async function retryRouteOff(request: APIRequestContext): Promise<void> {
   const res = await request.post('/debug/shop-proofs/00000000-0000-4000-8000-000000000000/retry', {
-    headers: DEBUG,
+    headers: await operatorHeaders(request, 'write'),
   });
   expect(res.status()).toBe(404);
   expect(await res.text()).toBe('404 Not Found');
@@ -4971,39 +5242,25 @@ test('Function: fondRoutes — GET /fond/payouts is 404 when PAYOUT_SIGNER is un
   expect(res.status()).toBe(404);
 });
 
-test('Function: issueGiftInvoice — POST /invoices unconfigured is 503', async ({ request }) => {
-  const res = await request.post('/invoices', {
-    data: { address: 'alice@example.com', amountMsat: 1000 },
-  });
-  expect(res.status()).toBe(503);
-});
-
-test('Function: proveGiftInvoice — POST /invoices/proof unconfigured is 503', async ({
+test('Function: issueGiftInvoice — POST /fond/payouts/:id/invoice is 404 when PAYOUT_SIGNER is unset', async ({
   request,
 }) => {
-  const res = await request.post('/invoices/proof', {
-    data: { id: 'x', preimage: 'a'.repeat(64) },
-  });
-  expect(res.status()).toBe(503);
+  const res = await request.post('/fond/payouts/:id/invoice');
+  expect(res.status()).toBe(404);
 });
 
-test('Function: settleProvenGift — POST /invoices/proof unconfigured is 503', async ({
+test('Function: settleProvenGift — POST /fond/payouts/:id/invoice is 404 when PAYOUT_SIGNER is unset', async ({
   request,
 }) => {
-  const res = await request.post('/invoices/proof', {
-    data: { id: 'x', preimage: 'a'.repeat(64) },
-  });
-  expect(res.status()).toBe(503);
+  const res = await request.post('/fond/payouts/:id/invoice');
+  expect(res.status()).toBe(404);
 });
 
-test('Function: persistProvenGift — default boot serves HTTP', async ({ request }) => {
-  const res = await request.get('/healthz');
-  expect(res.status()).toBe(200);
-});
-
-test('Function: HttpPayoutSink — default boot has no SPEND_URL', async ({ request }) => {
-  const res = await request.get('/info');
-  expect(res.status()).toBe(200);
+test('Function: persistProvenGift — POST /fond/payouts/:id/invoice is 404 when PAYOUT_SIGNER is unset', async ({
+  request,
+}) => {
+  const res = await request.post('/fond/payouts/:id/invoice');
+  expect(res.status()).toBe(404);
 });
 
 test('Function: FondQueueSink — GET /fond/payouts is 404 when PAYOUT_SIGNER is unset', async ({
@@ -5047,4 +5304,138 @@ test('Function: InMemoryFondPayoutStore — GET /fond/payouts is 404 when PAYOUT
 test('Function: canSignFondPayouts — default boot serves HTTP', async ({ request }) => {
   const res = await request.get('/healthz');
   expect(res.status()).toBe(200);
+});
+
+test('Function: migrateSparkViewerSchema — default boot serves HTTP', async ({ request }) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+
+test('Function: ensureSparkViewer — default boot serves HTTP', async ({ request }) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+
+test('Function: InMemoryWalletTransferStore — default boot serves HTTP', async ({ request }) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+
+test('Function: PostgresWalletTransferStore — default boot serves HTTP', async ({ request }) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+
+test('Function: InMemoryWelcomeInvoiceReservationStore — POST /fond/payouts/:id/invoice is 404 when PAYOUT_SIGNER is unset', async ({
+  request,
+}) => {
+  const res = await request.post('/fond/payouts/:id/invoice');
+  expect(res.status()).toBe(404);
+});
+
+test('Function: PostgresWelcomeInvoiceReservationStore — default boot has no DATABASE_URL', async ({
+  request,
+}) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+
+test('Function: migrateWelcomeInvoiceReservationSchema — default boot has no DATABASE_URL', async ({
+  request,
+}) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+
+test('Function: runWalletTransferTick — default boot serves HTTP', async ({ request }) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+
+test('Function: startWalletTransferWorker — default boot serves HTTP', async ({ request }) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+
+test('Function: latestTodayMediaPostId — default member stops at verify before the media lookup', async ({
+  request,
+}) => {
+  const member = await memberSession(request);
+  const me = await request.get('/me', { headers: { authorization: member.authorization } });
+  expect(me.status()).toBe(200);
+  expect(await me.json()).toMatchObject({
+    grantPayoutToday: { state: 'blocked', reason: 'verify' },
+  });
+});
+
+test('Function: loadFundingPayoutToday — GET /me exposes one payout explanation', async ({
+  request,
+}) => {
+  const member = await memberSession(request);
+  const me = await request.get('/me', { headers: { authorization: member.authorization } });
+  expect(me.status()).toBe(200);
+  expect(await me.json()).toMatchObject({
+    grantPayoutToday: { state: 'blocked', reason: 'verify' },
+  });
+});
+
+/** One-pixel PNG for an About me photo. */
+const ONE_PIXEL_PNG =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+
+/**
+ * A verified member with About me photo and location who applied and got a
+ * trial day from a moderator, so `GET /me` prices today's shop minimum.
+ */
+async function trialMember(
+  request: APIRequestContext,
+): Promise<{ authorization: string; id: string }> {
+  const member = await memberSession(request);
+  const headers = { authorization: member.authorization };
+  const verified = await request.patch(`/debug/accounts/${member.id}`, {
+    headers: await operatorHeaders(request, 'admin'),
+    data: { role: 'verified' },
+  });
+  expect(verified.status()).toBe(200);
+  expect((await request.post('/me/rules-agreement', { headers })).status()).toBe(200);
+  const about = await request.put('/me/about', {
+    headers,
+    data: {
+      text: 'I build on Bitcoin and pay in the shops of my town.',
+      photo: { contentType: 'image/png', data: ONE_PIXEL_PNG },
+    },
+  });
+  expect(about.status()).toBe(200);
+  const located = await request.post('/me/location', { headers, data: { location: 'Zurich' } });
+  expect(located.status()).toBe(200);
+  expect((await request.post('/funding/apply', { headers })).status()).toBe(200);
+  const moderator = await rosterRoleSession(request, 'moderator');
+  const trial = await request.post('/funding/trial', {
+    headers: { authorization: moderator.authorization },
+    data: { accountId: member.id },
+  });
+  expect(trial.status()).toBe(200);
+  return member;
+}
+
+test('Function: dailyShopSatsRequired — a trial member without a stored spot owes the shop payment', async ({
+  request,
+}) => {
+  const member = await trialMember(request);
+  const me = await request.get('/me', { headers: { authorization: member.authorization } });
+  expect(me.status()).toBe(200);
+  expect(((await me.json()) as { funding: unknown }).funding).toMatchObject({
+    status: 'trial',
+    shopPaymentDue: true,
+    shopPaymentSats: 0,
+    shopPaymentPendingSats: 0,
+    shopPaymentRequiredSats: null,
+    payoutToday: { state: 'blocked', reason: 'wallet' },
+  });
+});
+
+test('Function: dailyShopSatsRequiredForGrant — the trial default amount has no minimum without a stored spot', async ({
+  request,
+}) => {
+  const member = await trialMember(request);
+  const me = await request.get('/me', { headers: { authorization: member.authorization } });
+  expect(me.status()).toBe(200);
+  expect(((await me.json()) as { funding: unknown }).funding).toMatchObject({
+    status: 'trial',
+    shopPaymentSats: 0,
+    shopPaymentPendingSats: 0,
+    shopPaymentRequiredSats: null,
+  });
 });

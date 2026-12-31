@@ -25,6 +25,7 @@ const NOW = Date.parse('2026-10-30T01:30:00.000Z');
 const PLATFORM = 'p0000000-0000-4000-8000-000000000000';
 const ADA = 'a0000000-0000-4000-8000-000000000001';
 const BOB = 'b0000000-0000-4000-8000-000000000002';
+const FOND = 'f0000000-0000-4000-8000-000000000003';
 
 function id(n: number): string {
   return `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
@@ -192,6 +193,64 @@ function account(
 }
 
 describe('replayPayoutWindow', () => {
+  it('reports no_shop_payment when the shop payment rule blocks a payout', async () => {
+    const h = await harness({ grants: [admitted(ADA)] });
+    const hasShopPayment = vi.fn(
+      async (_accountId: string, _fromUtcDay: string, _toUtcDay: string, minSats = 1) =>
+        minSats <= 1,
+    );
+    h.deps.walletTransfers = { hasShopPayment };
+    h.deps.roster = { get: async () => ({ paymentsEnabled: true, recipients: [] }) as never };
+    h.deps.fxSpot = { latest: async () => ({ rates: { USD: '100000' } }) as never };
+    await h.member(ADA, 'ada', 'moderator');
+    await h.post(id(1), ADA, '2026-10-29T23:30:00.000Z');
+
+    const result = await h.run();
+
+    expect(result.events).toEqual([
+      expect.objectContaining({
+        eventId: id(1),
+        status: 'skipped',
+        reason: 'not_eligible',
+        detail: 'no_shop_payment',
+      }),
+    ]);
+    expect(hasShopPayment).toHaveBeenCalledWith(ADA, '2026-10-28', '2026-10-29', 500);
+    expect(h.spend.pingOnDay).not.toHaveBeenCalled();
+  });
+
+  it('keeps the 1-sat minimum for a moderator trigger while daily fails closed', async () => {
+    const h = await harness({ grants: [admitted(ADA)] });
+    const hasShopPayment = vi.fn(
+      async (_accountId: string, _fromUtcDay: string, _toUtcDay: string, minSats = 1) =>
+        minSats <= 1,
+    );
+    h.deps.walletTransfers = { hasShopPayment };
+    await h.member(ADA, 'ada', 'moderator', true, { profileMessageId: id(5) });
+    await h.post(id(5), ADA, '2026-10-29T06:00:00.000Z', false);
+    await h.post(id(1), ADA, '2026-10-29T23:30:00.000Z');
+    const group = await h.conversations.ensureModeratorGroup(PLATFORM, new Date(FROM));
+    await h.conversations.appendMessage({
+      id: 'g-ada',
+      conversationId: group.id,
+      text: 'hi',
+      createdAt: new Date('2026-10-29T23:31:00.000Z'),
+      senderAccountId: ADA,
+      senderPubkey: null,
+      name: 'Ada',
+      ...unsignedConversationDefaults(),
+    });
+
+    const result = await h.run();
+
+    expect(result.events.map((e) => [e.eventId, e.payout, e.status, e.detail])).toEqual([
+      [id(1), 'daily', 'skipped', 'no_shop_payment'],
+      ['g-ada', 'moderator', 'paid', undefined],
+    ]);
+    expect(hasShopPayment).toHaveBeenCalledWith(ADA, '2026-10-28', '2026-10-29', 1);
+    expect(hasShopPayment).toHaveBeenCalledOnce();
+  });
+
   it('pays a post before 00:00 once on its own day and still pays a post after 00:00 on the new day', async () => {
     const h = await harness({ grants: [admitted(ADA)] });
     await h.member(ADA, 'ada', 'moderator');
@@ -452,6 +511,38 @@ describe('replayPayoutWindow', () => {
     expect(h.spend.pingOnDay).not.toHaveBeenCalled();
   });
 
+  it('replays no decision for a withdrawal and does not pay a withdrawn member', async () => {
+    const h = await harness({
+      grants: [
+        {
+          accountId: ADA,
+          status: 'withdrawn',
+          appliedAt: 1,
+          decidedAt: Date.parse('2026-10-29T23:40:00.000Z'),
+          decidedBy: ADA,
+          trialUtcDate: null,
+          admittedAt: null,
+          note: null,
+        },
+      ],
+    });
+    await h.member(ADA, 'ada', 'moderator');
+    await h.post(id(1), ADA, '2026-10-29T23:45:00.000Z');
+
+    const result = await h.run();
+    expect(result.events).toEqual([
+      expect.objectContaining({
+        trigger: 'post',
+        eventId: id(1),
+        username: 'ada',
+        status: 'skipped',
+        reason: 'not_eligible',
+        detail: 'grant',
+      }),
+    ]);
+    expect(h.spend.pingOnDay).not.toHaveBeenCalled();
+  });
+
   it('pays a same-day /trial and skips a decision without a media post that day', async () => {
     const trial: FundingGrant = {
       accountId: ADA,
@@ -579,6 +670,34 @@ describe('replayPayoutWindow', () => {
     expect(h.spend.pingOnDay).not.toHaveBeenCalled();
   });
 
+  it('does not replay a moderator payout for a director group message', async () => {
+    const h = await harness({ grants: [admitted(ADA)] });
+    await h.member(ADA, 'ada', 'director');
+    await h.post(id(1), ADA, '2026-10-29T07:00:00.000Z', false);
+    const group = await h.conversations.ensureModeratorGroup(PLATFORM, new Date(FROM));
+    await h.conversations.appendMessage({
+      id: 'g-dir',
+      conversationId: group.id,
+      text: 'hi',
+      createdAt: new Date('2026-10-29T23:05:00.000Z'),
+      senderAccountId: ADA,
+      senderPubkey: null,
+      name: 'Member',
+      ...unsignedConversationDefaults(),
+    });
+    const result = await h.run();
+    expect(result.events).toEqual([
+      expect.objectContaining({
+        eventId: 'g-dir',
+        payout: 'moderator',
+        status: 'skipped',
+        reason: 'not_eligible',
+        detail: 'not_moderator',
+      }),
+    ]);
+    expect(h.spend.pingOnDay).not.toHaveBeenCalled();
+  });
+
   it('skips a moderator message without a living-room post that day', async () => {
     const h = await harness({ grants: [admitted(ADA)] });
     await h.member(ADA, 'ada', 'moderator');
@@ -597,6 +716,59 @@ describe('replayPayoutWindow', () => {
     const result = await h.run();
     expect(result.events).toEqual([
       expect.objectContaining({ reason: 'not_eligible', detail: 'no_public_post' }),
+    ]);
+  });
+
+  it('does not replay a gift/stipend line as a moderator trigger, in dry run or run', async () => {
+    const h = await harness({ grants: [admitted(ADA), admitted(FOND)] });
+    await h.member(ADA, 'ada', 'moderator');
+    await h.member(FOND, 'fond', 'fond');
+    await h.post(id(1), ADA, '2026-10-29T07:00:00.000Z', false);
+    await h.post(id(2), FOND, '2026-10-29T07:00:00.000Z', false);
+    const group = await h.conversations.ensureModeratorGroup(PLATFORM, new Date(FROM));
+    const say = async (
+      messageId: string,
+      sender: string,
+      at: string,
+      giftForMessageId?: string | null,
+    ): Promise<void> => {
+      await h.conversations.appendMessage({
+        id: messageId,
+        conversationId: group.id,
+        text: 'hi',
+        createdAt: new Date(at),
+        senderAccountId: sender,
+        senderPubkey: null,
+        name: 'Member',
+        ...unsignedConversationDefaults(),
+        ...(giftForMessageId === undefined ? {} : { giftForMessageId }),
+      });
+    };
+    // The stipend line the Fond account posts for its own payout is not a trigger.
+    await say('g-stipend', FOND, '2026-10-29T23:04:00.000Z', id(9));
+    // A normal member message stays a trigger; null and '' are not gift lines.
+    await say('g-ada', ADA, '2026-10-29T23:05:00.000Z', null);
+    await say('g-ada-2', ADA, '2026-10-29T23:06:00.000Z', '');
+    await say('g-fond', FOND, '2026-10-29T23:07:00.000Z', null);
+
+    const dry = await h.run(true);
+    expect(dry.events.map((e) => [e.eventId, e.status, e.detail])).toEqual([
+      ['g-ada', 'would_pay', undefined],
+      ['g-ada-2', 'skipped', 'this_run'],
+      ['g-fond', 'would_pay', undefined],
+    ]);
+    expect(h.spend.pingOnDay).not.toHaveBeenCalled();
+
+    const result = await h.run();
+    expect(result.events.map((e) => [e.eventId, e.status, e.detail])).toEqual([
+      ['g-ada', 'paid', undefined],
+      ['g-ada-2', 'skipped', 'this_run'],
+      ['g-fond', 'paid', undefined],
+    ]);
+    expect(result.events.some((e) => e.eventId === 'g-stipend')).toBe(false);
+    expect(h.spend.pingOnDay.mock.calls).toEqual([
+      ['ada@example.test', 'g-ada', DAY, undefined, 'moderator'],
+      ['fond@example.test', 'g-fond', DAY, undefined, 'moderator'],
     ]);
   });
 

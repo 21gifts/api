@@ -3,6 +3,7 @@ import { paymentHashFromReceipt } from '@/lib/account-activity';
 import { requireAction } from '@/lib/auth/requirements';
 import type { Account, AuthStore } from '@/lib/auth/store';
 import { decodeBolt11, inspectBolt11 } from '@/lib/bolt11';
+import { fetchBtcUsdSpot } from '@/lib/btc-usd-spot';
 import { LN_ADDRESS_CACHE_TTL_MS, type LnurlServerConfig } from '@/lib/config';
 import { unsignedConversationDefaults } from '@/lib/conversation';
 import { resolveMentionMarks } from '@/lib/mention';
@@ -16,8 +17,17 @@ import {
   unsignedNostrDefaults,
   type MessageRow,
 } from '@/lib/message';
-import type { MessageInvoiceAttempt, MessageStore, ZapIngestRow } from '@/lib/message-store';
-import type { FiatAmounts } from '@/lib/money';
+import {
+  ZapIngestRecordError,
+  collectingFiatCreditCurrency,
+  type MessageInvoiceAttempt,
+  type RepaymentSettlement,
+  type MessageStore,
+  type ZapIngestRow,
+  type ZapReceiptSettlement,
+} from '@/lib/message-store';
+import { fiatFromSats, spotFiatFromSats, type FiatAmounts, type FiatCrossRates } from '@/lib/money';
+import { readFreshSpotRates } from '@/lib/fx-spot';
 import type { FetchFn } from '@/lib/lnurlp';
 import type { FiatRateBook } from '@/lib/usd-fiat-store';
 import { resolveLnurlp } from '@/lib/lnurlp';
@@ -29,9 +39,13 @@ import {
   verifiedExternalZapRequest,
 } from '@/lib/nostr/external';
 import { inboxUnreadCountFor } from '@/lib/conversation-push';
+import type { DailyRosterStore } from '@/lib/daily-roster-store';
 import { effectiveStatus } from '@/lib/funding';
+import { latestTodayMediaPostId } from '@/lib/funding-ping';
 import { InMemoryFundingStore, type FundingStore } from '@/lib/funding-store';
+import type { FxSpotStore } from '@/lib/fx-spot-store';
 import { loadPayoutEligibility } from '@/lib/payout-eligibility';
+import type { WalletTransferStore } from '@/lib/wallet-transfer-store';
 import { notifyForumPost, notifyForumReply, notifyHeart, notifyZap } from '@/lib/notification';
 import { forumRateLimitExempt, type PostRateLimiter } from '@/lib/nostr/rate-limit';
 import type { SpendPing } from '@/lib/spend-ping';
@@ -39,7 +53,11 @@ import type { NotificationStore } from '@/lib/notification-store';
 import { normalizeHex32, preimageMatchesHash } from '@/lib/proof';
 import type { PushStore } from '@/lib/push-store';
 import { verifyEvent } from 'nostr-tools/pure';
-import { parseRepaymentDescription } from '@/lib/credit-repayment';
+import {
+  FIAT_CENTS,
+  parseRepaymentDescription,
+  parseRepaymentPartDescription,
+} from '@/lib/credit-repayment';
 import { lnurlServerFetch, receivingAddress } from '@/lib/receiving-address';
 
 /** Minimal zap receipt fields we validate. */
@@ -61,6 +79,7 @@ interface ProviderCacheRow {
 }
 
 const providerPubkeyCache = new Map<string, ProviderCacheRow>();
+const FIAT_GOAL_CURRENCIES = new Set(['USD', 'CHF', 'EUR', 'PHP']);
 const EXTERNAL_ZAPPER_BACKFILL_CEILING = 10_000;
 const NO_EXTERNAL_GIFT_REPLY_LIMIT = 10_000;
 
@@ -68,8 +87,55 @@ type SettleInvoiceResult =
   | { ok: true; receiptId: string; messageId: string; amountSats: number; resumed: boolean }
   | {
       ok: false;
-      reason: 'shape' | 'note' | 'preimage' | 'invoice' | 'conversation' | 'message' | 'duplicate';
+      reason:
+        | 'shape'
+        | 'note'
+        | 'preimage'
+        | 'invoice'
+        | 'conversation'
+        | 'message'
+        | 'duplicate'
+        | CreditFiatRefusal;
     };
+
+/** Build immutable settlement identity only from an invoice read under its message lock. */
+function lockedRepaymentSettlement(
+  invoice: MessageInvoiceAttempt | undefined,
+  paidAt: Date,
+): { settlement: RepaymentSettlement; part: boolean } | null {
+  if (invoice === undefined) {
+    return null;
+  }
+  const repayment = parseRepaymentDescription(invoice.description);
+  if (repayment === null) {
+    return null;
+  }
+  const part = parseRepaymentPartDescription(invoice.description);
+  return {
+    settlement:
+      part === null
+        ? {
+            kind: 'legacy',
+            messageId: invoice.messageId,
+            dayIndex: repayment.dayIndex,
+            recipientAccountId: invoice.authorAccountId,
+            dueSats: invoice.amountSats,
+            paidAt,
+          }
+        : {
+            kind: 'part',
+            messageId: invoice.messageId,
+            dayIndex: part.dayIndex,
+            recipientAccountId: invoice.authorAccountId,
+            partIndex: part.partIndex,
+            units: part.units,
+            sats: invoice.amountSats,
+            shareUnits: part.shareUnits,
+            paidAt,
+          },
+    part: part !== null,
+  };
+}
 
 /** Normalise required operator evidence without allowing control characters. */
 function normalizeManualNote(raw: string): string | null {
@@ -138,8 +204,13 @@ export async function backfillZapPayments(store: MessageStore): Promise<number> 
  * past every row seen, using immutable ingest creation time and receipt event
  * id keys so attribution changes between pages cannot skip or repeat rows.
  *
+ * `deps.onComplete`, when given, is called once after the scan with the
+ * number of scanned rows and whether the scan stopped at the ceiling, so a
+ * caller can tell a complete scan from a capped one (a throwing scan never
+ * calls it).
+ *
  * @param store - Message store containing indexed receipt frames.
- * @param deps - Auth, profile querier, relays, timeout, and clock.
+ * @param deps - Auth, profile querier, relays, timeout, clock, and optional `onComplete`.
  * @returns Number of verified external zappers encountered in this scan.
  * @throws Propagates store failures; relay profile failures are suppressed by
  *   {@link resolveExternalProfileName}.
@@ -152,6 +223,7 @@ export async function backfillExternalZappers(
     urls: readonly string[];
     timeoutMs: number;
     now: () => number;
+    onComplete?: (summary: { scanned: number; reachedCeiling: boolean }) => void;
   },
 ): Promise<number> {
   let verified = 0;
@@ -188,7 +260,13 @@ export async function backfillExternalZappers(
         amountMsat: decoded.amountMsat,
         noteEventId,
       });
-      if (request === null || (await deps.auth.getAccountByPubkey(request.pubkey)) !== undefined) {
+      // A member's current key stays on the member path; a retired member or
+      // shop key (KEK rotation) is 21.gifts' own and never an outside zapper.
+      if (
+        request === null ||
+        (await deps.auth.getAccountByPubkey(request.pubkey)) !== undefined ||
+        (await deps.auth.isRetiredNostrPubkey(request.pubkey))
+      ) {
         continue;
       }
       verified += 1;
@@ -231,6 +309,7 @@ export async function backfillExternalZappers(
     attributed,
     gifts,
   });
+  deps.onComplete?.({ scanned, reachedCeiling: scanned === EXTERNAL_ZAPPER_BACKFILL_CEILING });
   return verified;
 }
 
@@ -395,9 +474,24 @@ function storedReceiptFrame(value: Record<string, unknown>): NostrEventFrame | n
   };
 }
 
-/** Clamp a receipt timestamp to the ingest clock, falling back to that clock. */
-function receiptCreatedAt(event: NostrEventFrame, nowMs: number): Date {
-  const eventMs = typeof event.created_at === 'number' ? event.created_at * 1000 : Number.NaN;
+/**
+ * Clamp a receipt timestamp to the ingest clock, falling back to that clock.
+ *
+ * Also the payment time that a spot pricing a gift to a collecting fiat credit
+ * must lie near ({@link collectingCreditSettlementFiat}). A relay receipt
+ * carries the time its provider signed it. A Spark receipt (`buildZapReceipt`)
+ * carries the `created_at` of its zap request, so its payment came at that
+ * time or later.
+ *
+ * @param event - Receipt frame (`created_at` in seconds); undefined when the
+ *   caller has none.
+ * @param nowMs - Ingest clock in epoch ms.
+ * @returns The frame's `created_at`, never later than `nowMs`; `nowMs` when the
+ *   frame is missing or has no finite numeric `created_at`.
+ */
+function receiptCreatedAt(event: { created_at?: unknown } | undefined, nowMs: number): Date {
+  const createdAt = event?.created_at;
+  const eventMs = typeof createdAt === 'number' ? createdAt * 1000 : Number.NaN;
   return new Date(Number.isFinite(eventMs) ? Math.min(eventMs, nowMs) : nowMs);
 }
 
@@ -438,7 +532,34 @@ function zapIngestCatchFields(error: unknown): LogFields {
  *
  * @param args - Outcome fields plus the receipt frame.
  */
-/** Stored amounts from an invoice the payer already priced. Undefined when not pinned. */
+/**
+ * Stored amounts from an invoice the payer already priced. Undefined when not
+ * pinned. `POST /messages/:id/invoice` mints a forum invoice with shown
+ * amounts only after it bounded them by a fresh stored spot; when it cannot
+ * (above the spot, or no usable spot) it mints nothing. A gift sent without
+ * amounts to a fiat credit that is still collecting is pinned by the server at
+ * that spot, rounded down to a cent, or not minted. Such a row is marked
+ * `fiatSpotChecked`. The spot check and this mark reach production in the same
+ * release, and the column was added without a backfill: every row minted
+ * before that deploy has `fiat_spot_checked` NULL and counts as unchecked. That
+ * includes rows a non-production environment running develop already minted
+ * through the spot check before the column existed; they are treated as
+ * unchecked on purpose, because no cut-off time is right for every
+ * environment and in production none of them was checked. Such forum `ok`
+ * rows, and every conversation invoice (`routes/conversations.ts`), may be
+ * pinned with amounts that were never checked; they carry no mark. Settlement has no age
+ * limit (`findOkInvoiceByPaymentHash`) and a full ingest pass reads receipts
+ * without `since`, so such an older forum invoice can be paid, or its receipt
+ * indexed, long after the release. On any note but a fiat credit that is still
+ * collecting it then adds its shown amounts to the note's totals. Those
+ * amounts are committed and are not priced again (`docs/fiat-amounts.md`). On
+ * a fiat credit that is still collecting, settlement holds every gift to the
+ * mint rule once more ({@link collectingCreditSettlementFiat}): a gift without
+ * an invoice, or with one minted unpinned before that rule, is priced at a
+ * stored spot taken near its payment time or not stored yet, and a pinned
+ * invoice without the credit currency, or without the mark, is not stored
+ * while the credit collects.
+ */
 function pinnedInvoiceFiat(invoice: MessageInvoiceAttempt | undefined): FiatAmounts | undefined {
   if (invoice?.fiatPinned !== true) {
     return undefined;
@@ -452,23 +573,176 @@ function pinnedInvoiceFiat(invoice: MessageInvoiceAttempt | undefined): FiatAmou
 }
 
 /**
- * No snapshot for a zap the caller did not already price.
+ * Whether `invoice` is pinned with amounts the server never checked at mint:
+ * pinned, but not marked `fiatSpotChecked` (a forum invoice minted before the
+ * release that added the column, whose column is NULL, or a conversation
+ * invoice). NULL is never read as checked: the column has no backfill, so a
+ * row a non-production environment checked before that release is unchecked
+ * here as well (see {@link pinnedInvoiceFiat}).
  *
- * Returns `null`, the existing no-snapshot outcome. Callers that already
- * have a pinned invoice snapshot keep using that snapshot. This does not
- * read a spot or the daily rate book.
- *
- * @param _args - Sats, instant, fetch, optional rate book, and clock. Unused.
- * @returns `null`.
+ * @param invoice - Invoice read under the message lock, if any.
+ * @returns True only for such a pinned invoice.
  */
-async function snapshotSatsFiat(_args: {
+function uncheckedPinnedInvoice(invoice: MessageInvoiceAttempt | undefined): boolean {
+  return invoice?.fiatPinned === true && invoice.fiatSpotChecked !== true;
+}
+
+/**
+ * One Coinbase spot for a new zap. Null spot or a cross-book failure is null,
+ * never a throw.
+ *
+ * @param args - Sats, instant, fetch, optional rate book, and clock.
+ * @returns Payment-time snapshot, or `null`.
+ */
+async function snapshotSatsFiat(args: {
   sats: number;
   at: Date;
   fetchImpl: FetchFn;
   now: () => number;
   fiatRates?: FiatRateBook;
 }): Promise<FiatAmounts | null> {
-  return null;
+  const spot = await fetchBtcUsdSpot(args.fetchImpl);
+  if (spot === null) {
+    return null;
+  }
+  let crosses: FiatCrossRates = {};
+  if (args.fiatRates !== undefined) {
+    try {
+      const day = args.at.toISOString().slice(0, 10);
+      const found = (await args.fiatRates.ensureDays([day], args.now())).get(day);
+      if (found !== undefined) {
+        crosses = found;
+      }
+    } catch {
+      crosses = {};
+    }
+  }
+  try {
+    return fiatFromSats(args.sats, spot, crosses);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Why a gift to a fiat credit that is still collecting is not settled now:
+ * `spot_unavailable` when a gift without committed amounts cannot be priced in
+ * the credit currency at a stored spot within `FX_SPOT_MAX_AGE_MS` of its
+ * payment time (`readFreshSpotRates` anchored to `payment`), or its payment
+ * time is not known (a manual settle), `credit_currency` when its
+ * committed amounts have none in that currency, `fiat_unchecked` when they come
+ * from an invoice pinned with amounts the server never checked
+ * ({@link uncheckedPinnedInvoice}).
+ */
+type CreditFiatRefusal = 'spot_unavailable' | 'credit_currency' | 'fiat_unchecked';
+
+/**
+ * Settlement amounts of a forum gift, held to the rule of a fiat credit that is
+ * still collecting ({@link collectingFiatCreditCurrency}). Runs under the
+ * note's message lock, right before the gift is stored.
+ *
+ * Such a credit counts a gift toward its typed goal only by its amount in the
+ * credit currency, and repays each named giver that amount. A named giver
+ * without one makes `payerDebtUnits` split the typed amount by sat weight over
+ * every giver, so a single gift without that amount takes value from all
+ * others. So no gift is stored on such a credit without an amount in the
+ * credit currency that the server pinned:
+ *
+ * - Committed amounts (a pinned invoice) are kept when they have one and the
+ *   server checked them at mint. When they have none (only an invoice pinned
+ *   before `POST /messages/:id/invoice` checked the credit currency), the gift
+ *   is refused with `credit_currency`. When they have one but the server never
+ *   checked them (`committedUnchecked`: an invoice pinned before the release
+ *   that added `fiat_spot_checked`, or a conversation invoice), the payer
+ *   chose that amount, so the gift
+ *   is refused with `fiat_unchecked`. A committed amount is never filled or
+ *   replaced from a spot (`docs/fiat-amounts.md`).
+ * - A gift without committed amounts (a zap without an invoice, an invoice
+ *   minted unpinned before the mint rule) is priced like a gift the route
+ *   pins itself: its sats at the stored spot, rounded down to a cent
+ *   ({@link spotFiatFromSats}), all four currencies from that one quote, but
+ *   only when the quote's `asOf` lies within `FX_SPOT_MAX_AGE_MS` of the
+ *   payment time `paidAtMs` (`readFreshSpotRates` anchored to `payment`), not
+ *   of the time this settlement runs. Paid amounts are fixed when they are
+ *   paid (`docs/fiat-amounts.md`), so a receipt stored hours after its payment
+ *   is not priced at the spot of that later pass. Without such a quote, or
+ *   without a rate for the credit currency in it, it is refused with
+ *   `spot_unavailable`. A later pass reads the newest quote, which only moves
+ *   away from the payment, so once no quote within that window was stored
+ *   this refusal holds until the credit stops collecting. When the payment
+ *   time is not known (`paidAtMs` null: {@link settleInvoiceManually}, whose
+ *   operator settles a payment made some time before), no spot may price it
+ *   and it is refused with `spot_unavailable` as well.
+ *
+ * A refused gift is not stored and its payment hash is not claimed; the
+ * caller retries it later (see {@link indexZapReceiptSettlement}). The rule is
+ * skipped when the receipt is already stored or its payment hash is claimed by
+ * another receipt, so those keep their `duplicate` / `settled` outcome. It is
+ * not skipped for a stored receipt that the caller resumes (`resumesStored`:
+ * {@link settleInvoiceManually} completing a legacy partial credit whose
+ * ingest row is missing). That row is the first `indexed` one and so carries
+ * the giver's amount (`listCreditPayers`), so it gets only an amount the rule
+ * would keep; without one the resume is refused like a fresh gift and the row
+ * stays missing. Any other note keeps the committed amounts, or else the
+ * unpriced snapshot.
+ *
+ * @param args - Locked store, note, receipt id, payment hash, sats, committed
+ *   amounts and whether the server never checked them, the settlement-time
+ *   snapshot, spot reader, payment time (`paidAtMs`: the receipt's
+ *   `created_at` via {@link receiptCreatedAt}, or null when it is not known),
+ *   and whether a stored receipt is being resumed (`resumesStored`).
+ * @returns The amounts to store with the gift, or the refusal.
+ */
+async function collectingCreditSettlementFiat(args: {
+  store: MessageStore;
+  messageId: string;
+  receiptId: string;
+  paymentHash: string | undefined;
+  sats: number;
+  committed: FiatAmounts | undefined;
+  /** True when `committed` comes from an {@link uncheckedPinnedInvoice}. */
+  committedUnchecked: boolean;
+  unpriced: FiatAmounts | null;
+  fxSpot: Pick<FxSpotStore, 'latest'> | undefined;
+  /** Payment time in epoch ms that the pricing quote must lie near; null when not known. */
+  paidAtMs: number | null;
+  /** True when the caller completes the missing ingest row of an already stored receipt. */
+  resumesStored?: boolean;
+}): Promise<{ ok: true; fiat: FiatAmounts | null } | { ok: false; reason: CreditFiatRefusal }> {
+  const note = await args.store.getById(args.messageId);
+  const currency = note === undefined ? null : collectingFiatCreditCurrency(note);
+  if (currency === null) {
+    return { ok: true, fiat: args.committed ?? args.unpriced };
+  }
+  if (
+    args.resumesStored !== true &&
+    (await args.store.getZapReceiptGift(args.receiptId)) !== undefined
+  ) {
+    return { ok: true, fiat: args.committed ?? args.unpriced };
+  }
+  if (args.paymentHash !== undefined) {
+    const claimedBy = await args.store.zapPaymentReceiptId(args.paymentHash);
+    if (claimedBy !== undefined && claimedBy !== args.receiptId) {
+      return { ok: true, fiat: args.committed ?? args.unpriced };
+    }
+  }
+  const field = FIAT_CENTS[currency];
+  if (args.committed !== undefined) {
+    if (args.committed[field] === null) {
+      return { ok: false, reason: 'credit_currency' };
+    }
+    return args.committedUnchecked
+      ? { ok: false, reason: 'fiat_unchecked' }
+      : { ok: true, fiat: args.committed };
+  }
+  if (args.paidAtMs === null) {
+    return { ok: false, reason: 'spot_unavailable' };
+  }
+  const rates = await readFreshSpotRates(args.fxSpot, args.paidAtMs, 'payment');
+  const fiat = rates === null ? null : spotFiatFromSats(args.sats, rates);
+  return fiat === null || fiat[field] === null
+    ? { ok: false, reason: 'spot_unavailable' }
+    : { ok: true, fiat };
 }
 
 /**
@@ -518,15 +792,28 @@ function zapIngestRow(args: {
 /**
  * Manually settle a successful forum invoice under operator authority.
  *
- * `DEBUG_TOKEN` is the authority for the route caller; the required note is
+ * An admin operator key token is the authority for the route caller; the required note is
  * durable operator evidence. A supplied preimage is additionally verified
  * against the payment hash and stored only in the synthetic receipt tags.
- * A retry after a failed ingest write resumes even when the note was hidden in
- * the meantime; it then only completes the ingest row (no notification, no
- * gift-reply). A fresh settle on a hidden or missing note is refused.
- * The claim and credit are not one transaction, so the concurrent same-instant
- * race is limited to the window between them; competing different receipt ids
- * are serialised by the claim table's payment-hash primary key.
+ * A pre-existing legacy partial normal credit may resume even when the note
+ * was hidden in the meantime; it then only completes the ingest row (no
+ * notification, no gift-reply) and returns `resumed: true`. Fresh normal
+ * credits store the payment-hash claim, forum receipt credit, and ingest
+ * atomically and return `resumed: false`. Repayment claims and rows are atomic,
+ * while their subsequent ingest write remains retryable. A fresh settle on a
+ * hidden or missing note is refused.
+ * A normal credit to a fiat credit that is still collecting, fresh or
+ * resumed, is held to {@link collectingCreditSettlementFiat} under the
+ * message lock. The payment came some time before the settle and its time is
+ * not known, so an unpinned invoice is never priced at a spot and is refused
+ * with `spot_unavailable`. A resume writes the giver's first `indexed` ingest
+ * row, so it gets only a pin checked at the spot in the credit currency, never
+ * the unchecked pin or the settle-time snapshot; a row without amounts would
+ * make the named payer a giver without an amount, whose credit is then split
+ * by sat weight across all givers (`payerDebtUnits`).
+ * A refusal (`spot_unavailable`, `credit_currency`, `fiat_unchecked`) stores
+ * and claims nothing (a resume keeps its stored receipt without ingest row),
+ * so the operator can settle again once the credit stopped collecting.
  * On a member note, fans out `notifyZap` and attempts the payer gift-reply
  * unless the settled invoice is a heart (`heart === true`): then credits
  * sats, calls `notifyHeart`, and skips `notifyZap` and the gift-reply.
@@ -539,8 +826,8 @@ function zapIngestRow(args: {
  * @returns The credited receipt details and resume status, or the first
  *   validation/lookup failure.
  * @throws Propagates store lookup, note-author lookup (before claim),
- *   payment-claim, credit, and ingest-write failures; payer-auth after credit
- *   and notification failures are logged and suppressed.
+ *   payment-claim, credit, and ingest-write failures; payer-auth before
+ *   settlement and notification failures are logged and suppressed.
  */
 export async function settleInvoiceManually(args: {
   store: MessageStore;
@@ -555,12 +842,15 @@ export async function settleInvoiceManually(args: {
   postLimiter?: PostRateLimiter;
   replyLimiter?: PostRateLimiter;
   fundingStore?: FundingStore;
+  walletTransfers?: Pick<WalletTransferStore, 'hasShopPayment'>;
+  roster?: Pick<DailyRosterStore, 'get'>;
+  fxSpot?: Pick<FxSpotStore, 'latest'>;
   recoveryShareRequiredFrom?: string | null;
   conversations?: ConversationStore;
   lnurlServer?: LnurlServerConfig;
-  /** Accepted by callers. An unpinned settle does not read a spot. */
+  /** Spot fetch. Default `fetch`. A failure does not fail the settle. */
   fetchImpl?: FetchFn;
-  /** Accepted by callers. An unpinned settle does not read the rate book. */
+  /** Optional crosses for the payment-time snapshot. */
   fiatRates?: FiatRateBook;
 }): Promise<SettleInvoiceResult> {
   const paymentHash = normalizeHex32(args.paymentHash);
@@ -595,6 +885,7 @@ export async function settleInvoiceManually(args: {
   if (invoice.conversationId !== undefined && invoice.conversationId !== null) {
     return { ok: false, reason: 'conversation' };
   }
+  const bolt11 = invoice.pr;
   const receiptId = manualReceiptIdForPaymentHash(paymentHash);
   const resumed = (await args.store.getZapReceiptGift(receiptId)) !== undefined;
   const message = await args.store.getById(invoice.messageId);
@@ -615,28 +906,122 @@ export async function settleInvoiceManually(args: {
   if (indexed.some((row) => paymentHashFromReceipt(row.receipt) === paymentHash)) {
     return { ok: false, reason: 'duplicate' };
   }
-  if (!(await args.store.claimZapPayment(paymentHash, receiptId, new Date(args.now())))) {
-    return { ok: false, reason: 'duplicate' };
-  }
-  const repayment = parseRepaymentDescription(invoice.description);
-  if (repayment !== null && invoice.messageId === message.id) {
-    if (indexed.some((row) => row.receiptId === receiptId)) {
-      return { ok: false, reason: 'duplicate' };
-    }
-    const paidAt = new Date(args.now());
-    await args.store.markRepaymentPaid({
-      messageId: message.id,
-      dayIndex: repayment.dayIndex,
-      recipientAccountId: repayment.recipientAccountId,
-      dueSats: invoice.amountSats,
-      paidAt,
+  const claimedAt = new Date(args.now());
+  if (parseRepaymentDescription(invoice.description) !== null && invoice.messageId === message.id) {
+    const repaymentResult = await args.store.withMessageLock(message.id, async (lockedStore) => {
+      const lockedInvoice = await lockedStore.findOkInvoiceByPaymentHash(paymentHash);
+      const lockedRepayment = lockedRepaymentSettlement(lockedInvoice, claimedAt);
+      if (
+        lockedInvoice === undefined ||
+        lockedInvoice.messageId !== message.id ||
+        (lockedInvoice.conversationId !== undefined && lockedInvoice.conversationId !== null) ||
+        lockedRepayment === null
+      ) {
+        return { kind: 'error', reason: 'invoice' } as const;
+      }
+      const claimed = await lockedStore.settleRepaymentPaymentLocked(
+        paymentHash,
+        receiptId,
+        claimedAt,
+        lockedRepayment.settlement,
+        lockedRepayment.part && !FIAT_GOAL_CURRENCIES.has(message.goalCurrency ?? ''),
+      );
+      if (!claimed || indexed.some((row) => row.receiptId === receiptId)) {
+        return { kind: 'error', reason: 'duplicate' } as const;
+      }
+      const tags: string[][] = [];
+      if (typeof message.eventId === 'string' && message.eventId !== '') {
+        tags.push(['e', message.eventId]);
+      }
+      if (lockedInvoice.pr !== null) {
+        tags.push(['bolt11', lockedInvoice.pr]);
+      }
+      tags.push(['manual', 'debug-settle'], ['note', note]);
+      const receipt = {
+        id: receiptId,
+        pubkey: '',
+        kind: 9735,
+        created_at: Math.floor(args.now() / 1000),
+        content: '',
+        sig: '',
+        tags,
+      } satisfies Record<string, unknown>;
+      return { kind: 'settled', amountSats: lockedInvoice.amountSats, receipt } as const;
     });
+    if (repaymentResult.kind === 'error') {
+      return { ok: false, reason: repaymentResult.reason };
+    }
+    await args.store.recordZapIngest(
+      zapIngestRow({
+        receiptId,
+        noteEventId: message.eventId,
+        messageId: message.id,
+        outcome: 'indexed',
+        reason: null,
+        amountSats: repaymentResult.amountSats,
+        receiptPubkey: null,
+        receipt: repaymentResult.receipt,
+      }),
+    );
+    logEvent('nostr.zap.repaid', {
+      messageId: message.id,
+      sats: repaymentResult.amountSats,
+    });
+    return {
+      ok: true,
+      receiptId,
+      messageId: message.id,
+      amountSats: repaymentResult.amountSats,
+      resumed: false,
+    };
+  }
+  const paidAt = new Date(args.now());
+  const initiallyPinned = pinnedInvoiceFiat(invoice);
+  // Avoid a needless spot fetch when the locked re-read will supply pinned fiat.
+  const spotDelta =
+    initiallyPinned !== undefined
+      ? null
+      : await snapshotSatsFiat({
+          sats: invoice.amountSats,
+          at: paidAt,
+          fetchImpl: args.fetchImpl ?? fetch,
+          now: args.now,
+          ...(args.fiatRates === undefined ? {} : { fiatRates: args.fiatRates }),
+        });
+  const settlement = await args.store.withMessageLock(message.id, async (lockedStore) => {
+    const lockedInvoice = await lockedStore.findOkInvoiceByPaymentHash(paymentHash);
+    if (lockedInvoice?.messageId !== message.id) {
+      return { kind: 'invoice' } as const;
+    }
+    const credit = await collectingCreditSettlementFiat({
+      store: lockedStore,
+      messageId: message.id,
+      receiptId,
+      paymentHash,
+      sats: lockedInvoice.amountSats,
+      committed: pinnedInvoiceFiat(lockedInvoice),
+      committedUnchecked: uncheckedPinnedInvoice(lockedInvoice),
+      unpriced: spotDelta,
+      fxSpot: args.fxSpot,
+      // The operator settles after the receipt window; the payment came earlier, at a time not known.
+      paidAtMs: null,
+      // A resumed ingest row is the giver's amount: hold it to the rule, too.
+      resumesStored: resumed,
+    });
+    if (!credit.ok) {
+      return { kind: 'credit', reason: credit.reason } as const;
+    }
+    const delta = credit.fiat;
     const tags: string[][] = [];
     if (typeof message.eventId === 'string' && message.eventId !== '') {
       tags.push(['e', message.eventId]);
     }
-    if (invoice.pr !== null) {
-      tags.push(['bolt11', invoice.pr]);
+    tags.push(['bolt11', bolt11]);
+    if (lockedInvoice.zapRequest !== null) {
+      tags.push(['description', JSON.stringify(lockedInvoice.zapRequest)]);
+    }
+    if (preimage !== undefined) {
+      tags.push(['preimage', preimage]);
     }
     tags.push(['manual', 'debug-settle'], ['note', note]);
     const receipt = {
@@ -648,100 +1033,92 @@ export async function settleInvoiceManually(args: {
       sig: '',
       tags,
     } satisfies Record<string, unknown>;
-    await args.store.recordZapIngest(
+    const ingest = applyIngestFiat(
       zapIngestRow({
         receiptId,
         noteEventId: message.eventId,
         messageId: message.id,
         outcome: 'indexed',
         reason: null,
-        amountSats: invoice.amountSats,
+        amountSats: lockedInvoice.amountSats,
         receiptPubkey: null,
         receipt,
       }),
+      delta,
     );
-    logEvent('nostr.zap.repaid', { messageId: message.id, sats: invoice.amountSats });
-    return {
-      ok: true,
+    if (!(await lockedStore.claimZapPayment(paymentHash, receiptId, claimedAt))) {
+      return { kind: 'duplicate' } as const;
+    }
+    if (resumed) {
+      await lockedStore.updateZapReceiptGift(receiptId, {
+        payerAccountId: lockedInvoice.payerAccountId,
+        comment: commentFromZapRequest(lockedInvoice.zapRequest),
+      });
+      await lockedStore.recordZapIngest(ingest);
+      return {
+        kind: 'stored',
+        invoice: lockedInvoice,
+        ingest,
+        payerAccountId: lockedInvoice.payerAccountId,
+      } as const;
+    }
+    const stored = await lockedStore.recordZapReceipt(
       receiptId,
-      messageId: message.id,
-      amountSats: invoice.amountSats,
-      resumed: false,
-    };
+      message.id,
+      lockedInvoice.amountSats,
+      delta,
+      true,
+      {
+        payerAccountId: lockedInvoice.payerAccountId,
+        comment: commentFromZapRequest(lockedInvoice.zapRequest),
+        ...(lockedInvoice.heart === true ? { suppressGiftReply: true } : {}),
+        ingest,
+        recordIngest: (row) => lockedStore.recordZapIngest(row),
+      },
+    );
+    return stored
+      ? ({
+          kind: 'stored',
+          invoice: lockedInvoice,
+          ingest,
+          payerAccountId: lockedInvoice.payerAccountId,
+        } as const)
+      : ({ kind: 'duplicate' } as const);
+  });
+  if (settlement.kind === 'invoice') {
+    return { ok: false, reason: 'invoice' };
   }
-  const paidAt = new Date(args.now());
-  const pinned = pinnedInvoiceFiat(invoice);
-  const delta =
-    pinned !== undefined
-      ? pinned
-      : await snapshotSatsFiat({
-          sats: invoice.amountSats,
-          at: paidAt,
-          fetchImpl: args.fetchImpl ?? fetch,
-          now: args.now,
-          ...(args.fiatRates === undefined ? {} : { fiatRates: args.fiatRates }),
-        });
-  if (
-    !resumed &&
-    !(await args.store.recordZapReceipt(receiptId, message.id, invoice.amountSats, delta))
-  ) {
+  if (settlement.kind === 'duplicate') {
     return { ok: false, reason: 'duplicate' };
   }
-
-  const tags: string[][] = [];
-  if (typeof message.eventId === 'string' && message.eventId !== '') {
-    tags.push(['e', message.eventId]);
+  if (settlement.kind === 'credit') {
+    logEvent('nostr.zap.rejected', { reason: settlement.reason });
+    return { ok: false, reason: settlement.reason };
   }
-  tags.push(['bolt11', invoice.pr]);
-  if (invoice.zapRequest !== null) {
-    tags.push(['description', JSON.stringify(invoice.zapRequest)]);
-  }
-  if (preimage !== undefined) {
-    tags.push(['preimage', preimage]);
-  }
-  tags.push(['manual', 'debug-settle'], ['note', note]);
-  const receipt = {
-    id: receiptId,
-    pubkey: '',
-    kind: 9735,
-    created_at: Math.floor(args.now() / 1000),
-    content: '',
-    sig: '',
-    tags,
-  } satisfies Record<string, unknown>;
-  const ingest = applyIngestFiat(
-    zapIngestRow({
-      receiptId,
-      noteEventId: message.eventId,
-      messageId: message.id,
-      outcome: 'indexed',
-      reason: null,
-      amountSats: invoice.amountSats,
-      receiptPubkey: null,
-      receipt,
-    }),
-    delta,
-  );
-  await args.store.recordZapIngest(ingest);
-  decisionsFor(args.store).set(receiptId, decisionKey(ingest.outcome, ingest.reason));
-  logEvent('nostr.zap.settled_manually', { messageId: message.id, sats: invoice.amountSats });
-
+  const settledInvoice = settlement.invoice;
+  const ingest = settlement.ingest;
+  const settledPayerAccountId = settlement.payerAccountId;
   let payer: Account | undefined;
   try {
-    payer = await args.auth.getAccount(invoice.payerAccountId);
+    payer = await args.auth.getAccount(settledPayerAccountId);
   } catch {
     payer = undefined;
     logEvent('nostr.zap.gift_reply.failed', { receiptId });
   }
-  if (!hidden && message.accountId !== null && invoice.heart === true) {
+  decisionsFor(args.store).set(receiptId, decisionKey(ingest.outcome, ingest.reason));
+  logEvent('nostr.zap.settled_manually', {
+    messageId: message.id,
+    sats: settledInvoice.amountSats,
+  });
+  if (!hidden && message.accountId !== null && settledInvoice.heart === true) {
     try {
       await notifyHeart({
         note: message,
         receiptId,
         nowMs: args.now(),
         auth: args.auth,
-        payerAccountId: invoice.payerAccountId,
-        amountSats: invoice.amountSats,
+        payerAccountId: settledPayerAccountId,
+        amountSats: settledInvoice.amountSats,
         ...(args.notificationStore === undefined ? {} : { notifications: args.notificationStore }),
         ...(args.pushStore === undefined ? {} : { pushStore: args.pushStore }),
         ...(payer === undefined ? {} : { payerName: payer.name ?? 'Someone' }),
@@ -754,7 +1131,7 @@ export async function settleInvoiceManually(args: {
       await notifyZap({
         note: message,
         receiptId,
-        amountSats: invoice.amountSats,
+        amountSats: settledInvoice.amountSats,
         nowMs: args.now(),
         auth: args.auth,
         ...(args.notificationStore === undefined ? {} : { notifications: args.notificationStore }),
@@ -767,7 +1144,7 @@ export async function settleInvoiceManually(args: {
       logEvent('push.enqueue.failed');
     }
   }
-  if (!hidden && payer !== undefined && invoice.heart !== true) {
+  if (!hidden && payer !== undefined && settledInvoice.heart !== true) {
     try {
       await insertGiftReply({
         store: args.store,
@@ -775,17 +1152,20 @@ export async function settleInvoiceManually(args: {
         now: args.now,
         receiptEventId: receiptId,
         parent: message,
-        amountSats: invoice.amountSats,
+        amountSats: settledInvoice.amountSats,
         payer,
-        text: commentFromZapRequest(invoice.zapRequest),
+        text: commentFromZapRequest(settledInvoice.zapRequest),
         ...(args.pushStore === undefined ? {} : { pushStore: args.pushStore }),
         ...(args.notificationStore === undefined
           ? {}
           : { notificationStore: args.notificationStore }),
         ...(args.spendPing === undefined ? {} : { spendPing: args.spendPing }),
+        ...(args.roster === undefined ? {} : { roster: args.roster }),
+        ...(args.fxSpot === undefined ? {} : { fxSpot: args.fxSpot }),
         ...(args.postLimiter === undefined ? {} : { postLimiter: args.postLimiter }),
         ...(args.replyLimiter === undefined ? {} : { replyLimiter: args.replyLimiter }),
         ...(args.fundingStore === undefined ? {} : { fundingStore: args.fundingStore }),
+        ...(args.walletTransfers === undefined ? {} : { walletTransfers: args.walletTransfers }),
         ...(args.recoveryShareRequiredFrom === undefined
           ? {}
           : { recoveryShareRequiredFrom: args.recoveryShareRequiredFrom }),
@@ -800,7 +1180,7 @@ export async function settleInvoiceManually(args: {
     ok: true,
     receiptId,
     messageId: message.id,
-    amountSats: invoice.amountSats,
+    amountSats: settledInvoice.amountSats,
     resumed,
   };
 }
@@ -824,6 +1204,17 @@ export async function settleInvoiceManually(args: {
  * @param receipt - Kind 9735.
  * @param providerPubkey - LNURL `nostrPubkey` hex.
  * @param amountSats - Whole sats from the paid invoice.
+ * When `paymentHash` is supplied, its claim, payer attribution, indexed fiat,
+ * and message credit are written under one per-message lock. An invoice-less
+ * member settlement re-resolves the signed pubkey under its payer account lock,
+ * restarting with a changed account id before taking that message lock.
+ * A gift to a fiat credit that is still collecting is held to
+ * {@link collectingCreditSettlementFiat} right before it is stored (under that
+ * lock when `paymentHash` is supplied); a refusal stores nothing and returns
+ * false. Without `paymentHash` that check and the store run without the
+ * message lock; no production caller takes that path, because
+ * `ingestOneReceipt` always passes the bolt11 payment hash.
+ *
  * @returns Whether sats were added.
  */
 export async function indexZapReceipt(args: {
@@ -832,21 +1223,109 @@ export async function indexZapReceipt(args: {
   receipt: ZapReceipt;
   providerPubkey: string;
   amountSats: number;
-  /** Full kind:9735 frame for debug ingest rows. */
+  /**
+   * Full kind:9735 frame for debug ingest rows. Its `created_at` is the
+   * payment time that a spot pricing a gift to a collecting fiat credit must
+   * lie near; without a frame that time is the clock `now`.
+   */
   receiptEvent?: Record<string, unknown>;
   noteEventId?: string | null;
-  /** Accepted by callers. An unpinned receipt does not read a spot. */
+  /** Spot fetch. Default `fetch`. A failure does not reject the receipt. */
   fetchImpl?: FetchFn;
-  /** Accepted by callers. An unpinned receipt does not read the rate book. */
+  /** Optional crosses for the one spot taken for this zap. */
   fiatRates?: FiatRateBook;
-  /** Clock passed into the snapshot helper. Default `Date.now`. */
+  /** Clock for the cross day. Default `Date.now`. */
   now?: () => number;
+  /** Payment hash claimed under the same message lock as the receipt credit. */
+  paymentHash?: string;
+  /** Known member payer stored with the receipt credit. */
+  payerAccountId?: string;
+  /** Normalised member comment stored with the payer attribution. */
+  payerComment?: string;
+  /** Keep an attributed receipt out of the gift-reply retry queue. */
+  suppressGiftReply?: boolean;
+  /** Re-read the matching invoice after taking the payment's message lock. */
+  rereadInvoice?: boolean;
   /**
-   * Amounts already stored for this payment. When set, including all nulls,
-   * that snapshot is stored. When omitted, no snapshot is stored.
+   * Amounts already stored for this payment. Omission computes a settlement-
+   * time snapshot; explicit `null` stores no snapshot. A pinned invoice found
+   * by the locked re-read takes precedence over either choice. On a fiat
+   * credit that is still collecting, non-null amounts count as committed;
+   * omission and `null` count as no amounts, so the gift is priced at a
+   * stored spot near its payment time or refused
+   * ({@link collectingCreditSettlementFiat}).
    */
-  fiat?: FiatAmounts;
+  fiat?: FiatAmounts | null;
+  /**
+   * Settlement-time snapshot already taken by the caller. Unlike `fiat`, it
+   * is not committed: on a fiat credit that is still collecting it is replaced
+   * by the stored-spot price. Ignored when `fiat` is given.
+   */
+  unpinnedFiat?: FiatAmounts | null;
+  /** Stored spot that prices a gift without amounts to a collecting fiat credit. */
+  fxSpot?: Pick<FxSpotStore, 'latest'>;
 }): Promise<boolean> {
+  return (await indexZapReceiptSettlement(args)).indexed;
+}
+
+interface ZapReceiptIndexResult {
+  indexed: boolean;
+  heart: boolean;
+  payerAccountId?: string;
+}
+
+interface LockedZapReceiptSettlement {
+  kind: 'added' | 'duplicate' | 'invoice' | 'settled' | CreditFiatRefusal;
+  heart: boolean;
+  payerAccountId: string | undefined;
+}
+
+const INVOICE_LESS_PAYER_LOCK_ATTEMPTS = 3;
+
+/**
+ * Index a receipt and retain payer identity and heart state from the locked
+ * settlement.
+ *
+ * A gift that {@link collectingCreditSettlementFiat} refuses on a fiat credit
+ * that is still collecting is persisted as `rejected` with reason
+ * `spot_unavailable`, `credit_currency`, or `fiat_unchecked`. It adds no sats,
+ * stores no receipt, and leaves the payment hash unclaimed. Like every
+ * rejection but `duplicate` it is checked again on each ingest of the receipt
+ * that still happens. It is stored once a stored spot near its payment time
+ * prices it, or, after the credit was funded or closed, like a gift to any
+ * other note: then it adds its sats and amounts to the note, but it is past
+ * `goal_funded_at`, so it is not a giver of the repayment plan.
+ *
+ * Which ingests still happen depends on how the receipt was paid:
+ *
+ * - A Lightning receipt the provider published is read again by every full
+ *   pass while its note is among the queried notes (`listLatest` and its
+ *   replies), and by a hot pass for its note. Once the note falls out of
+ *   those, nothing reads it again and it is never stored.
+ * - A Spark receipt (`spark-worker.ts`) exists only inside the Spark invoice
+ *   worker, which publishes it only after it was credited. The worker ingests
+ *   it again with growing delays while its invoice is within
+ *   `SPARK_INVOICE_WINDOW_MS` (1 hour) of issue, and after that in the recovery
+ *   pass while the invoice is at most `SPARK_RECOVERY_MAX_AGE_MS` (90 days) old
+ *   and a stored outgoing transfer of the payer names it. After
+ *   `SPARK_RECEIPT_MAX_REFUSALS` refusals the process stops until it restarts.
+ *   A credit that is funded or closed in that time still stores it as above.
+ *   While it stays refused its sats reached the author, but the note gets no
+ *   receipt, no sats, and the payer no repayment claim.
+ */
+async function indexZapReceiptSettlement(
+  args: Parameters<typeof indexZapReceipt>[0] & {
+    heart?: boolean;
+    /** Require the locked re-read to confirm an invoice matched before the lock. */
+    matchedInvoiceBeforeLock?: boolean;
+    /** Invoice-less member identity to re-resolve under its account lock. */
+    invoiceLessPayer?: {
+      accountId: string;
+      pubkey: string;
+      resolveAccountByPubkey: (pubkey: string) => Promise<Account | undefined>;
+    };
+  },
+): Promise<ZapReceiptIndexResult> {
   const receipt =
     args.receiptEvent ??
     ({
@@ -875,7 +1354,7 @@ export async function indexZapReceipt(args: {
         receipt,
       }),
     );
-    return false;
+    return { indexed: false, heart: false };
   }
   if (!Number.isInteger(args.amountSats) || args.amountSats <= 0) {
     logEvent('nostr.zap.rejected', { reason: 'amount' });
@@ -892,45 +1371,53 @@ export async function indexZapReceipt(args: {
         receipt,
       }),
     );
-    return false;
+    return { indexed: false, heart: false };
   }
   const now = args.now ?? Date.now;
-  const delta =
+  // Non-null caller amounts are committed; a null or a snapshot taken here is not.
+  const committedFiat = args.fiat ?? undefined;
+  const baseDelta =
     args.fiat !== undefined
       ? args.fiat
-      : await snapshotSatsFiat({
-          sats: args.amountSats,
-          at: new Date(now()),
-          fetchImpl: args.fetchImpl ?? fetch,
-          now,
-          ...(args.fiatRates === undefined ? {} : { fiatRates: args.fiatRates }),
-        });
-  const added = await args.store.recordZapReceipt(
-    args.receipt.id,
-    args.messageId,
-    args.amountSats,
-    delta,
-  );
-  if (!added) {
-    await persistZapIngest(
-      args.store,
-      zapIngestRow({
-        receiptId: args.receipt.id,
-        noteEventId,
-        messageId: args.messageId,
-        outcome: 'rejected',
-        reason: 'duplicate',
-        amountSats: args.amountSats,
-        receiptPubkey: args.receipt.pubkey,
-        receipt,
-      }),
-    );
-    return false;
-  }
-  logEvent('nostr.zap.indexed', { messageId: args.messageId, sats: args.amountSats });
-  await persistZapIngest(
-    args.store,
-    applyIngestFiat(
+      : args.unpinnedFiat !== undefined
+        ? args.unpinnedFiat
+        : await snapshotSatsFiat({
+            sats: args.amountSats,
+            at: new Date(now()),
+            fetchImpl: args.fetchImpl ?? fetch,
+            now,
+            ...(args.fiatRates === undefined ? {} : { fiatRates: args.fiatRates }),
+          });
+  const creditFiat = (
+    store: MessageStore,
+    committed: FiatAmounts | undefined,
+    committedUnchecked = false,
+  ): ReturnType<typeof collectingCreditSettlementFiat> =>
+    collectingCreditSettlementFiat({
+      store,
+      messageId: args.messageId,
+      receiptId: args.receipt.id,
+      paymentHash: args.paymentHash,
+      sats: args.amountSats,
+      committed,
+      committedUnchecked,
+      unpriced: baseDelta,
+      fxSpot: args.fxSpot,
+      paidAtMs: receiptCreatedAt(args.receiptEvent, now()).getTime(),
+    });
+  const paymentHash = args.paymentHash;
+  let indexedIngest: ZapIngestRow;
+  const receiptSettlement = (
+    store: MessageStore,
+    delta: FiatAmounts | null,
+    lockedInvoice?: MessageInvoiceAttempt,
+    lockedPayerAccountId: string | undefined = args.payerAccountId,
+  ): {
+    heart: boolean;
+    payerAccountId: string | undefined;
+    receipt: ZapReceiptSettlement;
+  } => {
+    indexedIngest = applyIngestFiat(
       zapIngestRow({
         receiptId: args.receipt.id,
         noteEventId,
@@ -942,9 +1429,207 @@ export async function indexZapReceipt(args: {
         receipt,
       }),
       delta,
-    ),
+    );
+    const payerAccountId = lockedInvoice?.payerAccountId ?? lockedPayerAccountId;
+    const payerComment =
+      lockedInvoice === undefined
+        ? args.payerComment
+        : commentFromZapRequest(lockedInvoice.zapRequest);
+    const heart = lockedInvoice === undefined ? args.heart === true : lockedInvoice.heart === true;
+    const suppressGiftReply = heart || args.suppressGiftReply === true;
+    return {
+      heart,
+      payerAccountId,
+      receipt: {
+        ...(payerAccountId === undefined ? {} : { payerAccountId }),
+        ...(payerComment === undefined ? {} : { comment: payerComment }),
+        ...(suppressGiftReply ? { suppressGiftReply: true } : {}),
+        ingest: indexedIngest,
+        recordIngest: (row: ZapIngestRow) => store.recordZapIngest(row),
+      },
+    };
+  };
+  let settlement: LockedZapReceiptSettlement;
+  const settleReceipt = async (
+    store: MessageStore,
+    lockedPayerAccountId: string | undefined,
+  ): Promise<LockedZapReceiptSettlement> => {
+    if (paymentHash === undefined) {
+      const credit = await creditFiat(store, committedFiat);
+      const unlockedDelta = credit.ok ? credit.fiat : null;
+      const settled = receiptSettlement(store, unlockedDelta, undefined, lockedPayerAccountId);
+      if (!credit.ok) {
+        return {
+          kind: credit.reason,
+          heart: settled.heart,
+          payerAccountId: settled.payerAccountId,
+        };
+      }
+      return {
+        kind: (await store.recordZapReceipt(
+          args.receipt.id,
+          args.messageId,
+          args.amountSats,
+          unlockedDelta,
+          false,
+          settled.receipt,
+        ))
+          ? 'added'
+          : 'duplicate',
+        heart: settled.heart,
+        payerAccountId: settled.payerAccountId,
+      };
+    }
+    return store.withMessageLock(args.messageId, async (lockedStore) => {
+      let lockedInvoice: MessageInvoiceAttempt | undefined;
+      if (args.rereadInvoice === true) {
+        try {
+          const matchesReceipt = (
+            invoice: MessageInvoiceAttempt | undefined,
+          ): invoice is MessageInvoiceAttempt =>
+            invoice?.messageId === args.messageId && invoice.amountSats === args.amountSats;
+          const byHash = await lockedStore.findOkInvoiceByPaymentHash(paymentHash);
+          if (matchesReceipt(byHash)) {
+            lockedInvoice = byHash;
+          } else {
+            const bolt11 = args.receipt.tags.find(
+              (tag) => tag[0] === 'bolt11' && typeof tag[1] === 'string',
+            )?.[1];
+            const byPr =
+              bolt11 === undefined ? undefined : await lockedStore.findOkInvoiceByPr(bolt11);
+            if (matchesReceipt(byPr)) {
+              lockedInvoice = byPr;
+            }
+          }
+        } catch {
+          lockedInvoice = undefined;
+        }
+      }
+      if (args.matchedInvoiceBeforeLock === true && lockedInvoice === undefined) {
+        return {
+          kind: 'invoice',
+          heart: false,
+          payerAccountId: undefined,
+        } as const;
+      }
+      const lockedPinned = pinnedInvoiceFiat(lockedInvoice);
+      const credit =
+        lockedPinned === undefined
+          ? await creditFiat(lockedStore, committedFiat)
+          : await creditFiat(lockedStore, lockedPinned, uncheckedPinnedInvoice(lockedInvoice));
+      const delta = credit.ok ? credit.fiat : null;
+      const settled = receiptSettlement(lockedStore, delta, lockedInvoice, lockedPayerAccountId);
+      if (!credit.ok) {
+        // Not stored and the payment hash stays unclaimed, so a later pass can settle it.
+        return {
+          kind: credit.reason,
+          heart: settled.heart,
+          payerAccountId: settled.payerAccountId,
+        } as const;
+      }
+      if (!(await lockedStore.claimZapPayment(paymentHash, args.receipt.id, new Date(now())))) {
+        return {
+          kind: 'settled',
+          heart: settled.heart,
+          payerAccountId: settled.payerAccountId,
+        } as const;
+      }
+      return {
+        kind: (await lockedStore.recordZapReceipt(
+          args.receipt.id,
+          args.messageId,
+          args.amountSats,
+          delta,
+          true,
+          settled.receipt,
+        ))
+          ? 'added'
+          : 'duplicate',
+        heart: settled.heart,
+        payerAccountId: settled.payerAccountId,
+      } as const;
+    });
+  };
+  try {
+    if (args.invoiceLessPayer === undefined) {
+      settlement = await settleReceipt(args.store, args.payerAccountId);
+    } else {
+      const invoiceLessPayer = args.invoiceLessPayer;
+      settlement = await (async (): Promise<LockedZapReceiptSettlement> => {
+        let payerAccountId = invoiceLessPayer.accountId;
+        for (let attempt = 0; attempt < INVOICE_LESS_PAYER_LOCK_ATTEMPTS; attempt += 1) {
+          const result = await args.store.withAccountLocks(
+            [payerAccountId],
+            async (accountLockedStore) => {
+              const lockedPayer = await invoiceLessPayer.resolveAccountByPubkey(
+                invoiceLessPayer.pubkey,
+              );
+              if (lockedPayer !== undefined && lockedPayer.id !== payerAccountId) {
+                return { kind: 'restart', payerAccountId: lockedPayer.id } as const;
+              }
+              return {
+                kind: 'settlement',
+                settlement: await settleReceipt(accountLockedStore, lockedPayer?.id),
+              } as const;
+            },
+          );
+          if (result.kind === 'settlement') {
+            return result.settlement;
+          }
+          payerAccountId = result.payerAccountId;
+        }
+        throw new Error('invoice-less payer changed during settlement');
+      })();
+    }
+  } catch (error: unknown) {
+    if (!(error instanceof ZapIngestRecordError)) {
+      throw error;
+    }
+    logEvent('nostr.zap.ingest.record_failed');
+    return { indexed: false, heart: false };
+  }
+  if (settlement.kind !== 'added') {
+    if (
+      settlement.kind === 'settled' ||
+      settlement.kind === 'spot_unavailable' ||
+      settlement.kind === 'credit_currency' ||
+      settlement.kind === 'fiat_unchecked'
+    ) {
+      logEvent('nostr.zap.rejected', { reason: settlement.kind });
+    }
+    await persistZapIngest(
+      args.store,
+      zapIngestRow({
+        receiptId: args.receipt.id,
+        noteEventId,
+        messageId: args.messageId,
+        outcome: 'rejected',
+        reason: settlement.kind,
+        amountSats: args.amountSats,
+        receiptPubkey: args.receipt.pubkey,
+        receipt,
+      }),
+    );
+    return {
+      indexed: false,
+      heart: settlement.heart,
+      ...(settlement.payerAccountId === undefined
+        ? {}
+        : { payerAccountId: settlement.payerAccountId }),
+    };
+  }
+  logEvent('nostr.zap.indexed', { messageId: args.messageId, sats: args.amountSats });
+  decisionsFor(args.store).set(
+    args.receipt.id,
+    decisionKey(indexedIngest!.outcome, indexedIngest!.reason),
   );
-  return true;
+  return {
+    indexed: true,
+    heart: settlement.heart,
+    ...(settlement.payerAccountId === undefined
+      ? {}
+      : { payerAccountId: settlement.payerAccountId }),
+  };
 }
 
 /**
@@ -1031,8 +1716,11 @@ export async function indexOpenZapReceipts(args: {
   replyLimiter?: PostRateLimiter;
   /** Optional funding grants; compose spend pings use the same `eligibleToday` gate as `POST /messages`. */
   fundingStore?: FundingStore;
+  walletTransfers?: Pick<WalletTransferStore, 'hasShopPayment'>;
+  roster?: Pick<DailyRosterStore, 'get'>;
+  fxSpot?: Pick<FxSpotStore, 'latest'>;
   recoveryShareRequiredFrom?: string | null;
-  /** Accepted by callers. An unpinned zap does not read the rate book. */
+  /** Optional crosses for the one spot taken per newly indexed zap. */
   fiatRates?: FiatRateBook;
   /** LNURL server; wallet-backed recipients resolve their receipt signer through it. */
   lnurlServer?: LnurlServerConfig;
@@ -1159,6 +1847,9 @@ async function queryAndIngestZapReceipts(
     postLimiter?: PostRateLimiter;
     replyLimiter?: PostRateLimiter;
     fundingStore?: FundingStore;
+    walletTransfers?: Pick<WalletTransferStore, 'hasShopPayment'>;
+    roster?: Pick<DailyRosterStore, 'get'>;
+    fxSpot?: Pick<FxSpotStore, 'latest'>;
     recoveryShareRequiredFrom?: string | null;
     fiatRates?: FiatRateBook;
     /** LNURL server; wallet-backed recipients resolve their receipt signer through it. */
@@ -1186,6 +1877,66 @@ async function queryAndIngestZapReceipts(
 }
 
 /**
+ * What the Spark invoice worker knows about a receipt it built itself from a
+ * stored `spark_invoice` row. Only that worker passes it to
+ * {@link ingestZapReceipt}; a receipt read from a relay never carries it, so
+ * the provider pubkey check of outside receipts stays as it is.
+ */
+export interface WorkerReceipt {
+  /** Payment hash of the `spark_invoice` row (64 lower-case hex). */
+  paymentHash: string;
+  /** Wallet identity key the paid Spark invoice named (`spark_invoice.receiver_pubkey`). */
+  receiverPubkey: string;
+  /** When the paying transfer was created, or `null` when it is not stored. */
+  paidAt: Date | null;
+}
+
+/**
+ * Whether a receipt was built by the Spark invoice worker for a wallet of the
+ * recipient account.
+ *
+ * The wallet key of the paid Spark invoice must be the account's current
+ * verified wallet, or a `previous_wallet` of the same account that was
+ * replaced at or after the invoice was first issued
+ * (`message_invoice.created_at`; `spark_invoice.created_at` moves forward when
+ * an open bill is handed out again). A key of no wallet of the account, a
+ * wallet replaced before the issue, another payment hash, and a receipt
+ * without worker facts are all `false`: the provider pubkey check decides then.
+ *
+ * @param auth - Accounts and their previous wallets.
+ * @param workerReceipt - Facts of the worker, or `undefined` for an outside receipt.
+ * @param invoice - Stored invoice attempt of the paid payment hash, if any.
+ * @param accountId - Recipient account the payment is credited to.
+ * @returns `true` when the provider pubkey check is answered by the stored wallet key.
+ */
+async function workerReceiptOwned(
+  auth: AuthStore,
+  workerReceipt: WorkerReceipt | undefined,
+  invoice: Pick<MessageInvoiceAttempt, 'paymentHash' | 'createdAt'> | undefined,
+  accountId: string,
+): Promise<boolean> {
+  if (
+    workerReceipt === undefined ||
+    invoice === undefined ||
+    invoice.paymentHash !== workerReceipt.paymentHash
+  ) {
+    return false;
+  }
+  const account = await auth.getAccount(accountId);
+  if (
+    account?.sparkPubkey === workerReceipt.receiverPubkey &&
+    typeof account.sparkPubkeyVerifiedAt === 'number'
+  ) {
+    return true;
+  }
+  const issuedAt = invoice.createdAt.getTime();
+  return (await auth.listPreviousWallets(accountId)).some(
+    (wallet) =>
+      wallet.sparkPubkey === workerReceipt.receiverPubkey && wallet.replacedAt >= issuedAt,
+  );
+}
+
+/**
  * Run the receipt ingest for one kind 9735 event, as the relay passes do.
  *
  * Same validation, crediting, and ingest rows as {@link indexOpenZapReceipts}
@@ -1195,8 +1946,17 @@ async function queryAndIngestZapReceipts(
  * rejecting. Used by the Spark invoice worker so a receipt it signs is
  * credited without waiting for a relay round trip.
  *
+ * With `workerReceipt` the provider pubkey lookup is skipped when the paid
+ * wallet key is the recipient's current verified wallet or a previous wallet
+ * replaced at or after the bill was issued, so a payment to a wallet replaced
+ * between bill and payment is still credited. Any other key takes the
+ * unchanged check. A repayment credited this way is stored with
+ * `workerReceipt.paidAt` (never later than now).
+ *
  * @param event - Candidate receipt.
  * @param args - The {@link indexOpenZapReceipts} collaborators (`eventIds` and `since` are ignored).
+ * @param workerReceipt - Facts of a receipt the Spark invoice worker built itself; omit it for
+ *   every receipt from a relay or another outside source.
  * @returns `true` when this receipt is credited: its latest ingest decision on
  *   this store is `indexed`, or `rejected`/`duplicate` (already recorded under
  *   the same receipt id). `false` for any other rejection, or when a step threw;
@@ -1207,10 +1967,11 @@ async function queryAndIngestZapReceipts(
 export async function ingestZapReceipt(
   event: NostrEventFrame,
   args: Parameters<typeof indexOpenZapReceipts>[0],
+  workerReceipt?: WorkerReceipt,
 ): Promise<boolean> {
   const verifyReceipt = args.verifyReceipt ?? defaultVerifyReceipt;
   try {
-    await ingestOneReceipt(event, { ...args, verifyReceipt });
+    await ingestOneReceipt(event, { ...args, verifyReceipt }, workerReceipt);
     const decision = decisionsFor(args.store).get(event.id);
     return (
       decision === decisionKey('indexed', null) || decision === decisionKey('rejected', 'duplicate')
@@ -1238,6 +1999,29 @@ export async function ingestZapReceipt(
 }
 
 /**
+ * The stored invoice attempt of a payment hash, read again once when the read
+ * throws.
+ *
+ * @param store - Invoice attempts.
+ * @param paymentHash - Payment hash of the receipt's BOLT11.
+ * @returns The attempt, or `undefined` when none is stored or both reads threw.
+ */
+async function okInvoiceWithRetry(
+  store: MessageStore,
+  paymentHash: string,
+): Promise<MessageInvoiceAttempt | undefined> {
+  try {
+    return await store.findOkInvoiceByPaymentHash(paymentHash);
+  } catch {
+    try {
+      return await store.findOkInvoiceByPaymentHash(paymentHash);
+    } catch {
+      return undefined;
+    }
+  }
+}
+
+/**
  * Validate and index one candidate receipt event.
  *
  * Returns after id validation when this process already persisted a terminal
@@ -1250,9 +2034,13 @@ export async function ingestZapReceipt(
  * After address/provider/pubkey checks, an existing PN gift row is persisted
  * as `indexed` without claim or append. Every other rejection reason is
  * re-validated on each call.
+ * A loaded invoice supplies its durable payer attribution even when the later
+ * payer lookup fails. Heart status learned from either lookup suppresses the
+ * gift reply and selects the heart notification.
  *
  * @param event - Queried frame.
  * @param args - Ingest collaborators.
+ * @param workerReceipt - Facts of the Spark invoice worker, or `undefined` for an outside receipt.
  */
 async function ingestOneReceipt(
   event: NostrEventFrame,
@@ -1272,12 +2060,16 @@ async function ingestOneReceipt(
     postLimiter?: PostRateLimiter;
     replyLimiter?: PostRateLimiter;
     fundingStore?: FundingStore;
+    walletTransfers?: Pick<WalletTransferStore, 'hasShopPayment'>;
+    roster?: Pick<DailyRosterStore, 'get'>;
+    fxSpot?: Pick<FxSpotStore, 'latest'>;
     recoveryShareRequiredFrom?: string | null;
-    /** Accepted by callers. An unpinned zap does not read the rate book. */
+    /** Optional crosses. Absent means the spot snapshot uses empty crosses. */
     fiatRates?: FiatRateBook;
     /** LNURL server; wallet-backed recipients resolve their receipt signer through it. */
     lnurlServer?: LnurlServerConfig;
   },
+  workerReceipt: WorkerReceipt | undefined,
 ): Promise<void> {
   if (event.kind !== 9735) {
     return;
@@ -1375,12 +2167,19 @@ async function ingestOneReceipt(
       );
       return;
     }
-    const providerPubkey = await resolveProviderPubkey({
-      address: address.trim().toLowerCase(),
-      fetchImpl: lnurlServerFetch(args.lnurlServer, args.fetchImpl, args.auth),
-      nowMs: args.now(),
-      lnurlServerHost: args.lnurlServer?.host,
-    });
+    const providerPubkey = (await workerReceiptOwned(
+      args.auth,
+      workerReceipt,
+      conversationInvoice,
+      conversationInvoice.authorAccountId,
+    ))
+      ? event.pubkey
+      : await resolveProviderPubkey({
+          address: address.trim().toLowerCase(),
+          fetchImpl: lnurlServerFetch(args.lnurlServer, args.fetchImpl, args.auth),
+          nowMs: args.now(),
+          lnurlServerHost: args.lnurlServer?.host,
+        });
     if (providerPubkey === null) {
       logEvent('nostr.zap.rejected', { reason: 'provider' });
       await persistZapIngest(
@@ -1604,7 +2403,18 @@ async function ingestOneReceipt(
     return;
   }
 
-  if (await settleRepaymentReceipt(args, row, event, receipt, noteEventId, decoded, amountSats)) {
+  if (
+    await settleRepaymentReceipt(
+      args,
+      row,
+      event,
+      receipt,
+      noteEventId,
+      decoded,
+      amountSats,
+      workerReceipt,
+    )
+  ) {
     return;
   }
 
@@ -1626,6 +2436,18 @@ async function ingestOneReceipt(
     return;
   }
   const author = await args.auth.getAccount(row.accountId);
+  // A receipt of the Spark invoice worker needs its invoice before the provider
+  // check. When both reads throw, the unchanged provider check decides.
+  const workerInvoice =
+    workerReceipt === undefined
+      ? undefined
+      : await okInvoiceWithRetry(args.store, decoded.paymentHash);
+  const workerOwned = await workerReceiptOwned(
+    args.auth,
+    workerReceipt,
+    workerInvoice,
+    row.accountId,
+  );
   const address =
     author === undefined ? undefined : receivingAddress(author, args.lnurlServer)?.address;
   if (address === undefined) {
@@ -1646,12 +2468,14 @@ async function ingestOneReceipt(
     return;
   }
 
-  const providerPubkey = await resolveProviderPubkey({
-    address: address.trim().toLowerCase(),
-    fetchImpl: lnurlServerFetch(args.lnurlServer, args.fetchImpl, args.auth),
-    nowMs: args.now(),
-    lnurlServerHost: args.lnurlServer?.host,
-  });
+  const providerPubkey = workerOwned
+    ? event.pubkey
+    : await resolveProviderPubkey({
+        address: address.trim().toLowerCase(),
+        fetchImpl: lnurlServerFetch(args.lnurlServer, args.fetchImpl, args.auth),
+        nowMs: args.now(),
+        lnurlServerHost: args.lnurlServer?.host,
+      });
   if (providerPubkey === null) {
     logEvent('nostr.zap.rejected', { reason: 'provider' });
     await persistZapIngest(
@@ -1686,56 +2510,14 @@ async function ingestOneReceipt(
     );
     return;
   }
-  if (!(await args.store.claimZapPayment(decoded.paymentHash, event.id, new Date(args.now())))) {
-    logEvent('nostr.zap.rejected', { reason: 'settled' });
-    await persistZapIngest(
-      args.store,
-      zapIngestRow({
-        receiptId: event.id,
-        noteEventId,
-        messageId: row.id,
-        outcome: 'rejected',
-        reason: 'settled',
-        amountSats,
-        receiptPubkey: event.pubkey,
-        receipt,
-      }),
-    );
-    return;
-  }
-
   // A thrown lookup must not reject a receipt that already passed validation.
-  // Retry the lookup once; a second throw is not a heart, so the receipt keeps the normal
-  // gift notice, the same as `tryEnsureGiftReply`. Gift-reply looks the invoice up again.
-  let invoice: MessageInvoiceAttempt | undefined;
-  try {
-    invoice = await args.store.findOkInvoiceByPaymentHash(decoded.paymentHash);
-  } catch {
+  // The later payer lookup can still recover the effective invoice; gift-reply
+  // also looks it up again.
+  const invoice = workerInvoice ?? (await okInvoiceWithRetry(args.store, decoded.paymentHash));
+  let payerResolution: Awaited<ReturnType<typeof resolveZapPayer>>;
+  if ((await args.store.getZapReceiptGift(event.id)) === undefined) {
     try {
-      invoice = await args.store.findOkInvoiceByPaymentHash(decoded.paymentHash);
-    } catch {
-      invoice = undefined;
-    }
-  }
-  const pinnedForum = pinnedInvoiceFiat(invoice);
-  const heart = invoice?.heart === true;
-  const indexed = await indexZapReceipt({
-    store: args.store,
-    messageId: row.id,
-    receipt: { id: event.id, pubkey: event.pubkey, tags: event.tags },
-    providerPubkey,
-    amountSats,
-    receiptEvent: receipt,
-    noteEventId,
-    fetchImpl: args.fetchImpl,
-    now: args.now,
-    ...(args.fiatRates === undefined ? {} : { fiatRates: args.fiatRates }),
-    ...(pinnedForum === undefined ? {} : { fiat: pinnedForum }),
-  });
-  if (indexed && row.accountId !== null) {
-    let payer: Account | undefined;
-    try {
-      const resolved = await resolveZapPayer({
+      payerResolution = await resolveZapPayer({
         store: args.store,
         auth: args.auth,
         bolt11: pr,
@@ -1745,31 +2527,108 @@ async function ingestOneReceipt(
         amountMsat: decoded.amountMsat,
         noteEventId,
       });
-      payer = resolved?.kind === 'account' ? resolved.payer : undefined;
     } catch {
-      payer = undefined;
+      payerResolution = { payer: undefined, invoice: undefined };
     }
-    if (heart && invoice !== undefined) {
-      try {
-        await notifyHeart({
-          note: row,
-          receiptId: event.id,
-          nowMs: args.now(),
-          auth: args.auth,
-          payerAccountId: invoice.payerAccountId,
-          amountSats,
-          ...(args.notificationStore === undefined
-            ? {}
-            : { notifications: args.notificationStore }),
-          ...(args.pushStore === undefined ? {} : { pushStore: args.pushStore }),
-          /* v8 ignore next 3 -- production worker always has conversationStore */
-          ...(args.conversations === undefined
-            ? {}
-            : { inboxUnreadCount: inboxUnreadCountFor(args.conversations, args.auth) }),
-          ...(payer === undefined ? {} : { payerName: payer.name ?? 'Someone' }),
+  } else {
+    payerResolution = { payer: undefined, invoice: undefined };
+  }
+  const resolvedPayer = payerResolution.payer;
+  const effectiveInvoice = invoice ?? payerResolution.invoice;
+  const pinnedForum = pinnedInvoiceFiat(effectiveInvoice);
+  // A null fallback avoids a spot fetch; indexZapReceipt replaces it only from
+  // the invoice re-read while holding the message lock. This snapshot is not
+  // committed: on a fiat credit that is still collecting, the locked
+  // settlement prices the gift at a stored spot near the receipt's created_at
+  // instead, or does not store it yet (collectingCreditSettlementFiat).
+  const forumDelta =
+    pinnedForum !== undefined
+      ? null
+      : await snapshotSatsFiat({
+          sats: amountSats,
+          at: new Date(args.now()),
+          fetchImpl: args.fetchImpl,
+          now: args.now,
+          ...(args.fiatRates === undefined ? {} : { fiatRates: args.fiatRates }),
         });
+  const heartInvoice = effectiveInvoice?.heart === true ? effectiveInvoice : undefined;
+  const payerAccountId =
+    effectiveInvoice === undefined && resolvedPayer?.kind === 'account'
+      ? resolvedPayer.payer.id
+      : undefined;
+  const invoiceLessPayer =
+    resolvedPayer?.kind === 'account' &&
+    resolvedPayer.origin === 'request' &&
+    effectiveInvoice === undefined
+      ? {
+          accountId: resolvedPayer.payer.id,
+          pubkey: resolvedPayer.pubkey,
+          resolveAccountByPubkey: (pubkey: string) => args.auth.getAccountByPubkey(pubkey),
+        }
+      : undefined;
+  const payerComment =
+    resolvedPayer?.kind === 'account' && heartInvoice === undefined
+      ? resolvedPayer.text
+      : undefined;
+  const settlement = await indexZapReceiptSettlement({
+    store: args.store,
+    messageId: row.id,
+    receipt: { id: event.id, pubkey: event.pubkey, tags: event.tags },
+    providerPubkey,
+    amountSats,
+    receiptEvent: receipt,
+    noteEventId,
+    fetchImpl: args.fetchImpl,
+    now: args.now,
+    paymentHash: decoded.paymentHash,
+    ...(args.fiatRates === undefined ? {} : { fiatRates: args.fiatRates }),
+    ...(args.fxSpot === undefined ? {} : { fxSpot: args.fxSpot }),
+    unpinnedFiat: forumDelta,
+    ...(payerAccountId === undefined ? {} : { payerAccountId }),
+    ...(invoiceLessPayer === undefined ? {} : { invoiceLessPayer }),
+    ...(payerComment === undefined ? {} : { payerComment }),
+    heart: heartInvoice !== undefined,
+    rereadInvoice: true,
+    matchedInvoiceBeforeLock: effectiveInvoice !== undefined,
+  });
+  if (
+    !settlement.indexed &&
+    (await args.store.zapPaymentReceiptId(decoded.paymentHash)) !== event.id
+  ) {
+    return;
+  }
+  if (settlement.indexed && row.accountId !== null) {
+    let payer: Account | undefined;
+    if (settlement.payerAccountId !== undefined) {
+      try {
+        payer = await args.auth.getAccount(settlement.payerAccountId);
       } catch {
-        logEvent('push.enqueue.failed');
+        payer = undefined;
+      }
+    }
+    if (settlement.heart) {
+      if (settlement.payerAccountId !== undefined) {
+        try {
+          await notifyHeart({
+            note: row,
+            receiptId: event.id,
+            nowMs: args.now(),
+            auth: args.auth,
+            payerAccountId: settlement.payerAccountId,
+            amountSats,
+            ...(args.notificationStore === undefined
+              ? {}
+              : { notifications: args.notificationStore }),
+            ...(args.pushStore === undefined ? {} : { pushStore: args.pushStore }),
+            /* v8 ignore next 3 -- production worker always has conversationStore */
+            ...(args.conversations === undefined
+              ? {}
+              : { inboxUnreadCount: inboxUnreadCountFor(args.conversations, args.auth) }),
+            ...(payer === undefined ? {} : { payerName: payer.name ?? 'Someone' }),
+          });
+        } catch {
+          logEvent('push.enqueue.failed');
+        }
       }
     } else if (!isPlatformFeeNote(author, row)) {
       try {
@@ -1796,7 +2655,7 @@ async function ingestOneReceipt(
       }
     }
   }
-  if (!heart) {
+  if (!settlement.heart) {
     await tryEnsureGiftReply(event, args);
   }
 }
@@ -1809,6 +2668,12 @@ async function ingestOneReceipt(
  * A receipt that is not signed by the giver's provider is rejected and does
  * not claim the payment hash. A repay invoice for another note, or for a
  * different sat amount, is rejected the same way and does not credit the ask.
+ * A receipt the Spark invoice worker built for a wallet of the giver
+ * ({@link workerReceiptOwned}) needs no provider lookup, and its share is
+ * stored with the time of the paying transfer when that is known.
+ * A same-receipt claim first verifies or repairs the settlement row, then
+ * resumes the missing ingest without resolving the invoice's possibly
+ * merged-away giver again.
  * Returns true when this receipt was a repayment attempt, including a rejection.
  *
  * @param args - Ingest collaborators.
@@ -1818,16 +2683,18 @@ async function ingestOneReceipt(
  * @param noteEventId - Note event id from the receipt, if any.
  * @param decoded - Bolt11 payment hash and amount.
  * @param amountSats - Whole sats from the bolt11.
+ * @param workerReceipt - Facts of the Spark invoice worker, or `undefined` for an outside receipt.
  * @returns Whether the receipt was handled as a repayment.
  */
 async function settleRepaymentReceipt(
   args: Parameters<typeof indexOpenZapReceipts>[0],
-  row: { id: string },
+  row: Pick<MessageRow, 'id' | 'goalCurrency'>,
   event: { id: string; pubkey: string },
   receipt: Record<string, unknown>,
   noteEventId: string | null,
   decoded: { paymentHash: string },
   amountSats: number,
+  workerReceipt: WorkerReceipt | undefined,
 ): Promise<boolean> {
   let invoice: Awaited<ReturnType<typeof args.store.findOkInvoiceByPaymentHash>>;
   try {
@@ -1836,97 +2703,135 @@ async function settleRepaymentReceipt(
     /* v8 ignore next -- a thrown lookup is not a repayment; the gift path continues */
     return false;
   }
-  const repayment = invoice === undefined ? null : parseRepaymentDescription(invoice.description);
-  if (invoice === undefined || repayment === null) {
+  if (invoice === undefined || parseRepaymentDescription(invoice.description) === null) {
     return false;
   }
-  if (invoice.messageId !== row.id || invoice.amountSats !== amountSats) {
-    const reason = invoice.messageId !== row.id ? 'event' : 'amount';
-    logEvent('nostr.zap.rejected', { reason });
-    await persistZapIngest(
-      args.store,
-      zapIngestRow({
-        receiptId: event.id,
-        noteEventId,
-        messageId: row.id,
-        outcome: 'rejected',
-        reason,
-        amountSats,
-        receiptPubkey: event.pubkey,
-        receipt,
-      }),
-    );
-    return true;
-  }
-  const giver = await args.auth.getAccount(repayment.recipientAccountId);
-  const address =
-    giver === undefined
-      ? ''
-      : (receivingAddress(giver, args.lnurlServer)?.address.toLowerCase() ?? '');
-  const giverProvider =
-    address === ''
-      ? null
-      : await resolveProviderPubkey({
-          address,
-          fetchImpl: lnurlServerFetch(args.lnurlServer, args.fetchImpl, args.auth),
-          nowMs: args.now(),
-          lnurlServerHost: args.lnurlServer?.host,
-        });
-  if (giverProvider === null || event.pubkey.toLowerCase() !== giverProvider) {
-    logEvent('nostr.zap.rejected', { reason: 'pubkey' });
-    await persistZapIngest(
-      args.store,
-      zapIngestRow({
-        receiptId: event.id,
-        noteEventId,
-        messageId: row.id,
-        outcome: 'rejected',
-        reason: 'pubkey',
-        amountSats,
-        receiptPubkey: event.pubkey,
-        receipt,
-      }),
-    );
-    return true;
-  }
-  if (!(await args.store.claimZapPayment(decoded.paymentHash, event.id, new Date(args.now())))) {
-    logEvent('nostr.zap.rejected', { reason: 'settled' });
-    await persistZapIngest(
-      args.store,
-      zapIngestRow({
-        receiptId: event.id,
-        noteEventId,
-        messageId: row.id,
-        outcome: 'rejected',
-        reason: 'settled',
-        amountSats,
-        receiptPubkey: event.pubkey,
-        receipt,
-      }),
-    );
-    return true;
-  }
-  await args.store.markRepaymentPaid({
-    messageId: row.id,
-    dayIndex: repayment.dayIndex,
-    recipientAccountId: repayment.recipientAccountId,
-    dueSats: amountSats,
-    paidAt: new Date(args.now()),
+  const result = await args.store.withMessageLock(row.id, async (lockedStore) => {
+    const lockedInvoice = await lockedStore.findOkInvoiceByPaymentHash(decoded.paymentHash);
+    const claimedAt = new Date(args.now());
+    const transferAt = workerReceipt?.paidAt ?? claimedAt;
+    const paidAt = transferAt.getTime() < claimedAt.getTime() ? transferAt : claimedAt;
+    const lockedRepayment = lockedRepaymentSettlement(lockedInvoice, paidAt);
+    if (lockedInvoice === undefined || lockedRepayment === null) {
+      logEvent('nostr.zap.rejected', { reason: 'settled' });
+      await persistZapIngest(
+        lockedStore,
+        zapIngestRow({
+          receiptId: event.id,
+          noteEventId,
+          messageId: row.id,
+          outcome: 'rejected',
+          reason: 'settled',
+          amountSats,
+          receiptPubkey: event.pubkey,
+          receipt,
+        }),
+      );
+      return { kind: 'handled' } as const;
+    }
+    if (lockedInvoice.messageId !== row.id || lockedInvoice.amountSats !== amountSats) {
+      const reason = lockedInvoice.messageId !== row.id ? 'event' : 'amount';
+      logEvent('nostr.zap.rejected', { reason });
+      await persistZapIngest(
+        lockedStore,
+        zapIngestRow({
+          receiptId: event.id,
+          noteEventId,
+          messageId: row.id,
+          outcome: 'rejected',
+          reason,
+          amountSats,
+          receiptPubkey: event.pubkey,
+          receipt,
+        }),
+      );
+      return { kind: 'handled' } as const;
+    }
+    const existingClaimReceiptId = await lockedStore.zapPaymentReceiptId(decoded.paymentHash);
+    if (
+      existingClaimReceiptId !== event.id &&
+      !(await workerReceiptOwned(
+        args.auth,
+        workerReceipt,
+        lockedInvoice,
+        lockedInvoice.authorAccountId,
+      ))
+    ) {
+      const giver = await args.auth.getAccount(lockedInvoice.authorAccountId);
+      const address =
+        giver === undefined
+          ? ''
+          : (receivingAddress(giver, args.lnurlServer)?.address.toLowerCase() ?? '');
+      const giverProvider =
+        address === ''
+          ? null
+          : await resolveProviderPubkey({
+              address,
+              fetchImpl: lnurlServerFetch(args.lnurlServer, args.fetchImpl, args.auth),
+              nowMs: args.now(),
+              lnurlServerHost: args.lnurlServer?.host,
+            });
+      if (giverProvider === null || event.pubkey.toLowerCase() !== giverProvider) {
+        logEvent('nostr.zap.rejected', { reason: 'pubkey' });
+        await persistZapIngest(
+          lockedStore,
+          zapIngestRow({
+            receiptId: event.id,
+            noteEventId,
+            messageId: row.id,
+            outcome: 'rejected',
+            reason: 'pubkey',
+            amountSats: lockedInvoice.amountSats,
+            receiptPubkey: event.pubkey,
+            receipt,
+          }),
+        );
+        return { kind: 'handled' } as const;
+      }
+    }
+    if (
+      !(await lockedStore.settleRepaymentPaymentLocked(
+        decoded.paymentHash,
+        event.id,
+        claimedAt,
+        lockedRepayment.settlement,
+        lockedRepayment.part && !FIAT_GOAL_CURRENCIES.has(row.goalCurrency ?? ''),
+      ))
+    ) {
+      logEvent('nostr.zap.rejected', { reason: 'settled' });
+      await persistZapIngest(
+        lockedStore,
+        zapIngestRow({
+          receiptId: event.id,
+          noteEventId,
+          messageId: row.id,
+          outcome: 'rejected',
+          reason: 'settled',
+          amountSats: lockedInvoice.amountSats,
+          receiptPubkey: event.pubkey,
+          receipt,
+        }),
+      );
+      return { kind: 'handled' } as const;
+    }
+    return { kind: 'settled', amountSats: lockedInvoice.amountSats } as const;
   });
-  logEvent('nostr.zap.repaid', { messageId: row.id, sats: amountSats });
-  await persistZapIngest(
-    args.store,
-    zapIngestRow({
-      receiptId: event.id,
-      noteEventId,
-      messageId: row.id,
-      outcome: 'indexed',
-      reason: null,
-      amountSats,
-      receiptPubkey: event.pubkey,
-      receipt,
-    }),
-  );
+  if (result.kind === 'settled') {
+    logEvent('nostr.zap.repaid', { messageId: row.id, sats: result.amountSats });
+    await persistZapIngest(
+      args.store,
+      zapIngestRow({
+        receiptId: event.id,
+        noteEventId,
+        messageId: row.id,
+        outcome: 'indexed',
+        reason: null,
+        amountSats: result.amountSats,
+        receiptPubkey: event.pubkey,
+        receipt,
+      }),
+    );
+  }
   return true;
 }
 
@@ -1987,6 +2892,9 @@ interface BaseGiftReplyDeps {
   postLimiter?: PostRateLimiter;
   replyLimiter?: PostRateLimiter;
   fundingStore?: FundingStore;
+  walletTransfers?: Pick<WalletTransferStore, 'hasShopPayment'>;
+  roster?: Pick<DailyRosterStore, 'get'>;
+  fxSpot?: Pick<FxSpotStore, 'latest'>;
   recoveryShareRequiredFrom?: string | null;
   lnurlServer?: LnurlServerConfig;
 }
@@ -2016,18 +2924,24 @@ async function tryEnsureGiftReply(event: NostrEventFrame, args: GiftReplyDeps): 
   if (noExternalGiftReplyReceiptsFor(args.store).has(event.id)) {
     return;
   }
-  try {
-    const taggedPr = event.tags.find((tag) => tag[0] === 'bolt11')?.[1];
-    const pr = typeof taggedPr === 'string' ? taggedPr : '';
-    const decoded = pr === '' ? null : decodeBolt11(pr);
-    if (decoded !== null) {
-      const heartInvoice = await args.store.findOkInvoiceByPaymentHash(decoded.paymentHash);
-      if (heartInvoice?.heart === true) {
-        return;
+  const taggedPr = event.tags.find((tag) => tag[0] === 'bolt11')?.[1];
+  const pr = typeof taggedPr === 'string' ? taggedPr : '';
+  const decoded = pr === '' ? null : decodeBolt11(pr);
+  if (decoded !== null) {
+    let heartInvoice: MessageInvoiceAttempt | undefined;
+    try {
+      heartInvoice = await args.store.findOkInvoiceByPaymentHash(decoded.paymentHash);
+    } catch {
+      // A retained payer must not bypass a later successful heart lookup.
+      try {
+        heartInvoice = await args.store.findOkInvoiceByPaymentHash(decoded.paymentHash);
+      } catch {
+        heartInvoice = undefined;
       }
     }
-  } catch {
-    // A thrown lookup is not a heart; the gift-reply path continues.
+    if (heartInvoice?.heart === true) {
+      return;
+    }
   }
   try {
     const receipt = await args.store.getZapReceiptGift(event.id);
@@ -2116,9 +3030,10 @@ async function tryEnsureGiftReply(event: NostrEventFrame, args: GiftReplyDeps): 
  * @param args - Store, auth, bolt11, payment hash, receipt tags, the
  *   invoice description hash, the invoice amount in millisats, and the zapped
  *   note's event id (the last three bind a 9734 request to this receipt).
- * @returns `kind: 'account'` with the member payer and comment,
- *   `kind: 'external'` with the verified request pubkey, request id and
- *   comment, or `undefined` when unknown.
+ * @returns The matched invoice (when present) plus `payer` as either
+ *   `kind: 'account'` with the member payer and comment, `kind: 'external'`
+ *   with the verified request pubkey, request id and comment, or `undefined`
+ *   when unknown.
  */
 async function resolveZapPayer(args: {
   store: MessageStore;
@@ -2129,26 +3044,43 @@ async function resolveZapPayer(args: {
   descriptionHash: string | null;
   amountMsat: number | null;
   noteEventId: string;
-}): Promise<
-  | { kind: 'account'; payer: Account; text: string }
-  | { kind: 'external'; pubkey: string; requestId: string; text: string }
-  | undefined
-> {
+}): Promise<{
+  payer:
+    | { kind: 'account'; origin: 'invoice'; payer: Account; text: string }
+    | { kind: 'account'; origin: 'request'; payer: Account; pubkey: string; text: string }
+    | { kind: 'external'; pubkey: string; requestId: string; text: string }
+    | undefined;
+  invoice: MessageInvoiceAttempt | undefined;
+}> {
   const byHash = await args.store.findOkInvoiceByPaymentHash(args.paymentHash);
   const invoice = byHash ?? (await args.store.findOkInvoiceByPr(args.bolt11));
   if (invoice !== undefined) {
     const payer = await args.auth.getAccount(invoice.payerAccountId);
     const text = commentFromZapRequest(invoice.zapRequest);
     if (payer === undefined) {
-      return undefined;
+      return { payer: undefined, invoice };
     }
-    return { kind: 'account', payer, text };
+    return { payer: { kind: 'account', origin: 'invoice', payer, text }, invoice };
   }
   const parsed = parseVerifiedZapRequest(args.tags);
   if (parsed !== null) {
     const payer = await args.auth.getAccountByPubkey(parsed.pubkey);
     if (payer !== undefined) {
-      return { kind: 'account', payer, text: parsed.content };
+      return {
+        payer: {
+          kind: 'account',
+          origin: 'request',
+          payer,
+          pubkey: parsed.pubkey,
+          text: parsed.content,
+        },
+        invoice: undefined,
+      };
+    }
+    // A retired member or shop key (KEK rotation) belongs to 21.gifts: the
+    // payer stays unknown rather than becoming an outside zapper.
+    if (await args.auth.isRetiredNostrPubkey(parsed.pubkey)) {
+      return { payer: undefined, invoice: undefined };
     }
     const external = verifiedExternalZapRequest({
       tags: args.tags,
@@ -2158,14 +3090,17 @@ async function resolveZapPayer(args: {
     });
     if (external !== null) {
       return {
-        kind: 'external',
-        pubkey: external.pubkey,
-        requestId: external.requestId,
-        text: external.content,
+        payer: {
+          kind: 'external',
+          pubkey: external.pubkey,
+          requestId: external.requestId,
+          text: external.content,
+        },
+        invoice: undefined,
       };
     }
   }
-  return undefined;
+  return { payer: undefined, invoice: undefined };
 }
 
 /**
@@ -2191,7 +3126,7 @@ async function ensureGiftReplyFromReceipt(
   if (heartInvoice?.heart === true) {
     return;
   }
-  const resolved = await resolveZapPayer({
+  const { payer: resolved } = await resolveZapPayer({
     store: args.store,
     auth: args.auth,
     bolt11: args.bolt11,
@@ -2414,7 +3349,9 @@ async function insertExternalGiftReply(
  * including a reply target reset to top-level; `replyLimiter` when it is a
  * reply; neither for a {@link forumRateLimitExempt} payer), then `notifyForumPost` / `notifyForumReply` (not `notifyZap`)
  * and a top-level `spendPing` only when `eligibleToday` (same gate as
- * `POST /messages`; otherwise `spend.ping.skipped` / `not_eligible`). When
+ * `POST /messages`) and today's newest media note exists; that media note id
+ * is sent, never the created text-only compose id. Otherwise logs
+ * `spend.ping.skipped` with `not_eligible` or `media_post`. When
  * the parent is itself a reply, sets `payerAccountId`
  * to null and returns without `store.create` so the receipt never occupies
  * the awaiting-gift-reply queue.
@@ -2435,49 +3372,92 @@ async function insertGiftReply(
     await args.store.updateZapReceiptGift(args.receiptEventId, { payerAccountId: null });
     return;
   }
-  await args.store.updateZapReceiptGift(args.receiptEventId, {
-    payerAccountId: args.payer.id,
-    comment: args.text,
-  });
-  const receipt = await args.store.getZapReceiptGift(args.receiptEventId);
-  if (receipt === undefined || receipt.giftReplyId !== null) {
+  // The payer with the comment: the state that keeps the receipt in the
+  // awaiting-gift-reply queue of `retryGiftReplies`.
+  const queue = (): Promise<void> =>
+    args.store.updateZapReceiptGift(args.receiptEventId, {
+      payerAccountId: args.payer.id,
+      comment: args.text,
+    });
+  // A refused compose dequeues the receipt with the end state the earlier code
+  // left (payer cleared, comment stored). The payer is written only when the
+  // reply is created, so a refusal never sets it first and clears it again,
+  // which every later ingest pass repeated; an unchanged receipt is not written.
+  const dequeue = (): Promise<void> =>
+    args.store.updateZapReceiptGift(args.receiptEventId, {
+      payerAccountId: null,
+      comment: args.text,
+    });
+  /** The reply to create, or `null` when the receipt is handled without one. */
+  const prepare = async (): Promise<{
+    pubkey: string;
+    name: string;
+    text: string;
+    parentId: string | null;
+    isFeeNote: boolean;
+  } | null> => {
+    const receipt = await args.store.getZapReceiptGift(args.receiptEventId);
+    if (receipt === undefined) {
+      return null;
+    }
+    if (receipt.giftReplyId !== null) {
+      await queue();
+      return null;
+    }
+    const pubkey = (await args.auth.getNostrPublicKey(args.payer.id)) ?? '';
+    const nameTrim = args.payer.name?.trim() ?? '';
+    const name =
+      nameTrim !== '' ? nameTrim : truncatePubkeyDisplay(pubkey === '' ? 'npub' : pubkey);
+    const parentAuthor =
+      args.parent.accountId === null
+        ? undefined
+        : await args.auth.getAccount(args.parent.accountId);
+    const compose = parsePlatformCompose(args.text, parentAuthor, args.parent);
+    let parentId = compose.parentId;
+    const text = compose.body;
+    if (compose.isFeeNote && parentId !== null) {
+      const target = await args.store.getById(parentId);
+      if (target === undefined || target.parentId !== null || target.deletedAt !== null) {
+        parentId = null;
+      }
+    }
+    if (compose.isFeeNote && text.trim() === '') {
+      await dequeue();
+      return null;
+    }
+    if (compose.isFeeNote) {
+      const gate = requireAction(args.payer, 'forum.post');
+      if (!gate.ok) {
+        await dequeue();
+        return null;
+      }
+      const limiter = parentId === null ? args.postLimiter : args.replyLimiter;
+      if (
+        limiter !== undefined &&
+        !forumRateLimitExempt(args.payer) &&
+        !limiter.allow(args.payer.id, args.now())
+      ) {
+        logEvent('messages.rate_limited', { accountId: args.payer.id });
+        await dequeue();
+        return null;
+      }
+    }
+    return { pubkey, name, text, parentId, isFeeNote: compose.isFeeNote };
+  };
+  let prepared: Awaited<ReturnType<typeof prepare>>;
+  try {
+    prepared = await prepare();
+  } catch (error) {
+    // A failed read keeps the receipt queued for `retryGiftReplies`, as when
+    // the payer was written before these reads.
+    await queue();
+    throw error;
+  }
+  if (prepared === null) {
     return;
   }
-  const pubkey = (await args.auth.getNostrPublicKey(args.payer.id)) ?? '';
-  const nameTrim = args.payer.name?.trim() ?? '';
-  const name = nameTrim !== '' ? nameTrim : truncatePubkeyDisplay(pubkey === '' ? 'npub' : pubkey);
-  const parentAuthor =
-    args.parent.accountId === null ? undefined : await args.auth.getAccount(args.parent.accountId);
-  const compose = parsePlatformCompose(args.text, parentAuthor, args.parent);
-  let parentId = compose.parentId;
-  const text = compose.body;
-  if (compose.isFeeNote && parentId !== null) {
-    const target = await args.store.getById(parentId);
-    if (target === undefined || target.parentId !== null || target.deletedAt !== null) {
-      parentId = null;
-    }
-  }
-  if (compose.isFeeNote && text.trim() === '') {
-    await args.store.updateZapReceiptGift(args.receiptEventId, { payerAccountId: null });
-    return;
-  }
-  if (compose.isFeeNote) {
-    const gate = requireAction(args.payer, 'forum.post');
-    if (!gate.ok) {
-      await args.store.updateZapReceiptGift(args.receiptEventId, { payerAccountId: null });
-      return;
-    }
-    const limiter = parentId === null ? args.postLimiter : args.replyLimiter;
-    if (
-      limiter !== undefined &&
-      !forumRateLimitExempt(args.payer) &&
-      !limiter.allow(args.payer.id, args.now())
-    ) {
-      logEvent('messages.rate_limited', { accountId: args.payer.id });
-      await args.store.updateZapReceiptGift(args.receiptEventId, { payerAccountId: null });
-      return;
-    }
-  }
+  const { pubkey, name, text, parentId, isFeeNote } = prepared;
+  await queue();
   const created = await args.store.create({
     id: giftReplyIdForReceipt(args.receiptEventId),
     accountId: args.payer.id,
@@ -2490,12 +3470,12 @@ async function insertGiftReply(
     ...unsignedNostrDefaults(),
     parentId,
     authorPubkey: pubkey === '' ? null : pubkey,
-    sats: compose.isFeeNote ? 0 : args.amountSats,
+    sats: isFeeNote ? 0 : args.amountSats,
     nostrPublishState: text === '' ? 'skipped' : 'pending',
     contentFp: null,
   });
   await args.store.updateZapReceiptGift(args.receiptEventId, { giftReplyId: created.id });
-  if (!compose.isFeeNote) {
+  if (!isFeeNote) {
     return;
   }
   try {
@@ -2530,22 +3510,35 @@ async function insertGiftReply(
   const spendAddress = receivingAddress(args.payer, args.lnurlServer)?.address ?? null;
   if (parentId === null && spendAddress !== null && args.spendPing !== undefined) {
     try {
-      const { grant, eligible } = await loadPayoutEligibility(
+      const { grant, eligible, reason } = await loadPayoutEligibility(
         args.fundingStore ?? new InMemoryFundingStore(),
         args.auth,
         args.payer,
         args.now(),
         args.recoveryShareRequiredFrom ?? null,
+        args.walletTransfers,
+        undefined,
+        undefined,
+        {
+          ...(args.roster === undefined ? {} : { roster: args.roster }),
+          ...(args.fxSpot === undefined ? {} : { fxSpot: args.fxSpot }),
+          address: spendAddress,
+        },
       );
       if (!eligible) {
-        logEvent('spend.ping.skipped', { reason: 'not_eligible' });
+        logEvent('spend.ping.skipped', { reason: reason ?? 'not_eligible' });
       } else {
-        await args.spendPing.ping(
-          spendAddress,
-          created.id,
-          'daily',
-          effectiveStatus(grant, args.now()),
-        );
+        const mediaPostId = await latestTodayMediaPostId(args.store, args.payer.id, args.now());
+        if (mediaPostId === null) {
+          logEvent('spend.ping.skipped', { reason: 'media_post' });
+        } else {
+          await args.spendPing.ping(
+            spendAddress,
+            mediaPostId,
+            'daily',
+            effectiveStatus(grant, args.now()),
+          );
+        }
       }
     } catch {
       logEvent('spend.ping.failed');

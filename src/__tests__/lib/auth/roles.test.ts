@@ -13,6 +13,7 @@ import type { AccountRole } from '@/lib/auth/store';
 const roles: readonly AccountRole[] = [
   'basis',
   'verified',
+  'director',
   'moderator',
   'fond',
   'software_developer',
@@ -25,6 +26,7 @@ describe('ROLE_ORDER', () => {
     expect(ROLE_ORDER).toEqual([
       'basis',
       'verified',
+      'director',
       'moderator',
       'fond',
       'software_developer',
@@ -35,14 +37,15 @@ describe('ROLE_ORDER', () => {
 });
 
 describe('roleRank', () => {
-  it('is the seven-role hierarchy map', () => {
+  it('is the eight-role hierarchy map', () => {
     expect(roleRank('basis')).toBe(0);
     expect(roleRank('verified')).toBe(1);
-    expect(roleRank('moderator')).toBe(2);
-    expect(roleRank('fond')).toBe(3);
-    expect(roleRank('software_developer')).toBe(4);
-    expect(roleRank('initiator')).toBe(5);
-    expect(roleRank('founder')).toBe(6);
+    expect(roleRank('director')).toBe(2);
+    expect(roleRank('moderator')).toBe(3);
+    expect(roleRank('fond')).toBe(4);
+    expect(roleRank('software_developer')).toBe(5);
+    expect(roleRank('initiator')).toBe(6);
+    expect(roleRank('founder')).toBe(7);
   });
 });
 
@@ -51,6 +54,7 @@ describe('roleAtLeast', () => {
     const table: ReadonlyArray<readonly [AccountRole, AccountRole, boolean]> = [
       ['basis', 'basis', true],
       ['basis', 'verified', false],
+      ['basis', 'director', false],
       ['basis', 'moderator', false],
       ['basis', 'software_developer', false],
       ['basis', 'fond', false],
@@ -58,13 +62,23 @@ describe('roleAtLeast', () => {
       ['basis', 'founder', false],
       ['verified', 'basis', true],
       ['verified', 'verified', true],
+      ['verified', 'director', false],
       ['verified', 'moderator', false],
       ['verified', 'software_developer', false],
       ['verified', 'fond', false],
       ['verified', 'initiator', false],
       ['verified', 'founder', false],
+      ['director', 'basis', true],
+      ['director', 'verified', true],
+      ['director', 'director', true],
+      ['director', 'moderator', false],
+      ['director', 'software_developer', false],
+      ['director', 'fond', false],
+      ['director', 'initiator', false],
+      ['director', 'founder', false],
       ['moderator', 'basis', true],
       ['moderator', 'verified', true],
+      ['moderator', 'director', true],
       ['moderator', 'moderator', true],
       ['moderator', 'software_developer', false],
       ['moderator', 'fond', false],
@@ -72,6 +86,7 @@ describe('roleAtLeast', () => {
       ['moderator', 'founder', false],
       ['software_developer', 'basis', true],
       ['software_developer', 'verified', true],
+      ['software_developer', 'director', true],
       ['software_developer', 'moderator', true],
       ['software_developer', 'software_developer', true],
       ['software_developer', 'fond', true],
@@ -79,6 +94,7 @@ describe('roleAtLeast', () => {
       ['software_developer', 'founder', false],
       ['fond', 'basis', true],
       ['fond', 'verified', true],
+      ['fond', 'director', true],
       ['fond', 'moderator', true],
       ['fond', 'software_developer', false],
       ['fond', 'fond', true],
@@ -86,6 +102,7 @@ describe('roleAtLeast', () => {
       ['fond', 'founder', false],
       ['initiator', 'basis', true],
       ['initiator', 'verified', true],
+      ['initiator', 'director', true],
       ['initiator', 'moderator', true],
       ['initiator', 'software_developer', true],
       ['initiator', 'fond', true],
@@ -93,6 +110,7 @@ describe('roleAtLeast', () => {
       ['initiator', 'founder', false],
       ['founder', 'basis', true],
       ['founder', 'verified', true],
+      ['founder', 'director', true],
       ['founder', 'moderator', true],
       ['founder', 'software_developer', true],
       ['founder', 'fond', true],
@@ -116,16 +134,25 @@ describe('roleAtLeast', () => {
     expect(roleAtLeast('fond', 'software_developer')).toBe(false);
     expect(roleAtLeast('software_developer', 'initiator')).toBe(false);
   });
+
+  it('gives the director every verified right and no moderator right', () => {
+    expect(roleAtLeast('director', 'verified')).toBe(true);
+    expect(roleAtLeast('director', 'moderator')).toBe(false);
+    expect(roleAtLeast('verified', 'director')).toBe(false);
+    expect(roleAtLeast('moderator', 'director')).toBe(true);
+  });
 });
 
 describe('isModeratorGroupMember', () => {
-  it('admits every account that is at least a moderator', () => {
+  it('admits every account that is at least a director', () => {
+    expect(isModeratorGroupMember({ role: 'director' })).toBe(true);
     expect(isModeratorGroupMember({ role: 'moderator' })).toBe(true);
     expect(isModeratorGroupMember({ role: 'software_developer' })).toBe(true);
     expect(isModeratorGroupMember({ role: 'fond' })).toBe(true);
     expect(isModeratorGroupMember({ role: 'initiator' })).toBe(true);
     expect(isModeratorGroupMember({ role: 'founder' })).toBe(true);
     expect(isModeratorGroupMember({ role: 'founder', isPlatform: false })).toBe(true);
+    expect(isModeratorGroupMember({ role: 'director', isPlatform: false })).toBe(true);
   });
 
   it('keeps verified and basis members out', () => {
@@ -136,6 +163,7 @@ describe('isModeratorGroupMember', () => {
   it('keeps the platform account out whatever role it carries', () => {
     expect(isModeratorGroupMember({ role: 'founder', isPlatform: true })).toBe(false);
     expect(isModeratorGroupMember({ role: 'moderator', isPlatform: true })).toBe(false);
+    expect(isModeratorGroupMember({ role: 'director', isPlatform: true })).toBe(false);
     expect(isModeratorGroupMember({ role: 'software_developer', isPlatform: true })).toBe(false);
     expect(isModeratorGroupMember({ role: 'fond', isPlatform: true })).toBe(false);
     expect(isModeratorGroupMember({ role: 'initiator', isPlatform: true })).toBe(false);
@@ -143,12 +171,18 @@ describe('isModeratorGroupMember', () => {
 });
 
 describe('earnsModeratorGroupPay', () => {
-  it('pays every moderator-group member except the software developer', () => {
+  it('pays every moderator-group member except the software developer and the director', () => {
     expect(earnsModeratorGroupPay({ role: 'moderator' })).toBe(true);
     expect(earnsModeratorGroupPay({ role: 'fond' })).toBe(true);
     expect(earnsModeratorGroupPay({ role: 'initiator' })).toBe(true);
     expect(earnsModeratorGroupPay({ role: 'founder' })).toBe(true);
     expect(earnsModeratorGroupPay({ role: 'software_developer' })).toBe(false);
+    expect(earnsModeratorGroupPay({ role: 'director' })).toBe(false);
+  });
+
+  it('keeps the director a group member who earns no group pay', () => {
+    expect(isModeratorGroupMember({ role: 'director' })).toBe(true);
+    expect(earnsModeratorGroupPay({ role: 'director' })).toBe(false);
   });
 
   it('never pays the platform account or a non-group role', () => {
@@ -162,6 +196,7 @@ describe('canEditDailyPayoutRoster', () => {
   it('is true from initiator upwards', () => {
     expect(canEditDailyPayoutRoster('basis')).toBe(false);
     expect(canEditDailyPayoutRoster('verified')).toBe(false);
+    expect(canEditDailyPayoutRoster('director')).toBe(false);
     expect(canEditDailyPayoutRoster('moderator')).toBe(false);
     expect(canEditDailyPayoutRoster('fond')).toBe(false);
     expect(canEditDailyPayoutRoster('software_developer')).toBe(false);
@@ -193,7 +228,7 @@ describe('canSignFondPayouts', () => {
   it('is explicitly false for null, missing, or below-fond accounts', () => {
     expect(canSignFondPayouts({ role: 'fond', username: null }, 'tondo-fond')).toBe(false);
     expect(canSignFondPayouts({ role: 'fond' }, 'tondo-fond')).toBe(false);
-    for (const role of roles.slice(0, 3)) {
+    for (const role of roles.slice(0, 4)) {
       expect(canSignFondPayouts({ role, username: 'tondo-fond' }, 'tondo-fond')).toBe(false);
     }
   });

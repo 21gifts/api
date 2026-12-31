@@ -1,20 +1,21 @@
 import { Hono } from 'hono';
-import { bearerMatchesDebugToken } from '@/lib/debug-token';
+import type { OperatorLogin } from '@/lib/operator-login';
+import { requireOperator } from '@/lib/operator';
 import type { ShopPayments } from '@/lib/shop-payment';
 import { retryStuckProof } from '@/lib/shop-proof';
 import { normalizeUuid } from '@/lib/uuid';
 
 /**
  * Operator debug surface for shop payment proofs. Authenticated by
- * `DEBUG_TOKEN` (Bearer), not by an end-user session.
+ * an operator key token of the SSH key login (Bearer), not by an end-user session.
  */
 
 /** Collaborators the debug shop proof routes need. */
 export interface DebugShopProofsRouteDeps {
   /** Shop payment service. */
   shop: ShopPayments;
-  /** Configured operator token, or `undefined` when debug is disabled. */
-  debugToken: string | undefined;
+  /** SSH key login whose short-lived tokens this route accepts. */
+  operatorLogin?: OperatorLogin | undefined;
 }
 
 /**
@@ -24,18 +25,11 @@ export interface DebugShopProofsRouteDeps {
  * `give_up_at` 24 h ahead, and logs `shop.proof.retried`. A malformed or
  * unknown id is **404**; a proof that is not `stuck` is **409**.
  *
- * @param deps - Shop payment service and optional debug token.
+ * @param deps - Shop payment service and optional key login.
  * @returns A Hono app exposing `POST /:id/retry`.
  */
 export function debugShopProofsRoutes(deps: DebugShopProofsRouteDeps): Hono {
-  return new Hono().post('/:id/retry', async (c) => {
-    const token = deps.debugToken;
-    if (token === undefined || token.trim() === '') {
-      return c.json({ error: 'Debug is not configured' }, 503);
-    }
-    if (!bearerMatchesDebugToken(token, c.req.header('authorization'))) {
-      return c.json({ error: 'Unauthorized' }, 401);
-    }
+  return new Hono().post('/:id/retry', requireOperator('write', deps), async (c) => {
     const id = normalizeUuid(c.req.param('id'));
     const result = id === null ? 'not_found' : await retryStuckProof(deps.shop, id);
     if (result === 'not_found') {

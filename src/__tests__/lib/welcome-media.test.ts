@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { InMemoryAuthStore, type Account } from '@/lib/auth/store';
 import { unsignedNostrDefaults } from '@/lib/message';
+import { resolveFondUsername } from '@/lib/config';
 import { InMemoryGiftStore } from '@/lib/gift-store';
 import { InMemoryMessageStore, type MessageStore } from '@/lib/message-store';
 import { accountWelcomed, syncWelcomePing, welcomeSweepCandidates } from '@/lib/welcome-media';
@@ -96,7 +97,7 @@ describe('syncWelcomePing', () => {
     expect(parsedEvents(warn)).toEqual([]);
   });
 
-  it('does nothing without a receiving wallet or when the role is not verified', async () => {
+  it('does nothing without a receiving wallet, for another role, or for the platform', async () => {
     const ping = vi.fn(async () => undefined);
     const messages = await photoStore();
     const spendPing = { ping };
@@ -122,6 +123,18 @@ describe('syncWelcomePing', () => {
       messages,
       auth: NO_PLATFORM,
       account: account({ id: 'acc', role: 'founder', profileMessageId: PHOTO_ID }),
+    });
+    await syncWelcomePing({
+      lnurlServer: LNURL_SERVER,
+      spendPing,
+      messages,
+      auth: NO_PLATFORM,
+      account: account({
+        id: 'acc',
+        role: 'verified',
+        isPlatform: true,
+        profileMessageId: PHOTO_ID,
+      }),
     });
     expect(ping).not.toHaveBeenCalled();
   });
@@ -460,6 +473,41 @@ describe('syncWelcomePing', () => {
       'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
       'welcome',
     );
+  });
+
+  it('does not sweep a moderator without a welcome gift', async () => {
+    const ping = vi.fn(async () => undefined);
+    const auth = new InMemoryAuthStore();
+    const messages = new InMemoryMessageStore();
+    const messageId = '11111111-aaaa-4aaa-8aaa-111111111111';
+    await auth.createAccount(
+      account({ id: 'moderator', role: 'moderator', profileMessageId: messageId }),
+    );
+    await verifyWallet(auth, 'moderator', '1');
+    await messages.create(
+      {
+        id: messageId,
+        accountId: 'moderator',
+        name: 'Moderator',
+        text: 'photo',
+        createdAt: new Date(1),
+        hasPhoto: true,
+        hasVideo: false,
+        videoContentType: null,
+        ...unsignedNostrDefaults(),
+      },
+      JPEG,
+    );
+
+    await syncWelcomePing({
+      lnurlServer: LNURL_SERVER,
+      spendPing: { ping },
+      messages,
+      auth,
+      sweep: { enabled: true },
+    });
+
+    expect(ping).not.toHaveBeenCalled();
   });
 
   it('logs when the account list or the media check throws during catch-up', async () => {
@@ -882,6 +930,121 @@ describe('accountWelcomed', () => {
       await accountWelcomed({ auth: NO_PLATFORM, messages, gifts: listOnly, account: ada }),
     ).toBe(true);
     expect(await accountWelcomed({ auth: NO_PLATFORM, messages, account: ada })).toBe(false);
+  });
+
+  it('counts a Fond Welcome reply as welcomed', async () => {
+    const fondUsername = resolveFondUsername(process.env);
+    const auth = new InMemoryAuthStore();
+    await auth.createAccount(
+      account({ id: 'plat', role: 'basis', isPlatform: true, viewKey: 'f'.repeat(64) }),
+    );
+    await auth.createAccount(
+      account({
+        id: 'fond-acc',
+        role: 'fond',
+        username: fondUsername,
+        viewKey: 'e'.repeat(64),
+      }),
+    );
+    const messages = await photoStore();
+    await messages.create({
+      id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+      accountId: 'fond-acc',
+      name: 'Tondo Fond',
+      text: 'Welcome',
+      createdAt: new Date(3),
+      hasPhoto: false,
+      hasVideo: false,
+      videoContentType: null,
+      ...unsignedNostrDefaults(),
+      parentId: PHOTO_ID,
+    });
+    expect(await accountWelcomed({ auth, messages, account: ada })).toBe(true);
+    expect(await accountWelcomed({ auth, messages, account: { ...ada, id: 'other' } })).toBe(false);
+  });
+
+  it('counts a Fond Welcome reply when no platform account is configured', async () => {
+    const fondUsername = resolveFondUsername(process.env);
+    const auth = new InMemoryAuthStore();
+    await auth.createAccount(
+      account({ id: 'fond-acc', role: 'fond', username: fondUsername, viewKey: 'e'.repeat(64) }),
+    );
+    const messages = await photoStore();
+    await messages.create({
+      id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+      accountId: 'fond-acc',
+      name: 'Tondo Fond',
+      text: ' Welcome ',
+      createdAt: new Date(3),
+      hasPhoto: false,
+      hasVideo: false,
+      videoContentType: null,
+      ...unsignedNostrDefaults(),
+      parentId: PHOTO_ID,
+    });
+    expect(await accountWelcomed({ auth, messages, account: ada })).toBe(true);
+    expect(await accountWelcomed({ auth, messages, account: { ...ada, id: 'other' } })).toBe(false);
+  });
+
+  it('counts the platform reply once and does not treat the platform as Fond', async () => {
+    const fondUsername = resolveFondUsername(process.env);
+    const auth = new InMemoryAuthStore();
+    await auth.createAccount(
+      account({
+        id: 'plat',
+        role: 'founder',
+        isPlatform: true,
+        username: fondUsername,
+        viewKey: 'f'.repeat(64),
+      }),
+    );
+    const messages = await photoStore();
+    await messages.create({
+      id: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
+      accountId: 'plat',
+      name: '21.gifts',
+      text: 'Welcome',
+      createdAt: new Date(3),
+      hasPhoto: false,
+      hasVideo: false,
+      videoContentType: null,
+      ...unsignedNostrDefaults(),
+      parentId: PHOTO_ID,
+    });
+    const hasWelcome = vi.spyOn(messages, 'accountHasWelcomeGift');
+    expect(await accountWelcomed({ auth, messages, account: ada })).toBe(true);
+    expect(hasWelcome).toHaveBeenCalledTimes(1);
+    expect(hasWelcome).toHaveBeenCalledWith('acc', 'plat');
+  });
+
+  it('ignores a Fond Welcome reply from a role below fond', async () => {
+    const fondUsername = resolveFondUsername(process.env);
+    const auth = new InMemoryAuthStore();
+    await auth.createAccount(
+      account({ id: 'plat', role: 'basis', isPlatform: true, viewKey: 'f'.repeat(64) }),
+    );
+    await auth.createAccount(
+      account({
+        id: 'low-acc',
+        role: 'verified',
+        username: fondUsername,
+        viewKey: 'e'.repeat(64),
+      }),
+    );
+    const messages = await photoStore();
+    await messages.create({
+      id: 'ffffffff-ffff-4fff-8fff-fffffffffff0',
+      accountId: 'low-acc',
+      name: 'Low Role',
+      text: 'Welcome',
+      createdAt: new Date(3),
+      hasPhoto: false,
+      hasVideo: false,
+      videoContentType: null,
+      ...unsignedNostrDefaults(),
+      parentId: PHOTO_ID,
+    });
+    expect(await accountWelcomed({ auth, messages, account: ada })).toBe(false);
   });
 
   it('counts a platform Welcome reply', async () => {

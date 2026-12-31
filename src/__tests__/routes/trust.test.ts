@@ -9,6 +9,11 @@ import type { TrustEdge } from '@/lib/trust';
 import { InMemoryTrustStore, type TrustStore } from '@/lib/trust-store';
 import { trustRoutes } from '@/routes/trust';
 import { LNURL_SERVER, WALLET_PUBKEY } from '@/__tests__/helpers/wallet-lnurl';
+import type { OperatorLogin } from '@/lib/operator-login';
+import { seededOperatorLogin } from '@/__tests__/helpers/operator-key-token';
+
+const OP_KEYS = await seededOperatorLogin();
+const OP_READ = OP_KEYS.tokens.read;
 
 const now = (): number => 1_700_000_000_000;
 const FOUNDER = '11111111-1111-4111-8111-111111111111';
@@ -64,8 +69,7 @@ function mount(
     spendPing?: { ping: (address: string, messageId: string, kind?: string) => Promise<void> };
     /** `false` omits the LNURL server (no receiving address). Default on. */
     lnurlServer?: false;
-    debugToken?: string;
-    debugReadToken?: string;
+    operatorLogin?: OperatorLogin;
   } = {},
 ): Hono {
   return new Hono().route(
@@ -81,8 +85,7 @@ function mount(
       ...(extras.messages === undefined ? {} : { messages: extras.messages }),
       ...(extras.spendPing === undefined ? {} : { spendPing: extras.spendPing }),
       ...(extras.lnurlServer === false ? {} : { lnurlServer: LNURL_SERVER }),
-      ...(extras.debugToken === undefined ? {} : { debugToken: extras.debugToken }),
-      ...(extras.debugReadToken === undefined ? {} : { debugReadToken: extras.debugReadToken }),
+      ...(extras.operatorLogin === undefined ? {} : { operatorLogin: extras.operatorLogin }),
     }),
   );
 }
@@ -682,6 +685,18 @@ describe('POST /trust/*', () => {
         accountId: 1,
       });
       expect(res.status).toBe(400);
+    });
+
+    it('returns 409 for a director subject and writes no propose edge', async () => {
+      const { authStore, trustStore } = await staffed([
+        account({ id: SUBJECT, role: 'director', name: 'Dir' }),
+      ]);
+      const res = await post(mount(authStore, trustStore), '/trust/propose-moderator', 'mod', {
+        accountId: SUBJECT,
+      });
+      expect(res.status).toBe(409);
+      expect(await trustStore.listEdges()).toEqual([]);
+      expect((await authStore.getAccount(SUBJECT))?.role).toBe('director');
     });
 
     it('returns 404 for a non-uuid and missing subject', async () => {
@@ -1953,6 +1968,60 @@ describe('POST /trust/*', () => {
           })
         ).status,
       ).toBe(404);
+    });
+
+    it('refuses a director subject with 409 with or without a caller-owned confirm edge', async () => {
+      const { authStore, trustStore } = await staffed([
+        account({ id: SUBJECT, role: 'director', name: 'Dir' }),
+      ]);
+      await trustStore.insertEdge({
+        id: 'propose',
+        subjectId: SUBJECT,
+        actorId: FOUNDER,
+        kind: 'moderator_propose',
+        createdAt: 1,
+      });
+      const fresh = await post(mount(authStore, trustStore), '/trust/confirm-moderator', 'mod', {
+        accountId: SUBJECT,
+      });
+      expect(fresh.status).toBe(409);
+      await trustStore.insertEdge({
+        id: 'confirm',
+        subjectId: SUBJECT,
+        actorId: MOD,
+        kind: 'moderator_confirm',
+        createdAt: 2,
+      });
+      const replay = await post(mount(authStore, trustStore), '/trust/confirm-moderator', 'mod', {
+        accountId: SUBJECT,
+      });
+      expect(replay.status).toBe(409);
+      expect((await authStore.getAccount(SUBJECT))?.role).toBe('director');
+      expect(
+        parsedEvents(warn).some((event) => event['event'] === 'trust.moderator_confirmed'),
+      ).toBe(false);
+    });
+
+    it('answers 403 to a director caller on every staff trust route', async () => {
+      const { authStore, trustStore } = await staffed([
+        account({ id: SUBJECT, role: 'verified', name: 'Sub' }),
+        account({ id: INITIATOR, role: 'director', name: 'Dir' }),
+      ]);
+      await authStore.createSession({ token: 'director', accountId: INITIATOR, createdAt: now() });
+      for (const path of [
+        '/trust/verify',
+        '/trust/propose-moderator',
+        '/trust/confirm-moderator',
+        '/trust/reject-moderator',
+        '/trust/appoint-moderator',
+      ]) {
+        const res = await post(mount(authStore, trustStore), path, 'director', {
+          accountId: SUBJECT,
+          confirmedName: 'Sub',
+        });
+        expect(res.status).toBe(403);
+      }
+      expect(await trustStore.listEdges()).toEqual([]);
     });
 
     it('returns 409 when confirming self, when not verified, when no propose exists, or when the caller proposed', async () => {
@@ -3442,6 +3511,37 @@ describe('POST /trust/*', () => {
       expect((await trustStore.listEdges()).map((row) => row.id)).toEqual(['appoint']);
     });
 
+    it('refuses a director subject with 409 and keeps the operator-set role', async () => {
+      const { authStore, trustStore } = await staffed([
+        account({ id: SUBJECT, role: 'director', name: 'Dir' }),
+      ]);
+      const res = await post(mount(authStore, trustStore), '/trust/appoint-moderator', 'founder', {
+        accountId: SUBJECT,
+      });
+      expect(res.status).toBe(409);
+      expect((await authStore.getAccount(SUBJECT))?.role).toBe('director');
+      expect(await trustStore.listEdges()).toEqual([]);
+    });
+
+    it('refuses a director subject with 409 even with a caller-owned appoint edge', async () => {
+      const { authStore, trustStore } = await staffed([
+        account({ id: SUBJECT, role: 'director', name: 'Dir' }),
+      ]);
+      await trustStore.insertEdge({
+        id: 'appoint',
+        subjectId: SUBJECT,
+        actorId: FOUNDER,
+        kind: 'moderator_appoint',
+        createdAt: 1,
+      });
+      const res = await post(mount(authStore, trustStore), '/trust/appoint-moderator', 'founder', {
+        accountId: SUBJECT,
+      });
+      expect(res.status).toBe(409);
+      expect((await authStore.getAccount(SUBJECT))?.role).toBe('director');
+      expect((await trustStore.listEdges()).map((row) => row.id)).toEqual(['appoint']);
+    });
+
     it('returns 200 idempotently when the caller already appointed the subject', async () => {
       const { authStore, trustStore } = await staffed([
         account({ id: SUBJECT, role: 'moderator', name: 'Sub' }),
@@ -3836,9 +3936,10 @@ describe('GET /trust/proposals', () => {
 });
 
 describe('GET /trust/proposals with an operator token', () => {
-  const TOKENS = { debugToken: 'op-write', debugReadToken: 'op-read' };
+  const TOKENS = { operatorLogin: OP_KEYS.operatorLogin };
 
-  it.each(['op-write', 'op-read'])('lists proposals with %s and no session', async (token) => {
+  it('lists proposals with a read key token and no session', async () => {
+    const token = OP_READ;
     const { authStore, trustStore } = await staffed();
     const res = await get(mount(authStore, trustStore, TOKENS), '/trust/proposals', token);
     expect(res.status).toBe(200);
@@ -3849,6 +3950,7 @@ describe('GET /trust/proposals with an operator token', () => {
     const { authStore, trustStore } = await staffed();
     const app = mount(authStore, trustStore, TOKENS);
     expect((await get(app, '/trust/proposals', 'op-other')).status).toBe(401);
+    expect((await get(app, '/trust/proposals', 'e2e-debug-token')).status).toBe(401);
     expect((await get(app, '/trust/proposals', 'other')).status).toBe(403);
     expect((await get(app, '/trust/proposals', 'mod')).status).toBe(200);
   });

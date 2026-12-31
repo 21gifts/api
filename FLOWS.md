@@ -114,9 +114,11 @@ their own signed-in app, which first reads the holder's own boxes
 (`GET /me/held-shares`) and refuses a second share of the same set, then
 encrypts the share in the browser under a key from the holder's own 12 words
 and stores the box with `PUT /me/held-shares/:id` (201; 409 `Box id in use`
-or `Too many held shares`). The api cannot open a box and does not know whose
-share it holds. A holder deletes an old share when the owner asks
-(`DELETE /me/held-shares/:id`, 204). These three routes are always mounted.
+or `Too many held shares`). The api cannot open a box. It stores the owner
+account id the holder's app reports with the box (optional on `PUT`, or later
+with `PUT /me/held-shares/:id/owner`) and cannot check it against the
+ciphertext. A holder deletes an old share when the owner asks
+(`DELETE /me/held-shares/:id`, 204). These four routes are always mounted.
 The app then stores share 3 with
 `PUT /me/recovery-share` (`{ sparkPubkey, share }`); the api keeps it
 encrypted and answers the owner JSON with `socialRecoverySetUp: true`. A
@@ -159,7 +161,7 @@ words again and sends the rest; once that wallet reads 0, the owner drops it
 with `DELETE /me/previous-wallets/:sparkPubkey` (204), which also deletes
 its 21.gifts share.
 
-HTTP cited: `/me/held-shares`, `/me/held-shares/:id`, `/me/recovery-share`, `/auth/passkey/recovery/begin`,
+HTTP cited: `/me/held-shares`, `/me/held-shares/:id`, `/me/held-shares/:id/owner`, `/me/recovery-share`, `/auth/passkey/recovery/begin`,
 `/auth/passkey/recovery/finish`, `/lnurlpay/:pubkey/transfer`,
 `/lnurlpay/:pubkey/recover`, `/auth/passkey/authenticate/begin`,
 `/auth/passkey/authenticate/finish`, `/me/events`, `/me/previous-wallets`,
@@ -227,7 +229,7 @@ any other domain keeps its provider's callback. This works without an account
 Public `GET /lightning-address` now resolves and caches LUD-16 metadata
 (callback, min/max sendable, optional commentAllowed). There is still no
 Donate button; for this guest path the api at most forwards a member wallet's
-callback and does not pay the gift invoice (spend-worker invoice fetch is §4 / `POST /invoices`).
+callback and does not pay the gift invoice (the Fond payout invoice fetch is §4 / `POST /fond/payouts/:id/invoice`).
 
 There is no campaign feed and no Donate button in the app today. Do not invent
 `/feed` or `/campaigns` paths.
@@ -247,32 +249,30 @@ Optional NIP-57 Zap receipts stay deferred (CONCEPT Out).
 
 ## 4. Recurring gifts — **Sketch**
 
-**Prerequisite**: paying is out of this process. The external spend
-worker holds lightning.space LNDHub credentials and calls:
+**Prerequisite**: this process does not pay. With `PAYOUT_SIGNER=fond` a
+decided payout is queued in `fond_payout`, and the Fond member pays it from
+its own in-app wallet:
 
-1. `POST /invoices` — this api fetches the BOLT11 from the recipient via LNURL-pay
-2. LNDHub `payinvoice` (spend, not this api)
-3. `POST /invoices/proof` — preimage (`sha256` = payment hash); the api records the gift for `GET /gifts/stats` and `GET /gifts?day=`. After recording the gift, when the invoice has `messageId` the api inserts a platform-account gift-reply under a top-level post first, then `addSats`. This path does not notify (no in-app rows, no Web Push). When `messageId` is already a reply, it hides a deterministic spend marker and `addSats`s that reply (no nested gift-reply). When the invoice has `groupMessageId`, the api also inserts a platform-account conversation message in the closed Moderators group (text + paid sats, name `21.gifts`) after the triggering group message, at payment time; a missing or mismatched group reference is ignored and does not block the 200. Recorded description is `21gifts moderator` when `groupMessageId` is stored, else `21gifts welcome` when the comment is exactly `Welcome`, else `21gifts daily`.
+1. `GET /fond/payouts` — the Fond member lists the open payouts
+2. `POST /fond/payouts/:id/invoice` — this api fetches the BOLT11 from the recipient via LNURL-pay
+3. The Fond member's wallet pays the invoice (not this api)
+4. The Fond paid worker sees the payment and settles the payout: the api records the gift for `GET /gifts/stats` and `GET /gifts?day=`. After recording the gift, when the payout has `messageId` the api inserts a gift-reply authored by the configured Fond account (`FOND_USERNAME`) under a top-level post first, then `addSats`. This path does not notify (no in-app rows, no Web Push). When `messageId` is already a reply, it hides a deterministic marker and `addSats`s that reply (no nested gift-reply). When the payout has `groupMessageId`, the api also inserts a conversation message from the Fond account in the closed Moderators group (text + paid sats, the Fond account's display name or else its username) after the triggering group message, at payment time; a missing or mismatched group reference is ignored. Both are written only when that account passes `canSignFondPayouts`; an unknown or failing Fond account skips both attachments and logs their failure events instead of posting as `21.gifts`. Recorded description is `21gifts moderator` when `groupMessageId` is stored, else `21gifts welcome` when the comment is exactly `Welcome`, else `21gifts daily`.
 
-Recurring **USD** gifts are paid by the external spend worker **when the
-recipient posts a top-level note with a photo or video**, not on a daily timer, and only when
-that recipient is funding-eligible today. `POST /invoices` with `messageId`
-requires that photo or video, and the About-me note counts when it has that
-media (else 403 `Forum post required`); omitted
-`messageId` (moderator stipend) stays any live top-level non-profile post.
-`GET /invoices/posted` returns additive `hasMedia` (`hasPosted` unchanged).
-`POST /invoices` 403s
-`Funding grant required` when not eligible. `GET /invoices/eligible?address=`
-is the spend lookup and returns 200 `{ eligible, status }` (`status` is
-`effectiveStatus`; unknown/`basis` are `{ eligible: false, status: "none" }`).
-`POST /invoices/proof` does not check the grant.
-Every spend lookup and `POST /invoices` match `address` only as a member's
-wallet-backed `<username>@<host of PUBLIC_BASE_URL>` (case-insensitive,
-verified wallet); any other domain is the not-found answer, and the invoice
-is fetched from the LNURL server internally.
+Without `PAYOUT_SIGNER` no payout is queued and the `/fond` routes answer 404.
+
+Recurring **USD** gifts are paid **when the recipient posts a top-level note
+with a photo or video**, not on a daily timer, and only when that recipient
+is funding-eligible today. Issuing the invoice for a daily payout requires
+that photo or video, and the About-me note counts when it has that media
+(else 403 `Forum post required`); a moderator stipend without `messageId`
+stays any live top-level non-profile post. Issuing refuses with 403
+`Funding grant required` when the recipient is not eligible. Every payout
+matches the recipient only as a member's wallet-backed
+`<username>@<host of PUBLIC_BASE_URL>` (case-insensitive, verified wallet),
+and the invoice is fetched from the LNURL server internally.
 Recurring donor UI is still a sketch. **Do not invent** `/me/donor`,
-`/me/recurring`, or scheduler paths. HTTP that exists today is the
-spend-worker invoice surface in `SPEC.md`.
+`/me/recurring`, or scheduler paths. HTTP that exists today is the `/fond`
+surface in `SPEC.md`.
 
 ---
 
@@ -282,26 +282,29 @@ Public comment / encouragement is a v1 surface. The composer POSTs
 `{ text }` and/or `{ photo: { contentType, data } }` to `POST /messages`
 (requires rules + name + username + a verified in-app wallet — missing requirements are
 **409** `missing_requirements`);
-a **new top-level** persist pings spend (`POST {SPEND_URL}/ping` with
-`{ address, messageId }`, `address` being the author's wallet address, and Bearer `SPEND_API_TOKEN`) only when the author
+a **new top-level** persist pings the payout signer (with `PAYOUT_SIGNER=fond`
+it queues `{ address, messageId }` in `fond_payout`, `address` being the author's wallet address) only when the author
 is funding-eligible today and the new row has media (`hasPhoto` /
 `hasVideo` / `photoCount > 0`); otherwise log `spend.ping.skipped` /
-`not_eligible` or `no_media` and still 200; when `role === 'verified'` and any live top-level photo or video exists, including About me, the api also pings `{ address, messageId, kind: "welcome" }`
+`not_eligible` or `no_media` and still 200; when the author is an exactly `verified` non-platform account and any live top-level photo or video exists, including About me, the api also pings `{ address, messageId, kind: "welcome" }`
 for the newest live top-level photo or video, including an About-me note,
 independent of `eligibleToday` (the new row itself need not have media;
 the welcome gift is once per account: an account that already has a
-platform `Welcome` reply under one of its notes, a recorded `welcome` gift paid to its legacy
+`Welcome` reply under one of its notes from the platform account or the
+configured Fond account that passes `canSignFondPayouts`, a recorded `welcome`
+gift paid to its legacy
 external address, or a recorded `welcome` gift with description `21gifts welcome`
 under its username at or after its wallet verification, is not pinged again; becoming
-verified and saving About me while verified also welcome-ping; while an operator has turned
+exactly `verified` while non-platform and saving About me while welcome-eligible also welcome-ping; while an operator has turned
 the welcome sweep on (`PUT /debug/welcome-sweep`; it starts off on every boot, so the run at
-boot pings nobody), a 15-minute timer welcome-pings every verified account that already has a
+boot pings nobody), a 15-minute timer welcome-pings every exactly `verified` non-platform account that already has a
 photo or video post;
-replies and any role other than `verified` do not welcome-ping); replies and media replay do
-not ping; unset/blank env skips the ping and still returns 200;
+replies, every role other than exactly `verified`, and the platform account do
+not welcome-ping); replies and media replay do not ping; unset/blank env skips
+the ping and still returns 200;
 the public thread is listed via `GET /messages` (requires rules; newest first, optional `hashtag` query (name without `#`; token filter on `text`), name
 snapshotted at post, `sats`, `payable`, `authorCanReceive`, `hasPhoto`, and live author `role`
-— never photo bytes). Bytes are public `GET /messages/:id/photo` (Nostr `imeta`). Staff hide is a public-API filter **and** a best-effort NIP-09 (`kind: 5`, signed with the note author's custodial nsec) on the durability relay plus the public relay list, plus a best-effort Cloudflare purge of public photo/video URLs. Unsigned/public GET of a hidden row stays 404. A founder/moderator session may GET the hidden row (and photo/video) so the app can show who hid it and when. Hiding a note also retracts in-app notifications whose parent or reply is that note or a direct child. `GET /notifications` drops remaining rows whose parent or reply message is missing or hidden. Operator `GET /debug/messages` (Bearer `DEBUG_TOKEN`) still lists and fetches soft-hidden forum rows and their photo bytes. Restore does not undelete Nostr. The shipped UI
+— never photo bytes). Bytes are public `GET /messages/:id/photo` (Nostr `imeta`). Staff hide is a public-API filter **and** a best-effort NIP-09 (`kind: 5`, signed with the note author's custodial nsec) on the durability relay plus the public relay list, plus a best-effort Cloudflare purge of public photo/video URLs. Unsigned/public GET of a hidden row stays 404. A founder/moderator session may GET the hidden row (and photo/video) so the app can show who hid it and when. Hiding a note also retracts in-app notifications whose parent or reply is that note or a direct child. `GET /notifications` drops remaining rows whose parent or reply message is missing or hidden. Operator `GET /debug/messages` (Bearer: an operator key token) still lists and fetches soft-hidden forum rows and their photo bytes. Restore does not undelete Nostr. The shipped UI
 is a messenger-group thread: oldest notes at the top, newest at the bottom,
 composer under the newest note. The welcome-forum living-room laws hint is
 dismissed via `POST /me/forum-laws-dismissed`. Posts are standalone kind:1
@@ -408,7 +411,15 @@ member→platform via `POST /contact`. Inbox threads have per-viewer unread
 via `GET /conversations` (per-row `unread` / `unreadMessageCount`; envelope
 `unreadCount` is the number of unread threads) and
 `POST /conversations/:id/read`. NIP-17 gift wraps and legacy kind:4
-inbound; outbound wraps with the sender nsec (platform nsec for staff on
+inbound (relay query from three days back). A sender that is not a 21.gifts
+account reaches the inbox only as a known contact (an entitled external
+zapper, or a Damus thread in which the member already wrote), when not
+blocked, and within a per-pubkey and global limit; anything else stays on
+Nostr with no thread and no push. Once, at the first SQL boot with this rule
+whose external-zapper backfill completed (otherwise a later boot), stored
+Damus threads in which the member never wrote and whose counterpart is
+not an entitled zapper are removed with their messages; the inbox and its
+unread badge drop them, and a device closes their notifications. Outbound wraps with the sender nsec (platform nsec for staff on
 official threads). Forum replies stay on `/messages` and are not mixed
 with PNs. Conversation POST may include `{ photo }` / `{ photos }`
 (JPEG/PNG/WebP, ≤10, every kind; empty text is allowed only when at least one photo is present). Photo-bearing rows skip Nostr; text-only Direct/Contact/Damus stay pending. Bytes via authenticated GET
@@ -434,7 +445,7 @@ to the member→platform conversation thread (`GET /conversations`).
 Conversation append failure logs `conversations.contact_sync.failed` and
 still 200. No platform account → 503 `Platform account is not configured`
 (no writes). Operators still read
-the legacy mailbox via `GET /debug/contacts` (`DEBUG_TOKEN` must not read
+the legacy mailbox via `GET /debug/contacts` (an operator key token must not read
 member PNs). No public list, no email delivery. Do not invent `/events`.
 
 ---
@@ -477,7 +488,7 @@ notification unread plus listed inbox unread.
 
 The worker sends when VAPID is configured. On outbox retry it does not re-send
 an endpoint that already succeeded for that outbox row. Open focused tabs skip
-a second banner (service worker). Owners set one of four levels via POST /me/notification-level (`all` default = current behaviour; `active` = related top-level post sats>0, zaps also when amountSats>0; `mentions` = a reply or zap on the recipient's own note, or an @username mark (`forum_mention`) for that recipient (a staff or platform actor does not satisfy mentions); `none` = none of that living-room stream, including the dedicated @username channel). Filter applies to in-app writes, Web Push, and `GET /notifications` (list + unreadCount). A marked account is not also sent the post or reply notification for that same note. Level none receives neither the stream nor the mention channel. The list shows the mention only when that `forum_mention` is inside the same newest 1000 rows; a generic row whose matching mention is outside that scan stays.
+a second banner (service worker). Owners set one of four levels via POST /me/notification-level (`all` default = current behaviour; `mentions` = a reply or zap on the recipient's own note, or an @username mark (`forum_mention`) for that recipient (a staff or platform actor does not satisfy mentions); `active` = everything `mentions` keeps, plus events whose related top-level post has sats>0, zaps also when amountSats>0; `none` = none of that living-room stream, including the dedicated @username channel). Filter applies to in-app writes, Web Push, and `GET /notifications` (list + unreadCount). Each listed notification carries `personal`: true when level `mentions` would keep it, so the list can show personal rows apart from the rest at any level. A marked account is not also sent the post or reply notification for that same note. Level none receives neither the stream nor the mention channel. The list shows the mention only when that `forum_mention` is inside the same newest 1000 rows; a generic row whose matching mention is outside that scan stays.
 
 Opening a forum note (explicit expand, translate, or the message page) or opening Notifications stamps the matching unread in-app rows on the server. `POST /notifications/read-by-message` stamps unread `forum_post`, `forum_reply`, `forum_mention`, and `zap` whose parent or reply id is that note and returns `{ ok: true, tags }`. A fully shown note uses `POST /notifications/read-visible`, which stamps only unread `forum_post`, `forum_reply`, and `forum_mention` whose `replyId` is that note; expand, translate, and open still use `POST /notifications/read-by-message`. `POST /notifications/read-all` returns the same shape, including `moderator_appointed` and excluding `moderator_proposal`. A freshly stamped `POST /notifications/:id/read` still returns the public notification and enqueues that row's tag; an already-read notification, including one whose stamp equals the route clock, does not enqueue. Those tags are a dismiss push to the account's other subscriptions; the calling endpoint is skipped only when it belongs to the account. `moderator_proposal` stays unread and is not dismissed. `conversation:` pushes are not closed by dismiss.
 

@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BTC_USD_SPOT_TIMEOUT_MS } from '@/lib/btc-usd-spot';
 import {
+  FX_SPOT_MAX_AGE_MS,
   FX_SPOT_REFRESH_MS,
   FX_SPOT_SOURCE_COINBASE,
   fetchFxSpot,
+  freshSpotAsOfMs,
+  readFreshSpotRates,
   resolveFxSpotUrl,
   runFxSpotTick,
   startFxSpotWorker,
@@ -34,6 +37,58 @@ function eventsOf(warn: ReturnType<typeof vi.spyOn>): string[] {
 afterEach(() => {
   vi.restoreAllMocks();
   vi.useRealTimers();
+});
+
+describe('freshSpotAsOfMs', () => {
+  it('keeps an asOf younger than 10 minutes, refuses the limit or junk', () => {
+    expect(FX_SPOT_MAX_AGE_MS).toBe(600_000);
+    const asOf = new Date(NOW).toISOString();
+    expect(freshSpotAsOfMs(asOf, NOW + FX_SPOT_MAX_AGE_MS - 1)).toBe(NOW);
+    expect(freshSpotAsOfMs(asOf, NOW + FX_SPOT_MAX_AGE_MS)).toBeNull();
+    expect(freshSpotAsOfMs('not a date', NOW)).toBeNull();
+  });
+
+  it('anchored to now keeps a later asOf; anchored to a payment refuses one 10 minutes later', () => {
+    const asOf = new Date(NOW).toISOString();
+    const later = NOW - FX_SPOT_MAX_AGE_MS;
+    expect(freshSpotAsOfMs(asOf, later)).toBe(NOW);
+    expect(freshSpotAsOfMs(asOf, later, 'now')).toBe(NOW);
+    expect(freshSpotAsOfMs(asOf, later, 'payment')).toBeNull();
+    expect(freshSpotAsOfMs(asOf, later + 1, 'payment')).toBe(NOW);
+    expect(freshSpotAsOfMs(asOf, NOW + FX_SPOT_MAX_AGE_MS - 1, 'payment')).toBe(NOW);
+    expect(freshSpotAsOfMs(asOf, NOW + FX_SPOT_MAX_AGE_MS, 'payment')).toBeNull();
+    expect(freshSpotAsOfMs('not a date', NOW, 'payment')).toBeNull();
+  });
+});
+
+describe('readFreshSpotRates', () => {
+  it('returns the rates of a fresh quote and null for every other read', async () => {
+    const rates = { USD: '50000', CHF: '45000' };
+    const quote = { asOf: new Date(NOW).toISOString(), source: FX_SPOT_SOURCE_COINBASE, rates };
+    expect(await readFreshSpotRates({ latest: async () => quote }, NOW)).toEqual(rates);
+    expect(
+      await readFreshSpotRates({ latest: async () => quote }, NOW + FX_SPOT_MAX_AGE_MS),
+    ).toBeNull();
+    expect(await readFreshSpotRates({ latest: async () => null }, NOW)).toBeNull();
+    expect(
+      await readFreshSpotRates(
+        {
+          latest: async () => {
+            throw new Error('db');
+          },
+        },
+        NOW,
+      ),
+    ).toBeNull();
+    expect(await readFreshSpotRates(undefined, NOW)).toBeNull();
+    // Anchored to a payment ten minutes before the quote, the quote is too late.
+    const paidAt = NOW - FX_SPOT_MAX_AGE_MS;
+    expect(await readFreshSpotRates({ latest: async () => quote }, paidAt)).toEqual(rates);
+    expect(await readFreshSpotRates({ latest: async () => quote }, paidAt, 'payment')).toBeNull();
+    expect(await readFreshSpotRates({ latest: async () => quote }, paidAt + 1, 'payment')).toEqual(
+      rates,
+    );
+  });
 });
 
 describe('resolveFxSpotUrl', () => {

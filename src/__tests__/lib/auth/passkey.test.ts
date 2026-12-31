@@ -23,6 +23,7 @@ import { WRONG_ACCOUNT_ERROR } from '@/lib/auth/wrong-account';
 import { accountSetup } from '@/lib/auth/account-setup';
 import { LOGINS_CLOSED_ERROR } from '@/lib/login-gate';
 import type { FetchFn } from '@/lib/lnurlp';
+import { SimpleWebAuthnPasskeyCeremony } from '@/lib/auth/webauthn';
 import { FakePasskeyCeremony, RECOVERY_CREDENTIAL_ID } from '@/__tests__/helpers/fake-passkey';
 import { recoveryMessage } from '@/lib/recovery-signature';
 import {
@@ -1472,6 +1473,22 @@ describe('passkey seed', () => {
     expect(options.user.name).toBe(account.id);
   });
 
+  it('keeps the account id as the user handle of registration and seed passkeys', async () => {
+    const { store, account } = await legacy();
+    const ceremony = new SimpleWebAuthnPasskeyCeremony();
+    const handle = (id: string): string => Buffer.from(id, 'utf8').toString('base64url');
+    const registration = await startPasskeyRegistration(store, ceremony, CONFIG, T0, 'ada');
+    const pending = await store.getPasskeyChallenge(registration.challengeId);
+    expect((registration.options as { user: { id: string } }).user.id).toBe(
+      handle(pending?.accountId ?? ''),
+    );
+    const seed = await startPasskeySeed(store, ceremony, CONFIG, T0, account);
+    if (!('challengeId' in seed)) {
+      throw new Error(`seed refused: ${seed.error}`);
+    }
+    expect((seed.options as { user: { id: string } }).user.id).toBe(handle(account.id));
+  });
+
   it('rejects seed finish with a missing origin', async () => {
     const { store, ceremony, account } = await legacy();
     const finish = await finishPasskeySeed(
@@ -1792,7 +1809,7 @@ describe('passkey recovery begin', () => {
     expect(result.options).toEqual({
       challenge: PINNED.challenge,
       rp: { id: 'localhost', name: '21.gifts' },
-      user: { id: PINNED.accountId, name: PINNED.accountId, displayName: RECOVERY_USERNAME },
+      user: { id: expect.any(String), name: PINNED.accountId, displayName: RECOVERY_USERNAME },
       pubKeyCredParams: [],
     });
     expect(await store.getPasskeyChallenge(result.challengeId)).toEqual({
@@ -1829,6 +1846,48 @@ describe('passkey recovery begin', () => {
     expect(
       result.ok && (result.options as { user: { displayName: string } }).user.displayName,
     ).toBe('21.gifts');
+  });
+
+  it('gives every recovery passkey its own random user handle, never the account id', async () => {
+    const store = new InMemoryAuthStore();
+    await seedPinnedAccount(store);
+    const { fetchImpl } = scriptedLnurlFetch({ recover: () => lookupHolds('ada') });
+    const ceremony = new SimpleWebAuthnPasskeyCeremony();
+    const generate = vi.spyOn(ceremony, 'generateRegistrationOptions');
+    const users: Array<{ id: string; name: string; displayName: string }> = [];
+    for (let i = 0; i < 2; i += 1) {
+      const result = await startPasskeyRecovery(
+        {
+          store,
+          ceremony,
+          config: CONFIG,
+          lnurlServer: LNURL_SERVER,
+          fetchImpl,
+          now: () => T0,
+        },
+        { sparkPubkey: PINNED.oldSparkPubkey, lookup: LOOKUP },
+      );
+      if (!result.ok) {
+        throw new Error(`begin refused: ${result.reason}`);
+      }
+      users.push(
+        (result.options as { user: { id: string; name: string; displayName: string } }).user,
+      );
+    }
+    const handles = generate.mock.calls.map(([input]) => input.userID);
+    expect(handles.map((handle) => handle.length)).toEqual([32, 32]);
+    expect(Buffer.from(handles[0] ?? []).equals(Buffer.from(handles[1] ?? []))).toBe(false);
+    const [first, second] = users;
+    expect(first?.id).not.toBe(second?.id);
+    const accountIdBase64url = Buffer.from(PINNED.accountId, 'utf8').toString('base64url');
+    for (const [index, user] of users.entries()) {
+      expect(user.id).toBe(Buffer.from(handles[index] ?? []).toString('base64url'));
+      expect(user.id).not.toBe(accountIdBase64url);
+      expect(user.id).not.toBe(PINNED.accountId);
+      expect(Buffer.from(user.id, 'base64url').toString('utf8')).not.toBe(PINNED.accountId);
+      expect(user.name).toBe(PINNED.accountId);
+      expect(user.displayName).toBe(RECOVERY_USERNAME);
+    }
   });
 
   it('consumes earlier recovery challenges and drops an unforwarded pending recovery', async () => {

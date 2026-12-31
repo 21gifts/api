@@ -1,5 +1,6 @@
+import { canSignFondPayouts } from '@/lib/auth/roles';
 import type { Account, AuthStore } from '@/lib/auth/store';
-import type { LnurlServerConfig } from '@/lib/config';
+import { resolveFondUsername, type LnurlServerConfig } from '@/lib/config';
 import { WELCOME_GIFT_DESCRIPTION } from '@/lib/gift';
 import type { GiftStore } from '@/lib/gift-store';
 import { logEvent } from '@/lib/log';
@@ -37,18 +38,34 @@ interface WelcomeRecord {
 /** Everything that marks a paid welcome gift, read once per check or sweep. */
 interface WelcomeLedger {
   platformId: string | null;
+  fondId: string | null;
   records: readonly WelcomeRecord[];
   legacyAccountIds: ReadonlySet<string>;
+}
+
+/**
+ * The welcome recipient is an eligibility class, not a ranked permission, so
+ * this deliberately matches exactly `verified` non-platform accounts.
+ *
+ * @param account - Account role and platform flag.
+ * @returns `true` for an exactly `verified` non-platform account.
+ */
+export function isWelcomeRecipient(account: Pick<Account, 'role' | 'isPlatform'>): boolean {
+  return account.role === 'verified' && account.isPlatform !== true;
 }
 
 /** Gift store reads behind the welcome check. */
 type WelcomeGifts = Pick<GiftStore, 'listOutbound' | 'listLegacyWelcomeAccountIds'>;
 
 /**
- * Read the welcome ledger: the platform account, every welcome gift paid to a
- * wallet address ({@link WELCOME_GIFT_DESCRIPTION}, recorded under the
- * member's username), and the accounts whose legacy external address received
- * a welcome gift.
+ * Read the welcome ledger: the platform account, the configured Fond account,
+ * every welcome gift paid to a wallet address
+ * ({@link WELCOME_GIFT_DESCRIPTION}, recorded under the member's username),
+ * and the accounts whose legacy external address received a welcome gift.
+ * The Fond account is the one account that passes {@link canSignFondPayouts}
+ * for `FOND_USERNAME` (at least `fond`, not the platform account); it may be
+ * absent, and a lower-role account or the platform account holding the
+ * username does not count.
  *
  * @param accounts - Every stored account.
  * @param gifts - Outbound gift store, or `undefined` (no gift records read).
@@ -68,8 +85,11 @@ async function loadWelcomeLedger(
             paidAtMs: row.paidAt.getTime(),
           }));
   const legacy = (await gifts?.listLegacyWelcomeAccountIds?.()) ?? [];
+  const fondUsername = resolveFondUsername(process.env);
+  const fondAccount = accounts.find((account) => canSignFondPayouts(account, fondUsername));
   return {
     platformId: accounts.find((account) => account.isPlatform === true)?.id ?? null,
+    fondId: fondAccount?.id ?? null,
     records,
     legacyAccountIds: new Set(legacy),
   };
@@ -77,10 +97,11 @@ async function loadWelcomeLedger(
 
 /**
  * Whether the account already received the one-time welcome gift, whichever
- * address it went to: a platform `Welcome` reply under one of its notes, a
- * welcome gift paid to its legacy external address, or a welcome gift
- * recorded under its username at or after its wallet was verified. Before that
- * the username may have belonged to another account.
+ * address it went to: a `Welcome` reply under one of its notes authored by the
+ * platform account or by the configured Fond account, a welcome gift paid to
+ * its legacy external address, or a welcome gift recorded under its username
+ * at or after its wallet was verified. Before that the username may have
+ * belonged to another account.
  *
  * @param ledger - The welcome ledger.
  * @param messages - Forum store.
@@ -104,20 +125,26 @@ async function welcomedBefore(
   ) {
     return true;
   }
-  return (
+  if (
     ledger.platformId !== null &&
     (await messages.accountHasWelcomeGift(account.id, ledger.platformId))
+  ) {
+    return true;
+  }
+  return (
+    ledger.fondId !== null && (await messages.accountHasWelcomeGift(account.id, ledger.fondId))
   );
 }
 
 /**
- * Whether the account already received the one-time welcome gift: a platform
- * `Welcome` reply under one of its notes, a `welcome` gift paid to its legacy
- * external address, or a welcome gift with description `21gifts welcome`
- * recorded under its username at or after its wallet was verified.
+ * Whether the account already received the one-time welcome gift: a `Welcome`
+ * reply under one of its notes authored by the platform account or the
+ * configured Fond account, a `welcome` gift paid to its legacy external
+ * address, or a welcome gift with description `21gifts welcome` recorded
+ * under its username at or after its wallet was verified.
  *
- * @param args - Auth store (platform lookup), forum store, optional gift
- *   store, and the account.
+ * @param args - Auth store (platform and configured Fond account lookup),
+ *   forum store, optional gift store, and the account.
  * @returns `true` when the welcome gift was already paid.
  */
 export async function accountWelcomed(args: {
@@ -131,9 +158,9 @@ export async function accountWelcomed(args: {
 }
 
 /**
- * The welcome ping `account` is owed: a `verified` account with a receiving
- * address and a live top-level photo or video that has not received the
- * welcome gift.
+ * The welcome ping `account` is owed: an exactly `verified` non-platform
+ * account with a receiving address and a live top-level photo or video
+ * that has not received the welcome gift.
  *
  * @param ledger - The welcome ledger.
  * @param messages - Forum store.
@@ -149,7 +176,7 @@ async function welcomeOwed(
   lnurlServer: LnurlServerConfig | undefined,
 ): Promise<WelcomeSweepCandidate | 'welcomed' | null> {
   const address = receivingAddress(account, lnurlServer)?.address ?? null;
-  if (account.role !== 'verified' || address === null) {
+  if (!isWelcomeRecipient(account) || address === null) {
     return null;
   }
   const messageId = await messages.latestLiveTopLevelMediaId(account.id);
@@ -168,10 +195,10 @@ async function welcomeOwed(
 }
 
 /**
- * Every account the welcome sweep would ping now: `verified`, with a receiving
- * address (a verified wallet and the LNURL server on) and a live top-level
- * photo or video, and not welcomed before (see {@link accountWelcomed}). Reads
- * only; pings nobody. Read failures reject.
+ * Every account the welcome sweep would ping now: exactly `verified` and
+ * non-platform, with a receiving address (a verified wallet and the LNURL
+ * server on) and a live top-level photo or video, and not welcomed before (see
+ * {@link accountWelcomed}). Reads only; pings nobody. Read failures reject.
  *
  * @param args - Auth store, forum store, optional gift store, and LNURL server
  *   config.
@@ -196,19 +223,20 @@ export async function welcomeSweepCandidates(args: {
 }
 
 /**
- * Tell spend a verified account is owed the one-time welcome gift.
+ * Ping the payout signer that an eligible account is owed the one-time
+ * welcome gift.
  *
  * Pass `account` after a new top-level post, an About-me save, or a
  * verification. Omit `account` for the sweep, which pings every account
  * {@link welcomeSweepCandidates} would list, and only while `sweep.enabled`
  * is true: an omitted or off switch pings nobody, and a switch turned off
  * during a sweep stops it before its next ping. Omitted spend ping, a role
- * other than `verified`, no receiving address (no verified wallet, or the
- * LNURL server off), no photo/video, or a welcome gift already paid to the
- * account ({@link accountWelcomed}) is a no-op. The gift is once per account,
- * not once per address. A failing account or ledger read pings nobody; a
- * failing check or ping of one account skips only that account. Failures are
- * logged; does not throw.
+ * other than exactly `verified`, a platform account, no receiving address (no
+ * verified wallet, or the LNURL server off), no photo/video, or a welcome gift
+ * already paid to the account ({@link accountWelcomed}) is a no-op. The gift is
+ * once per account, not once per address. A failing account or ledger read
+ * pings nobody; a failing check or ping of one account skips only that account.
+ * Failures are logged; does not throw.
  *
  * @param args - Spend ping, forum store, auth store, optional gift store,
  *   optional LNURL server config, optionally one account, and the sweep switch.

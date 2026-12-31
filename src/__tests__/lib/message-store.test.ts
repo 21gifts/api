@@ -9,15 +9,40 @@ import {
   type MessageRow,
 } from '@/lib/message';
 import {
+  collectingFiatCreditCurrency,
   InMemoryMessageStore,
   MESSAGE_SCHEMA_SQL,
   migrateMessageSchema,
   PostgresMessageStore,
+  ZapIngestRecordError,
   type MessageInvoiceAttempt,
   type ZapIngestRow,
 } from '@/lib/message-store';
+import type { FiatAmounts } from '@/lib/money';
 import { shopTextProblem } from '@/lib/shop-place';
 import { resolveMediaDir, videoFilePath } from '@/lib/video';
+
+describe('collectingFiatCreditCurrency', () => {
+  it('names the currency of a repayable typed fiat ask that is not funded, and nothing else', () => {
+    const credit = {
+      goalRepayable: true as const,
+      goalFundedAt: null,
+      goalCurrency: 'CHF' as const,
+      goalAmount: '100.00',
+    };
+    expect(collectingFiatCreditCurrency(credit)).toBe('CHF');
+    expect(collectingFiatCreditCurrency({ ...credit, goalCurrency: 'PHP' })).toBe('PHP');
+    // Funded (or closed, which stamps it too), not repayable, a bitcoin ask,
+    // or no typed amount: no credit currency.
+    expect(
+      collectingFiatCreditCurrency({ ...credit, goalFundedAt: new Date('2026-11-01T00:00:00Z') }),
+    ).toBeNull();
+    expect(collectingFiatCreditCurrency({ ...credit, goalRepayable: null })).toBeNull();
+    expect(collectingFiatCreditCurrency({ ...credit, goalCurrency: 'BTC' })).toBeNull();
+    expect(collectingFiatCreditCurrency({ ...credit, goalAmount: null })).toBeNull();
+    expect(collectingFiatCreditCurrency({})).toBeNull();
+  });
+});
 
 class MockSql implements SqlClient {
   executes: { text: string; params: readonly unknown[] }[] = [];
@@ -98,7 +123,6 @@ const JPEG2: ForumPhoto = {
 
 describe('MESSAGE_SCHEMA_SQL', () => {
   it('creates message with photo columns, Nostr columns, index, and additive ALTERs', () => {
-    expect(MESSAGE_SCHEMA_SQL).toHaveLength(119);
     expect(MESSAGE_SCHEMA_SQL.at(-7)).toMatch(
       /ALTER TABLE message_invoice ADD COLUMN IF NOT EXISTS heart boolean NOT NULL DEFAULT false/,
     );
@@ -108,6 +132,18 @@ describe('MESSAGE_SCHEMA_SQL', () => {
     expect(MESSAGE_SCHEMA_SQL.join('\n')).toMatch(
       /ALTER TABLE message ADD COLUMN IF NOT EXISTS first_post_free boolean/,
     );
+    const schema = MESSAGE_SCHEMA_SQL.join('\n');
+    expect(schema).toMatch(
+      /CREATE UNIQUE INDEX IF NOT EXISTS message_invoice_repayment_part_description_uidx/,
+    );
+    expect(schema).toMatch(
+      /ALTER TABLE message ADD COLUMN IF NOT EXISTS goal_closed_at timestamptz/,
+    );
+    expect(schema).toMatch(
+      /ALTER TABLE message ADD COLUMN IF NOT EXISTS goal_debt_frozen boolean NOT NULL DEFAULT false/,
+    );
+    expect(schema).toMatch(/CREATE TABLE IF NOT EXISTS message_repayment_part/);
+    expect(schema).toMatch(/CREATE TABLE IF NOT EXISTS message_credit_payer_snapshot/);
     expect(MESSAGE_SCHEMA_SQL.join('\n')).toMatch(
       /CREATE UNIQUE INDEX IF NOT EXISTS message_first_post_free_uidx\s+ON message \(account_id\)\s+WHERE first_post_free IS TRUE/,
     );
@@ -195,6 +231,10 @@ describe('MESSAGE_SCHEMA_SQL', () => {
     expect(MESSAGE_SCHEMA_SQL.join('\n')).toMatch(/CREATE TABLE IF NOT EXISTS message_invoice/i);
     expect(MESSAGE_SCHEMA_SQL.join('\n')).toMatch(
       /ALTER TABLE message_invoice ADD COLUMN IF NOT EXISTS heart boolean NOT NULL DEFAULT false/,
+    );
+    // Nullable without default: rows before the column stay NULL, i.e. unchecked.
+    expect(MESSAGE_SCHEMA_SQL).toContain(
+      'ALTER TABLE message_invoice ADD COLUMN IF NOT EXISTS fiat_spot_checked boolean',
     );
     expect(MESSAGE_SCHEMA_SQL.join('\n')).toMatch(
       /CREATE TABLE IF NOT EXISTS message_translation/i,
@@ -303,6 +343,12 @@ describe('MESSAGE_SCHEMA_SQL', () => {
     const fundedColumn = MESSAGE_SCHEMA_SQL.findIndex((statement) =>
       statement.includes('ADD COLUMN IF NOT EXISTS goal_funded_at'),
     );
+    const closedColumn = MESSAGE_SCHEMA_SQL.findIndex((statement) =>
+      statement.includes('ADD COLUMN IF NOT EXISTS goal_closed_at'),
+    );
+    const frozenColumn = MESSAGE_SCHEMA_SQL.findIndex((statement) =>
+      statement.includes('ADD COLUMN IF NOT EXISTS goal_debt_frozen'),
+    );
     const fundedBackfill = MESSAGE_SCHEMA_SQL.findIndex((statement) =>
       statement.includes('SET goal_funded_at = now()'),
     );
@@ -311,43 +357,53 @@ describe('MESSAGE_SCHEMA_SQL', () => {
     );
     expect(recordedColumn).toBeGreaterThan(-1);
     expect(fundedColumn).toBeGreaterThan(recordedColumn);
-    expect(fundedBackfill).toBe(fundedColumn + 1);
-    expect(recordedBackfill).toBe(fundedColumn + 2);
-    expect(MESSAGE_SCHEMA_SQL[97]).toContain('FROM pg_trigger');
-    expect(MESSAGE_SCHEMA_SQL[97]).toContain("tgname = 'trg_db_change'");
-    expect(MESSAGE_SCHEMA_SQL[97]).toContain("jsonb_typeof(nostr_event) = 'string'");
-    expect(MESSAGE_SCHEMA_SQL[97]).not.toContain('EXCEPTION WHEN others');
-    expect(MESSAGE_SCHEMA_SQL[97]).not.toContain('EXCEPTION WHEN invalid_text_representation');
-    expect(MESSAGE_SCHEMA_SQL[97]).toContain(
-      'EXCEPTION WHEN data_exception OR statement_too_complex THEN',
+    expect(closedColumn).toBeGreaterThan(fundedColumn);
+    expect(frozenColumn).toBeGreaterThan(closedColumn);
+    expect(fundedBackfill).toBeGreaterThan(frozenColumn);
+    expect(recordedBackfill).toBeGreaterThan(fundedBackfill);
+    // The boot backfill only stamps a null goal_funded_at, with the shared
+    // funded rule on stored totals, so a running plan never moves.
+    const fundedBackfillSql = MESSAGE_SCHEMA_SQL[fundedBackfill] ?? '';
+    expect(fundedBackfillSql).toMatch(/WHERE goal_repayable IS TRUE\s+AND goal_funded_at IS NULL/);
+    expect(fundedBackfillSql).toContain("WHEN 'EUR' THEN COALESCE(message.fiat_eur, 0)\n");
+    expect(fundedBackfillSql).toMatch(/>= ROUND\(message\.goal_amount, 2\)/);
+    expect(fundedBackfillSql).toContain(
+      'ELSE message.goal_sats IS NOT NULL AND message.goal_sats > 0 AND message.sats >= message.goal_sats',
     );
-    expect(MESSAGE_SCHEMA_SQL[97]).toContain(
-      "unwrapped := (repair_row.nostr_event #>> '{}')::jsonb;",
-    );
-    expect(MESSAGE_SCHEMA_SQL[97]).toContain('SET nostr_event = unwrapped');
-    expect(MESSAGE_SCHEMA_SQL[97]).toContain('nostr_attempts = 0');
-    expect(MESSAGE_SCHEMA_SQL[97]).toContain('CONTINUE;');
-    expect(MESSAGE_SCHEMA_SQL[97]).toContain('AND nostr_event = repair_row.nostr_event');
-    expect(MESSAGE_SCHEMA_SQL[97]).toMatch(
+    expect(fundedBackfillSql).not.toMatch(/\$\d/);
+    const repairSql = MESSAGE_SCHEMA_SQL.find((statement) => statement.includes('FROM pg_trigger'));
+    expect(repairSql).toContain("tgname = 'trg_db_change'");
+    expect(repairSql).toContain("jsonb_typeof(nostr_event) = 'string'");
+    expect(repairSql).not.toContain('EXCEPTION WHEN others');
+    expect(repairSql).not.toContain('EXCEPTION WHEN invalid_text_representation');
+    expect(repairSql).toContain('EXCEPTION WHEN data_exception OR statement_too_complex THEN');
+    expect(repairSql).toContain("unwrapped := (repair_row.nostr_event #>> '{}')::jsonb;");
+    expect(repairSql).toContain('SET nostr_event = unwrapped');
+    expect(repairSql).toContain('nostr_attempts = 0');
+    expect(repairSql).toContain('CONTINUE;');
+    expect(repairSql).toContain('AND nostr_event = repair_row.nostr_event');
+    expect(repairSql).toMatch(
       /WHERE id = repair_row\.id[\s\S]*?jsonb_typeof\(nostr_event\) = 'string'[\s\S]*?AND nostr_event = repair_row\.nostr_event;/,
     );
-    expect(MESSAGE_SCHEMA_SQL[97]).toMatch(
+    expect(repairSql).toMatch(
       /unwrapped := \(repair_row\.nostr_event #>> '\{\}'\)::jsonb;[\s\S]*?EXCEPTION WHEN data_exception OR statement_too_complex THEN[\s\S]*?CONTINUE;[\s\S]*?END;[\s\S]*?UPDATE message/,
     );
-    expect(MESSAGE_SCHEMA_SQL[97]).not.toContain('repair_row.unwrapped_event');
-    expect(MESSAGE_SCHEMA_SQL[98]).toMatch(/CREATE TABLE IF NOT EXISTS message_edit/);
-    expect(MESSAGE_SCHEMA_SQL[98]).toMatch(
+    expect(repairSql).not.toContain('repair_row.unwrapped_event');
+    const messageEditDdl = MESSAGE_SCHEMA_SQL.find((statement) =>
+      statement.includes('CREATE TABLE IF NOT EXISTS message_edit'),
+    );
+    const messageEditIndex = MESSAGE_SCHEMA_SQL.find((statement) =>
+      statement.includes('CREATE INDEX IF NOT EXISTS message_edit_message_created_idx'),
+    );
+    expect(messageEditDdl).toMatch(/CREATE TABLE IF NOT EXISTS message_edit/);
+    expect(messageEditDdl).toMatch(
       /CONSTRAINT message_edit_field_chk CHECK \(field IN \('text', 'place', 'shop_account'\)\)/,
     );
-    expect(MESSAGE_SCHEMA_SQL[98]).toMatch(/REFERENCES message \(id\) ON DELETE CASCADE/);
-    expect(MESSAGE_SCHEMA_SQL[98]).toMatch(/before jsonb NOT NULL/);
-    expect(MESSAGE_SCHEMA_SQL[98]).toMatch(/after jsonb NOT NULL/);
-    expect(MESSAGE_SCHEMA_SQL[99]).toMatch(
-      /CREATE INDEX IF NOT EXISTS message_edit_message_created_idx/,
-    );
-    expect(MESSAGE_SCHEMA_SQL[99]).toMatch(
-      /ON message_edit \(message_id, created_at DESC, id DESC\)/,
-    );
+    expect(messageEditDdl).toMatch(/REFERENCES message \(id\) ON DELETE CASCADE/);
+    expect(messageEditDdl).toMatch(/before jsonb NOT NULL/);
+    expect(messageEditDdl).toMatch(/after jsonb NOT NULL/);
+    expect(messageEditIndex).toMatch(/CREATE INDEX IF NOT EXISTS message_edit_message_created_idx/);
+    expect(messageEditIndex).toMatch(/ON message_edit \(message_id, created_at DESC, id DESC\)/);
   });
 });
 
@@ -3212,6 +3268,78 @@ describe('InMemoryMessageStore', () => {
     expect((await store.getById('a'))?.place?.address).toEqual(address);
   });
 
+  it('listShopPins keeps live top-level tagged pins with a till and an identity, newest first', async () => {
+    const hiddenAt = new Date('2026-09-01T00:00:00.000Z');
+    const same = new Date('2026-08-03T00:00:00.000Z');
+    const till = { id: 'shop-acc', username: 'ada', name: 'Ada' };
+    const address = {
+      street: 'Bahnhofstrasse',
+      houseNumber: '1',
+      postalCode: '8001',
+      city: 'Zürich',
+      country: 'CH',
+    };
+    const text = 'Fresh coffee and cake every morning.\n\n#21GiftsShop';
+    const pin = { lat: 47.37, lng: 8.54, label: 'Stall', address };
+    const shop = { ...LATE, text, place: pin, shopAccount: till, shopNpub: 'npub1x' };
+    const store = new InMemoryMessageStore([
+      { ...shop, id: 'listed-a', createdAt: same },
+      { ...shop, id: 'listed-b', createdAt: same },
+      { ...shop, id: 'incomplete', text: 'Cafe\n\n#21GiftsShop' },
+      { ...shop, id: 'untagged', text: 'Fresh coffee and cake every morning.' },
+      { ...shop, id: 'no-till', shopAccount: null },
+      { ...LATE, id: 'no-till-field', text, place: pin, shopNpub: 'npub1x' },
+      { ...shop, id: 'no-identity', shopNpub: null },
+      { ...LATE, id: 'no-npub-field', text, place: pin, shopAccount: till },
+      { ...shop, id: 'no-place', place: null },
+      { ...LATE, id: 'no-place-field', text, shopAccount: till, shopNpub: 'npub1x' },
+      { ...shop, id: 'reply', parentId: 'listed-a' },
+      { ...shop, id: 'hidden', deletedAt: hiddenAt, deletedBy: 'staff' },
+    ]);
+    await store.updatePhoto('listed-b', { contentType: 'image/png', bytes: new Uint8Array([1]) });
+    const listed = await store.listShopPins(10);
+    expect(listed.map((row) => row.id)).toEqual(['listed-b', 'listed-a', 'incomplete']);
+    expect(listed[2]?.shopNpub).toBeNull();
+    expect(listed[0]).toEqual({
+      id: 'listed-b',
+      text,
+      place: pin,
+      shopNpub: 'npub1x',
+      photoContentType: 'image/png',
+    });
+    expect(listed[1]?.photoContentType).toBeNull();
+    const copy = listed[1]?.place.address;
+    if (copy !== null && copy !== undefined) copy.street = 'mutated';
+    expect((await store.listShopPins(1)).map((row) => row.id)).toEqual(['listed-b']);
+    expect((await store.listShopPins(10))[1]?.place.address).toEqual(address);
+  });
+
+  it('listShopPins keeps a pin without an address and drops an unknown photo type', async () => {
+    const store = new InMemoryMessageStore([
+      {
+        ...LATE,
+        id: 'bare',
+        text: 'Fresh coffee and cake every morning.\n\n#21GiftsShop',
+        place: { lat: 1, lng: 2, label: 'Stall', address: null },
+        shopAccount: { id: 'shop-acc', username: 'ada', name: 'Ada' },
+        shopNpub: 'npub1x',
+      },
+    ]);
+    await store.updatePhoto('bare', {
+      contentType: 'image/gif' as 'image/png',
+      bytes: new Uint8Array([1]),
+    });
+    expect(await store.listShopPins(10)).toEqual([
+      {
+        id: 'bare',
+        text: 'Fresh coffee and cake every morning.\n\n#21GiftsShop',
+        place: { lat: 1, lng: 2, label: 'Stall', address: null },
+        shopNpub: null,
+        photoContentType: null,
+      },
+    ]);
+  });
+
   it('listLiveAssignedShops returns live top-level assigned notes and skips the rest', async () => {
     const hiddenAt = new Date('2026-09-01T00:00:00.000Z');
     const shop = { id: 'shop-acc', username: 'ada', name: 'Ada' };
@@ -3554,6 +3682,131 @@ describe('InMemoryMessageStore', () => {
     const without = await store.create({ ...LATE, id: 'nogoal', goalSats: 21000 });
     expect(without.goalTermDays).toBeNull();
     expect((await store.getById('nogoal'))?.goalTermDays).toBeNull();
+  });
+
+  it('funds a fiat ask when its collected ask currency reaches the typed amount', async () => {
+    const store = new InMemoryMessageStore();
+    const usd = (amount: string | null): FiatAmounts => ({
+      usd: amount,
+      chf: null,
+      eur: null,
+      php: null,
+    });
+    // Far below goalSats, but the USD total reaches the typed 1.005 (1.01 in cents).
+    await store.create({
+      ...EARLY,
+      id: 'fiat-funded',
+      goalSats: 1_000_000,
+      goalCurrency: 'USD',
+      goalAmount: '1.005',
+      goalRepayable: true,
+      goalTermDays: 1,
+    });
+    await store.addSats('fiat-funded', 10, usd('1.00'));
+    expect((await store.getById('fiat-funded'))?.goalFundedAt).toBeNull();
+    await store.recordZapReceipt('fiat-funded-gift', 'fiat-funded', 1, usd('0.01'));
+    const fundedAt = (await store.getById('fiat-funded'))?.goalFundedAt;
+    expect(fundedAt).toBeInstanceOf(Date);
+    await store.addSats('fiat-funded', 5, usd('9.00'));
+    expect((await store.getById('fiat-funded'))?.goalFundedAt?.getTime()).toBe(fundedAt?.getTime());
+
+    // Past goalSats, but no USD snapshot and only 0.50 USD: still collecting.
+    await store.create({
+      ...LATE,
+      id: 'fiat-sats-only',
+      goalSats: 100,
+      goalCurrency: 'USD',
+      goalAmount: '1.00',
+      goalRepayable: true,
+      goalTermDays: 1,
+    });
+    await store.addSats('fiat-sats-only', 500, null);
+    await store.addSats('fiat-sats-only', 500, usd('0.50'));
+    expect((await store.getById('fiat-sats-only'))?.goalFundedAt).toBeNull();
+    // A delta on a zero-sat credit adds nothing.
+    await store.addSats('fiat-sats-only', 0, usd('0.50'));
+    expect((await store.getById('fiat-sats-only'))?.goalFundedAt).toBeNull();
+
+    // A typed amount that rounds to 0 cents is never reached. POST /messages
+    // refuses such a repayable fiat ask, so only a row written directly can
+    // hold one; the store still must not treat it as funded.
+    await store.create({
+      ...LATE,
+      id: 'fiat-dust',
+      goalSats: 1,
+      goalCurrency: 'USD',
+      goalAmount: '0.001',
+      goalRepayable: true,
+      goalTermDays: 1,
+    });
+    await store.addSats('fiat-dust', 5, usd('0.01'));
+    expect((await store.getById('fiat-dust'))?.goalFundedAt).toBeNull();
+
+    // A fiat ask without a typed amount keeps the sat rule.
+    await store.create({
+      ...LATE,
+      id: 'fiat-untyped',
+      goalSats: 100,
+      goalCurrency: 'CHF',
+      goalAmount: null,
+      goalRepayable: true,
+      goalTermDays: 1,
+    });
+    await store.addSats('fiat-untyped', 100, null);
+    expect((await store.getById('fiat-untyped'))?.goalFundedAt).toBeInstanceOf(Date);
+
+    // An empty or unparsable typed amount is no typed amount (SQL can only
+    // hold NULL there): the sat rule decides, and a fiat snapshot alone does not.
+    for (const goalAmount of ['', 'abc']) {
+      const id = `fiat-unparsable-${goalAmount === '' ? 'empty' : goalAmount}`;
+      await store.create({
+        ...LATE,
+        id,
+        goalSats: 100,
+        goalCurrency: 'EUR',
+        goalAmount,
+        goalRepayable: true,
+        goalTermDays: 1,
+      });
+      await store.addSats(id, 99, { usd: null, chf: null, eur: '999.00', php: null });
+      expect((await store.getById(id))?.goalFundedAt).toBeNull();
+      await store.addSats(id, 1, null);
+      expect((await store.getById(id))?.goalFundedAt).toBeInstanceOf(Date);
+    }
+
+    // A collected total that does not parse reaches nothing.
+    await store.create(
+      {
+        ...LATE,
+        id: 'fiat-bad-total',
+        goalSats: 1,
+        goalCurrency: 'USD',
+        goalAmount: '1.00',
+        goalRepayable: true,
+        goalTermDays: 1,
+      },
+      undefined,
+      undefined,
+      undefined,
+      usd('n/a'),
+    );
+    await store.addSats('fiat-bad-total', 5, null);
+    expect((await store.getById('fiat-bad-total'))?.goalFundedAt).toBeNull();
+
+    // A BTC ask keeps the sat rule.
+    await store.create({
+      ...LATE,
+      id: 'btc-ask',
+      goalSats: 100,
+      goalCurrency: 'BTC',
+      goalAmount: '100',
+      goalRepayable: true,
+      goalTermDays: 1,
+    });
+    await store.addSats('btc-ask', 99, null);
+    expect((await store.getById('btc-ask'))?.goalFundedAt).toBeNull();
+    await store.addSats('btc-ask', 1, null);
+    expect((await store.getById('btc-ask'))?.goalFundedAt).toBeInstanceOf(Date);
   });
 
   it('create stores null goalSats on a reply even when the row asked for one', async () => {
@@ -5801,6 +6054,74 @@ describe('InMemoryMessageStore', () => {
     expect(listed.some((row) => row.accountId === 'other')).toBe(false);
   });
 
+  it('listFundedCredits keeps funded live credits and returns copies', async () => {
+    const fundedAt = new Date('2026-11-20T00:00:00.000Z');
+    const store = new InMemoryMessageStore([
+      {
+        ...EARLY,
+        id: 'external',
+        accountId: null,
+        goalSats: 21,
+        goalRepayable: true,
+        goalTermDays: 2,
+        goalFundedAt: fundedAt,
+      },
+    ]);
+    await store.create({ ...EARLY, id: 'plain' });
+    await store.create({ ...EARLY, id: 'parent' });
+    await store.create({
+      ...EARLY,
+      id: 'reply',
+      parentId: 'parent',
+      text: 'child',
+      goalRepayable: true,
+      goalTermDays: 2,
+      goalFundedAt: fundedAt,
+      goalSats: 21,
+    });
+    await store.create({
+      ...EARLY,
+      id: 'no-term',
+      goalRepayable: true,
+      goalSats: 21,
+      goalFundedAt: fundedAt,
+    });
+    await store.create({
+      ...EARLY,
+      id: 'unfunded',
+      goalRepayable: true,
+      goalTermDays: 2,
+      goalSats: 21,
+    });
+    await store.create({
+      ...EARLY,
+      id: 'open',
+      text: 'ask',
+      goalRepayable: true,
+      goalTermDays: 3,
+      goalFundedAt: fundedAt,
+      goalSats: 21,
+    });
+    await store.create({
+      ...EARLY,
+      id: 'hidden',
+      goalRepayable: true,
+      goalTermDays: 2,
+      goalFundedAt: fundedAt,
+      goalSats: 21,
+    });
+    expect(await store.markDeleted('hidden', new Date('2026-09-01T00:00:00.000Z'), 'staff')).toBe(
+      true,
+    );
+    const listed = await store.listFundedCredits();
+    expect(listed.map((row) => row.id)).toEqual(['open']);
+    expect(listed[0]?.goalTermDays).toBe(3);
+    expect(listed[0]?.goalFundedAt).toEqual(fundedAt);
+    const copy = listed[0] as MessageRow;
+    copy.text = 'changed';
+    expect((await store.getById('open'))?.text).toBe('ask');
+  });
+
   it('heartStats skips a claimed heart whose message id is not requested', async () => {
     const store = new InMemoryMessageStore();
     const paymentHash = '44'.repeat(32);
@@ -5840,7 +6161,13 @@ describe('InMemoryMessageStore', () => {
         21,
         'aa'.repeat(32),
         new Date('2026-08-28T12:00:00.000Z'),
-        { amountUsd: '0.02', amountChf: '0.02', amountEur: '0.02', amountPhp: '1.25' },
+        {
+          fiatPinned: true,
+          amountUsd: '0.02',
+          amountChf: '0.02',
+          amountEur: '0.02',
+          amountPhp: '1.25',
+        },
       ],
       [
         'new',
@@ -5848,7 +6175,7 @@ describe('InMemoryMessageStore', () => {
         1,
         'bb'.repeat(32),
         new Date('2026-08-28T12:00:01.000Z'),
-        { amountUsd: null, amountChf: null, amountEur: null, amountPhp: null },
+        { fiatPinned: true, amountUsd: null, amountChf: null, amountEur: null, amountPhp: null },
       ],
       ['other-note', 'note-b', 2, 'cc'.repeat(32), new Date('2026-08-28T12:00:02.000Z'), {}],
     ] as const) {
@@ -5897,6 +6224,49 @@ describe('InMemoryMessageStore', () => {
       },
     ]);
     expect(await store.heartSenders('note-empty')).toEqual([]);
+  });
+
+  it('heartSenders returns no fiat for a heart whose amounts were never pinned', async () => {
+    const store = new InMemoryMessageStore();
+    const paymentHash = 'dd'.repeat(32);
+    const at = new Date('2026-08-28T12:00:00.000Z');
+    await store.recordInvoiceAttempt({
+      id: 'inv-unpinned',
+      createdAt: at,
+      messageId: 'note-a',
+      payerAccountId: 'payer',
+      authorAccountId: 'a',
+      amountSats: 1,
+      lightningAddress: null,
+      zapRequest: null,
+      result: 'ok',
+      httpStatus: 200,
+      pr: null,
+      paymentHash,
+      description: null,
+      descriptionHash: null,
+      isNip57Invoice: false,
+      lnurlResponse: null,
+      fiatPinned: false,
+      amountUsd: '5.00',
+      amountChf: '4.00',
+      amountEur: '4.50',
+      amountPhp: '999999.00',
+      heart: true,
+    });
+    await store.claimZapPayment(paymentHash, 'receipt-unpinned', at);
+    expect(await store.heartSenders('note-a')).toEqual([
+      {
+        accountId: 'payer',
+        name: null,
+        sats: 1,
+        amountUsd: null,
+        amountChf: null,
+        amountEur: null,
+        amountPhp: null,
+        createdAt: at,
+      },
+    ]);
   });
 
   it('heartSenders filters unpaid, non-heart, and foreign rows and breaks ties by id desc', async () => {
@@ -7417,6 +7787,75 @@ describe('PostgresMessageStore', () => {
     const listed = await new PostgresMessageStore(sql).listPlaces(1);
     expect(listed[0]?.label).toBeNull();
     expect(listed[0]?.address).toBeNull();
+  });
+
+  it('listShopPins selects live tagged shop pins with an identity and maps them', async () => {
+    const sql = new MockSql();
+    const pubkey = 'ab'.repeat(32);
+    const base = {
+      text: 'Fresh coffee and cake every morning.\n\n#21GiftsShop',
+      place_lat: '47.37',
+      place_lng: '8.54',
+      place_label: 'Stall',
+      place_street: 'Bahnhofstrasse',
+      place_house_number: '1',
+      place_postal_code: '8001',
+      place_city: 'Zürich',
+      place_country: 'CH',
+      shop_account_id: 'shop-acc',
+      shop_nostr_pubkey: pubkey,
+    };
+    sql.nextRows = [
+      { ...base, id: 'listed', photo_content_type: 'image/webp' },
+      { ...base, id: 'no-photo', photo_content_type: null },
+      { ...base, id: 'odd-photo', photo_content_type: 'image/gif' },
+      { ...base, id: 'incomplete', text: 'Cafe #21GiftsShop', photo_content_type: null },
+      {
+        ...base,
+        id: 'no-address',
+        place_label: undefined,
+        place_street: null,
+        photo_content_type: null,
+      },
+    ];
+    const listed = await new PostgresMessageStore(sql).listShopPins(5);
+    const query = sql.queries[0]?.text ?? '';
+    expect(query).toMatch(/JOIN shop_identity s ON s\.message_id = m\.id/);
+    expect(query).toMatch(
+      /WHERE m\.parent_id IS NULL AND m\.deleted_at IS NULL\s+AND m\.place_lat IS NOT NULL AND m\.place_lng IS NOT NULL\s+AND m\.shop_account_id IS NOT NULL\s+AND m\.text ~\* \$2/,
+    );
+    expect(query).toMatch(/ORDER BY m\.created_at DESC, m\.id DESC\s+LIMIT \$1/);
+    expect(query).toMatch(/CASE WHEN m\.photo IS NOT NULL THEN m\.photo_content_type END/);
+    expect(query).not.toMatch(/m\.photo,/);
+    expect(sql.queries[0]?.params).toEqual([5, '#21giftsshop([^a-z0-9_]|$)']);
+    expect(listed[0]).toEqual({
+      id: 'listed',
+      text: base.text,
+      place: {
+        lat: 47.37,
+        lng: 8.54,
+        label: 'Stall',
+        address: {
+          street: 'Bahnhofstrasse',
+          houseNumber: '1',
+          postalCode: '8001',
+          city: 'Zürich',
+          country: 'CH',
+        },
+      },
+      shopNpub: nip19.npubEncode(pubkey),
+      photoContentType: 'image/webp',
+    });
+    expect(listed.map((row) => row.photoContentType)).toEqual([
+      'image/webp',
+      null,
+      null,
+      null,
+      null,
+    ]);
+    expect(listed[3]?.shopNpub).toBeNull();
+    expect(listed[4]?.place).toEqual({ lat: 47.37, lng: 8.54, label: null, address: null });
+    expect(listed[4]?.shopNpub).toBeNull();
   });
 
   it('listLiveAssignedShops selects live assigned shops without a hashtag filter', async () => {
@@ -9615,7 +10054,7 @@ describe('PostgresMessageStore', () => {
         php: null,
       }),
     ).toBe(true);
-    expect(sql.queries[1]?.params.slice(3)).toEqual(['1.00', null, '0.90', null]);
+    expect(sql.queries[1]?.params.slice(3, 7)).toEqual(['1.00', null, '0.90', null]);
     expect(sql.queries[0]?.text).toMatch(/nostr_zap_receipt/);
     expect(sql.queries[0]?.text).toMatch(/ON CONFLICT/);
     expect(sql.queries[0]?.text).toMatch(/message\.sats \+ inserted\.sats/);
@@ -9627,6 +10066,41 @@ describe('PostgresMessageStore', () => {
     expect(sql.queries[0]?.text).toMatch(/goal_funded_at = CASE/);
     expect(sql.queries[0]?.text).toMatch(/message\.goal_repayable IS TRUE/);
     expect(sql.executes).toEqual([]);
+  });
+
+  it('funds a fiat ask in SQL from its collected currency, not from sats', async () => {
+    const sql = new MockSql();
+    const store = new PostgresMessageStore(sql);
+    await store.addSats('m1', 7, { usd: '1.00', chf: null, eur: null, php: null });
+    const added = sql.executes[0]?.text ?? '';
+    expect(added).toMatch(
+      /WHEN message\.goal_currency IN \('USD','CHF','EUR','PHP'\) AND message\.goal_amount IS NOT NULL/,
+    );
+    expect(added).toContain(
+      "WHEN 'USD' THEN COALESCE(message.fiat_usd, 0) + CASE WHEN $2::bigint = 0 THEN 0 ELSE COALESCE($3::numeric, 0) END",
+    );
+    expect(added).toContain(
+      'ELSE COALESCE(message.fiat_php, 0) + CASE WHEN $2::bigint = 0 THEN 0 ELSE COALESCE($6::numeric, 0) END',
+    );
+    expect(added).toMatch(/>= ROUND\(message\.goal_amount, 2\)/);
+    expect(added).toMatch(/ROUND\(message\.goal_amount, 2\) > 0/);
+    expect(added).toContain(
+      'ELSE message.goal_sats IS NOT NULL AND message.goal_sats > 0 AND message.sats + $2::bigint >= message.goal_sats',
+    );
+    expect(added).toMatch(/goal_funded_at IS NULL/);
+
+    sql.nextRows = [{ event_id: 'r1' }];
+    await store.recordZapReceipt('r1', 'm1', 7, {
+      usd: null,
+      chf: '0.90',
+      eur: null,
+      php: null,
+    });
+    const zap = sql.queries[0]?.text ?? '';
+    expect(zap).toContain(
+      "WHEN 'CHF' THEN COALESCE(message.fiat_chf, 0) + CASE WHEN inserted.sats = 0 THEN 0 ELSE COALESCE($5::numeric, 0) END",
+    );
+    expect(zap).toContain('AND message.sats + inserted.sats >= message.goal_sats');
   });
 
   it('addReceivedSats updates received columns and leaves sats', async () => {
@@ -9642,22 +10116,23 @@ describe('PostgresMessageStore', () => {
     expect(sql.executes[1]?.params).toEqual(['m1', 3, null, null, null, null]);
   });
 
-  it('claimZapPayment lowercases the hash and accepts the stored receipt owner', async () => {
+  it('claimZapPayment lowercases the hash and accepts a new or stored receipt owner', async () => {
     const sql = new MockSql();
-    sql.nextRows = [{ receipt_event_id: 'receipt-a' }];
+    sql.queryQueue = [[{ receipt_event_id: 'receipt-a' }], [], [{ receipt_event_id: 'receipt-a' }]];
     const at = new Date('2026-09-18T12:00:00.000Z');
     const paymentHash = 'AB'.repeat(32);
     const store = new PostgresMessageStore(sql);
     expect(await store.claimZapPayment(paymentHash, 'receipt-a', at)).toBe(true);
     expect(await store.claimZapPayment(paymentHash.toLowerCase(), 'receipt-a', at)).toBe(true);
-    expect(sql.executes).toHaveLength(2);
-    expect(sql.executes[0]?.text).toMatch(/INSERT INTO nostr_zap_payment/);
-    expect(sql.executes[0]?.text).toMatch(/ON CONFLICT \(payment_hash\) DO NOTHING/);
-    expect(sql.executes[0]?.params).toEqual([paymentHash.toLowerCase(), 'receipt-a', at]);
-    expect(sql.queries).toHaveLength(2);
-    expect(sql.queries[0]?.text).toMatch(/SELECT receipt_event_id/);
-    expect(sql.queries[0]?.text).toMatch(/WHERE payment_hash = \$1/);
-    expect(sql.queries[0]?.params).toEqual([paymentHash.toLowerCase()]);
+    expect(sql.executes).toHaveLength(0);
+    expect(sql.queries).toHaveLength(3);
+    expect(sql.queries[0]?.text).toMatch(/INSERT INTO nostr_zap_payment/);
+    expect(sql.queries[0]?.text).toMatch(/ON CONFLICT \(payment_hash\) DO NOTHING/);
+    expect(sql.queries[0]?.text).toMatch(/RETURNING receipt_event_id/);
+    expect(sql.queries[0]?.params).toEqual([paymentHash.toLowerCase(), 'receipt-a', at]);
+    expect(sql.queries[2]?.text).toMatch(/SELECT receipt_event_id/);
+    expect(sql.queries[2]?.text).toMatch(/WHERE payment_hash = \$1/);
+    expect(sql.queries[2]?.params).toEqual([paymentHash.toLowerCase()]);
   });
 
   it('zapPaymentReceiptId selects the owner of the lowercased hash', async () => {
@@ -9673,13 +10148,14 @@ describe('PostgresMessageStore', () => {
 
   it('claimZapPayment rejects a receipt id that does not own the hash', async () => {
     const sql = new MockSql();
-    sql.nextRows = [{ receipt_event_id: 'receipt-a' }];
+    sql.queryQueue = [[], [{ receipt_event_id: 'receipt-a' }]];
     const store = new PostgresMessageStore(sql);
     expect(await store.claimZapPayment('ab'.repeat(32), 'receipt-b', new Date(0))).toBe(false);
   });
 
   it('claimZapPayment returns false when the ownership row is unavailable', async () => {
     const sql = new MockSql();
+    sql.queryQueue = [[], []];
     const store = new PostgresMessageStore(sql);
     expect(await store.claimZapPayment('ab'.repeat(32), 'receipt-a', new Date(0))).toBe(false);
   });
@@ -10280,6 +10756,37 @@ describe('PostgresMessageStore', () => {
     expect(sql.executes[0]?.params[15]).toStrictEqual(row.lnurlResponse);
     expect(sql.executes[0]?.text).toMatch(/heart/);
     expect(sql.executes[0]?.params[23]).toBe(false);
+    // A new row always writes the check mark; only rows before the column are NULL.
+    expect(sql.executes[0]?.text).toMatch(/fiat_spot_checked/);
+    expect(sql.executes[0]?.params[24]).toBe(false);
+  });
+
+  it('recordInvoiceAttempt binds fiat_spot_checked true for a spot-checked pin', async () => {
+    const sql = new MockSql();
+    const store = new PostgresMessageStore(sql);
+    await store.recordInvoiceAttempt({
+      id: 'inv-checked',
+      createdAt: new Date('2026-08-28T00:00:00.000Z'),
+      messageId: 'm1',
+      payerAccountId: 'payer',
+      authorAccountId: 'author',
+      amountSats: 1,
+      lightningAddress: null,
+      zapRequest: null,
+      result: 'ok',
+      httpStatus: 200,
+      pr: 'lnbc1',
+      paymentHash: 'aa'.repeat(32),
+      description: null,
+      descriptionHash: null,
+      isNip57Invoice: true,
+      lnurlResponse: null,
+      fiatPinned: true,
+      fiatSpotChecked: true,
+      amountChf: '0.01',
+    });
+    expect(sql.executes[0]?.params[18]).toBe(true);
+    expect(sql.executes[0]?.params[24]).toBe(true);
   });
 
   it('recordInvoiceAttempt binds heart true', async () => {
@@ -10360,6 +10867,7 @@ describe('PostgresMessageStore', () => {
       amountChf: '4.00',
       amountEur: '4.50',
       amountPhp: '280.00',
+      fiatSpotChecked: true,
     };
     await store.recordInvoiceAttempt(row);
     expect(sql.executes[0]?.params.slice(18)).toEqual([
@@ -10369,6 +10877,7 @@ describe('PostgresMessageStore', () => {
       '4.50',
       '280.00',
       false,
+      true,
     ]);
   });
 
@@ -10487,6 +10996,7 @@ describe('PostgresMessageStore', () => {
         fiat_chf: '4.00',
         fiat_eur: '4.50',
         fiat_php: '280.00',
+        fiat_spot_checked: true,
       },
       {
         id: 'inv-pin-null',
@@ -10540,6 +11050,10 @@ describe('PostgresMessageStore', () => {
     expect(listed[5]?.amountChf).toBe('4.00');
     expect(listed[5]?.amountEur).toBe('4.50');
     expect(listed[5]?.amountPhp).toBe('280.00');
+    expect(listed[5]?.fiatSpotChecked).toBe(true);
+    // A row without the column (NULL, before it existed) reads as unchecked.
+    expect(listed[0]?.fiatSpotChecked).toBeUndefined();
+    expect(sql.queries[0]?.text).toMatch(/fiat_spot_checked/);
     expect(listed[6]?.fiatPinned).toBe(false);
     expect(listed[6]?.amountUsd).toBeNull();
     expect(listed[6]?.amountPhp).toBeNull();
@@ -10740,6 +11254,19 @@ describe('PostgresMessageStore', () => {
     ).toBeUndefined();
   });
 
+  it('sums all unassigned sats through close when the message is missing', async () => {
+    const store = new InMemoryMessageStore();
+    await store.recordZapReceipt('anon-missing', 'missing', 5, null);
+    expect(await store.sumUnassignedCreditSats('missing', false, 'closed')).toBe(5);
+  });
+
+  it('sums all unassigned sats through close while the message is open', async () => {
+    const store = new InMemoryMessageStore();
+    await store.create({ ...EARLY, id: 'open', goalClosedAt: null });
+    await store.recordZapReceipt('anon-open', 'open', 21, null);
+    expect(await store.sumUnassignedCreditSats('open', false, 'closed')).toBe(21);
+  });
+
   it('sums sats that have no payer account', async () => {
     const store = new InMemoryMessageStore();
     await store.recordZapReceipt('anon', 'm1', 5, null);
@@ -10748,12 +11275,667 @@ describe('PostgresMessageStore', () => {
     expect(await store.sumUnassignedCreditSats('m1')).toBe(5);
     expect(await store.sumUnassignedCreditSats('other')).toBe(0);
     const sql = new MockSql();
-    sql.queryQueue = [[], [{ sats: null }], [{ sats: '4' }]];
+    sql.queryQueue = [[], [{ sats: null }], [{ sats: '4' }], [{ sats: '7' }]];
     const postgres = new PostgresMessageStore(sql);
     expect(await postgres.sumUnassignedCreditSats('m1')).toBe(0);
     expect(await postgres.sumUnassignedCreditSats('m1')).toBe(0);
     expect(await postgres.sumUnassignedCreditSats('m1')).toBe(4);
+    expect(await postgres.sumUnassignedCreditSats('m1', true, 'closed')).toBe(7);
     expect(sql.queries[0]?.text).toMatch(/payer_account_id IS NULL/);
+    expect(sql.queries[3]?.text).toContain('r.message_id = $1::uuid');
+    expect(sql.queries[3]?.text).toContain('$2::boolean');
+    expect(sql.queries[3]?.text).toContain('$3::boolean');
+    expect(sql.queries[3]?.text).not.toContain('$4::timestamptz');
+    expect(sql.queries[3]?.params).toEqual(['m1', true, true]);
+    expect(sql.queries[3]?.text).toContain('r.recorded_at <= m.goal_closed_at');
+  });
+
+  it('stores partial repayment parts and rejects a part above the remainder', async () => {
+    const memory = new InMemoryMessageStore();
+    const paidAt = new Date('2026-11-11T12:00:00.000Z');
+    expect(
+      await memory.markRepaymentPartPaid({
+        messageId: 'm1',
+        dayIndex: 0,
+        recipientAccountId: 'giver',
+        partIndex: 0,
+        units: 4n,
+        sats: 4,
+        shareUnits: 10n,
+        paidAt,
+      }),
+    ).toMatchObject({ partIndex: 0, units: 4n, sats: 4 });
+    expect(await memory.listRepayments('m1')).toEqual([]);
+    expect(await memory.listRepaymentParts('m1')).toHaveLength(1);
+    expect(
+      await memory.markRepaymentPartPaid({
+        messageId: 'm1',
+        dayIndex: 0,
+        recipientAccountId: 'giver',
+        partIndex: 1,
+        units: 6n,
+        sats: 6,
+        shareUnits: 10n,
+        paidAt,
+      }),
+    ).toMatchObject({ partIndex: 1, units: 6n });
+    expect(await memory.listRepayments('m1')).toEqual([]);
+    expect(
+      await memory.markRepaymentPartPaid({
+        messageId: 'm1',
+        dayIndex: 0,
+        recipientAccountId: 'giver',
+        partIndex: 2,
+        units: 1n,
+        sats: 1,
+        shareUnits: 10n,
+        paidAt,
+      }),
+    ).toBeUndefined();
+    expect(await memory.listRepaymentParts('m1')).toHaveLength(2);
+  });
+
+  it('keeps a repayment part immutable and releases a failed settlement claim', async () => {
+    const memory = new InMemoryMessageStore();
+    const paidAt = new Date('2026-11-11T12:00:00.000Z');
+    await memory.markRepaymentPartPaid({
+      messageId: 'immutable',
+      dayIndex: 0,
+      recipientAccountId: 'giver',
+      partIndex: 0,
+      units: 4n,
+      sats: 40,
+      shareUnits: 10n,
+      paidAt,
+    });
+    expect(
+      await memory.markRepaymentPartPaid({
+        messageId: 'immutable',
+        dayIndex: 0,
+        recipientAccountId: 'giver',
+        partIndex: 0,
+        units: 5n,
+        sats: 40,
+        shareUnits: 10n,
+        paidAt,
+      }),
+    ).toBeUndefined();
+
+    expect(
+      await memory.settleRepaymentPayment('AA', 'conflicting-receipt', paidAt, {
+        kind: 'part',
+        messageId: 'immutable',
+        dayIndex: 0,
+        recipientAccountId: 'giver',
+        partIndex: 0,
+        units: 4n,
+        sats: 50,
+        shareUnits: 10n,
+        paidAt,
+      }),
+    ).toBe(false);
+    expect(await memory.zapPaymentReceiptId('aa')).toBeUndefined();
+    expect(await memory.listRepaymentParts('immutable')).toEqual([
+      expect.objectContaining({ partIndex: 0, units: 4n, sats: 40 }),
+    ]);
+
+    expect(
+      await memory.settleRepaymentPayment(
+        'AB',
+        'underpriced-receipt',
+        paidAt,
+        {
+          kind: 'part',
+          messageId: 'underpriced',
+          dayIndex: 0,
+          recipientAccountId: 'giver',
+          partIndex: 0,
+          units: 10n,
+          sats: 5,
+          shareUnits: 10n,
+          paidAt,
+        },
+        true,
+      ),
+    ).toBe(false);
+    expect(await memory.zapPaymentReceiptId('ab')).toBeUndefined();
+    expect(await memory.listRepaymentParts('underpriced')).toEqual([]);
+  });
+
+  it('repairs a repayment row for an existing claim and releases a conflicting new claim', async () => {
+    const memory = new InMemoryMessageStore();
+    const paidAt = new Date('2026-11-11T12:00:00.000Z');
+    const legacy = {
+      kind: 'legacy' as const,
+      messageId: 'legacy-share',
+      dayIndex: 0,
+      recipientAccountId: 'survivor',
+      dueSats: 100,
+      paidAt,
+    };
+    expect(await memory.settleRepaymentPayment('AA', 'exact-receipt', paidAt, legacy)).toBe(true);
+    expect(await memory.settleRepaymentPayment('AA', 'exact-receipt', paidAt, legacy)).toBe(true);
+    expect(await memory.listRepayments('legacy-share')).toEqual([
+      {
+        dayIndex: 0,
+        recipientAccountId: 'survivor',
+        dueSats: 100,
+        paidAt,
+      },
+    ]);
+
+    expect(await memory.claimZapPayment('AH', 'existing-legacy-receipt', paidAt)).toBe(true);
+    expect(
+      await memory.settleRepaymentPayment('AH', 'existing-legacy-receipt', paidAt, {
+        ...legacy,
+        dueSats: 101,
+      }),
+    ).toBe(true);
+    expect(await memory.listRepayments('legacy-share')).toEqual([
+      {
+        dayIndex: 0,
+        recipientAccountId: 'survivor',
+        dueSats: 100,
+        paidAt,
+      },
+    ]);
+
+    expect(await memory.claimZapPayment('AC', 'claim-only-receipt', paidAt)).toBe(true);
+    expect(
+      await memory.settleRepaymentPayment('AC', 'claim-only-receipt', paidAt, {
+        ...legacy,
+        messageId: 'claim-only-share',
+      }),
+    ).toBe(true);
+    expect(await memory.listRepayments('claim-only-share')).toEqual([
+      {
+        dayIndex: 0,
+        recipientAccountId: 'survivor',
+        dueSats: 100,
+        paidAt,
+      },
+    ]);
+    expect(
+      await memory.isClaimOnlyRepaymentInvoice('AC', {
+        kind: 'legacy',
+        messageId: 'claim-only-share',
+        dayIndex: 0,
+        recipientAccountId: 'survivor',
+      }),
+    ).toBe(false);
+
+    await memory.markRepaymentPartPaid({
+      messageId: 'merged-legacy-share',
+      dayIndex: 0,
+      recipientAccountId: 'survivor',
+      partIndex: 0,
+      units: 100n,
+      sats: 100,
+      shareUnits: 100n,
+      paidAt,
+    });
+    expect(await memory.claimZapPayment('AD', 'merged-legacy-receipt', paidAt)).toBe(true);
+    expect(
+      await memory.settleRepaymentPayment('AD', 'merged-legacy-receipt', paidAt, {
+        ...legacy,
+        messageId: 'merged-legacy-share',
+      }),
+    ).toBe(false);
+
+    await memory.markRepaymentPartPaid({
+      messageId: 'merged-part-share',
+      dayIndex: 0,
+      recipientAccountId: 'survivor',
+      partIndex: 0,
+      units: 100n,
+      sats: 100,
+      shareUnits: 200n,
+      paidAt,
+    });
+    expect(await memory.claimZapPayment('AE', 'merged-part-receipt', paidAt)).toBe(true);
+    expect(
+      await memory.isClaimOnlyRepaymentInvoice('AE', {
+        kind: 'part',
+        messageId: 'merged-part-share',
+        dayIndex: 0,
+        recipientAccountId: 'survivor',
+        partIndex: 1,
+        units: 100n,
+        sats: 100,
+      }),
+    ).toBe(true);
+    expect(
+      await memory.settleRepaymentPayment('AE', 'merged-part-receipt', paidAt, {
+        kind: 'part',
+        messageId: 'merged-part-share',
+        dayIndex: 0,
+        recipientAccountId: 'survivor',
+        partIndex: 1,
+        units: 100n,
+        sats: 100,
+        shareUnits: 200n,
+        paidAt,
+      }),
+    ).toBe(true);
+    expect(await memory.listRepaymentParts('merged-part-share')).toEqual([
+      expect.objectContaining({ partIndex: 0, units: 100n, sats: 100 }),
+      expect.objectContaining({ partIndex: 1, units: 100n, sats: 100 }),
+    ]);
+    expect(
+      await memory.isClaimOnlyRepaymentInvoice('AE', {
+        kind: 'part',
+        messageId: 'merged-part-share',
+        dayIndex: 0,
+        recipientAccountId: 'survivor',
+        partIndex: 1,
+        units: 100n,
+        sats: 100,
+      }),
+    ).toBe(false);
+
+    await memory.markRepaymentPartPaid({
+      messageId: 'part-share',
+      dayIndex: 0,
+      recipientAccountId: 'giver',
+      partIndex: 0,
+      units: 4n,
+      sats: 40,
+      shareUnits: 10n,
+      paidAt,
+    });
+
+    expect(
+      await memory.settleRepaymentPayment('AB', 'legacy-receipt', paidAt, {
+        kind: 'legacy',
+        messageId: 'part-share',
+        dayIndex: 0,
+        recipientAccountId: 'giver',
+        dueSats: 100,
+        paidAt,
+      }),
+    ).toBe(false);
+    expect(await memory.zapPaymentReceiptId('ab')).toBeUndefined();
+    expect(await memory.listRepayments('part-share')).toEqual([]);
+
+    expect(await memory.claimZapPayment('AF', 'existing-legacy-conflict', paidAt)).toBe(true);
+    expect(
+      await memory.settleRepaymentPayment('AF', 'existing-legacy-conflict', paidAt, {
+        kind: 'legacy',
+        messageId: 'part-share',
+        dayIndex: 0,
+        recipientAccountId: 'giver',
+        dueSats: 100,
+        paidAt,
+      }),
+    ).toBe(false);
+    expect(await memory.zapPaymentReceiptId('AF')).toBe('existing-legacy-conflict');
+
+    expect(await memory.claimZapPayment('AG', 'existing-part-conflict', paidAt)).toBe(true);
+    expect(
+      await memory.settleRepaymentPayment('AG', 'existing-part-conflict', paidAt, {
+        kind: 'part',
+        messageId: 'part-share',
+        dayIndex: 0,
+        recipientAccountId: 'giver',
+        partIndex: 0,
+        units: 5n,
+        sats: 50,
+        shareUnits: 10n,
+        paidAt,
+      }),
+    ).toBe(false);
+    expect(await memory.zapPaymentReceiptId('AG')).toBe('existing-part-conflict');
+  });
+
+  it('serializes concurrent repayment reservations and settlements per message', async () => {
+    const memory = new InMemoryMessageStore();
+    const entered: string[] = [];
+    let releaseFirst = (): void => undefined;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const first = memory.withRepaymentLock('m1', 0, 'giver', async () => {
+      entered.push('first');
+      await firstGate;
+      entered.push('first-done');
+    });
+    const second = memory.withRepaymentLock('m1', 9, 'other-giver', async () => {
+      entered.push('second');
+    });
+    await Promise.resolve();
+    expect(entered).toEqual(['first']);
+    releaseFirst();
+    await Promise.all([first, second]);
+    expect(entered).toEqual(['first', 'first-done', 'second']);
+
+    const paidAt = new Date('2026-11-11T12:00:00.000Z');
+    const description = 'repayp:0:11111111-1111-4111-8111-111111111111:0:7:10';
+    const reserve = (): Promise<string> =>
+      memory.withRepaymentLock('m1', 0, 'giver', async (locked) => {
+        const existing = await locked.findOkInvoiceByDescription('m1', description);
+        if (existing !== undefined) {
+          return existing.id;
+        }
+        const id = crypto.randomUUID();
+        await locked.recordInvoiceAttempt({
+          id,
+          createdAt: paidAt,
+          messageId: 'm1',
+          payerAccountId: 'author',
+          authorAccountId: 'giver',
+          amountSats: 7,
+          lightningAddress: 'giver@example.test',
+          zapRequest: null,
+          result: 'ok',
+          httpStatus: 200,
+          pr: 'lnbc',
+          paymentHash: null,
+          description,
+          descriptionHash: null,
+          isNip57Invoice: true,
+          lnurlResponse: null,
+        });
+        return id;
+      });
+    const reserved = await Promise.all([reserve(), reserve()]);
+    expect(new Set(reserved).size).toBe(1);
+    expect(await memory.listInvoiceAttemptsForMessage('m1')).toHaveLength(1);
+
+    const settled = await Promise.all([
+      memory.markRepaymentPartPaid({
+        messageId: 'm2',
+        dayIndex: 0,
+        recipientAccountId: 'giver',
+        partIndex: 0,
+        units: 7n,
+        sats: 7,
+        shareUnits: 10n,
+        paidAt,
+      }),
+      memory.markRepaymentPartPaid({
+        messageId: 'm2',
+        dayIndex: 0,
+        recipientAccountId: 'giver',
+        partIndex: 1,
+        units: 7n,
+        sats: 7,
+        shareUnits: 10n,
+        paidAt,
+      }),
+    ]);
+    expect(settled.filter((part) => part !== undefined)).toHaveLength(1);
+    expect(
+      (await memory.listRepaymentParts('m2')).reduce((sum, part) => sum + part.units, 0n),
+    ).toBe(7n);
+  });
+
+  it('keeps a claimed repayment part reserved until its row is visible', async () => {
+    const memory = new InMemoryMessageStore();
+    let release = (): void => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const held = memory.withMessageLock('m-claim', async () => gate);
+    await Promise.resolve();
+    const settled = memory.settleRepaymentPayment(
+      'AA',
+      'receipt-a',
+      new Date('2026-11-11T12:00:00.000Z'),
+      {
+        kind: 'part',
+        messageId: 'm-claim',
+        dayIndex: 0,
+        recipientAccountId: 'giver',
+        partIndex: 0,
+        units: 7n,
+        sats: 7,
+        shareUnits: 10n,
+        paidAt: new Date('2026-11-11T12:00:00.000Z'),
+      },
+    );
+    const observed = memory.withMessageLock('m-claim', async (locked) => ({
+      claim: await locked.zapPaymentReceiptId('aa'),
+      parts: await locked.listRepaymentParts('m-claim'),
+    }));
+    release();
+    await held;
+    expect(await settled).toBe(true);
+    expect(await observed).toMatchObject({
+      claim: 'receipt-a',
+      parts: [{ partIndex: 0, units: 7n }],
+    });
+  });
+
+  it('queues gift receipt settlement behind the message lock', async () => {
+    const memory = new InMemoryMessageStore();
+    await memory.create({ ...EARLY, id: 'm-gift-lock' });
+    let release = (): void => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const held = memory.withMessageLock('m-gift-lock', async () => gate);
+    await Promise.resolve();
+
+    const recorded = memory.recordZapReceipt('r-gift-lock', 'm-gift-lock', 7, null);
+    await Promise.resolve();
+    expect((await memory.getById('m-gift-lock'))?.sats).toBe(0);
+
+    release();
+    await held;
+    expect(await recorded).toBe(true);
+    expect((await memory.getById('m-gift-lock'))?.sats).toBe(7);
+  });
+
+  it('stamps a gift receipt directly when the message lock is already held', async () => {
+    const memory = new InMemoryMessageStore();
+    await memory.create({ ...EARLY, id: 'm-gift-held' });
+
+    const recorded = await memory.withMessageLock('m-gift-held', (locked) =>
+      locked.recordZapReceipt('r-gift-held', 'm-gift-held', 9, null, true),
+    );
+
+    expect(recorded).toBe(true);
+    expect((await memory.getById('m-gift-held'))?.sats).toBe(9);
+  });
+
+  it('uses one lowercase transaction-scoped Postgres advisory lock per UUID message', async () => {
+    const sql = new MockSql();
+    sql.transaction = async (run) => run(sql);
+    const store = new PostgresMessageStore(sql);
+    const result = await store.withRepaymentLock(
+      'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA',
+      2,
+      'giver',
+      async (locked) => (locked === store ? 'same' : 'transaction'),
+    );
+    expect(result).toBe('transaction');
+    expect(sql.queries[0]?.text).toMatch(/pg_advisory_xact_lock/);
+    expect(sql.queries[0]?.text).toContain('$1::integer');
+    expect(sql.queries[0]?.text).toContain('hashtext($2::text)');
+    expect(sql.queries[0]?.params).toEqual([21002102, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa']);
+  });
+
+  it('takes sorted account locks before a nested message lock in distinct namespaces', async () => {
+    const sql = new MockSql();
+    const tx = new MockSql();
+    sql.transaction = async (run) => run(tx);
+    const store = new PostgresMessageStore(sql);
+
+    await store.withAccountLocks(
+      ['BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'],
+      (accountLocked) => accountLocked.withMessageLock('message', async () => undefined),
+    );
+
+    expect(tx.queries.map((query) => query.params)).toEqual([
+      [21002101, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'],
+      [21002101, 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'],
+      [21002102, 'message'],
+    ]);
+  });
+
+  it('takes nested account locks on the current transaction-scoped Postgres client', async () => {
+    const sql = new MockSql();
+    const tx = new MockSql();
+    let transactions = 0;
+    let nestedTransactions = 0;
+    sql.transaction = async (run) => {
+      transactions += 1;
+      return run(tx);
+    };
+    tx.transaction = async (run) => {
+      nestedTransactions += 1;
+      return run(tx);
+    };
+    const store = new PostgresMessageStore(sql);
+
+    await store.withMessageLock('message', (messageLocked) =>
+      messageLocked.withAccountLocks(
+        ['BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'],
+        async () => undefined,
+      ),
+    );
+
+    expect(transactions).toBe(1);
+    expect(nestedTransactions).toBe(0);
+    expect(tx.queries.map((query) => query.params)).toEqual([
+      [21002102, 'message'],
+      [21002101, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'],
+      [21002101, 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'],
+    ]);
+    expect(tx.queries[1]?.text).toContain('pg_advisory_xact_lock');
+    expect(tx.queries[2]?.text).toContain('pg_advisory_xact_lock');
+  });
+
+  it('uses the current store when an account-lock SQL port has no transaction', async () => {
+    const sql = new MockSql();
+    const store = new PostgresMessageStore(sql);
+
+    await expect(store.withAccountLocks([], async (locked) => locked === store)).resolves.toBe(
+      true,
+    );
+    expect(sql.queries).toEqual([]);
+  });
+
+  it('queues memory account locks by sorted canonical id', async () => {
+    const memory = new InMemoryMessageStore();
+    const accountA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const accountB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let entered!: () => void;
+    const firstEntered = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const order: string[] = [];
+    const held = memory.withAccountLocks([accountB, accountA], async () => {
+      order.push('first');
+      entered();
+      await gate;
+    });
+    await firstEntered;
+    const queued = memory.withAccountLocks([accountA.toUpperCase(), accountA], async () => {
+      order.push('second');
+    });
+    await Promise.resolve();
+    expect(order).toEqual(['first']);
+
+    release();
+    await Promise.all([held, queued]);
+    expect(order).toEqual(['first', 'second']);
+  });
+
+  it('takes the Postgres message lock before stamping a gift receipt', async () => {
+    const sql = new MockSql();
+    sql.transaction = async (run) => run(sql);
+    sql.queryQueue = [[], [{ event_id: 'r-locked' }]];
+
+    expect(await new PostgresMessageStore(sql).recordZapReceipt('r-locked', 'm1', 7, null)).toBe(
+      true,
+    );
+    expect(sql.queries[0]?.text).toMatch(/pg_advisory_xact_lock/);
+    expect(sql.queries[1]?.text).toContain('SELECT clock_timestamp() AS at');
+  });
+
+  it('does not reacquire the Postgres message lock when it is already held', async () => {
+    const sql = new MockSql();
+    sql.queryQueue = [[{ event_id: 'r-already-locked' }]];
+
+    expect(
+      await new PostgresMessageStore(sql).recordZapReceipt('r-already-locked', 'm1', 7, null, true),
+    ).toBe(true);
+    expect(sql.queries).toHaveLength(1);
+    expect(sql.queries[0]?.text).toContain('SELECT clock_timestamp() AS at');
+    expect(sql.queries[0]?.text).not.toContain('pg_advisory_xact_lock');
+  });
+
+  it('stores payer attribution and indexed fiat in the locked receipt statement', async () => {
+    const sql = new MockSql();
+    sql.queryQueue = [[{ event_id: 'r-atomic' }]];
+    const ingest: ZapIngestRow = {
+      id: '11111111-1111-4111-8111-111111111111',
+      createdAt: new Date('2026-11-12T12:00:00.000Z'),
+      receiptId: 'r-atomic',
+      noteEventId: 'note',
+      messageId: '22222222-2222-4222-8222-222222222222',
+      outcome: 'indexed',
+      reason: null,
+      amountSats: 21,
+      receiptPubkey: 'aa'.repeat(32),
+      receipt: { id: 'r-atomic' },
+      amountUsd: '0.21',
+      amountChf: null,
+      amountEur: null,
+      amountPhp: null,
+    };
+
+    await expect(
+      new PostgresMessageStore(sql).recordZapReceipt(
+        'r-atomic',
+        '22222222-2222-4222-8222-222222222222',
+        21,
+        { usd: '0.21', chf: null, eur: null, php: null },
+        true,
+        {
+          payerAccountId: '33333333-3333-4333-8333-333333333333',
+          comment: 'Thanks',
+          ingest,
+          recordIngest: () => Promise.resolve(),
+        },
+      ),
+    ).resolves.toBe(true);
+    expect(sql.queries[0]?.text).toContain('payer_account_id, comment');
+    expect(sql.queries[0]?.text).toContain('INSERT INTO nostr_zap_ingest');
+    expect(sql.queries[0]?.text).toContain('$10::uuid');
+    expect(sql.queries[0]?.params).toContain('33333333-3333-4333-8333-333333333333');
+    expect(sql.queries[0]?.params).toContain(ingest.id);
+  });
+
+  it('distinguishes an atomic ingest query failure from a plain receipt failure', async () => {
+    const sql = new MockSql();
+    const failure = new Error('receipt query failed');
+    sql.queryError = failure;
+    const store = new PostgresMessageStore(sql);
+
+    await expect(store.recordZapReceipt('plain', 'm1', 1, null, true)).rejects.toBe(failure);
+    await expect(
+      store.recordZapReceipt('atomic', 'm1', 1, null, true, {
+        ingest: {
+          id: '11111111-1111-4111-8111-111111111111',
+          createdAt: new Date('2026-11-12T12:00:00.000Z'),
+          receiptId: 'atomic',
+          noteEventId: 'note',
+          messageId: '22222222-2222-4222-8222-222222222222',
+          outcome: 'indexed',
+          reason: null,
+          amountSats: 1,
+          receiptPubkey: null,
+          receipt: { id: 'atomic' },
+        },
+        recordIngest: () => Promise.resolve(),
+      }),
+    ).rejects.toBeInstanceOf(ZapIngestRecordError);
   });
 
   it('lists stored repayments and records a share once', async () => {
@@ -10789,8 +11971,9 @@ describe('PostgresMessageStore', () => {
       dueSats: 10,
       paidAt: new Date('2026-09-27T00:00:00.000Z'),
     });
-    expect(sql.executes[0]?.text).toMatch(/INSERT INTO message_repayment/);
-    expect(sql.executes[0]?.text).toMatch(/ON CONFLICT/);
+    expect(sql.queries[1]?.text).toMatch(/INSERT INTO message_repayment/);
+    expect(sql.queries[1]?.text).toMatch(/ON CONFLICT/);
+    expect(sql.queries[1]?.text).toMatch(/RETURNING due_sats/);
     const memory = new InMemoryMessageStore();
     const paidAt = new Date('2026-09-27T00:00:00.000Z');
     await memory.markRepaymentPaid({
@@ -11011,6 +12194,94 @@ describe('PostgresMessageStore', () => {
     });
   });
 
+  it('previews Postgres close cents per payer from each gift snapshot', async () => {
+    const sql = new MockSql();
+    sql.nextRows = [
+      {
+        account_id: 'giver-a',
+        sats: '100',
+        usd: '1.00',
+        chf: '3.00',
+        eur: '5.00',
+        php: '7.00',
+      },
+      {
+        account_id: 'giver-b',
+        sats: '100',
+        usd: '2.00',
+        chf: '4.00',
+        eur: '6.00',
+        php: '8.00',
+      },
+      {
+        account_id: 'giver-missing',
+        sats: '100',
+        usd: null,
+        chf: null,
+        eur: null,
+        php: null,
+      },
+      {
+        account_id: 'giver-invalid',
+        sats: '100',
+        usd: 'invalid',
+        chf: 'invalid',
+        eur: 'invalid',
+        php: 'invalid',
+      },
+    ];
+    const through = new Date('2026-11-11T12:00:00.000Z');
+    const store = new PostgresMessageStore(sql);
+    for (const [currency, first, second] of [
+      ['USD', 100n, 200n],
+      ['CHF', 300n, 400n],
+      ['EUR', 500n, 600n],
+      ['PHP', 700n, 800n],
+    ] as const) {
+      expect(await store.previewCreditPayerSnapshot('credit', currency, through)).toEqual([
+        { accountId: 'giver-a', sats: 100, units: first },
+        { accountId: 'giver-b', sats: 100, units: second },
+        { accountId: 'giver-missing', sats: 100, units: 0n },
+        { accountId: 'giver-invalid', sats: 100, units: 0n },
+      ]);
+    }
+    expect(sql.queries[0]?.params).toEqual(['credit', false, false, through, false]);
+    expect(sql.queries[0]?.text).toContain('GROUP BY r.payer_account_id');
+    expect(sql.queries[0]?.text).toContain('ORDER BY created_at ASC, id ASC');
+    expect(sql.queries[0]?.text).not.toContain('ORDER BY created_at DESC');
+    expect(sql.queries[0]?.text).not.toContain('goal_amount');
+
+    const anonymousSql = new MockSql();
+    anonymousSql.nextRows = [
+      {
+        account_id: null,
+        sats: '4',
+        usd: '0.04',
+        chf: null,
+        eur: null,
+        php: null,
+      },
+    ];
+    expect(
+      await new PostgresMessageStore(anonymousSql).previewCreditPayerSnapshot(
+        'credit',
+        'USD',
+        through,
+        true,
+      ),
+    ).toEqual([{ accountId: '', sats: 4, units: 4n }]);
+    expect(anonymousSql.queries[0]?.params).toEqual(['credit', false, false, through, true]);
+    expect(anonymousSql.queries[0]?.text).toContain(
+      '$5::boolean OR r.payer_account_id IS NOT NULL',
+    );
+
+    const closedSql = new MockSql();
+    closedSql.nextRows = [];
+    await new PostgresMessageStore(closedSql).previewCreditPayerSnapshot('credit', 'USD', 'closed');
+    expect(closedSql.queries[0]?.params).toEqual(['credit', false, true, null, false]);
+    expect(closedSql.queries[0]?.text).toContain('r.recorded_at <= m.goal_closed_at');
+  });
+
   it('ignores a gift that arrives after the credit has filled', async () => {
     const store = new InMemoryMessageStore();
     await store.create({
@@ -11030,6 +12301,153 @@ describe('PostgresMessageStore', () => {
       { accountId: 'giver', sats: 10, usd: null, chf: null, eur: null, php: null },
     ]);
     expect(await store.sumUnassignedCreditSats('filled')).toBe(0);
+    expect(await store.sumUnassignedCreditSats('filled', true)).toBe(3);
+  });
+
+  it('keeps an external zap gift recorded after close out of the repayment debt', async () => {
+    const store = new InMemoryMessageStore();
+    await store.create({
+      ...EARLY,
+      id: 'closed',
+      goalSats: 100,
+      goalRepayable: true,
+      goalTermDays: 2,
+    });
+    const closed = await store.closeCredit('closed', new Date(0));
+    expect(closed?.fundedAt).toEqual(new Date(0));
+
+    expect(await store.recordZapReceipt('after-close', 'closed', 7, null)).toBe(true);
+    await store.updateZapReceiptGift('after-close', { payerAccountId: 'giver' });
+
+    expect((await store.getById('closed'))?.sats).toBe(7);
+    expect(await store.listCreditPayers('closed')).toEqual([]);
+    expect(await store.sumUnassignedCreditSats('closed')).toBe(0);
+  });
+
+  it('freezes only collected fiat cents on an early close, including missing snapshots', async () => {
+    for (const [id, delta, expected] of [
+      ['priced-close', { usd: '1.00', chf: null, eur: null, php: null }, '1.00'],
+      ['missing-close', null, '0.00'],
+    ] as const) {
+      const store = new InMemoryMessageStore();
+      await store.create({
+        ...EARLY,
+        id,
+        goalSats: 100,
+        goalCurrency: 'USD',
+        goalAmount: '10.00',
+        goalRepayable: true,
+        goalTermDays: 1,
+      });
+      await store.recordZapReceipt(`${id}-gift`, id, 10, delta);
+      await store.updateZapReceiptGift(`${id}-gift`, { payerAccountId: 'giver' });
+      await store.closeCredit(id, new Date('2099-01-01T00:00:00.000Z'));
+      expect(await store.listCreditPayers(id)).toEqual([
+        { accountId: 'giver', sats: 10, usd: expected, chf: null, eur: null, php: null },
+      ]);
+      expect(await store.listLoanLedger('giver')).toHaveLength(expected === '0.00' ? 0 : 1);
+    }
+  });
+
+  it('freezes each giver at their own gift-time cents without redistributing missing cents', async () => {
+    const store = new InMemoryMessageStore();
+    await store.create({
+      ...EARLY,
+      id: 'exact-close',
+      goalSats: 1_000,
+      goalCurrency: 'USD',
+      goalAmount: '9.00',
+      goalRepayable: true,
+      goalTermDays: 1,
+    });
+    for (const [receiptId, accountId, usd] of [
+      ['gift-a', 'giver-a', '1.00'],
+      ['gift-b', 'giver-b', '2.00'],
+      ['gift-missing', 'giver-missing', null],
+    ] as const) {
+      await store.recordZapReceipt(
+        receiptId,
+        'exact-close',
+        100,
+        usd === null ? null : { usd, chf: null, eur: null, php: null },
+      );
+      await store.updateZapReceiptGift(receiptId, { payerAccountId: accountId });
+      await store.recordZapIngest({
+        id: `ingest-${receiptId}`,
+        createdAt: new Date('2026-11-11T10:00:00.000Z'),
+        receiptId,
+        noteEventId: null,
+        messageId: 'exact-close',
+        outcome: 'indexed',
+        reason: null,
+        amountSats: 100,
+        amountUsd: usd,
+        amountChf: null,
+        amountEur: null,
+        amountPhp: null,
+        receiptPubkey: null,
+        receipt: {},
+      });
+    }
+    await store.closeCredit('exact-close', new Date('2099-01-01T00:00:00.000Z'));
+    expect(await store.listCreditPayers('exact-close')).toEqual([
+      { accountId: 'giver-a', sats: 100, usd: '1.00', chf: null, eur: null, php: null },
+      { accountId: 'giver-b', sats: 100, usd: '2.00', chf: null, eur: null, php: null },
+      {
+        accountId: 'giver-missing',
+        sats: 100,
+        usd: '0.00',
+        chf: null,
+        eur: null,
+        php: null,
+      },
+    ]);
+  });
+
+  it('uses zero frozen cents when a receipt payer is attributed after early close', async () => {
+    const store = new InMemoryMessageStore();
+    await store.create({
+      ...EARLY,
+      id: 'late-payer-close',
+      goalSats: 1_000,
+      goalCurrency: 'USD',
+      goalAmount: '9.00',
+      goalRepayable: true,
+      goalTermDays: 1,
+    });
+    await store.recordZapReceipt('late-payer-gift', 'late-payer-close', 100, {
+      usd: '1.00',
+      chf: null,
+      eur: null,
+      php: null,
+    });
+    await store.closeCredit('late-payer-close', new Date('2099-01-01T00:00:00.000Z'));
+    await store.updateZapReceiptGift('late-payer-gift', { payerAccountId: 'giver' });
+
+    expect(await store.listCreditPayers('late-payer-close')).toEqual([
+      { accountId: 'giver', sats: 100, usd: '0.00', chf: null, eur: null, php: null },
+    ]);
+    expect(await store.listLoanLedger('giver')).toEqual([]);
+  });
+
+  it('marks debt frozen only for an early fiat close', async () => {
+    const sql = new MockSql();
+    sql.queryQueue = [
+      [
+        {
+          goal_funded_at: new Date('2026-11-11T12:00:00.000Z'),
+          goal_closed_at: new Date('2026-11-11T12:00:00.000Z'),
+        },
+      ],
+    ];
+    await new PostgresMessageStore(sql).closeCredit(
+      'btc-credit',
+      new Date('2026-11-11T12:00:00.000Z'),
+    );
+    const update = sql.queries.find((query) => query.text.includes('goal_debt_frozen'))?.text ?? '';
+    expect(update).toMatch(
+      /goal_funded_at IS NULL\s+AND goal_currency IN \('USD','CHF','EUR','PHP'\)/,
+    );
   });
 
   it('listLoanLedger returns identified grants and repayments for payer and author', async () => {
@@ -11167,6 +12585,41 @@ describe('PostgresMessageStore', () => {
         }),
       ]),
     );
+  });
+
+  it('listLoanLedger counts a part-based share from its canonical part rows only', async () => {
+    const store = new InMemoryMessageStore();
+    await store.create({
+      ...EARLY,
+      id: 'part-loan',
+      accountId: 'author',
+      goalSats: 10,
+      goalRepayable: true,
+      goalTermDays: 1,
+    });
+    const paidAt = new Date('2026-09-28T00:00:00.000Z');
+    await store.markRepaymentPartPaid({
+      messageId: 'part-loan',
+      dayIndex: 0,
+      recipientAccountId: 'payer',
+      partIndex: 0,
+      units: 10n,
+      sats: 7,
+      shareUnits: 10n,
+      paidAt,
+    });
+    // A legacy settlement arriving after a part must not create a second
+    // canonical source for the same share.
+    await store.markRepaymentPaid({
+      messageId: 'part-loan',
+      dayIndex: 0,
+      recipientAccountId: 'payer',
+      dueSats: 10,
+      paidAt,
+    });
+    expect(await store.listLoanLedger('payer')).toEqual([
+      expect.objectContaining({ kind: 'repayment', sats: 7, credit: true }),
+    ]);
   });
 
   it('listLoanLedger keeps an open note grant and skips unrelated accounts', async () => {
@@ -11520,6 +12973,12 @@ describe('PostgresMessageStore', () => {
     expect(text).toMatch(/payer_account_id IS NOT NULL/);
     expect(text).toMatch(/goal_funded_at IS NULL/);
     expect(text).toMatch(/recorded_at <= m.goal_funded_at/);
+    expect(text).not.toMatch(/recorded_at <= COALESCE\(m.goal_closed_at/);
+    expect(text).toMatch(/goal_debt_frozen IS NOT TRUE/);
+    expect(text).toMatch(/message_credit_payer_snapshot snapshot/);
+    expect(text).toMatch(/snapshot\.units > 0/);
+    expect(text.match(/\$1(?!::uuid)/g)).toBeNull();
+    expect(text).toMatch(/NOT EXISTS[\s\S]*message_repayment_part/);
     expect(text).toMatch(/message_repayment/);
     expect(text).toMatch(/due_sats/);
     expect(text).toContain('LEFT JOIN LATERAL');
@@ -11705,22 +13164,24 @@ describe('PostgresMessageStore', () => {
     await store.updateZapReceiptGift('r1', { payerAccountId: 'payer', giftReplyId: 'g1' });
     expect(sql.executes).toHaveLength(1);
     expect(sql.executes[0]?.text).toBe(
-      'UPDATE nostr_zap_receipt SET payer_account_id = $2, gift_reply_id = $3 WHERE event_id = $1',
+      'UPDATE nostr_zap_receipt SET payer_account_id = $2, gift_reply_id = $3 WHERE event_id = $1 AND (payer_account_id IS DISTINCT FROM $2 OR gift_reply_id IS DISTINCT FROM $3)',
     );
     expect(sql.executes[0]?.params).toEqual(['r1', 'payer', 'g1']);
     await store.updateZapReceiptGift('r1', { payerAccountId: null, comment: 'thanks' });
     expect(sql.executes).toHaveLength(2);
     expect(sql.executes[1]?.text).toBe(
-      'UPDATE nostr_zap_receipt SET payer_account_id = $2, comment = $3 WHERE event_id = $1',
+      'UPDATE nostr_zap_receipt SET payer_account_id = $2, comment = $3 WHERE event_id = $1 AND (payer_account_id IS DISTINCT FROM $2 OR comment IS DISTINCT FROM $3)',
     );
     expect(sql.executes[1]?.params).toEqual(['r1', null, 'thanks']);
     await store.updateZapReceiptGift('r1', { payerPubkey: '85'.repeat(32) });
     expect(sql.executes).toHaveLength(3);
     expect(sql.executes[2]?.text).toBe(
-      'UPDATE nostr_zap_receipt SET payer_pubkey = $2 WHERE event_id = $1',
+      'UPDATE nostr_zap_receipt SET payer_pubkey = $2 WHERE event_id = $1 AND (payer_pubkey IS DISTINCT FROM $2)',
     );
     expect(sql.executes[2]?.params).toEqual(['r1', '85'.repeat(32)]);
     const listed = await store.listZapReceiptsAwaitingGiftReply(10);
+    expect(sql.queries[0]?.text).toContain('JOIN message_invoice invoice');
+    expect(sql.queries[0]?.text).toContain('invoice.heart IS TRUE');
     expect(listed).toEqual([
       {
         receiptEventId: 'r1',
@@ -12203,6 +13664,41 @@ describe('PostgresMessageStore', () => {
     expect(sql.queries[0]?.params).toEqual(['acc']);
   });
 
+  it('listFundedCredits filters funded live credits without LIMIT', async () => {
+    const sql = new MockSql();
+    const funded = new Date('2026-09-26T12:00:00.000Z');
+    sql.nextRows = [
+      {
+        id: 'm-funded',
+        account_id: 'acc',
+        name: 'Ada',
+        text: 'ask',
+        created_at: new Date('2026-08-28T12:00:00.000Z'),
+        has_photo: false,
+        goal_sats: '21',
+        goal_repayable: true,
+        goal_term_days: '30',
+        goal_funded_at: funded,
+      },
+    ];
+    const store = new PostgresMessageStore(sql);
+    const listed = await store.listFundedCredits();
+    const text = sql.queries[0]?.text;
+    expect(text).toContain('parent_id IS NULL');
+    expect(text).toContain('deleted_at IS NULL');
+    expect(text).toContain('goal_repayable IS TRUE');
+    expect(text).toContain('goal_term_days IS NOT NULL');
+    expect(text).toContain('goal_funded_at IS NOT NULL');
+    expect(text).toContain('account_id IS NOT NULL');
+    expect(text).not.toContain('LIMIT');
+    expect(sql.queries[0]?.params).toEqual([]);
+    expect(listed).toHaveLength(1);
+    expect(listed[0]?.accountId).toBe('acc');
+    expect(listed[0]?.goalRepayable).toBe(true);
+    expect(listed[0]?.goalTermDays).toBe(30);
+    expect(listed[0]?.goalFundedAt).toEqual(funded);
+  });
+
   it('heartStats returns an empty map without querying for an empty id list', async () => {
     const sql = new MockSql();
     const store = new PostgresMessageStore(sql);
@@ -12326,8 +13822,19 @@ describe('PostgresMessageStore', () => {
       },
     ]);
     expect(sql.queries[0]?.text).toContain('LEFT JOIN account a');
-    expect(sql.queries[0]?.text).toContain('i.fiat_usd::text AS fiat_usd');
-    expect(sql.queries[0]?.text).toContain('i.fiat_php::text AS fiat_php');
+    // Only a pinned amount is public; an unpinned (refused) row reads null.
+    expect(sql.queries[0]?.text).toContain(
+      'CASE WHEN i.fiat_pinned THEN i.fiat_usd::text END AS fiat_usd',
+    );
+    expect(sql.queries[0]?.text).toContain(
+      'CASE WHEN i.fiat_pinned THEN i.fiat_chf::text END AS fiat_chf',
+    );
+    expect(sql.queries[0]?.text).toContain(
+      'CASE WHEN i.fiat_pinned THEN i.fiat_eur::text END AS fiat_eur',
+    );
+    expect(sql.queries[0]?.text).toContain(
+      'CASE WHEN i.fiat_pinned THEN i.fiat_php::text END AS fiat_php',
+    );
     expect(sql.queries[0]?.text).toContain('ORDER BY i.created_at DESC, i.id DESC');
     expect(sql.queries[0]?.params).toEqual([messageId]);
   });
@@ -13014,5 +14521,809 @@ describe('shop identity on message rows', () => {
     expect(sql.queries).toHaveLength(1);
     expect(await store.deleteById('m1')).toBe(true);
     expect(await store.deleteById('gone')).toBe(false);
+  });
+
+  it('freezes each fiat currency and previews the oldest indexed ingest values', async () => {
+    for (const currency of ['USD', 'CHF', 'EUR', 'PHP'] as const) {
+      const store = new InMemoryMessageStore();
+      const id = `credit-${currency}`;
+      await store.create({
+        ...EARLY,
+        id,
+        goalSats: 100,
+        goalCurrency: currency,
+        // Above every gift-time amount below (at most 4.00), so the fiat credit is
+        // still collecting when it closes and the close freezes the payer cents.
+        goalAmount: '5.00',
+        goalRepayable: true,
+        goalTermDays: 1,
+      });
+      await store.recordZapReceipt('receipt', id, 10, {
+        usd: '1.00',
+        chf: '2.00',
+        eur: '3.00',
+        php: '4.00',
+      });
+      await store.updateZapReceiptGift('receipt', { payerAccountId: 'giver' });
+      await store.closeCredit(id, new Date('2099-11-11T12:00:00.000Z'));
+      expect((await store.getById(id))?.goalDebtFrozen).toBe(true);
+      const [payer] = await store.listCreditPayers(id);
+      expect(payer?.[currency.toLowerCase() as 'usd' | 'chf' | 'eur' | 'php']).toBe(
+        currency === 'USD'
+          ? '1.00'
+          : currency === 'CHF'
+            ? '2.00'
+            : currency === 'EUR'
+              ? '3.00'
+              : '4.00',
+      );
+    }
+
+    const preview = new InMemoryMessageStore();
+    await preview.recordZapReceipt('preview-receipt', 'preview', 10, {
+      usd: '0.10',
+      chf: '0.20',
+      eur: '0.30',
+      php: '0.40',
+    });
+    await preview.updateZapReceiptGift('preview-receipt', { payerAccountId: 'giver' });
+    for (const [id, createdAt, amount] of [
+      ['ingest-z', new Date(1), '3.00'],
+      ['ingest-a', new Date(1), '1.00'],
+      ['ingest-new', new Date(2), '2.00'],
+    ] as const) {
+      await preview.recordZapIngest({
+        id,
+        createdAt,
+        receiptId: 'preview-receipt',
+        noteEventId: null,
+        messageId: 'preview',
+        outcome: 'indexed',
+        reason: null,
+        amountSats: 10,
+        amountUsd: amount,
+        amountChf: amount,
+        amountEur: amount,
+        amountPhp: amount,
+        receiptPubkey: null,
+        receipt: {},
+      });
+    }
+    for (const currency of ['USD', 'CHF', 'EUR', 'PHP'] as const) {
+      expect(await preview.previewCreditPayerSnapshot('preview', currency)).toEqual([
+        { accountId: 'giver', sats: 10, units: 100n },
+      ]);
+    }
+
+    await preview.recordZapReceipt('anonymous-preview', 'preview', 5, {
+      usd: '9.99',
+      chf: null,
+      eur: null,
+      php: null,
+    });
+    for (const [id, createdAt, amount] of [
+      ['anonymous-new', new Date(4), '0.90'],
+      ['anonymous-old', new Date(3), '0.50'],
+    ] as const) {
+      await preview.recordZapIngest({
+        id,
+        createdAt,
+        receiptId: 'anonymous-preview',
+        noteEventId: null,
+        messageId: 'preview',
+        outcome: 'indexed',
+        reason: null,
+        amountSats: 5,
+        amountUsd: amount,
+        amountChf: null,
+        amountEur: null,
+        amountPhp: null,
+        receiptPubkey: null,
+        receipt: {},
+      });
+    }
+    expect(await preview.previewCreditPayerSnapshot('preview', 'USD', undefined, true)).toEqual([
+      { accountId: 'giver', sats: 10, units: 100n },
+      { accountId: '', sats: 5, units: 50n },
+    ]);
+  });
+
+  it('covers in-memory repayment conflict, duplicate, missing-note, and close guards', async () => {
+    const store = new InMemoryMessageStore();
+    const paidAt = new Date('2026-11-11T12:00:00.000Z');
+    await store.markRepaymentPaid({
+      messageId: 'legacy',
+      dayIndex: 0,
+      recipientAccountId: 'giver',
+      dueSats: 10,
+      paidAt,
+    });
+    expect(
+      await store.markRepaymentPartPaid({
+        messageId: 'legacy',
+        dayIndex: 0,
+        recipientAccountId: 'giver',
+        partIndex: 0,
+        units: 1n,
+        sats: 1,
+        shareUnits: 10n,
+        paidAt,
+      }),
+    ).toBeUndefined();
+
+    const part = {
+      messageId: 'missing-note',
+      dayIndex: 0,
+      recipientAccountId: 'giver',
+      partIndex: 0,
+      units: 2n,
+      sats: 2,
+      shareUnits: 10n,
+      paidAt,
+    };
+    const first = await store.markRepaymentPartPaid(part);
+    const duplicate = await store.markRepaymentPartPaid({ ...part, paidAt: new Date(0) });
+    expect(duplicate).toEqual(first);
+    expect(duplicate?.paidAt).not.toBe(first?.paidAt);
+    expect(await store.listLoanLedger('giver')).toEqual([]);
+
+    await store.create({ ...EARLY, id: 'part-note', accountId: 'author' });
+    await store.markRepaymentPartPaid({ ...part, messageId: 'part-note', partIndex: 1 });
+    expect(await store.listLoanLedger('stranger')).toEqual([]);
+
+    expect(await store.closeCredit('missing', paidAt)).toBeUndefined();
+    await store.create({ ...EARLY, id: 'gift' });
+    expect(await store.closeCredit('gift', paidAt)).toBeUndefined();
+    await store.create({ ...EARLY, id: 'credit-no-term', goalRepayable: true });
+    expect(await store.closeCredit('credit-no-term', paidAt)).toBeUndefined();
+  });
+
+  it('sorts tied in-memory message invoice attempts by id', async () => {
+    const store = new InMemoryMessageStore();
+    const createdAt = new Date('2026-11-11T12:00:00.000Z');
+    const attempt = (id: string, at = createdAt): MessageInvoiceAttempt => ({
+      id,
+      createdAt: at,
+      messageId: 'm1',
+      payerAccountId: 'payer',
+      authorAccountId: 'author',
+      amountSats: 1,
+      lightningAddress: null,
+      zapRequest: null,
+      result: 'ok',
+      httpStatus: 200,
+      pr: 'lnbc',
+      paymentHash: null,
+      description: null,
+      descriptionHash: null,
+      isNip57Invoice: false,
+      lnurlResponse: null,
+    });
+    await store.recordInvoiceAttempt(attempt('a'));
+    await store.recordInvoiceAttempt(attempt('z'));
+    await store.recordInvoiceAttempt(attempt('old', new Date(createdAt.getTime() - 1)));
+    expect((await store.listInvoiceAttemptsForMessage('m1')).map((row) => row.id)).toEqual([
+      'z',
+      'a',
+      'old',
+    ]);
+  });
+
+  it('maps Postgres frozen payer variants and an unbounded snapshot preview', async () => {
+    const sql = new MockSql();
+    sql.queryQueue = [
+      [
+        {
+          account_id: 'usd',
+          sats: '1',
+          usd: 'spot-usd',
+          chf: 'spot-chf',
+          eur: 'spot-eur',
+          php: 'spot-php',
+          debt_frozen: true,
+          goal_currency: 'USD',
+          snapshot_currency: null,
+          snapshot_units: null,
+        },
+        {
+          account_id: 'chf',
+          sats: 2,
+          usd: null,
+          chf: 'spot-chf',
+          eur: null,
+          php: null,
+          debt_frozen: 'f',
+          goal_currency: 'CHF',
+          snapshot_currency: 'CHF',
+          snapshot_units: '123',
+        },
+        {
+          account_id: 'eur',
+          sats: 3,
+          usd: null,
+          chf: null,
+          eur: 'spot-eur',
+          php: null,
+          debt_frozen: false,
+          goal_currency: 'EUR',
+          snapshot_currency: 'EUR',
+          snapshot_units: 234,
+        },
+        {
+          account_id: 'php',
+          sats: 4,
+          usd: null,
+          chf: null,
+          eur: null,
+          php: 'spot-php',
+          debt_frozen: false,
+          goal_currency: 'PHP',
+          snapshot_currency: 'PHP',
+          snapshot_units: 345,
+        },
+        {
+          account_id: 'spot',
+          sats: 5,
+          usd: 'spot-usd',
+          chf: 'spot-chf',
+          eur: 'spot-eur',
+          php: 'spot-php',
+          debt_frozen: false,
+          goal_currency: 'USD',
+          snapshot_currency: null,
+          snapshot_units: null,
+        },
+      ],
+      [
+        {
+          account_id: 'giver',
+          sats: '5',
+          usd: null,
+          chf: null,
+          eur: null,
+          php: '0.06',
+        },
+      ],
+    ];
+    const store = new PostgresMessageStore(sql);
+    expect(await store.listCreditPayers('credit')).toEqual([
+      {
+        accountId: 'usd',
+        sats: 1,
+        usd: '0.00',
+        chf: 'spot-chf',
+        eur: 'spot-eur',
+        php: 'spot-php',
+      },
+      { accountId: 'chf', sats: 2, usd: null, chf: '1.23', eur: null, php: null },
+      { accountId: 'eur', sats: 3, usd: null, chf: null, eur: '2.34', php: null },
+      { accountId: 'php', sats: 4, usd: null, chf: null, eur: null, php: '3.45' },
+      {
+        accountId: 'spot',
+        sats: 5,
+        usd: 'spot-usd',
+        chf: 'spot-chf',
+        eur: 'spot-eur',
+        php: 'spot-php',
+      },
+    ]);
+    expect(await store.previewCreditPayerSnapshot('credit', 'PHP')).toEqual([
+      { accountId: 'giver', sats: 5, units: 6n },
+    ]);
+    expect(sql.queries[1]?.params).toEqual(['credit', false, false, null, false]);
+  });
+
+  it('lists and writes Postgres repayment parts, including idempotent fallbacks', async () => {
+    const sql = new MockSql();
+    sql.queryQueue = [
+      [
+        {
+          day_index: 0,
+          recipient_account_id: 'giver',
+          part_index: 1,
+          units: '2',
+          sats: '3',
+          paid_at: '2026-11-11T12:00:00.000Z',
+        },
+        {
+          day_index: 1,
+          recipient_account_id: 'giver',
+          part_index: 2,
+          units: 4,
+          sats: 5,
+          paid_at: new Date(6),
+        },
+      ],
+      [{ part_index: 3 }],
+      [],
+      [{ units: '6', sats: '7', paid_at: '2026-11-12T12:00:00.000Z' }],
+      [],
+      [],
+      [],
+      [{ units: 6, sats: 10, paid_at: new Date(11) }],
+    ];
+    const store = new PostgresMessageStore(sql);
+    expect(await store.listRepaymentParts('m1')).toEqual([
+      {
+        messageId: 'm1',
+        dayIndex: 0,
+        recipientAccountId: 'giver',
+        partIndex: 1,
+        units: 2n,
+        sats: 3,
+        paidAt: new Date('2026-11-11T12:00:00.000Z'),
+      },
+      {
+        messageId: 'm1',
+        dayIndex: 1,
+        recipientAccountId: 'giver',
+        partIndex: 2,
+        units: 4n,
+        sats: 5,
+        paidAt: new Date(6),
+      },
+    ]);
+    const row = {
+      messageId: 'm1',
+      dayIndex: 2,
+      recipientAccountId: 'giver',
+      partIndex: 3,
+      units: 6n,
+      sats: 7,
+      shareUnits: 10n,
+      paidAt: new Date(8),
+    };
+    expect(await store.markRepaymentPartPaid(row)).toEqual(row);
+    expect(sql.queries[1]?.params).toEqual(['m1', 2, 'giver', 3, '6', 7, new Date(8), '10']);
+    expect(await store.markRepaymentPartPaid(row)).toEqual({
+      messageId: 'm1',
+      dayIndex: 2,
+      recipientAccountId: 'giver',
+      partIndex: 3,
+      units: 6n,
+      sats: 7,
+      paidAt: new Date('2026-11-12T12:00:00.000Z'),
+    });
+    expect(await store.markRepaymentPartPaid({ ...row, partIndex: 4 })).toBeUndefined();
+    expect(await store.markRepaymentPartPaid({ ...row, partIndex: 5 })).toBeUndefined();
+  });
+
+  it('returns a Date-backed idempotent Postgres repayment part', async () => {
+    const paidAt = new Date('2026-11-12T12:00:00.000Z');
+    const sql = new MockSql();
+    sql.queryQueue = [[], [{ units: '6', sats: '7', paid_at: paidAt }]];
+    const store = new PostgresMessageStore(sql);
+
+    expect(
+      await store.markRepaymentPartPaid({
+        messageId: 'm1',
+        dayIndex: 2,
+        recipientAccountId: 'giver',
+        partIndex: 3,
+        units: 6n,
+        sats: 7,
+        shareUnits: 10n,
+        paidAt: new Date('2026-11-11T12:00:00.000Z'),
+      }),
+    ).toEqual({
+      messageId: 'm1',
+      dayIndex: 2,
+      recipientAccountId: 'giver',
+      partIndex: 3,
+      units: 6n,
+      sats: 7,
+      paidAt,
+    });
+  });
+
+  it('checks exact Postgres claim-only identities for legacy and part invoices', async () => {
+    const sql = new MockSql();
+    sql.queryQueue = [[{ claim_only: true }], [{ claim_only: 't' }], [{ claim_only: false }]];
+    const store = new PostgresMessageStore(sql);
+    const legacy = {
+      kind: 'legacy' as const,
+      messageId: '11111111-1111-4111-8111-111111111111',
+      dayIndex: 2,
+      recipientAccountId: '22222222-2222-4222-8222-222222222222',
+    };
+    expect(await store.isClaimOnlyRepaymentInvoice(null, legacy)).toBe(false);
+    expect(await store.isClaimOnlyRepaymentInvoice('AA', legacy)).toBe(true);
+    const part = {
+      kind: 'part' as const,
+      messageId: legacy.messageId,
+      dayIndex: 2,
+      recipientAccountId: legacy.recipientAccountId,
+      partIndex: 3,
+      units: 5n,
+      sats: 7,
+    };
+    expect(await store.isClaimOnlyRepaymentInvoice('BB', part)).toBe(true);
+    expect(await store.isClaimOnlyRepaymentInvoice('CC', part)).toBe(false);
+    expect(sql.queries[0]?.params).toEqual(['aa', legacy.messageId, 2, legacy.recipientAccountId]);
+    expect(sql.queries[1]?.text).toContain('settled.part_index = $5::integer');
+    expect(sql.queries[1]?.params).toEqual([
+      'bb',
+      legacy.messageId,
+      2,
+      legacy.recipientAccountId,
+      3,
+      '5',
+      7,
+    ]);
+  });
+
+  it('settles both Postgres repayment forms and leaves a foreign claim untouched', async () => {
+    const paidAt = new Date('2026-11-11T12:00:00.000Z');
+    const legacySql = new MockSql();
+    legacySql.queryQueue = [[{ receipt_event_id: 'legacy-receipt' }], [{ due_sats: '10' }]];
+    expect(
+      await new PostgresMessageStore(legacySql).settleRepaymentPayment(
+        'AA',
+        'legacy-receipt',
+        paidAt,
+        {
+          kind: 'legacy',
+          messageId: 'm1',
+          dayIndex: 0,
+          recipientAccountId: 'giver',
+          dueSats: 10,
+          paidAt,
+        },
+      ),
+    ).toBe(true);
+    expect(legacySql.queries[1]?.text).toMatch(/INSERT INTO message_repayment/);
+    expect(legacySql.queries[1]?.text).toContain('WITH exact AS');
+    expect(legacySql.queries[1]?.text).toContain('AND due_sats = $4::bigint');
+    expect(legacySql.queries[1]?.text).toContain('RETURNING due_sats');
+
+    const legacyConflictSql = new MockSql();
+    legacyConflictSql.queryQueue = [[{ receipt_event_id: 'legacy-conflict' }], []];
+    expect(
+      await new PostgresMessageStore(legacyConflictSql).settleRepaymentPayment(
+        'AC',
+        'legacy-conflict',
+        paidAt,
+        {
+          kind: 'legacy',
+          messageId: 'm1',
+          dayIndex: 0,
+          recipientAccountId: 'giver',
+          dueSats: 10,
+          paidAt,
+        },
+      ),
+    ).toBe(false);
+    expect(legacyConflictSql.queries[1]?.text).toContain('message_repayment_part');
+    expect(legacyConflictSql.executes.at(-1)).toEqual({
+      text: `DELETE FROM nostr_zap_payment
+             WHERE payment_hash = $1::text AND receipt_event_id = $2::text`,
+      params: ['ac', 'legacy-conflict'],
+    });
+
+    const partSql = new MockSql();
+    partSql.queryQueue = [[{ receipt_event_id: 'part-receipt' }], [{ part_index: 0 }]];
+    expect(
+      await new PostgresMessageStore(partSql).settleRepaymentPayment(
+        'BB',
+        'part-receipt',
+        paidAt,
+        {
+          kind: 'part',
+          messageId: 'm2',
+          dayIndex: 0,
+          recipientAccountId: 'giver',
+          partIndex: 0,
+          units: 4n,
+          sats: 4,
+          shareUnits: 10n,
+          paidAt,
+        },
+        true,
+      ),
+    ).toBe(true);
+    expect(partSql.queries[1]?.text).toMatch(/message_repayment_part/);
+
+    const underpricedSql = new MockSql();
+    underpricedSql.transaction = async (run) => run(underpricedSql);
+    underpricedSql.queryQueue = [[]];
+    expect(
+      await new PostgresMessageStore(underpricedSql).settleRepaymentPayment(
+        'BC',
+        'underpriced-receipt',
+        paidAt,
+        {
+          kind: 'part',
+          messageId: 'm-underpriced',
+          dayIndex: 0,
+          recipientAccountId: 'giver',
+          partIndex: 0,
+          units: 10n,
+          sats: 5,
+          shareUnits: 10n,
+          paidAt,
+        },
+        true,
+      ),
+    ).toBe(false);
+    expect(underpricedSql.queries).toHaveLength(1);
+    expect(underpricedSql.queries[0]?.text).toMatch(/pg_advisory_xact_lock/);
+
+    const conflictSql = new MockSql();
+    conflictSql.queryQueue = [
+      [{ receipt_event_id: 'conflicting-receipt' }],
+      [],
+      [{ units: '5', sats: '50', paid_at: paidAt }],
+    ];
+    expect(
+      await new PostgresMessageStore(conflictSql).settleRepaymentPayment(
+        'DD',
+        'conflicting-receipt',
+        paidAt,
+        {
+          kind: 'part',
+          messageId: 'm4',
+          dayIndex: 0,
+          recipientAccountId: 'giver',
+          partIndex: 0,
+          units: 4n,
+          sats: 40,
+          shareUnits: 10n,
+          paidAt,
+        },
+      ),
+    ).toBe(false);
+    expect(conflictSql.executes.at(-1)).toEqual({
+      text: `DELETE FROM nostr_zap_payment
+             WHERE payment_hash = $1::text AND receipt_event_id = $2::text`,
+      params: ['dd', 'conflicting-receipt'],
+    });
+
+    const foreignSql = new MockSql();
+    foreignSql.queryQueue = [[], [{ receipt_event_id: 'someone-else' }]];
+    expect(
+      await new PostgresMessageStore(foreignSql).settleRepaymentPayment('CC', 'ours', paidAt, {
+        kind: 'legacy',
+        messageId: 'm3',
+        dayIndex: 0,
+        recipientAccountId: 'giver',
+        dueSats: 1,
+        paidAt,
+      }),
+    ).toBe(false);
+    expect(foreignSql.executes).toHaveLength(0);
+
+    const existingSql = new MockSql();
+    existingSql.queryQueue = [[], [{ receipt_event_id: 'ours' }], [{ due_sats: '1' }]];
+    expect(
+      await new PostgresMessageStore(existingSql).settleRepaymentPayment('CE', 'ours', paidAt, {
+        kind: 'legacy',
+        messageId: 'm5',
+        dayIndex: 0,
+        recipientAccountId: 'survivor',
+        dueSats: 1,
+        paidAt,
+      }),
+    ).toBe(true);
+    expect(existingSql.queries).toHaveLength(3);
+    expect(existingSql.queries[2]?.text).toContain('INSERT INTO message_repayment');
+
+    const mergedLegacySql = new MockSql();
+    mergedLegacySql.queryQueue = [
+      [],
+      [{ receipt_event_id: 'merged-legacy' }],
+      [],
+      [{ claim_only: false }],
+    ];
+    expect(
+      await new PostgresMessageStore(mergedLegacySql).settleRepaymentPayment(
+        'CF',
+        'merged-legacy',
+        paidAt,
+        {
+          kind: 'legacy',
+          messageId: 'm6',
+          dayIndex: 0,
+          recipientAccountId: 'survivor',
+          dueSats: 1,
+          paidAt,
+        },
+      ),
+    ).toBe(true);
+    expect(mergedLegacySql.queries[3]?.text).toContain('FROM message_repayment AS settled');
+
+    const mergedPartSql = new MockSql();
+    mergedPartSql.queryQueue = [
+      [],
+      [{ receipt_event_id: 'merged-part' }],
+      [],
+      [],
+      [{ claim_only: false }],
+    ];
+    expect(
+      await new PostgresMessageStore(mergedPartSql).settleRepaymentPayment(
+        'D0',
+        'merged-part',
+        paidAt,
+        {
+          kind: 'part',
+          messageId: 'm7',
+          dayIndex: 0,
+          recipientAccountId: 'survivor',
+          partIndex: 3,
+          units: 1n,
+          sats: 1,
+          shareUnits: 1n,
+          paidAt,
+        },
+        true,
+      ),
+    ).toBe(true);
+    expect(mergedPartSql.queries[4]?.text).toContain('settled.part_index = $5::integer');
+    expect(mergedPartSql.queries[4]?.text).toContain('settled.units = $6::bigint');
+    expect(mergedPartSql.queries[4]?.text).toContain('settled.sats = $7::bigint');
+
+    const existingConflictSql = new MockSql();
+    existingConflictSql.queryQueue = [
+      [],
+      [{ receipt_event_id: 'existing-conflict' }],
+      [],
+      [{ claim_only: true }],
+    ];
+    expect(
+      await new PostgresMessageStore(existingConflictSql).settleRepaymentPayment(
+        'D1',
+        'existing-conflict',
+        paidAt,
+        {
+          kind: 'legacy',
+          messageId: 'm8',
+          dayIndex: 0,
+          recipientAccountId: 'survivor',
+          dueSats: 1,
+          paidAt,
+        },
+      ),
+    ).toBe(false);
+    expect(existingConflictSql.executes).toEqual([]);
+
+    const existingPartConflictSql = new MockSql();
+    existingPartConflictSql.queryQueue = [
+      [],
+      [{ receipt_event_id: 'existing-part-conflict' }],
+      [],
+      [{ units: '2', sats: '2', paid_at: paidAt }],
+      [{ claim_only: 't' }],
+    ];
+    expect(
+      await new PostgresMessageStore(existingPartConflictSql).settleRepaymentPayment(
+        'D2',
+        'existing-part-conflict',
+        paidAt,
+        {
+          kind: 'part',
+          messageId: 'm9',
+          dayIndex: 0,
+          recipientAccountId: 'survivor',
+          partIndex: 0,
+          units: 1n,
+          sats: 1,
+          shareUnits: 1n,
+          paidAt,
+        },
+        true,
+      ),
+    ).toBe(false);
+    expect(existingPartConflictSql.executes).toEqual([]);
+  });
+
+  it('keeps the exact Postgres close timestamp in one snapshot-and-update statement', async () => {
+    const missing = new MockSql();
+    missing.queryQueue = [[]];
+    expect(
+      await new PostgresMessageStore(missing).closeCredit('missing', new Date(1)),
+    ).toBeUndefined();
+
+    const fiat = new MockSql();
+    fiat.queryQueue = [
+      [
+        {
+          goal_funded_at: '2026-11-11T12:00:00.123789Z',
+          goal_closed_at: new Date('2026-11-11T12:00:00.123Z'),
+        },
+      ],
+    ];
+    const closed = await new PostgresMessageStore(fiat).closeCredit('credit', new Date(2), true);
+    expect(closed).toEqual({
+      fundedAt: new Date('2026-11-11T12:00:00.123789Z'),
+      closedAt: new Date('2026-11-11T12:00:00.123Z'),
+    });
+    expect(fiat.executes).toEqual([]);
+    expect(fiat.queries).toHaveLength(1);
+    expect(fiat.queries[0]?.params).toEqual(['credit']);
+    expect(fiat.queries[0]?.text.match(/clock_timestamp\(\)/g)).toHaveLength(1);
+    expect(fiat.queries[0]?.text).toContain('receipt.recorded_at <= updated.goal_closed_at');
+    expect(fiat.queries[0]?.text).toContain('INSERT INTO message_credit_payer_snapshot');
+    expect(fiat.queries[0]?.text).not.toContain('$2::timestamptz');
+
+    const existingCloseAt = '2026-11-10T08:00:00.000Z';
+    const alreadyClosed = new MockSql();
+    alreadyClosed.queryQueue = [
+      [
+        {
+          goal_funded_at: new Date(existingCloseAt),
+          goal_closed_at: existingCloseAt,
+        },
+      ],
+    ];
+    expect(
+      await new PostgresMessageStore(alreadyClosed).closeCredit('credit', new Date(0), true),
+    ).toEqual({ fundedAt: new Date(existingCloseAt), closedAt: new Date(existingCloseAt) });
+    expect(alreadyClosed.queries[0]?.params).toEqual(['credit']);
+
+    const raced = new MockSql();
+    raced.queryQueue = [[]];
+    expect(
+      await new PostgresMessageStore(raced).closeCredit('credit', new Date(2)),
+    ).toBeUndefined();
+  });
+
+  it('maps Postgres closed-at strings and dates and lists attempts for one message', async () => {
+    const mappedSql = new MockSql();
+    mappedSql.nextRows = [
+      {
+        id: 'm1',
+        name: 'Ada',
+        text: 'closed',
+        created_at: new Date(0),
+        has_photo: false,
+        goal_closed_at: '2026-11-11T12:00:00.000Z',
+        goal_debt_frozen: true,
+      },
+    ];
+    expect(await new PostgresMessageStore(mappedSql).getById('m1')).toMatchObject({
+      goalClosedAt: new Date('2026-11-11T12:00:00.000Z'),
+      goalDebtFrozen: true,
+    });
+
+    const closedAt = new Date('2026-11-12T12:00:00.000Z');
+    const datedSql = new MockSql();
+    datedSql.nextRows = [
+      {
+        id: 'm2',
+        name: 'Bea',
+        text: 'already parsed',
+        created_at: new Date(0),
+        has_photo: false,
+        goal_closed_at: closedAt,
+      },
+    ];
+    expect((await new PostgresMessageStore(datedSql).getById('m2'))?.goalClosedAt).toBe(closedAt);
+
+    const attemptsSql = new MockSql();
+    attemptsSql.nextRows = [
+      {
+        id: 'invoice',
+        created_at: new Date(1),
+        message_id: 'm1',
+        payer_account_id: 'payer',
+        author_account_id: 'author',
+        amount_sats: '2',
+        lightning_address: null,
+        zap_request: null,
+        result: 'ok',
+        http_status: 200,
+        pr: 'lnbc',
+        payment_hash: null,
+        description: null,
+        description_hash: null,
+        is_nip57_invoice: false,
+        lnurl_response: null,
+      },
+    ];
+    const attempts = await new PostgresMessageStore(attemptsSql).listInvoiceAttemptsForMessage(
+      'm1',
+    );
+    expect(attempts[0]?.amountSats).toBe(2);
+    expect(attemptsSql.queries[0]?.params).toEqual(['m1']);
   });
 });

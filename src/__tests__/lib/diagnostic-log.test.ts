@@ -215,7 +215,8 @@ describe('boot store migrate order', () => {
     const source = readFileSync(join(process.cwd(), 'src/lib/boot-stores.ts'), 'utf8');
     const banner = source.indexOf('migrateBannerSchema(sqlClient)');
     const diagnostic = source.indexOf('migrateDiagnosticSchema(sqlClient)');
-    const dbChange = source.indexOf('migrateDbChangeSchema(sqlClient)');
+    // The boot passes `{ compactHistory: true }`, so match the call without its closing paren.
+    const dbChange = source.indexOf('migrateDbChangeSchema(sqlClient');
     expect(banner).toBeGreaterThanOrEqual(0);
     expect(diagnostic).toBeGreaterThanOrEqual(0);
     expect(dbChange).toBeGreaterThanOrEqual(0);

@@ -1,4 +1,5 @@
 import { Hono, type Context } from 'hono';
+import type { OperatorLogin } from '@/lib/operator-login';
 import { z } from 'zod';
 import { ensureProfileMessage } from '@/lib/auth/profile-message';
 import { resolveSession } from '@/lib/auth/service';
@@ -7,25 +8,29 @@ import { roleAtLeast } from '@/lib/auth/roles';
 import type { Account, AccountRole, AuthStore } from '@/lib/auth/store';
 import { inspectBolt11, isNip57Invoice } from '@/lib/bolt11';
 import { GIFT_INVOICE_MAX_MSAT } from '@/lib/config';
-import { payerDebtUnits, repaymentSchedule } from '@/lib/credit-repayment';
-import type { FxSpotQuote } from '@/lib/fx-spot';
 import {
-  canonicalGoalAmount,
-  type GoalCurrency,
-  type GoalFiatCode,
-  type GoalRateDay,
-} from '@/lib/goal-rate';
+  FIAT_CENTS,
+  fiatAmountToCents,
+  payerDebtUnits,
+  repaymentSchedule,
+} from '@/lib/credit-repayment';
+import { readFreshSpotRates, type FxSpotQuote } from '@/lib/fx-spot';
+import { canonicalGoalAmount, type GoalCurrency, type GoalFiatCode } from '@/lib/goal-rate';
 import { effectiveStatus } from '@/lib/funding';
 import { InMemoryFundingStore, type FundingStore } from '@/lib/funding-store';
+import type { DailyRosterStore } from '@/lib/daily-roster-store';
 import { loadPayoutEligibility } from '@/lib/payout-eligibility';
-import { isOperatorBearer } from '@/lib/debug-token';
+import type { WalletTransferStore } from '@/lib/wallet-transfer-store';
+import { checkOperator } from '@/lib/operator';
 import type { GiftStore } from '@/lib/gift-store';
 import { attachHeartStats } from '@/lib/heart-stats';
 import { logEvent } from '@/lib/log';
 import {
+  checkShownFiatAgainstSpot,
   parseUsdPerBtc,
   satsToUsdCents,
   shownFiatFromBody,
+  spotFiatFromSats,
   usdCentsToString,
   type FiatAmounts,
 } from '@/lib/money';
@@ -62,12 +67,15 @@ import {
   type MessageShopAccount,
 } from '@/lib/message';
 import {
+  collectingFiatCreditCurrency,
   textHasHashtagToken,
+  typedFiatGoalCurrency,
   type MessageEditRow,
   type MessageFeedQuery,
   type MessageInvoiceAttempt,
   type MessageInvoiceResult,
   type MessageStore,
+  type ShopPinRow,
 } from '@/lib/message-store';
 import type { TranslateTarget } from '@/lib/translate-config';
 import {
@@ -94,8 +102,11 @@ import {
   REPLY_POST_CAPS,
   type RateRefusal,
 } from '@/lib/nostr/rate-limit';
-import { resolveZapRelays } from '@/lib/nostr/relays';
+import { resolvePublicApiBase, resolveZapRelays } from '@/lib/nostr/relays';
+import { forumPhotoUrl } from '@/lib/nostr/event';
+import { shopOcpPlaceInput } from '@/lib/ocp-place';
 import { retractHiddenForumNotes } from '@/lib/nostr/retract';
+import type { NostrRetiredKeyStore } from '@/lib/nostr/retired-key';
 import { signEventForAccount } from '@/lib/nostr/sign';
 import { buildZapRequest, serializeZapRequest } from '@/lib/nostr/zap-request';
 import { inboxUnreadCountFor } from '@/lib/conversation-push';
@@ -116,7 +127,12 @@ import {
 } from '@/lib/place';
 import { SHOP_NAME_REQUIRED, shopPlaceProblem, shopTextProblem } from '@/lib/shop-place';
 import { shopNpub, type ShopIdentityStore } from '@/lib/shop-identity';
-import { repaymentDueBills, repaymentInvoice, repaymentStatus } from '@/routes/repayment';
+import {
+  repaymentClose,
+  repaymentDueBills,
+  repaymentInvoice,
+  repaymentStatus,
+} from '@/routes/repayment';
 import { bearerToken } from '@/routes/me';
 import {
   MESSAGE_VIDEO_MAX_BYTES,
@@ -203,6 +219,18 @@ async function persistInvoiceAttempt(
   }
 }
 
+/** Hold the payer account lock before the target message lock in one store transaction. */
+function withPayerMessageLocks<T>(
+  store: MessageStore,
+  payerAccountId: string,
+  messageId: string,
+  run: (lockedStore: MessageStore) => Promise<T>,
+): Promise<T> {
+  return store.withAccountLocks([payerAccountId], (accountLockedStore) =>
+    accountLockedStore.withMessageLock(messageId, run),
+  );
+}
+
 /**
  * Build an invoice-attempt row (caller sets result-specific fields).
  *
@@ -223,10 +251,17 @@ function invoiceAttemptBase(args: {
   descriptionHash: string | null;
   isNip57Invoice: boolean;
   lnurlResponse?: Record<string, unknown> | null;
-  shown?: { pinned: false } | { pinned: true; fiat: FiatAmounts };
+  /**
+   * Amounts to record. `pinned: true` amounts passed the spot check (or were
+   * priced by the server at the spot) and are the snapshot of an `ok` row.
+   * `pinned: false` with `fiat` records unchecked or refused amounts a payer
+   * sent (invalid text, above the spot, no amount in the credit currency, or
+   * no usable spot); such an attempt mints nothing.
+   */
+  shown?: ShownInvoiceFiat;
   heart?: boolean;
 }): MessageInvoiceAttempt {
-  const shown = args.shown?.pinned === true ? args.shown : undefined;
+  const fiat = args.shown?.fiat;
   return {
     id: crypto.randomUUID(),
     createdAt: new Date(),
@@ -246,13 +281,170 @@ function invoiceAttemptBase(args: {
     lnurlResponse: args.lnurlResponse ?? null,
     conversationId: null,
     conversationMessageId: null,
-    fiatPinned: shown !== undefined,
-    amountUsd: shown?.fiat.usd ?? null,
-    amountChf: shown?.fiat.chf ?? null,
-    amountEur: shown?.fiat.eur ?? null,
-    amountPhp: shown?.fiat.php ?? null,
+    fiatPinned: args.shown?.pinned === true,
+    // Pinned here only after the spot check, so the server checked these amounts.
+    ...(args.shown?.pinned === true ? { fiatSpotChecked: true } : {}),
+    amountUsd: fiat?.usd ?? null,
+    amountChf: fiat?.chf ?? null,
+    amountEur: fiat?.eur ?? null,
+    amountPhp: fiat?.php ?? null,
     heart: args.heart === true,
   };
+}
+
+/** Shown amounts on a forum invoice attempt (see {@link invoiceAttemptBase}). */
+type ShownInvoiceFiat = { pinned: false; fiat?: FiatAmounts } | { pinned: true; fiat: FiatAmounts };
+
+/** 400 text when a shown amount is above the server spot value of the invoice sats. */
+const SHOWN_ABOVE_SPOT_ERROR = 'Shown amount is above the current price';
+
+/**
+ * Refusal text when a gift on a collecting fiat credit has no amount in its
+ * currency: the 400 here, and the 409 `credit_currency` of
+ * `POST /debug/invoices/settle` (`routes/debug-payments.ts`).
+ */
+export const SHOWN_CREDIT_CURRENCY_ERROR = 'A gift to this credit needs an amount in its currency';
+
+/** Outcome of {@link spotCheckedShown} and {@link creditGiftShown}. */
+type ShownSpotCheck =
+  | { ok: true; shown: ShownInvoiceFiat }
+  | {
+      ok: false;
+      status: 400 | 503;
+      error: string;
+      result: 'bad_body' | 'spot_unavailable';
+      shown: ShownInvoiceFiat;
+    };
+
+/**
+ * Decide whether the amounts a payer was shown may be the gift's settlement
+ * snapshot. That snapshot is what a fiat credit counts toward its goal and
+ * what each giver is repaid, so the payer must not be able to claim more
+ * than the sats are worth.
+ *
+ * The stored spot quote is read once. A quote whose `asOf` is
+ * `FX_SPOT_MAX_AGE_MS` or older (or unreadable) counts as no quote, as in
+ * the shop price check ({@link readFreshSpotRates}).
+ * Shown amounts within `SHOWN_FIAT_SPOT_TOLERANCE_PERCENT` of the exact spot
+ * value stay pinned. An amount above it is a 400 refusal (`bad_body`).
+ * Without a usable quote, when the read throws, or without a rate for a
+ * shown currency, it is a 503 refusal (`spot_unavailable`): the route mints
+ * nothing, because a shown amount is never replaced later by sats priced at
+ * another spot (`docs/fiat-amounts.md`).
+ *
+ * A refused attempt records the sent amounts with `pinned: false`.
+ *
+ * @param deps - Route deps (`fxSpot`, `now`).
+ * @param shown - Parsed shown amounts.
+ * @param sats - Invoice sats.
+ * @returns The shown amounts to store, or the 400/503 refusal with the
+ *   attempt result and the amounts to record on it.
+ */
+async function spotCheckedShown(
+  deps: MessagesRouteDeps,
+  shown: ShownInvoiceFiat,
+  sats: number,
+): Promise<ShownSpotCheck> {
+  if (!shown.pinned) {
+    return { ok: true, shown };
+  }
+  const check = checkShownFiatAgainstSpot(shown.fiat, sats, await freshSpotRates(deps));
+  if (check === 'within') {
+    return { ok: true, shown };
+  }
+  const refused: ShownInvoiceFiat = { pinned: false, fiat: shown.fiat };
+  if (check === 'above') {
+    return {
+      ok: false,
+      status: 400,
+      error: SHOWN_ABOVE_SPOT_ERROR,
+      result: 'bad_body',
+      shown: refused,
+    };
+  }
+  return {
+    ok: false,
+    status: 503,
+    error: 'Messages are unavailable',
+    result: 'spot_unavailable',
+    shown: refused,
+  };
+}
+
+/**
+ * Rates of the stored spot quote, read once, when it may still price a gift.
+ * A quote whose `asOf` is `FX_SPOT_MAX_AGE_MS` or older (or unreadable), no
+ * quote, no reader, and a read that throws are all null.
+ *
+ * @param deps - Route deps (`fxSpot`, `now`).
+ * @returns Fiat per 1 BTC, or null.
+ */
+function freshSpotRates(deps: MessagesRouteDeps): Promise<FxSpotQuote['rates'] | null> {
+  return readFreshSpotRates(deps.fxSpot, deps.now());
+}
+
+/**
+ * Make a gift to a fiat credit that is still collecting (`goalRepayable`, a
+ * typed amount in USD, CHF, EUR, or PHP, no `goalFundedAt`) carry an amount
+ * in the credit currency from the moment it is minted. Without one, its sats
+ * would count nothing toward the typed goal and, after settlement, be priced
+ * at a later spot or not at all.
+ *
+ * - Shown amounts (already spot-checked) without the credit currency are a
+ *   400 refusal (`bad_body`), recorded unpinned.
+ * - Without shown amounts, the server pins the gift itself: it prices `sats`
+ *   at the same fresh stored spot ({@link freshSpotRates},
+ *   {@link spotFiatFromSats}). When that gives no amount in the credit
+ *   currency (no fresh quote, a failed read, or no rate for it), it is a 503
+ *   refusal (`spot_unavailable`) and nothing is minted.
+ *
+ * Any other note keeps the amounts as they are, and reads no spot here.
+ * Gifts that never pass this route (a zap without a 21.gifts invoice, an
+ * invoice minted unpinned before this rule) are held to the same rule when
+ * they settle (`collectingCreditSettlementFiat` in `nostr/zap-index.ts`),
+ * priced at a stored quote whose `asOf` lies within `FX_SPOT_MAX_AGE_MS` of
+ * their payment time.
+ *
+ * @param deps - Route deps (`fxSpot`, `now`).
+ * @param row - The note being paid, read under its lock.
+ * @param shown - Spot-checked shown amounts.
+ * @param sats - Invoice sats.
+ * @returns The amounts to store on the invoice, or the refusal.
+ */
+async function creditGiftShown(
+  deps: MessagesRouteDeps,
+  row: MessageRow,
+  shown: ShownInvoiceFiat,
+  sats: number,
+): Promise<ShownSpotCheck> {
+  const currency = collectingFiatCreditCurrency(row);
+  if (currency === null) {
+    return { ok: true, shown };
+  }
+  const field = FIAT_CENTS[currency];
+  if (shown.pinned) {
+    return shown.fiat[field] === null
+      ? {
+          ok: false,
+          status: 400,
+          error: SHOWN_CREDIT_CURRENCY_ERROR,
+          result: 'bad_body',
+          shown: { pinned: false, fiat: shown.fiat },
+        }
+      : { ok: true, shown };
+  }
+  const rates = await freshSpotRates(deps);
+  const fiat = rates === null ? null : spotFiatFromSats(sats, rates);
+  if (fiat === null || fiat[field] === null) {
+    return {
+      ok: false,
+      status: 503,
+      error: 'Messages are unavailable',
+      result: 'spot_unavailable',
+      shown,
+    };
+  }
+  return { ok: true, shown: { pinned: true, fiat } };
 }
 
 /**
@@ -264,6 +456,8 @@ function invoiceAttemptBase(args: {
 
 /** Collaborators the `/messages` routes need. */
 export interface MessagesRouteDeps {
+  /** Server-verified wallet transfers for the shop-payment payout gate. */
+  walletTransfers?: Pick<WalletTransferStore, 'hasShopPayment'>;
   /** Forum persistence. */
   store: MessageStore;
   /** Shared auth persistence port. */
@@ -278,6 +472,10 @@ export interface MessagesRouteDeps {
   lnurlServer?: LnurlServerConfig;
   /** Issued Spark invoices; omitted when free in-app payments are off. */
   sparkInvoices?: SparkInvoiceStore;
+  /** Stored Spark invoices for the repayment routes, also when free in-app payments are off. */
+  storedSparkInvoices?: Pick<SparkInvoiceStore, 'listByPaymentHashes' | 'issue'>;
+  /** Spark coordinator base URL for the repayment routes; omitted when free in-app payments are off. */
+  sparkOperatorUrl?: string;
   /** Top-level note limiter (tests inject). */
   postLimiter?: PostRateLimiter;
   /** Reply limiter, a budget separate from top-level notes (tests inject). */
@@ -319,10 +517,14 @@ export interface MessagesRouteDeps {
   fundingStore?: FundingStore;
   /** First UTC day the 21.gifts recovery share is required for a payout (`RECOVERY_SHARE_REQUIRED_FROM`). Omitted or `null` → not required yet. */
   recoveryShareRequiredFrom?: string | null;
+  /** Daily payout roster for the daily grant's 50 % shop-spend minimum. */
+  rosterStore?: Pick<DailyRosterStore, 'get'>;
   /**
    * Outbound house gifts. A `welcome` gift with description `21gifts welcome` recorded under the author's
    * username at or after the wallet verification stops a second welcome ping.
-   * Omitted → only the platform `Welcome` reply counts.
+   * Omitted → skips the gift-record checks; only the reply check counts (a
+   * `Welcome` reply from the platform account or the configured Fond account
+   * that passes `canSignFondPayouts`).
    */
   giftStore?: Pick<GiftStore, 'listOutbound'>;
   /**
@@ -340,6 +542,12 @@ export interface MessagesRouteDeps {
    * `nostrKek`) → skip retract after `markDeleted`.
    */
   nostrPublisher?: NostrPublisher;
+  /**
+   * Retired Nostr keys KEK rotation kept (`nostr_retired_key`). The retract
+   * signs the deletion of a note signed before the rotation with them.
+   * Omitted (memory boots) → only the current key signs deletions.
+   */
+  nostrRetiredKeys?: NostrRetiredKeyStore | undefined;
   /**
    * Optional env slice for retract relays, public media URLs, and Cloudflare
    * purge. Omitted → `{}` on the DELETE retract path.
@@ -372,26 +580,21 @@ export interface MessagesRouteDeps {
   /** Poll interval for `sinceSats` (tests inject; default {@link WAIT_SATS_POLL_MS}). */
   waitSatsPollMs?: number;
   /**
-   * Latest spot used to freeze a currency ask. Omitted or a null quote:
-   * a BTC ask still posts; a fiat ask is 400. A throw is 503 for a fiat
-   * ask; a BTC ask still stores the typed sats.
+   * Latest spot used to freeze a currency ask and price not-yet-invoiced fiat
+   * repayment units. Omitted or a null quote: a BTC ask still posts; a fiat
+   * ask is 400 and a due fiat repayment is unavailable. A throw is 503 when
+   * that path needs the quote; a BTC ask still stores the typed sats.
    */
   fxSpot?: { latest(): Promise<FxSpotQuote | null> };
-  /**
-   * Gift-day loader for a fiat repayment share. An ask does not read it.
-   * Omitted → a fiat repayment share cannot be priced.
-   */
-  goalRateDay?: () => Promise<GoalRateDay | null>;
-  /** Operator write token. Unset → no operator read on the staff GET routes. */
-  debugToken?: string;
-  /** Operator read-only token. Unset → no operator read on the staff GET routes. */
-  debugReadToken?: string;
+  /** SSH key login whose short-lived tokens this route accepts. */
+  operatorLogin?: OperatorLogin | undefined;
 }
 
 const defaultPostLimiter = new PostRateLimiter();
 const defaultReplyLimiter = new PostRateLimiter(REPLY_POST_CAPS);
 const defaultInvoiceLimiter = new InvoiceRateLimiter();
 const defaultHeartLimiter = new HeartRateLimiter();
+const FIAT_GOAL_CURRENCIES = new Set<MessageRow['goalCurrency']>(['USD', 'CHF', 'EUR', 'PHP']);
 
 /**
  * After a committed write that can make a note a public shop: create its key
@@ -423,7 +626,8 @@ async function ensureShopIdentity(
  * stays open until every share of its repayment plan is paid. A credit that
  * never filled, whose debt cannot be priced, or that holds sats not yet
  * assigned to a giver account is open, so a later assignment cannot reopen a
- * credit that was already hidden.
+ * credit that was already hidden. An early-closed fiat credit is different:
+ * its frozen positive schedule alone decides whether debt remains.
  *
  * @param store - Message store.
  * @param row - Store row.
@@ -436,24 +640,36 @@ async function creditStillOpen(store: MessageStore, row: MessageRow): Promise<bo
   if (!(row.goalFundedAt instanceof Date) || typeof row.goalTermDays !== 'number') {
     return true;
   }
+  // closeCredit sets goalDebtFrozen only for fiat; the typed set also makes a
+  // corrupt legacy null safely false without a nullish-only coverage branch.
+  const frozenFiat = row.goalDebtFrozen === true && FIAT_GOAL_CURRENCIES.has(row.goalCurrency);
   // Unassigned sats first: a receipt assigned to a giver after this read is
   // then either still counted here or already listed as a payer below.
-  if ((await store.sumUnassignedCreditSats(row.id)) > 0) {
+  if (!frozenFiat && (await store.sumUnassignedCreditSats(row.id)) > 0) {
     return true;
   }
   const payers = await store.listCreditPayers(row.id);
   const owed = payerDebtUnits(row.goalCurrency, row.goalAmount, payers);
   if (owed === 'unavailable') {
-    return true;
+    return !frozenFiat;
   }
   const slices = repaymentSchedule(row.goalTermDays, owed);
+  const parts = new Map<string, bigint>();
+  for (const part of await store.listRepaymentParts(row.id)) {
+    const key = `${part.dayIndex}:${part.recipientAccountId}`;
+    parts.set(key, (parts.get(key) ?? 0n) + part.units);
+  }
   const paid = new Set(
-    (await store.listRepayments(row.id)).map(
-      (item) => `${item.dayIndex}:${item.recipientAccountId}`,
-    ),
+    (await store.listRepayments(row.id))
+      .filter((item) => !parts.has(`${item.dayIndex}:${item.recipientAccountId}`))
+      .map((item) => `${item.dayIndex}:${item.recipientAccountId}`),
   );
   return (
-    slices.length === 0 || slices.some((slice) => !paid.has(`${slice.dayIndex}:${slice.accountId}`))
+    (!frozenFiat && slices.length === 0) ||
+    slices.some((slice) => {
+      const key = `${slice.dayIndex}:${slice.accountId}`;
+      return (parts.get(key) ?? 0n) < slice.units && !paid.has(key);
+    })
   );
 }
 
@@ -531,6 +747,63 @@ function publicEditField(field: MessageEditRow['field']): 'text' | 'place' | 'sh
 
 /** Hex UUID as stored on `message.id` (rejects values Postgres would error on). */
 export const MESSAGE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Most pins one map read returns (`GET /places`, `GET /shops/public`). */
+const MAP_PIN_LIMIT = 1000;
+
+/** Short shared cache for the public shop list. */
+const PUBLIC_SHOPS_CACHE = { 'Cache-Control': 'public, max-age=60' } as const;
+
+/** One entry of `GET /messages/shops/public`. Nothing else may be added by accident. */
+export interface PublicShopPin {
+  id: string;
+  name: string;
+  description: string;
+  lat: number;
+  lng: number;
+  street: string;
+  houseNumber: string;
+  postalCode: string;
+  city: string;
+  country: string;
+  countryCode: string | null;
+  shopNpub: string;
+  photoUrl?: string;
+}
+
+/**
+ * Public entry for one shop pin, or null when the pin is not listed or not
+ * complete. Completeness is the OpenCryptoPay gate ({@link shopOcpPlaceInput}),
+ * so this list is the same set of shops the map push publishes. The photo URL
+ * is the public `GET /messages/:id/photo.<ext>` route and is present only when
+ * the note has a photo.
+ *
+ * @param apiBase - Public API origin for the photo URL.
+ * @param row - Store row.
+ * @returns The allowlisted fields, or null.
+ */
+function publicShopPin(apiBase: string, row: ShopPinRow): PublicShopPin | null {
+  if (row.shopNpub === null) return null;
+  const input = shopOcpPlaceInput(row.id, row.text, row.place);
+  if (input === null) return null;
+  return {
+    id: row.id,
+    name: input.name,
+    description: input.description,
+    lat: input.lat,
+    lng: input.lon,
+    street: input.street,
+    houseNumber: input.houseNumber,
+    postalCode: input.postalCode,
+    city: input.city,
+    country: input.country,
+    countryCode: placeCountryCode(row.place),
+    shopNpub: row.shopNpub,
+    ...(row.photoContentType === null
+      ? {}
+      : { photoUrl: forumPhotoUrl(apiBase, row.id, row.photoContentType) }),
+  };
+}
 
 /**
  * Default sleep between `sinceSats` polls when no test inject is provided.
@@ -775,12 +1048,33 @@ function parseGoalTermDays(value: unknown, source: 'json' | 'multipart'): GoalTe
   return { ok: false };
 }
 
+/**
+ * Mark a frozen ask repayable when asked to.
+ *
+ * A repayable ask needs an ask. A repayable fiat ask whose typed amount
+ * rounds half-up to 0 cents (below 0.005) is refused with
+ * {@link ASK_UNAVAILABLE}: a fiat credit is funded only when its collected
+ * cents reach the typed cents and a 0-cent goal is never reached
+ * (`goalReached` in `message-store.ts`), so it would collect forever and its
+ * repayment plan would never get a date.
+ *
+ * @param goal - Frozen ask.
+ * @param repayable - `true` for a repayment obligation, else null.
+ * @returns The ask with `goalRepayable`, or the 400 error text.
+ */
 function withGoalRepayable(
   goal: FrozenAsk,
   repayable: true | null,
-): { ok: true; goal: FrozenAsk } | { ok: false } {
+): { ok: true; goal: FrozenAsk } | { ok: false; error: string } {
   if (repayable === true && goal.goalSats === null) {
-    return { ok: false };
+    return { ok: false, error: ASK_OBLIGATION_NEEDS_ASK };
+  }
+  if (
+    repayable === true &&
+    typedFiatGoalCurrency(goal) !== null &&
+    fiatAmountToCents(goal.goalAmount as string) === 0n
+  ) {
+    return { ok: false, error: ASK_UNAVAILABLE };
   }
   return { ok: true, goal: { ...goal, goalRepayable: repayable } };
 }
@@ -1453,15 +1747,23 @@ async function persistForumPost(
         lnurlServer,
       });
       try {
-        const { grant, eligible } = await loadPayoutEligibility(
+        const { grant, eligible, reason } = await loadPayoutEligibility(
           deps.fundingStore ?? new InMemoryFundingStore(),
           deps.authStore,
           account,
           deps.now(),
           deps.recoveryShareRequiredFrom ?? null,
+          deps.walletTransfers,
+          undefined,
+          undefined,
+          {
+            ...(deps.rosterStore === undefined ? {} : { roster: deps.rosterStore }),
+            ...(deps.fxSpot === undefined ? {} : { fxSpot: deps.fxSpot }),
+            address: spendAddress,
+          },
         );
         if (!eligible) {
-          logEvent('spend.ping.skipped', { reason: 'not_eligible' });
+          logEvent('spend.ping.skipped', { reason: reason ?? 'not_eligible' });
         } else if (
           created.hasPhoto === true ||
           created.hasVideo === true ||
@@ -1686,7 +1988,7 @@ async function postMultipartMessage(
   }
   const obligated = withGoalRepayable(frozen.goal, repayableParsed.value);
   if (!obligated.ok) {
-    return c.json({ error: ASK_OBLIGATION_NEEDS_ASK }, 400);
+    return c.json({ error: obligated.error }, 400);
   }
   const termed = withGoalTermDays(obligated.goal, termParsed.value);
   if (!termed.ok) {
@@ -1787,7 +2089,9 @@ const translateBody = z.object({
  * optional `goalSats` whole-sat ask on a top-level note; optional
  * `goalRepayable` and `goalTermDays` on that ask; replies 400),
  * `GET /messages/places` (live top-level map pins, each with the `countryCode` of
- * its coordinates), optional `?country=` on signed-in `GET /messages` (notes
+ * its coordinates), public `GET /messages/shops/public` (no session; listed,
+ * complete shop pins only, allowlisted fields, a public cache of 60
+ * seconds), optional `?country=` on signed-in `GET /messages` (notes
  * pinned in that ISO 3166-1 alpha-2 country),
  * `GET /messages/compose-target` (platform profile note for a 1-sat write, plus
  * `firstPostFree` while the caller has no top-level note besides its profile note),
@@ -1806,7 +2110,7 @@ const translateBody = z.object({
  * value 400), `POST /messages/:id/invoice`, and
  * `POST /:id/translate` / `POST /messages/:id/translate`.
  * Photo, video, replies, DELETE, `GET /stats`, `GET /hidden`, `GET /places`,
- * `GET /:id/external-posts`, `GET /:id/external-shops`, `GET /:id/external-credits`, and `GET /:id/external-replies` register before the public single-note `GET /:id`. Soft-hidden rows (`deletedAt`) are omitted from
+ * `GET /shops/public`, `GET /:id/external-posts`, `GET /:id/external-shops`, `GET /:id/external-credits`, and `GET /:id/external-replies` register before the public single-note `GET /:id`. Soft-hidden rows (`deletedAt`) are omitted from
  * lists and 404 on unsigned/non-staff reads; a founder/moderator session may
  * GET the hidden permalink, its replies (including hidden children), and
  * photo/video bytes. `getById` still returns hidden rows for workers. Public
@@ -2241,7 +2545,7 @@ export function messagesRoutes(deps: MessagesRouteDeps): Hono {
       }
       const obligated = withGoalRepayable(frozen.goal, repayableParsed.value);
       if (!obligated.ok) {
-        return c.json({ error: ASK_OBLIGATION_NEEDS_ASK }, 400);
+        return c.json({ error: obligated.error }, 400);
       }
       const termed = withGoalTermDays(obligated.goal, termParsed.value);
       if (!termed.ok) {
@@ -2644,6 +2948,7 @@ export function messagesRoutes(deps: MessagesRouteDeps): Hono {
               {
                 store: deps.store,
                 authStore: deps.authStore,
+                retiredKeys: deps.nostrRetiredKeys,
                 publisher: deps.nostrPublisher,
                 kek: deps.nostrKek,
                 now: deps.now,
@@ -3136,7 +3441,7 @@ export function messagesRoutes(deps: MessagesRouteDeps): Hono {
     })
     .get('/:id/edits', async (c) => {
       const header = c.req.header('authorization');
-      if (!isOperatorBearer(deps.debugToken, deps.debugReadToken, header)) {
+      if ((await checkOperator('read', deps, header)) !== true) {
         const account = await authedAccount(deps, header);
         if (account === null) {
           return c.json({ error: 'Unauthorized' }, 401);
@@ -3192,7 +3497,7 @@ export function messagesRoutes(deps: MessagesRouteDeps): Hono {
     })
     .get('/hidden', async (c) => {
       const header = c.req.header('authorization');
-      if (!isOperatorBearer(deps.debugToken, deps.debugReadToken, header)) {
+      if ((await checkOperator('read', deps, header)) !== true) {
         const account = await authedAccount(deps, header);
         if (account === null) {
           return c.json({ error: 'Unauthorized' }, 401);
@@ -3226,10 +3531,10 @@ export function messagesRoutes(deps: MessagesRouteDeps): Hono {
       const limitQuery = c.req.query('limit');
       let limit: number;
       if (limitQuery === undefined) {
-        limit = 1000;
+        limit = MAP_PIN_LIMIT;
       } else if (/^\d+$/.test(limitQuery)) {
         const n = Number(limitQuery);
-        if (n < 1 || n > 1000) {
+        if (n < 1 || n > MAP_PIN_LIMIT) {
           return c.json({ error: 'Invalid limit' }, 400);
         }
         limit = n;
@@ -3259,6 +3564,21 @@ export function messagesRoutes(deps: MessagesRouteDeps): Hono {
       } catch {
         logEvent('messages.places.failed');
         return c.json({ error: 'Messages are unavailable' }, 503);
+      }
+    })
+    .get('/shops/public', async (c) => {
+      try {
+        const rows = await deps.store.listShopPins(MAP_PIN_LIMIT);
+        const apiBase = resolvePublicApiBase(deps.env ?? {});
+        const shops = [];
+        for (const row of rows) {
+          const shop = publicShopPin(apiBase, row);
+          if (shop !== null) shops.push(shop);
+        }
+        return c.json({ shops }, 200, PUBLIC_SHOPS_CACHE);
+      } catch {
+        logEvent('messages.shops_public.failed');
+        return c.json({ error: 'Messages are unavailable' }, 503, { 'Cache-Control': 'no-store' });
       }
     })
     .post('/:id/translate', async (c) => {
@@ -3433,6 +3753,7 @@ export function messagesRoutes(deps: MessagesRouteDeps): Hono {
     .get('/:id/repayment', (c) => repaymentStatus(deps, c))
     .post('/:id/repayment', (c) => repaymentInvoice(deps, c))
     .post('/:id/repayment/due', (c) => repaymentDueBills(deps, c))
+    .post('/:id/repayment/close', (c) => repaymentClose(deps, c))
     .post('/:id/invoice', async (c) => {
       const account = await authedAccount(deps, c.req.header('authorization'));
       if (account === null) {
@@ -3446,14 +3767,17 @@ export function messagesRoutes(deps: MessagesRouteDeps): Hono {
       if (!MESSAGE_ID_RE.test(messageIdParam)) {
         return c.json({ error: 'Not found' }, 404);
       }
+      const messageId = messageIdParam.toLowerCase();
       const parsed = invoiceBody.safeParse(await c.req.json().catch(() => null));
-      const shown = parsed.success ? shownFiatFromBody(parsed.data) : { pinned: false as const };
+      const bodyShown = parsed.success
+        ? shownFiatFromBody(parsed.data)
+        : { pinned: false as const };
       const heart = parsed.success && parsed.data.heart === true;
-      if (!parsed.success || shown === null) {
+      if (!parsed.success || bodyShown === null) {
         await persistInvoiceAttempt(
           deps.store,
           invoiceAttemptBase({
-            messageId: messageIdParam,
+            messageId,
             payerAccountId: account.id,
             heart,
             authorAccountId: UNKNOWN_ACCOUNT_ID,
@@ -3474,15 +3798,16 @@ export function messagesRoutes(deps: MessagesRouteDeps): Hono {
       const amountMsat = parsed.data.sats * 1000;
       const invoiceText = normalizeForumText(parsed.data.text ?? '');
       if (invoiceText === null) {
+        // Refused before the spot check: the sent amounts are unchecked, so unpinned.
         await persistInvoiceAttempt(
           deps.store,
           invoiceAttemptBase({
-            messageId: messageIdParam,
+            messageId,
             payerAccountId: account.id,
             heart,
             authorAccountId: UNKNOWN_ACCOUNT_ID,
             amountSats: parsed.data.sats,
-            shown,
+            shown: { ...bodyShown, pinned: false },
             lightningAddress: null,
             zapRequest: null,
             result: 'bad_body',
@@ -3500,7 +3825,7 @@ export function messagesRoutes(deps: MessagesRouteDeps): Hono {
         await persistInvoiceAttempt(
           deps.store,
           invoiceAttemptBase({
-            messageId: messageIdParam,
+            messageId,
             payerAccountId: account.id,
             heart,
             authorAccountId: UNKNOWN_ACCOUNT_ID,
@@ -3518,21 +3843,24 @@ export function messagesRoutes(deps: MessagesRouteDeps): Hono {
         );
         return c.json({ error: POSITIVE_SATS_BODY_ERROR }, 400);
       }
-      const row = await deps.store.getById(messageIdParam);
-      if (row === undefined || row.deletedAt !== null) {
+      // A pinned amount becomes the gift's settlement snapshot, which funds a
+      // fiat credit and sets each giver's claim. Bound it by the server spot;
+      // an amount that cannot be checked mints nothing (fail closed).
+      const checkedShown = await spotCheckedShown(deps, bodyShown, parsed.data.sats);
+      if (!checkedShown.ok) {
         await persistInvoiceAttempt(
           deps.store,
           invoiceAttemptBase({
-            messageId: messageIdParam,
+            messageId,
             payerAccountId: account.id,
             heart,
             authorAccountId: UNKNOWN_ACCOUNT_ID,
             amountSats: parsed.data.sats,
-            shown,
+            shown: checkedShown.shown,
             lightningAddress: null,
             zapRequest: null,
-            result: 'not_found',
-            httpStatus: 404,
+            result: checkedShown.result,
+            httpStatus: checkedShown.status,
             pr: null,
             paymentHash: null,
             description: null,
@@ -3540,293 +3868,433 @@ export function messagesRoutes(deps: MessagesRouteDeps): Hono {
             isNip57Invoice: false,
           }),
         );
-        return c.json({ error: 'Not found' }, 404);
+        return c.json({ error: checkedShown.error }, checkedShown.status);
       }
-      if (row.accountId === null) {
-        await persistInvoiceAttempt(
-          deps.store,
-          invoiceAttemptBase({
-            messageId: row.id,
-            payerAccountId: account.id,
-            heart,
-            authorAccountId: account.id,
-            amountSats: parsed.data.sats,
-            shown,
-            lightningAddress: null,
-            zapRequest: null,
-            result: 'no_author',
-            httpStatus: 400,
-            pr: null,
-            paymentHash: null,
-            description: null,
-            descriptionHash: null,
-            isNip57Invoice: false,
-          }),
-        );
-        return c.json({ error: AUTHOR_WALLET_CANNOT_RECEIVE, code: CANNOT_RECEIVE }, 400);
-      }
-      if (row.eventId === null || row.eventId === '') {
-        await persistInvoiceAttempt(
-          deps.store,
-          invoiceAttemptBase({
-            messageId: row.id,
-            payerAccountId: account.id,
-            heart,
-            authorAccountId: row.accountId,
-            amountSats: parsed.data.sats,
-            shown,
-            lightningAddress: null,
-            zapRequest: null,
-            result: 'no_event',
-            httpStatus: 400,
-            pr: null,
-            paymentHash: null,
-            description: null,
-            descriptionHash: null,
-            isNip57Invoice: false,
-          }),
-        );
-        return c.json({ error: 'This message cannot be paid yet' }, 400);
-      }
-      const author = await deps.authStore.getAccount(row.accountId);
-      const receiving = author === undefined ? null : receivingAddress(author, deps.lnurlServer);
-      if (author === undefined || receiving === null) {
-        await persistInvoiceAttempt(
-          deps.store,
-          invoiceAttemptBase({
-            messageId: row.id,
-            payerAccountId: account.id,
-            heart,
-            authorAccountId: row.accountId,
-            amountSats: parsed.data.sats,
-            shown,
-            lightningAddress: null,
-            zapRequest: null,
-            result: 'no_author',
-            httpStatus: 400,
-            pr: null,
-            paymentHash: null,
-            description: null,
-            descriptionHash: null,
-            isNip57Invoice: false,
-          }),
-        );
-        return c.json({ error: 'This message cannot be paid yet', code: CANNOT_RECEIVE }, 400);
-      }
-      const recipientPubkey = await deps.authStore.getNostrPublicKey(author.id);
-      /* v8 ignore start -- payable notes have keys after the worker */
-      if (recipientPubkey === undefined) {
-        await persistInvoiceAttempt(
-          deps.store,
-          invoiceAttemptBase({
-            messageId: row.id,
-            payerAccountId: account.id,
-            heart,
-            authorAccountId: author.id,
-            amountSats: parsed.data.sats,
-            shown,
-            lightningAddress: receiving.address,
-            zapRequest: null,
-            result: 'no_key',
-            httpStatus: 400,
-            pr: null,
-            paymentHash: null,
-            description: null,
-            descriptionHash: null,
-            isNip57Invoice: false,
-          }),
-        );
-        return c.json({ error: 'This message cannot be paid yet' }, 400);
-      }
-      /* v8 ignore stop */
-      const kek = deps.nostrKek;
-      if (kek === undefined) {
-        await persistInvoiceAttempt(
-          deps.store,
-          invoiceAttemptBase({
-            messageId: row.id,
-            payerAccountId: account.id,
-            heart,
-            authorAccountId: author.id,
-            amountSats: parsed.data.sats,
-            shown,
-            lightningAddress: receiving.address,
-            zapRequest: null,
-            result: 'no_key',
-            httpStatus: 503,
-            pr: null,
-            paymentHash: null,
-            description: null,
-            descriptionHash: null,
-            isNip57Invoice: false,
-          }),
-        );
-        return c.json({ error: 'Messages are unavailable' }, 503);
-      }
-      // A wallet cannot pay its own invoice: no heart and no paid reply on the own note.
-      // A reply there is posted unpaid with POST /messages.
-      if (row.accountId === account.id && (heart || invoiceText !== '')) {
-        await persistInvoiceAttempt(
-          deps.store,
-          invoiceAttemptBase({
-            messageId: row.id,
-            payerAccountId: account.id,
-            heart,
-            authorAccountId: author.id,
-            amountSats: parsed.data.sats,
-            shown,
-            lightningAddress: receiving.address,
-            zapRequest: null,
-            result: heart ? 'self_heart' : 'self_reply',
-            httpStatus: 400,
-            pr: null,
-            paymentHash: null,
-            description: null,
-            descriptionHash: null,
-            isNip57Invoice: false,
-          }),
-        );
-        return c.json(
-          {
-            error: heart
-              ? 'You cannot send a heart to yourself'
-              : 'A reply on your own note is free; post it without a payment',
-          },
-          400,
-        );
-      }
-      // A heart is paid only fee-free in the app: without Spark invoices it is refused.
-      if (heart && deps.sparkInvoices === undefined) {
-        await persistInvoiceAttempt(
-          deps.store,
-          invoiceAttemptBase({
-            messageId: row.id,
-            payerAccountId: account.id,
-            heart,
-            authorAccountId: author.id,
-            amountSats: parsed.data.sats,
-            shown,
-            lightningAddress: receiving.address,
-            zapRequest: null,
-            result: 'heart_unavailable',
-            httpStatus: 503,
-            pr: null,
-            paymentHash: null,
-            description: null,
-            descriptionHash: null,
-            isNip57Invoice: false,
-          }),
-        );
-        return c.json({ error: HEART_UNAVAILABLE }, 503);
-      }
-      const refusal = forumRateLimitExempt(account)
-        ? null
-        : heart
-          ? heartLimiter.check(account.id, row.id, deps.now())
-          : invoiceLimiter.check(account.id, deps.now());
-      if (refusal !== null) {
-        c.header('Retry-After', retryAfterFor(refusal));
-        await persistInvoiceAttempt(
-          deps.store,
-          invoiceAttemptBase({
-            messageId: row.id,
-            payerAccountId: account.id,
-            heart,
-            authorAccountId: author.id,
-            amountSats: parsed.data.sats,
-            shown,
-            lightningAddress: receiving.address,
-            zapRequest: null,
-            result: 'rate_limited',
-            httpStatus: 429,
-            pr: null,
-            paymentHash: null,
-            description: null,
-            descriptionHash: null,
-            isNip57Invoice: false,
-          }),
-        );
-        return c.json({ error: 'Too many payments' }, 429);
-      }
-      const relays = resolveZapRelays(process.env);
-      const unsigned = buildZapRequest({
-        recipientPubkey,
-        eventId: row.eventId,
-        amountMsat,
-        relays,
-        content: invoiceText,
-      });
-      let signed;
-      try {
-        await ensureAccountNostrKey(deps.authStore, account.id, kek);
-        signed = await signEventForAccount(deps.authStore, account.id, kek, unsigned);
-        /* v8 ignore next 4 -- keygen or sign failure */
-      } catch {
-        logEvent('nostr.sign.failed', { messageId: row.id });
-        await persistInvoiceAttempt(
-          deps.store,
-          invoiceAttemptBase({
-            messageId: row.id,
-            payerAccountId: account.id,
-            heart,
-            authorAccountId: author.id,
-            amountSats: parsed.data.sats,
-            shown,
-            lightningAddress: receiving.address,
-            zapRequest: null,
-            result: 'sign_failed',
-            httpStatus: 503,
-            pr: null,
-            paymentHash: null,
-            description: null,
-            descriptionHash: null,
-            isNip57Invoice: false,
-          }),
-        );
-        return c.json({ error: 'Messages are unavailable' }, 503);
-      }
-      const zapRequestJson = serializeZapRequest(signed);
-      const zapRequest = signed as unknown as Record<string, unknown>;
-      const zap = await requestZapInvoice({
-        address: receiving.address,
-        amountMsat,
-        zapRequestJson,
-        fetchImpl: lnurlServerFetch(deps.lnurlServer, fetchImpl, deps.authStore),
-      });
-      if (!zap.ok) {
-        await persistInvoiceAttempt(
-          deps.store,
-          invoiceAttemptBase({
-            messageId: row.id,
-            payerAccountId: account.id,
-            heart,
-            authorAccountId: author.id,
-            amountSats: parsed.data.sats,
-            shown,
-            lightningAddress: receiving.address,
-            zapRequest,
-            result: zap.reason,
-            httpStatus: 400,
-            pr: null,
-            paymentHash: null,
-            description: null,
-            descriptionHash: null,
-            isNip57Invoice: false,
-            lnurlResponse: zap.lnurlResponse,
-          }),
-        );
-        if (zap.reason === 'noZap') {
+      const bodyChecked = checkedShown.shown;
+      const issueInvoice = async (lockedStore: MessageStore): Promise<Response> => {
+        // The session was resolved before a potentially slow invoice mint. A
+        // merge that won the account lock may have deleted this identity, so
+        // do not persist or return an invoice for its stale id.
+        if ((await deps.authStore.getAccount(account.id)) === undefined) {
+          return c.json({ error: 'Unauthorized' }, 401);
+        }
+        const row = await lockedStore.getById(messageId);
+        if (row === undefined || row.deletedAt !== null) {
+          await persistInvoiceAttempt(
+            lockedStore,
+            invoiceAttemptBase({
+              messageId,
+              payerAccountId: account.id,
+              heart,
+              authorAccountId: UNKNOWN_ACCOUNT_ID,
+              amountSats: parsed.data.sats,
+              shown: bodyChecked,
+              lightningAddress: null,
+              zapRequest: null,
+              result: 'not_found',
+              httpStatus: 404,
+              pr: null,
+              paymentHash: null,
+              description: null,
+              descriptionHash: null,
+              isNip57Invoice: false,
+            }),
+          );
+          return c.json({ error: 'Not found' }, 404);
+        }
+        if (row.goalClosedAt instanceof Date) {
+          await persistInvoiceAttempt(
+            lockedStore,
+            invoiceAttemptBase({
+              messageId: row.id,
+              payerAccountId: account.id,
+              heart,
+              authorAccountId: row.accountId ?? account.id,
+              amountSats: parsed.data.sats,
+              shown: bodyChecked,
+              lightningAddress: null,
+              zapRequest: null,
+              result: 'credit_closed',
+              httpStatus: 409,
+              pr: null,
+              paymentHash: null,
+              description: null,
+              descriptionHash: null,
+              isNip57Invoice: false,
+            }),
+          );
+          return c.json({ error: 'This credit no longer collects', code: 'credit_closed' }, 409);
+        }
+        // A gift to a collecting fiat credit is minted only with an amount in
+        // the credit currency: shown by the payer, or pinned here at the spot.
+        const creditShown = await creditGiftShown(deps, row, bodyChecked, parsed.data.sats);
+        if (!creditShown.ok) {
+          await persistInvoiceAttempt(
+            lockedStore,
+            invoiceAttemptBase({
+              messageId: row.id,
+              payerAccountId: account.id,
+              heart,
+              authorAccountId: row.accountId ?? account.id,
+              amountSats: parsed.data.sats,
+              shown: creditShown.shown,
+              lightningAddress: null,
+              zapRequest: null,
+              result: creditShown.result,
+              httpStatus: creditShown.status,
+              pr: null,
+              paymentHash: null,
+              description: null,
+              descriptionHash: null,
+              isNip57Invoice: false,
+            }),
+          );
+          return c.json({ error: creditShown.error }, creditShown.status);
+        }
+        const shown = creditShown.shown;
+        if (row.accountId === null) {
+          await persistInvoiceAttempt(
+            lockedStore,
+            invoiceAttemptBase({
+              messageId: row.id,
+              payerAccountId: account.id,
+              heart,
+              authorAccountId: account.id,
+              amountSats: parsed.data.sats,
+              shown,
+              lightningAddress: null,
+              zapRequest: null,
+              result: 'no_author',
+              httpStatus: 400,
+              pr: null,
+              paymentHash: null,
+              description: null,
+              descriptionHash: null,
+              isNip57Invoice: false,
+            }),
+          );
           return c.json({ error: AUTHOR_WALLET_CANNOT_RECEIVE, code: CANNOT_RECEIVE }, 400);
         }
-        return c.json({ error: 'Could not start the Bitcoin payment' }, 400);
-      }
-      const inspected = inspectBolt11(zap.pr);
-      const description = inspected?.description ?? null;
-      const descriptionHash = inspected?.descriptionHash ?? null;
-      const nip57 = isNip57Invoice(descriptionHash, zapRequestJson);
-      if (!nip57) {
+        if (row.eventId === null || row.eventId === '') {
+          await persistInvoiceAttempt(
+            lockedStore,
+            invoiceAttemptBase({
+              messageId: row.id,
+              payerAccountId: account.id,
+              heart,
+              authorAccountId: row.accountId,
+              amountSats: parsed.data.sats,
+              shown,
+              lightningAddress: null,
+              zapRequest: null,
+              result: 'no_event',
+              httpStatus: 400,
+              pr: null,
+              paymentHash: null,
+              description: null,
+              descriptionHash: null,
+              isNip57Invoice: false,
+            }),
+          );
+          return c.json({ error: 'This message cannot be paid yet' }, 400);
+        }
+        const author = await deps.authStore.getAccount(row.accountId);
+        const receiving = author === undefined ? null : receivingAddress(author, deps.lnurlServer);
+        if (author === undefined || receiving === null) {
+          await persistInvoiceAttempt(
+            lockedStore,
+            invoiceAttemptBase({
+              messageId: row.id,
+              payerAccountId: account.id,
+              heart,
+              authorAccountId: row.accountId,
+              amountSats: parsed.data.sats,
+              shown,
+              lightningAddress: null,
+              zapRequest: null,
+              result: 'no_author',
+              httpStatus: 400,
+              pr: null,
+              paymentHash: null,
+              description: null,
+              descriptionHash: null,
+              isNip57Invoice: false,
+            }),
+          );
+          return c.json({ error: 'This message cannot be paid yet', code: CANNOT_RECEIVE }, 400);
+        }
+        const recipientPubkey = await deps.authStore.getNostrPublicKey(author.id);
+        /* v8 ignore start -- payable notes have keys after the worker */
+        if (recipientPubkey === undefined) {
+          await persistInvoiceAttempt(
+            lockedStore,
+            invoiceAttemptBase({
+              messageId: row.id,
+              payerAccountId: account.id,
+              heart,
+              authorAccountId: author.id,
+              amountSats: parsed.data.sats,
+              shown,
+              lightningAddress: receiving.address,
+              zapRequest: null,
+              result: 'no_key',
+              httpStatus: 400,
+              pr: null,
+              paymentHash: null,
+              description: null,
+              descriptionHash: null,
+              isNip57Invoice: false,
+            }),
+          );
+          return c.json({ error: 'This message cannot be paid yet' }, 400);
+        }
+        /* v8 ignore stop */
+        const kek = deps.nostrKek;
+        if (kek === undefined) {
+          await persistInvoiceAttempt(
+            lockedStore,
+            invoiceAttemptBase({
+              messageId: row.id,
+              payerAccountId: account.id,
+              heart,
+              authorAccountId: author.id,
+              amountSats: parsed.data.sats,
+              shown,
+              lightningAddress: receiving.address,
+              zapRequest: null,
+              result: 'no_key',
+              httpStatus: 503,
+              pr: null,
+              paymentHash: null,
+              description: null,
+              descriptionHash: null,
+              isNip57Invoice: false,
+            }),
+          );
+          return c.json({ error: 'Messages are unavailable' }, 503);
+        }
+        // A wallet cannot pay its own invoice: no heart and no paid reply on the own note.
+        // A reply there is posted unpaid with POST /messages.
+        if (row.accountId === account.id && (heart || invoiceText !== '')) {
+          await persistInvoiceAttempt(
+            lockedStore,
+            invoiceAttemptBase({
+              messageId: row.id,
+              payerAccountId: account.id,
+              heart,
+              authorAccountId: author.id,
+              amountSats: parsed.data.sats,
+              shown,
+              lightningAddress: receiving.address,
+              zapRequest: null,
+              result: heart ? 'self_heart' : 'self_reply',
+              httpStatus: 400,
+              pr: null,
+              paymentHash: null,
+              description: null,
+              descriptionHash: null,
+              isNip57Invoice: false,
+            }),
+          );
+          return c.json(
+            {
+              error: heart
+                ? 'You cannot send a heart to yourself'
+                : 'A reply on your own note is free; post it without a payment',
+            },
+            400,
+          );
+        }
+        // A heart is paid only fee-free in the app: without Spark invoices it is refused.
+        if (heart && deps.sparkInvoices === undefined) {
+          await persistInvoiceAttempt(
+            lockedStore,
+            invoiceAttemptBase({
+              messageId: row.id,
+              payerAccountId: account.id,
+              heart,
+              authorAccountId: author.id,
+              amountSats: parsed.data.sats,
+              shown,
+              lightningAddress: receiving.address,
+              zapRequest: null,
+              result: 'heart_unavailable',
+              httpStatus: 503,
+              pr: null,
+              paymentHash: null,
+              description: null,
+              descriptionHash: null,
+              isNip57Invoice: false,
+            }),
+          );
+          return c.json({ error: HEART_UNAVAILABLE }, 503);
+        }
+        const refusal = forumRateLimitExempt(account)
+          ? null
+          : heart
+            ? heartLimiter.check(account.id, row.id, deps.now())
+            : invoiceLimiter.check(account.id, deps.now());
+        if (refusal !== null) {
+          c.header('Retry-After', retryAfterFor(refusal));
+          await persistInvoiceAttempt(
+            lockedStore,
+            invoiceAttemptBase({
+              messageId: row.id,
+              payerAccountId: account.id,
+              heart,
+              authorAccountId: author.id,
+              amountSats: parsed.data.sats,
+              shown,
+              lightningAddress: receiving.address,
+              zapRequest: null,
+              result: 'rate_limited',
+              httpStatus: 429,
+              pr: null,
+              paymentHash: null,
+              description: null,
+              descriptionHash: null,
+              isNip57Invoice: false,
+            }),
+          );
+          return c.json({ error: 'Too many payments' }, 429);
+        }
+        const relays = resolveZapRelays(process.env);
+        const unsigned = buildZapRequest({
+          recipientPubkey,
+          eventId: row.eventId,
+          amountMsat,
+          relays,
+          content: invoiceText,
+        });
+        let signed;
+        try {
+          await ensureAccountNostrKey(deps.authStore, account.id, kek);
+          signed = await signEventForAccount(deps.authStore, account.id, kek, unsigned);
+          /* v8 ignore next 4 -- keygen or sign failure */
+        } catch {
+          logEvent('nostr.sign.failed', { messageId: row.id });
+          await persistInvoiceAttempt(
+            lockedStore,
+            invoiceAttemptBase({
+              messageId: row.id,
+              payerAccountId: account.id,
+              heart,
+              authorAccountId: author.id,
+              amountSats: parsed.data.sats,
+              shown,
+              lightningAddress: receiving.address,
+              zapRequest: null,
+              result: 'sign_failed',
+              httpStatus: 503,
+              pr: null,
+              paymentHash: null,
+              description: null,
+              descriptionHash: null,
+              isNip57Invoice: false,
+            }),
+          );
+          return c.json({ error: 'Messages are unavailable' }, 503);
+        }
+        const zapRequestJson = serializeZapRequest(signed);
+        const zapRequest = signed as unknown as Record<string, unknown>;
+        const zap = await requestZapInvoice({
+          address: receiving.address,
+          amountMsat,
+          zapRequestJson,
+          fetchImpl: lnurlServerFetch(deps.lnurlServer, fetchImpl, deps.authStore),
+        });
+        if (!zap.ok) {
+          await persistInvoiceAttempt(
+            lockedStore,
+            invoiceAttemptBase({
+              messageId: row.id,
+              payerAccountId: account.id,
+              heart,
+              authorAccountId: author.id,
+              amountSats: parsed.data.sats,
+              shown,
+              lightningAddress: receiving.address,
+              zapRequest,
+              result: zap.reason,
+              httpStatus: 400,
+              pr: null,
+              paymentHash: null,
+              description: null,
+              descriptionHash: null,
+              isNip57Invoice: false,
+              lnurlResponse: zap.lnurlResponse,
+            }),
+          );
+          if (zap.reason === 'noZap') {
+            return c.json({ error: AUTHOR_WALLET_CANNOT_RECEIVE, code: CANNOT_RECEIVE }, 400);
+          }
+          return c.json({ error: 'Could not start the Bitcoin payment' }, 400);
+        }
+        const inspected = inspectBolt11(zap.pr);
+        const description = inspected?.description ?? null;
+        const descriptionHash = inspected?.descriptionHash ?? null;
+        const nip57 = isNip57Invoice(descriptionHash, zapRequestJson);
+        if (!nip57) {
+          await persistInvoiceAttempt(
+            lockedStore,
+            invoiceAttemptBase({
+              messageId: row.id,
+              payerAccountId: account.id,
+              heart,
+              authorAccountId: author.id,
+              amountSats: parsed.data.sats,
+              shown,
+              lightningAddress: receiving.address,
+              zapRequest,
+              result: 'not_zap',
+              httpStatus: 400,
+              pr: zap.pr, // keep for debug; this is the exception to "failure rows have pr null"
+              paymentHash: inspected?.paymentHash ?? null,
+              description,
+              descriptionHash,
+              isNip57Invoice: false,
+              lnurlResponse: zap.lnurlResponse,
+            }),
+          );
+          return c.json({ error: AUTHOR_WALLET_CANNOT_RECEIVE, code: CANNOT_RECEIVE }, 400);
+        }
+        const sparkInvoice = await issueSparkInvoice(deps, receiving, {
+          pr: zap.pr,
+          paymentHash: inspected?.paymentHash ?? null,
+          prAmountMsat: inspected?.amountMsat ?? null,
+          amountSats: zap.amountSats,
+          zapRequestJson,
+        });
+        // No Spark invoice for a heart: refuse, and never hand out or record `pr` as ok.
+        if (heart && sparkInvoice === null) {
+          await persistInvoiceAttempt(
+            lockedStore,
+            invoiceAttemptBase({
+              messageId: row.id,
+              payerAccountId: account.id,
+              heart,
+              authorAccountId: author.id,
+              amountSats: parsed.data.sats,
+              shown,
+              lightningAddress: receiving.address,
+              zapRequest,
+              result: 'heart_unavailable',
+              httpStatus: 503,
+              pr: null,
+              paymentHash: null,
+              description: null,
+              descriptionHash: null,
+              isNip57Invoice: false,
+              lnurlResponse: zap.lnurlResponse,
+            }),
+          );
+          return c.json({ error: HEART_UNAVAILABLE }, 503);
+        }
+        if ((await deps.authStore.getAccount(account.id)) === undefined) {
+          return c.json({ error: 'Unauthorized' }, 401);
+        }
         await persistInvoiceAttempt(
-          deps.store,
+          lockedStore,
           invoiceAttemptBase({
             messageId: row.id,
             payerAccountId: account.id,
@@ -3836,71 +4304,18 @@ export function messagesRoutes(deps: MessagesRouteDeps): Hono {
             shown,
             lightningAddress: receiving.address,
             zapRequest,
-            result: 'not_zap',
-            httpStatus: 400,
-            pr: zap.pr, // keep for debug; this is the exception to "failure rows have pr null"
+            result: 'ok',
+            httpStatus: 200,
+            pr: zap.pr,
             paymentHash: inspected?.paymentHash ?? null,
             description,
             descriptionHash,
-            isNip57Invoice: false,
+            isNip57Invoice: true,
             lnurlResponse: zap.lnurlResponse,
           }),
         );
-        return c.json({ error: AUTHOR_WALLET_CANNOT_RECEIVE, code: CANNOT_RECEIVE }, 400);
-      }
-      const sparkInvoice = await issueSparkInvoice(deps, receiving, {
-        pr: zap.pr,
-        paymentHash: inspected?.paymentHash ?? null,
-        prAmountMsat: inspected?.amountMsat ?? null,
-        amountSats: zap.amountSats,
-        zapRequestJson,
-      });
-      // No Spark invoice for a heart: refuse, and never hand out or record `pr` as ok.
-      if (heart && sparkInvoice === null) {
-        await persistInvoiceAttempt(
-          deps.store,
-          invoiceAttemptBase({
-            messageId: row.id,
-            payerAccountId: account.id,
-            heart,
-            authorAccountId: author.id,
-            amountSats: parsed.data.sats,
-            shown,
-            lightningAddress: receiving.address,
-            zapRequest,
-            result: 'heart_unavailable',
-            httpStatus: 503,
-            pr: null,
-            paymentHash: null,
-            description: null,
-            descriptionHash: null,
-            isNip57Invoice: false,
-            lnurlResponse: zap.lnurlResponse,
-          }),
-        );
-        return c.json({ error: HEART_UNAVAILABLE }, 503);
-      }
-      await persistInvoiceAttempt(
-        deps.store,
-        invoiceAttemptBase({
-          messageId: row.id,
-          payerAccountId: account.id,
-          heart,
-          authorAccountId: author.id,
-          amountSats: parsed.data.sats,
-          shown,
-          lightningAddress: receiving.address,
-          zapRequest,
-          result: 'ok',
-          httpStatus: 200,
-          pr: zap.pr,
-          paymentHash: inspected?.paymentHash ?? null,
-          description,
-          descriptionHash,
-          isNip57Invoice: true,
-          lnurlResponse: zap.lnurlResponse,
-        }),
-      );
-      return c.json({ pr: zap.pr, amountSats: zap.amountSats, sparkInvoice }, 200);
+        return c.json({ pr: zap.pr, amountSats: zap.amountSats, sparkInvoice }, 200);
+      };
+      return withPayerMessageLocks(deps.store, account.id, messageIdParam, issueInvoice);
     });
 }

@@ -42,6 +42,7 @@ Source: [src/lib/auth/schema.ts](../../../src/lib/auth/schema.ts)
 | `notify_hearts`                | Boolean            | `boolean`                  | No       | `true`      | –                            |
 | `heart_sats`                   | Integer            | `integer`                  | No       | `1`         | –                            |
 | `spark_address`                | Free text          | `text`                     | Yes      | –           | –                            |
+| `spark_pubkey_current_since`   | Date/time          | `timestamp with time zone` | Yes      | –           | –                            |
 
 ## Indexes
 
@@ -60,44 +61,51 @@ Source: [src/lib/auth/schema.ts](../../../src/lib/auth/schema.ts)
 
 ## Referenced by
 
-| Table                     | Column                    | Points to |
-| ------------------------- | ------------------------- | --------- |
-| `account_image`           | `account_id`              | `id`      |
-| `address_verification`    | `account_id`              | `id`      |
-| `api_log`                 | `account_id`              | `id`      |
-| `auth_session`            | `account_id`              | `id`      |
-| `contact`                 | `account_id`              | `id`      |
-| `conversation`            | `account_a`               | `id`      |
-| `conversation`            | `account_b`               | `id`      |
-| `conversation_message`    | `actor_account_id`        | `id`      |
-| `conversation_message`    | `sender_account_id`       | `id`      |
-| `conversation_read`       | `account_id`              | `id`      |
-| `daily_roster_entry`      | `account_id`              | `id`      |
-| `funding_grant`           | `account_id`              | `id`      |
-| `funding_grant`           | `decided_by`              | `id`      |
-| `held_share_box`          | `account_id`              | `id`      |
-| `login_allowlist`         | `account_id`              | `id`      |
-| `member_event`            | `account_id`              | `id`      |
-| `member_habit`            | `account_id`              | `id`      |
-| `member_habit_comment`    | `account_id`              | `id`      |
-| `message`                 | `account_id`              | `id`      |
-| `message`                 | `shop_account_id`         | `id`      |
-| `notification`            | `actor_account_id`        | `id`      |
-| `notification`            | `recipient_account_id`    | `id`      |
-| `passkey_credential`      | `account_id`              | `id`      |
-| `passkey_renew_attempt`   | `account_id`              | `id`      |
-| `pending_recovery`        | `account_id`              | `id`      |
-| `pos_charge`              | `account_id`              | `id`      |
-| `previous_wallet`         | `account_id`              | `id`      |
-| `push_outbox`             | `account_id`              | `id`      |
-| `push_subscription`       | `account_id`              | `id`      |
-| `recovery_share`          | `account_id`              | `id`      |
-| `shop_payment`            | `account_id`              | `id`      |
-| `trust_edge`              | `actor_id`                | `id`      |
-| `trust_edge`              | `subject_id`              | `id`      |
-| `wallet_balance_snapshot` | `account_id`              | `id`      |
-| `wallet_payment`          | `account_id`              | `id`      |
-| `wallet_payment`          | `counterparty_account_id` | `id`      |
+| Table                         | Column                    | Points to |
+| ----------------------------- | ------------------------- | --------- |
+| `account_image`               | `account_id`              | `id`      |
+| `address_verification`        | `account_id`              | `id`      |
+| `api_log`                     | `account_id`              | `id`      |
+| `auth_session`                | `account_id`              | `id`      |
+| `contact`                     | `account_id`              | `id`      |
+| `conversation`                | `account_a`               | `id`      |
+| `conversation`                | `account_b`               | `id`      |
+| `conversation_message`        | `actor_account_id`        | `id`      |
+| `conversation_message`        | `sender_account_id`       | `id`      |
+| `conversation_read`           | `account_id`              | `id`      |
+| `daily_roster_entry`          | `account_id`              | `id`      |
+| `fond_deposit_address`        | `account_id`              | `id`      |
+| `funding_grant`               | `account_id`              | `id`      |
+| `funding_grant`               | `decided_by`              | `id`      |
+| `held_share_box`              | `account_id`              | `id`      |
+| `held_share_box`              | `owner_account_id`        | `id`      |
+| `login_allowlist`             | `account_id`              | `id`      |
+| `member_event`                | `account_id`              | `id`      |
+| `member_habit`                | `account_id`              | `id`      |
+| `member_habit_comment`        | `account_id`              | `id`      |
+| `message`                     | `account_id`              | `id`      |
+| `message`                     | `shop_account_id`         | `id`      |
+| `notification`                | `actor_account_id`        | `id`      |
+| `notification`                | `recipient_account_id`    | `id`      |
+| `passkey_credential`          | `account_id`              | `id`      |
+| `passkey_renew_attempt`       | `account_id`              | `id`      |
+| `pending_recovery`            | `account_id`              | `id`      |
+| `pos_charge`                  | `account_id`              | `id`      |
+| `previous_wallet`             | `account_id`              | `id`      |
+| `push_outbox`                 | `account_id`              | `id`      |
+| `push_subscription`           | `account_id`              | `id`      |
+| `recovery_share`              | `account_id`              | `id`      |
+| `shop_payment`                | `account_id`              | `id`      |
+| `trust_edge`                  | `actor_id`                | `id`      |
+| `trust_edge`                  | `subject_id`              | `id`      |
+| `wallet_balance_snapshot`     | `account_id`              | `id`      |
+| `wallet_payment`              | `account_id`              | `id`      |
+| `wallet_payment`              | `counterparty_account_id` | `id`      |
+| `wallet_token_transaction`    | `account_id`              | `id`      |
+| `wallet_transfer`             | `account_id`              | `id`      |
+| `wallet_transfer`             | `counterparty_account_id` | `id`      |
+| `wallet_transfer_sync`        | `account_id`              | `id`      |
+| `welcome_invoice_reservation` | `account_id`              | `id`      |
 
 ## Relations
 
@@ -115,8 +123,10 @@ erDiagram
     "conversation_message" }o..o| "account" : "sender_account_id"
     "conversation_read" }o--|| "account" : "account_id"
     "daily_roster_entry" }o..o| "account" : "account_id"
+    "fond_deposit_address" |o--|| "account" : "account_id"
     "funding_grant" |o--|| "account" : "account_id"
     "funding_grant" }o..o| "account" : "decided_by"
+    "held_share_box" }o..o| "account" : "owner_account_id"
     "held_share_box" }o..|| "account" : "account_id"
     "login_allowlist" |o--|| "account" : "account_id"
     "member_event" }o..|| "account" : "account_id"
@@ -140,4 +150,9 @@ erDiagram
     "wallet_balance_snapshot" }o..|| "account" : "account_id"
     "wallet_payment" }o--|| "account" : "account_id"
     "wallet_payment" }o..o| "account" : "counterparty_account_id"
+    "wallet_token_transaction" }o--|| "account" : "account_id"
+    "wallet_transfer" }o--|| "account" : "account_id"
+    "wallet_transfer" }o..o| "account" : "counterparty_account_id"
+    "wallet_transfer_sync" }o--|| "account" : "account_id"
+    "welcome_invoice_reservation" |o--|| "account" : "account_id"
 ```

@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import type { OperatorLogin } from '@/lib/operator-login';
 import { z } from 'zod';
 import { roleAtLeast } from '@/lib/auth/roles';
 import { resolveSession } from '@/lib/auth/service';
@@ -7,7 +8,7 @@ import { inboxUnreadCountFor } from '@/lib/conversation-push';
 import type { LnurlServerConfig } from '@/lib/config';
 import type { GiftStore } from '@/lib/gift-store';
 import type { ConversationStore } from '@/lib/conversation-store';
-import { isOperatorBearer } from '@/lib/debug-token';
+import { checkOperator } from '@/lib/operator';
 import { logEvent } from '@/lib/log';
 import { notifyModeratorAppointed, notifyModeratorProposed } from '@/lib/notification';
 import type { NotificationStore } from '@/lib/notification-store';
@@ -53,14 +54,14 @@ export interface TrustRouteDeps {
   lnurlServer?: LnurlServerConfig;
   /**
    * Outbound house gifts. A `welcome` gift with description `21gifts welcome` recorded under the username at or
-   * after the wallet verification stops a second welcome ping. Omitted → only
-   * the platform `Welcome` reply counts.
+   * after the wallet verification stops a second welcome ping. Omitted → skips
+   * the gift-record checks; only the reply check counts (a `Welcome` reply from
+   * the platform account or the configured Fond account that passes
+   * `canSignFondPayouts`).
    */
   giftStore?: Pick<GiftStore, 'listOutbound'>;
-  /** Operator write token. Unset → no operator read on the staff GET routes. */
-  debugToken?: string;
-  /** Operator read-only token. Unset → no operator read on the staff GET routes. */
-  debugReadToken?: string;
+  /** SSH key login whose short-lived tokens this route accepts. */
+  operatorLogin?: OperatorLogin | undefined;
 }
 
 /**
@@ -160,7 +161,7 @@ export function trustRoutes(deps: TrustRouteDeps): Hono {
     .get('/proposals', async (c) => {
       try {
         const header = c.req.header('authorization');
-        if (!isOperatorBearer(deps.debugToken, deps.debugReadToken, header)) {
+        if ((await checkOperator('read', deps, header)) !== true) {
           const caller = await authedAccount(deps, header);
           if (caller === null) {
             return c.json({ error: 'Unauthorized' }, 401);
@@ -611,6 +612,10 @@ export function trustRoutes(deps: TrustRouteDeps): Hono {
           await notifySubjectAppointed(deps, subject, caller);
           return c.json(accountSummary(subject), 200);
         }
+        // A director is set only by the operator; appoint never overwrites it.
+        if (roleAtLeast(subject.role, 'director')) {
+          return c.json({ error: 'Conflict' }, 409);
+        }
         const updated = { ...subject, role: 'moderator' as const };
         try {
           await deps.authStore.updateAccount(updated);
@@ -623,7 +628,7 @@ export function trustRoutes(deps: TrustRouteDeps): Hono {
         await notifySubjectAppointed(deps, subject, caller);
         return c.json(accountSummary(updated), 200);
       }
-      if (roleAtLeast(subject.role, 'moderator')) {
+      if (roleAtLeast(subject.role, 'director')) {
         return c.json({ error: 'Conflict' }, 409);
       }
       const updated = { ...subject, role: 'moderator' as const };

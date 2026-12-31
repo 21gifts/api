@@ -68,6 +68,7 @@ import { startMemberSparkInvoicePrune, startSparkInvoiceWorker } from './lib/spa
 import { startPosPaidWorker } from './lib/pos-paid-worker';
 import { startFondPaidWorker } from './lib/fond-paid-worker';
 import { resolveFxSpotUrl, startFxSpotWorker } from './lib/fx-spot';
+import { startWalletTransferWorker } from './lib/wallet-transfer-worker';
 import { createApp, parseBindAddr, resolveBindAddr } from './server';
 
 /* v8 ignore start — Bun runtime boot path; exercised by smoke tests, not unit tests */
@@ -206,6 +207,13 @@ if (import.meta.main) {
     apiLogStore,
     diagnosticStore,
     walletStore,
+    walletTransferStore,
+    welcomeInvoiceReservationStore,
+    sparkViewer,
+    previousWalletSparkViewer,
+    nostrRetiredKeyStore,
+    walletViewerPublicKey,
+    usageStore,
     memberEventStore,
     trustStore,
     fundingStore,
@@ -233,7 +241,7 @@ if (import.meta.main) {
       ? new WebsocketNostrPublisher(relayPool)
       : undefined;
   const lnurlServer = resolveLnurlServerConfig(process.env) ?? undefined;
-  const spendPing = resolveSpendPing(process.env, globalThis.fetch, {
+  const spendPing = resolveSpendPing(process.env, {
     rosterStore,
     fondPayoutStore,
     accounts: authStore,
@@ -251,6 +259,8 @@ if (import.meta.main) {
     lnurlServer !== undefined && freePayments !== null
       ? (boot.sparkInvoiceStore ?? new InMemorySparkInvoiceStore())
       : undefined;
+  // With free in-app payments off the repayment routes still look up the stored rows.
+  const appSparkInvoiceStore = sparkInvoiceStore ?? boot.sparkInvoiceStore;
   const appGiftStore = giftStore ?? new InMemoryGiftStore();
   const appFundingStore = fundingStore ?? new InMemoryFundingStore();
   const appInvoiceStore = new InMemoryInvoiceStore();
@@ -281,6 +291,30 @@ if (import.meta.main) {
           now: Date.now,
         });
   const welcomeSweep: WelcomeSweepSwitch = { enabled: false };
+  // Started before the app serves, so a signed payment notice can read the receiving wallet at once.
+  const walletTransferWorker =
+    walletTransferStore === undefined || walletStore === undefined || sparkViewer === undefined
+      ? undefined
+      : startWalletTransferWorker({
+          viewer: sparkViewer,
+          previousWalletViewer: previousWalletSparkViewer,
+          transfers: walletTransferStore,
+          balances: walletStore,
+          auth: authStore,
+          funding: appFundingStore,
+          gifts: appGiftStore,
+          ping: {
+            ...(spendPing === undefined ? {} : { spendPing }),
+            ...(lnurlServer === undefined ? {} : { lnurlServer }),
+            messageStore: forumMessages,
+            authStore,
+            recoveryShareRequiredFrom: resolveRecoveryShareRequiredFrom(process.env),
+            walletTransfers: walletTransferStore,
+            roster: rosterStore,
+            fxSpot: fxSpotStore,
+          },
+          now: Date.now,
+        });
   const app = createApp({
     welcomeSweep,
     ...(shopPayments === undefined ? {} : { shopPayments }),
@@ -291,12 +325,15 @@ if (import.meta.main) {
     pushStore,
     posStore,
     invoiceStore: appInvoiceStore,
+    ...(welcomeInvoiceReservationStore === undefined ? {} : { welcomeInvoiceReservationStore }),
     env: process.env,
     ...(boot.loginGateStore === undefined ? {} : { loginGateStore: boot.loginGateStore }),
+    ...(boot.operatorLoginStore === undefined
+      ? {}
+      : { operatorLoginStore: boot.operatorLoginStore }),
     messageStore: forumMessages,
     shopIdentityStore: shopIdentities,
     giftStore: appGiftStore,
-    ...(giftRecorder === undefined ? {} : { giftRecorder }),
     ...(boot.translationStore === undefined ? {} : { translationStore: boot.translationStore }),
     ...(boot.conversationTranslationStore === undefined
       ? {}
@@ -307,6 +344,7 @@ if (import.meta.main) {
       : { nostrKek }),
     ...(recoveryShareKek === undefined ? {} : { recoveryShareKek }),
     ...(publisher === undefined ? {} : { nostrPublisher: publisher }),
+    nostrRetiredKeys: nostrRetiredKeyStore,
     nostrQuerier: querier,
     nostrRelayUrls: resolveZapRelays(process.env),
     ...(contactStore === undefined ? {} : { contactStore }),
@@ -314,6 +352,16 @@ if (import.meta.main) {
     ...(apiLogStore === undefined ? {} : { apiLogStore }),
     ...(diagnosticStore === undefined ? {} : { diagnosticStore }),
     ...(walletStore === undefined ? {} : { walletStore }),
+    ...(walletTransferStore === undefined
+      ? {}
+      : {
+          walletTransferStore,
+          walletCounterparties: walletTransferStore,
+          tillReceipts: walletTransferStore,
+        }),
+    ...(walletTransferWorker === undefined ? {} : { walletReadNow: walletTransferWorker.readNow }),
+    walletViewerPublicKey,
+    ...(usageStore === undefined ? {} : { usageStore }),
     ...(memberEventStore === undefined ? {} : { memberEventStore }),
     conversationStore,
     notificationStore,
@@ -328,7 +376,7 @@ if (import.meta.main) {
     postLimiter,
     replyLimiter,
     bannerStore: banners,
-    ...(sparkInvoiceStore === undefined ? {} : { sparkInvoiceStore }),
+    ...(appSparkInvoiceStore === undefined ? {} : { sparkInvoiceStore: appSparkInvoiceStore }),
   });
   Bun.serve({ fetch: app.fetch, hostname: host, port });
   console.warn(`21gifts-api listening on ${host}:${port}`);
@@ -377,6 +425,9 @@ if (import.meta.main) {
     ...(boot.notificationStore === undefined ? {} : { notificationStore: boot.notificationStore }),
     ...(spendPing === undefined ? {} : { spendPing }),
     ...(fundingStore === undefined ? {} : { fundingStore }),
+    ...(walletTransferStore === undefined ? {} : { walletTransfers: walletTransferStore }),
+    roster: rosterStore,
+    fxSpot: fxSpotStore,
     fiatRates,
     ...(lnurlServer === undefined ? {} : { lnurlServer }),
   };
@@ -450,6 +501,9 @@ if (import.meta.main) {
           lnurlServer,
           conversationStore,
           fundingStore: appFundingStore,
+          ...(walletTransferStore === undefined ? {} : { walletTransfers: walletTransferStore }),
+          rosterStore,
+          fxSpotStore,
           recoveryShareRequiredFrom: resolveRecoveryShareRequiredFrom(process.env),
           gifts: appGiftStore,
           giftStore: appGiftStore,
@@ -463,6 +517,7 @@ if (import.meta.main) {
   for (const signal of ['SIGTERM', 'SIGINT'] as const) {
     process.once(signal, () => {
       nostrWorker?.stop();
+      walletTransferWorker?.stop();
       relayPool.close();
       process.kill(process.pid, signal);
     });

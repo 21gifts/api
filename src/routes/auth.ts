@@ -165,11 +165,18 @@ const RECOVERY_BEGIN_REFUSALS: Record<
   unavailable: { status: 503, body: { error: LNURL_UNAVAILABLE_ERROR } },
 };
 
-/** Recovery finish errors that answer 409; every other refusal is 400 unless mapped first. */
-const RECOVERY_FINISH_CONFLICTS: readonly string[] = [
-  'A recovery is already pending',
-  'Wallet key is already in use',
-];
+/**
+ * Recovery finish errors that answer 409, each with its body; every other
+ * refusal is 400 unless mapped first. The key-in-use refusal carries
+ * `recovery_key_in_use`, whichever check refused the new wallet key.
+ */
+const RECOVERY_FINISH_CONFLICTS: ReadonlyMap<string, { error: string; code?: string }> = new Map([
+  ['A recovery is already pending', { error: 'A recovery is already pending' }],
+  [
+    'Wallet key is already in use',
+    { error: 'Wallet key is already in use', code: 'recovery_key_in_use' },
+  ],
+]);
 
 /**
  * Challenge id from an untrusted finish body. Missing, non-object, and
@@ -795,13 +802,11 @@ export function authRoutes(deps: AuthRouteDeps): Hono {
         if (result.error === LOGINS_CLOSED_ERROR) {
           return loginsClosed(c);
         }
-        const status =
-          result.error === WRONG_ACCOUNT_ERROR
-            ? 403
-            : RECOVERY_FINISH_CONFLICTS.includes(result.error)
-              ? 409
-              : 400;
-        return c.json({ error: result.error }, status);
+        const conflict = RECOVERY_FINISH_CONFLICTS.get(result.error);
+        if (conflict !== undefined) {
+          return c.json(conflict, 409);
+        }
+        return c.json({ error: result.error }, result.error === WRONG_ACCOUNT_ERROR ? 403 : 400);
       }
       return c.json({ status: 'pending' }, 200);
     })

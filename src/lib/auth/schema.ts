@@ -1,4 +1,5 @@
 import { HEART_SATS_MAX } from '@/lib/config';
+import { WELCOME_INVOICE_RESERVATION_SCHEMA_SQL } from '@/lib/welcome-reservation';
 
 /**
  * Idempotent DDL for the auth tables. Applied once at process boot when
@@ -7,6 +8,8 @@ import { HEART_SATS_MAX } from '@/lib/config';
  * `forum_laws_dismissed`, `rules_agreed_at`, `notification_level`,
  * `amount_unit`, `locale`, `fiat`, `session_refused`, `wallet_required`,
  * `wallet_backup_seen_at`, `spark_pubkey`, `spark_pubkey_verified_at`,
+ * `spark_pubkey_current_since` (backfilled once from the later of
+ * `spark_pubkey_verified_at` and the newest `previous_wallet.replaced_at`),
  * `notify_hearts`, `heart_sats`, `wallet_intro_seen`, `spark_address`, and
  * `passkey_challenge.requested_name` on databases created before those
  * columns existed. `spark_address` values are filled by `backfillSparkAddresses`, not here.
@@ -24,8 +27,10 @@ import { HEART_SATS_MAX } from '@/lib/config';
  * `pending_recovery` (at most one per account), and `previous_wallet` (wallet
  * keys an account had before a recovery commit), `held_share_box` (opaque
  * encrypted boxes a holder keeps other members' shares in, deleted with the
- * account), plus an index on the open passkey challenges of an account and
- * type.
+ * holder's account; nullable `owner_account_id` is added on databases created
+ * before it existed, with no value backfill, and is set to NULL when the owner
+ * account is deleted), plus the welcome-invoice reservation that account merges reconcile
+ * and an index on the open passkey challenges of an account and type.
  * `locale` and `fiat` are backfilled as nullable (no value backfill of
  * existing rows).
  * Drops leftover `auth_challenge` from LNURL-auth.
@@ -270,6 +275,15 @@ export const AUTH_SCHEMA_SQL: readonly string[] = [
     CONSTRAINT previous_wallet_spark_address_chk CHECK (spark_address ~ '^spark1[02-9ac-hj-np-z]{62}$')
   )`,
   `CREATE INDEX IF NOT EXISTS previous_wallet_spark_pubkey_idx ON previous_wallet (spark_pubkey)`,
+  // When the current wallet became current: set on verification and on a recovery
+  // commit. A member can drop a previous_wallet row, so the recovery time is kept
+  // here. Rows from before the column existed are backfilled once (later boots
+  // find no NULL on a verified wallet and update nothing).
+  `ALTER TABLE account ADD COLUMN IF NOT EXISTS spark_pubkey_current_since timestamptz`,
+  `UPDATE account
+     SET spark_pubkey_current_since = GREATEST(spark_pubkey_verified_at,
+       (SELECT max(p.replaced_at) FROM previous_wallet p WHERE p.account_id = account.id))
+   WHERE spark_pubkey_current_since IS NULL AND spark_pubkey_verified_at IS NOT NULL`,
   `CREATE TABLE IF NOT EXISTS held_share_box (
     id text PRIMARY KEY,
     account_id uuid NOT NULL REFERENCES account (id) ON DELETE CASCADE,
@@ -281,6 +295,8 @@ export const AUTH_SCHEMA_SQL: readonly string[] = [
       octet_length(ciphertext) BETWEEN 29 AND 1024 AND substring(ciphertext FROM 1 FOR 1) = '\\x01'::bytea)
   )`,
   `CREATE INDEX IF NOT EXISTS held_share_box_account_idx ON held_share_box (account_id)`,
+  `ALTER TABLE held_share_box ADD COLUMN IF NOT EXISTS owner_account_id uuid REFERENCES account (id) ON DELETE SET NULL`,
   `CREATE INDEX IF NOT EXISTS passkey_challenge_open_account_type_idx
     ON passkey_challenge (account_id, type) WHERE consumed = false`,
+  WELCOME_INVOICE_RESERVATION_SCHEMA_SQL,
 ];

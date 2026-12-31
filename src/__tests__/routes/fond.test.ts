@@ -11,6 +11,8 @@ import {
   type FondPayoutRow,
 } from '@/lib/fond-payout-store';
 import { InMemoryFundingStore } from '@/lib/funding-store';
+import { InMemoryDailyRosterStore } from '@/lib/daily-roster-store';
+import { InMemoryFxSpotStore } from '@/lib/fx-spot-store';
 import { InMemoryInvoiceStore, type GiftInvoice } from '@/lib/invoice-store';
 import type { FetchFn } from '@/lib/lnurlp';
 import { InMemoryMessageStore } from '@/lib/message-store';
@@ -22,6 +24,7 @@ import {
   type WalletPaymentRecord,
   type WalletStore,
 } from '@/lib/wallet-store';
+import type { WalletTransferStore } from '@/lib/wallet-transfer-store';
 import { fondRoutes } from '@/routes/fond';
 import { issueGiftInvoice } from '@/routes/invoices';
 
@@ -184,11 +187,12 @@ async function verifiedRecipient(store: InMemoryAuthStore): Promise<void> {
 }
 
 interface AppOptions {
-  signer?: 'spend' | 'fond';
+  signer?: 'none' | 'fond';
   seedFond?: boolean;
   actionsStore?: InMemoryInvoiceStore;
   payoutStore?: InMemoryFondPayoutStore;
   walletStore?: WalletStore;
+  walletTransferStore?: Pick<WalletTransferStore, 'hasShopPayment'>;
   messageStore?: InMemoryMessageStore;
   fundingStore?: InMemoryFundingStore;
   fetchImpl?: FetchFn;
@@ -258,6 +262,15 @@ async function makeApp(options: AppOptions = {}): Promise<{
         now,
         fetchImpl,
         fundingStore: options.fundingStore ?? new InMemoryFundingStore(),
+        rosterStore: new InMemoryDailyRosterStore(),
+        fxSpotStore: new InMemoryFxSpotStore({
+          asOf: '2026-11-09T00:00:00.000Z',
+          source: 'test',
+          rates: { USD: '100000' },
+        }),
+        ...(options.walletTransferStore === undefined
+          ? {}
+          : { walletTransfers: options.walletTransferStore }),
         lnurlServer: LNURL,
       },
     }),
@@ -316,6 +329,12 @@ function payoutSparkInvoice(paymentHash: string): string {
 
 const ONES = (length: number): Uint8Array => new Uint8Array(length).fill(1);
 
+const P2PKH = '1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2';
+const P2SH = '3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy';
+const P2WPKH = 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4';
+const P2WSH = 'bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3';
+const P2TR = 'bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0';
+
 beforeEach(() => {
   mockedSpot.mockReset();
   mockedSpot.mockResolvedValue('100000');
@@ -336,7 +355,7 @@ function captureEvents(): string[] {
 
 describe('fondRoutes switch and auth', () => {
   it('returns 404 on every route unless PAYOUT_SIGNER is fond', async () => {
-    const { app } = await makeApp({ signer: 'spend' });
+    const { app } = await makeApp({ signer: 'none' });
     expect((await app.request('/fond/health')).status).toBe(404);
     expect((await app.request('/fond/payouts', { headers: authHeader() })).status).toBe(404);
     expect(
@@ -619,7 +638,7 @@ describe('GET /fond/health', () => {
 
   it('is 404 when PAYOUT_SIGNER is not fond, and does not read the queue', async () => {
     const events = captureEvents();
-    const { app, payouts } = await makeApp({ signer: 'spend' });
+    const { app, payouts } = await makeApp({ signer: 'none' });
     await payouts.enqueue(rowInput());
     const listOpen = vi.spyOn(payouts, 'listOpen');
     const res = await app.request('/fond/health');
@@ -811,7 +830,7 @@ describe('GET /fond/summary', () => {
   }
 
   it('returns 404 unless PAYOUT_SIGNER is fond', async () => {
-    const { app } = await makeApp({ signer: 'spend' });
+    const { app } = await makeApp({ signer: 'none' });
     const res = await app.request('/fond/summary');
     expect(res.status).toBe(404);
     expect(res.headers.get('Cache-Control')).toBe('no-store');
@@ -832,15 +851,18 @@ describe('GET /fond/summary', () => {
       balanceSyncedAt: null,
       payoutsPaid: 0,
       payoutsPaidUsd: '0.00',
+      onchainAddress: null,
     });
   });
 
   it('returns zeros and does not read wallet or payouts for a basis account with the Fond username', async () => {
     const { app, auth, payouts, walletStore } = await makeApp({ seedFond: false });
     await fondAccount(auth, { role: 'basis' });
+    await payouts.setDepositAddress('fond-account', P2WPKH);
     const paymentTotals = vi.spyOn(walletStore, 'paymentTotals');
     const latestBalance = vi.spyOn(walletStore, 'latestBalance');
     const paidTotals = vi.spyOn(payouts, 'paidTotals');
+    const depositAddress = vi.spyOn(payouts, 'depositAddress');
 
     const res = await app.request('/fond/summary');
 
@@ -854,10 +876,12 @@ describe('GET /fond/summary', () => {
       balanceSyncedAt: null,
       payoutsPaid: 0,
       payoutsPaidUsd: '0.00',
+      onchainAddress: null,
     });
     expect(paymentTotals).not.toHaveBeenCalled();
     expect(latestBalance).not.toHaveBeenCalled();
     expect(paidTotals).not.toHaveBeenCalled();
+    expect(depositAddress).not.toHaveBeenCalled();
   });
 
   it('returns zeros and does not read wallet or payouts for the platform account with the Fond username', async () => {
@@ -879,6 +903,7 @@ describe('GET /fond/summary', () => {
       balanceSyncedAt: null,
       payoutsPaid: 0,
       payoutsPaidUsd: '0.00',
+      onchainAddress: null,
     });
     expect(paymentTotals).not.toHaveBeenCalled();
     expect(latestBalance).not.toHaveBeenCalled();
@@ -886,7 +911,12 @@ describe('GET /fond/summary', () => {
   });
 
   it('sums completed movements, latest balance, and paid payouts', async () => {
-    const { app, payouts, walletStore } = await makeApp();
+    const { app, auth, payouts, walletStore } = await makeApp({ seedFond: false });
+    const currentWallet = `02${'d'.repeat(64)}`;
+    const previousWallet = `02${'e'.repeat(64)}`;
+    await fondAccount(auth, { walletRequired: true });
+    await auth.claimSparkPubkey('fond-account', currentWallet);
+    await auth.markSparkPubkeyVerified('fond-account', currentWallet, FOND, 1);
     await walletStore.upsertPayments([
       walletPayment({ paymentId: 'in-1', amountSats: 1_000 }),
       walletPayment({ paymentId: 'in-2', amountSats: 250 }),
@@ -899,6 +929,7 @@ describe('GET /fond/summary', () => {
     await walletStore.recordBalance({
       id: 'old',
       accountId: 'fond-account',
+      walletPubkey: currentWallet,
       balanceSats: 10,
       syncedAt: new Date('2026-11-10T09:00:00.000Z'),
       receivedAt: new Date('2026-11-10T09:00:00.000Z'),
@@ -906,9 +937,18 @@ describe('GET /fond/summary', () => {
     await walletStore.recordBalance({
       id: 'new',
       accountId: 'fond-account',
+      walletPubkey: currentWallet,
       balanceSats: 1_209,
       syncedAt: new Date('2026-11-10T10:00:00.000Z'),
       receivedAt: new Date('2026-11-10T10:00:00.000Z'),
+    });
+    await walletStore.recordBalance({
+      id: 'previous-wallet-newer',
+      accountId: 'fond-account',
+      walletPubkey: previousWallet,
+      balanceSats: 9_999,
+      syncedAt: new Date('2026-11-10T11:00:00.000Z'),
+      receivedAt: new Date('2026-11-10T11:00:00.000Z'),
     });
     await paidRow(payouts, 'aaaa', '1.00');
     await paidRow(payouts, 'bbbb', '2.50');
@@ -926,6 +966,31 @@ describe('GET /fond/summary', () => {
       balanceSyncedAt: '2026-11-10T10:00:00.000Z',
       payoutsPaid: 2,
       payoutsPaidUsd: '3.50',
+      onchainAddress: null,
+    });
+  });
+
+  it('falls back to the Fond legacy balance when its verified wallet has no keyed snapshot', async () => {
+    const { app, auth, walletStore } = await makeApp({ seedFond: false });
+    const currentWallet = `02${'d'.repeat(64)}`;
+    await fondAccount(auth, { walletRequired: true });
+    await auth.claimSparkPubkey('fond-account', currentWallet);
+    await auth.markSparkPubkeyVerified('fond-account', currentWallet, FOND, 1);
+    await walletStore.recordBalance({
+      id: 'legacy',
+      accountId: 'fond-account',
+      walletPubkey: null,
+      balanceSats: 77,
+      syncedAt: new Date('2026-11-10T10:00:00.000Z'),
+      receivedAt: new Date('2026-11-10T10:00:00.000Z'),
+    });
+
+    const res = await app.request('/fond/summary');
+
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toMatchObject({
+      balanceSats: 77,
+      balanceSyncedAt: '2026-11-10T10:00:00.000Z',
     });
   });
 
@@ -943,6 +1008,7 @@ describe('GET /fond/summary', () => {
       balanceSyncedAt: null,
       payoutsPaid: 0,
       payoutsPaidUsd: '0.00',
+      onchainAddress: null,
     });
   });
 
@@ -1009,6 +1075,25 @@ describe('GET /fond/summary', () => {
       paidOutSats: -1n,
       feesSats: 0n,
     });
+    const res = await app.request('/fond/summary');
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ error: 'Fond summary is unavailable' });
+    expect(events).toEqual(['fond.summary.failed']);
+  });
+
+  it('publishes the registered on-chain deposit address of the Fond account', async () => {
+    const { app, payouts } = await makeApp();
+    await payouts.setDepositAddress('other-account', P2SH);
+    await payouts.setDepositAddress('fond-account', P2TR);
+    const res = await app.request('/fond/summary');
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toMatchObject({ onchainAddress: P2TR });
+  });
+
+  it('returns 503 when the deposit address read throws', async () => {
+    const events = captureEvents();
+    const { app, payouts } = await makeApp();
+    vi.spyOn(payouts, 'depositAddress').mockRejectedValue(new Error('address down'));
     const res = await app.request('/fond/summary');
     expect(res.status).toBe(503);
     expect(await res.json()).toEqual({ error: 'Fond summary is unavailable' });
@@ -1090,7 +1175,7 @@ describe('GET /fond/payments', () => {
   }
 
   it('returns 404 with no-store unless PAYOUT_SIGNER is fond', async () => {
-    const { app } = await makeApp({ signer: 'spend' });
+    const { app } = await makeApp({ signer: 'none' });
     const res = await app.request('/fond/payments');
     expect(res.status).toBe(404);
     expect(res.headers.get('Cache-Control')).toBe('no-store');
@@ -1878,6 +1963,35 @@ describe('POST /fond/payouts/:id/invoice', () => {
     expect(get).toHaveBeenCalledWith(LETTERED_ROW_ID);
   });
 
+  it("does not mark a daily roster comment 'Welcome' as the welcome exception", async () => {
+    const { app, payouts } = await makeApp();
+    await payouts.enqueue(rowInput({ comment: 'Welcome' }));
+    mockedIssue.mockResolvedValue({ ok: true, invoice: invoice({ comment: 'Welcome' }) });
+    const res = await app.request(`/fond/payouts/${ROW_ID}/invoice`, {
+      method: 'POST',
+      headers: authHeader(),
+    });
+    expect(res.status).toBe(200);
+    expect(mockedIssue.mock.calls[0]?.[1]).not.toHaveProperty('serverPayoutKind');
+  });
+
+  it('marks the genuine one-dollar welcome row with server provenance', async () => {
+    const { app, payouts } = await makeApp();
+    await payouts.enqueue(rowInput({ kind: 'welcome', comment: 'Welcome', amountUsd: '1.00' }));
+    mockedIssue.mockResolvedValue({ ok: true, invoice: invoice({ comment: 'Welcome' }) });
+    const res = await app.request(`/fond/payouts/${ROW_ID}/invoice`, {
+      method: 'POST',
+      headers: authHeader(),
+    });
+    expect(res.status).toBe(200);
+    expect(mockedIssue.mock.calls[0]?.[1]).toMatchObject({
+      comment: 'Welcome',
+      amountUsd: '1.00',
+      serverPayoutKind: 'welcome',
+    });
+    expect(mockedIssue.mock.calls[0]?.[1]).not.toHaveProperty('messageId');
+  });
+
   it('returns 409 Not payable for another-day owed, paid, or failed rows', async () => {
     const { app, payouts } = await makeApp();
     await payouts.enqueue(rowInput({ id: OLD_ROW_ID, utcDay: '2026-11-08' }));
@@ -2030,6 +2144,66 @@ describe('POST /fond/payouts/:id/invoice', () => {
       sparkInvoice: null,
     });
     expect(mockedIssue).toHaveBeenCalledTimes(1);
+    expect(await payouts.get(ROW_ID)).toMatchObject({ status: 'invoiced', claimedAt: null });
+  });
+
+  it('uses the booked payout day after a stale issuing lease crosses midnight', async () => {
+    let clock = Date.parse('2026-11-09T23:58:00.000Z');
+    const hasShopPayment = vi.fn(
+      async (_accountId: string, fromUtcDay: string, toUtcDay: string, minSats = 1) =>
+        fromUtcDay === YESTERDAY && toUtcDay === TODAY && minSats <= 500,
+    );
+    const paymentHash = 'cd'.repeat(32);
+    const invoicePr = bolt11ForSats(1000, paymentHash);
+    const fetchImpl: FetchFn = async (input) => {
+      if (String(input).includes('/.well-known/lnurlp/ada')) {
+        return jsonResponse({
+          callback: `${LNURL.baseUrl}/lnurlp/ada/invoice`,
+          minSendable: 1000,
+          maxSendable: 100_000_000,
+          commentAllowed: 255,
+        });
+      }
+      return jsonResponse({ pr: invoicePr });
+    };
+    const fundingStore = new InMemoryFundingStore([
+      {
+        accountId: 'ada',
+        status: 'admitted',
+        appliedAt: 1,
+        decidedAt: 1,
+        decidedBy: 'staff',
+        trialUtcDate: null,
+        admittedAt: 1,
+        note: null,
+      },
+    ]);
+    const messageStore = new InMemoryMessageStore([
+      post({ accountId: 'ada', hasVideo: true, videoContentType: 'video/mp4' }),
+    ]);
+    const { app, payouts } = await makeApp({
+      now: () => clock,
+      seedPlatform: true,
+      seedRecipient: true,
+      fundingStore,
+      messageStore,
+      walletTransferStore: { hasShopPayment },
+      fetchImpl,
+    });
+    const actual = await vi.importActual<typeof import('@/routes/invoices')>('@/routes/invoices');
+    mockedIssue.mockImplementation(actual.issueGiftInvoice);
+    await payouts.enqueue(rowInput({ address: 'ada@gifts.test' }));
+    await payouts.claimForInvoice(ROW_ID, TODAY);
+
+    clock += 120_001;
+    const res = await app.request(`/fond/payouts/${ROW_ID}/invoice`, {
+      method: 'POST',
+      headers: authHeader(),
+    });
+
+    expect(res.status).toBe(200);
+    expect(hasShopPayment).toHaveBeenCalledWith('ada', YESTERDAY, TODAY, 500);
+    expect(hasShopPayment).toHaveBeenCalledOnce();
     expect(await payouts.get(ROW_ID)).toMatchObject({ status: 'invoiced', claimedAt: null });
   });
 
@@ -2322,6 +2496,7 @@ describe('POST /fond/payouts/:id/invoice', () => {
         comment: 'thanks',
         messageId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
         amountUsd: '1.00',
+        shopPaymentUtcDay: TODAY,
       }),
     );
     expect(await payouts.get(ROW_ID)).toMatchObject({
@@ -2539,6 +2714,59 @@ describe('POST /fond/payouts/:id/invoice', () => {
     expect(await payouts.get(ROW_ID)).toMatchObject({ status: 'failed' });
   });
 
+  it('refuses a closed credit before the missing platform gate and fails the payout', async () => {
+    const fetchImpl = vi.fn<FetchFn>(async () => {
+      throw new Error('LNURL must not be called');
+    });
+    const messages = new InMemoryMessageStore([
+      post({
+        accountId: 'ada',
+        hasVideo: true,
+        videoContentType: 'video/mp4',
+        goalSats: 1000,
+        goalRepayable: true,
+        goalTermDays: 2,
+        goalFundedAt: new Date('2026-11-08T10:00:00.000Z'),
+        goalClosedAt: new Date('2026-11-08T11:00:00.000Z'),
+      }),
+    ]);
+    const fundingStore = new InMemoryFundingStore([
+      {
+        accountId: 'ada',
+        status: 'admitted',
+        appliedAt: 1,
+        decidedAt: 1,
+        decidedBy: 'staff',
+        trialUtcDate: null,
+        admittedAt: 1,
+        note: null,
+      },
+    ]);
+    const { app, payouts } = await makeApp({
+      fetchImpl,
+      fundingStore,
+      messageStore: messages,
+      seedRecipient: true,
+      freePayments: true,
+    });
+    const actual = await vi.importActual<typeof import('@/routes/invoices')>('@/routes/invoices');
+    mockedIssue.mockImplementation(actual.issueGiftInvoice);
+    await payouts.enqueue(rowInput({ address: 'ada@gifts.test' }));
+
+    const res = await app.request(`/fond/payouts/${ROW_ID}/invoice`, {
+      method: 'POST',
+      headers: authHeader(),
+    });
+
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({
+      error: 'This credit no longer collects',
+      code: 'credit_closed',
+    });
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(await payouts.get(ROW_ID)).toMatchObject({ status: 'failed' });
+  });
+
   it('stores the issue refusal text and answers 409', async () => {
     const { app, payouts } = await makeApp();
     await payouts.enqueue(rowInput());
@@ -2746,5 +2974,167 @@ describe('POST /fond/payouts/:id/invoice', () => {
       headers: authHeader(),
     });
     expect(res.status).toBe(503);
+  });
+});
+
+describe('PUT /fond/deposit-address', () => {
+  function put(app: Hono, body: unknown, token: string | null = TOKEN): Promise<Response> {
+    return Promise.resolve(
+      app.request('/fond/deposit-address', {
+        method: 'PUT',
+        headers: {
+          'content-type': 'application/json',
+          ...(token === null ? {} : authHeader(token)),
+        },
+        body: typeof body === 'string' ? body : JSON.stringify(body),
+      }),
+    );
+  }
+
+  it('returns 404 unless PAYOUT_SIGNER is fond, without reading the body', async () => {
+    const { app, payouts } = await makeApp({ signer: 'none' });
+    const set = vi.spyOn(payouts, 'setDepositAddress');
+    const res = await put(app, { address: P2WPKH });
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ error: 'Not found' });
+    expect(set).not.toHaveBeenCalled();
+  });
+
+  it('returns 401 without a session or for an unknown session', async () => {
+    const { app, payouts } = await makeApp();
+    expect((await put(app, { address: P2WPKH }, null)).status).toBe(401);
+    const res = await put(app, { address: P2WPKH }, 'missing-session');
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ error: 'Unauthorized' });
+    expect(await payouts.depositAddress('fond-account')).toBeNull();
+  });
+
+  it('returns 403 Fond only for an account that may not sign Fond payouts', async () => {
+    const { app, auth, payouts } = await makeApp();
+    await fondAccount(auth, {
+      id: 'other',
+      role: 'founder',
+      username: 'other',
+      sessionToken: 'other-session',
+      viewKey: 'c'.repeat(64),
+    });
+    const res = await put(app, { address: P2WPKH }, 'other-session');
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ error: 'Fond only' });
+    expect(await payouts.depositAddress('other')).toBeNull();
+    expect(await payouts.depositAddress('fond-account')).toBeNull();
+  });
+
+  it('returns 400 for a body that is not a Bitcoin mainnet address with a valid checksum', async () => {
+    const events = captureEvents();
+    const { app, payouts } = await makeApp();
+    const set = vi.spyOn(payouts, 'setDepositAddress');
+    const invalid: unknown[] = [
+      'not json',
+      null,
+      {},
+      { address: 42 },
+      { address: '' },
+      { address: 'tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx' },
+      { address: 'tb1pqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesf3hn0c' },
+      { address: 'mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn' },
+      { address: '2MzQwSSnBHWHqSAqtTVQ6v47XtaisrJa1Vc' },
+      { address: 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t5' },
+      { address: '1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN3' },
+      { address: 'bc1Qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4' },
+      { address: ` ${P2WPKH}` },
+      { address: 'bc1zw508d6qejxtdg4y5r3zarvaryvg6kdaj' },
+      { address: '0BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2' },
+      // Base58 of 24 bytes: not the 25 bytes of an address.
+      { address: '6Jswqk47s9PUcyCc88MMVwzgvHN64KPN' },
+      // P2PKH with one checksum byte changed.
+      { address: '1eA9ctCNq41iLLnQErtTUVdxpRyZBBZ3r' },
+      // Testnet P2PKH (version 0x6f) with a valid checksum.
+      { address: 'mgA7SfyBBrVGVSpQ7oqGHPhxpp2gUZWtfc' },
+      // Segwit v0 in bech32m, v1 in bech32.
+      { address: 'bc1qqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrppgady' },
+      { address: 'bc1pqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpse2hjr3' },
+      // Taproot with a 20-byte program, v0 with a 21-byte program.
+      { address: 'bc1pqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcr2llkq0' },
+      { address: 'bc1qqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvru88er' },
+      // Valid bech32 with the human-readable part `bc1qq`.
+      { address: 'bc1qq1qqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcru83gw4' },
+      // Valid bech32 checksum over a program with non-zero padding.
+      { address: 'bc1qlllaacrv4' },
+    ];
+    for (const body of invalid) {
+      const res = await put(app, body);
+      expect(res.status, JSON.stringify(body)).toBe(400);
+      expect(await res.json()).toEqual({
+        error: 'Expected a JSON body with an "address" that is a Bitcoin mainnet address',
+      });
+    }
+    expect(set).not.toHaveBeenCalled();
+    expect(events).toEqual([]);
+  });
+
+  it('stores every mainnet address type, lower-casing a segwit address', async () => {
+    const { app, payouts } = await makeApp();
+    const accepted: [string, string][] = [
+      [P2PKH, P2PKH],
+      [P2SH, P2SH],
+      [P2WPKH, P2WPKH],
+      [P2WSH, P2WSH],
+      [P2TR, P2TR],
+      [P2TR.toUpperCase(), P2TR],
+      ['1eA9ctCNq41iLLnQErtTUVdxpRyZ9hZmW', '1eA9ctCNq41iLLnQErtTUVdxpRyZ9hZmW'],
+      ['32LB5ANdvjNPoW3DXLXUt6ra7Lih9WeBJN', '32LB5ANdvjNPoW3DXLXUt6ra7Lih9WeBJN'],
+    ];
+    for (const [sent, stored] of accepted) {
+      const res = await put(app, { address: sent });
+      expect(res.status, sent).toBe(200);
+      expect(await res.json()).toEqual({ address: stored });
+      expect(await payouts.depositAddress('fond-account')).toBe(stored);
+    }
+  });
+
+  it('stores the first address, writes nothing for a repeat, and replaces a different one', async () => {
+    const events = captureEvents();
+    const { app, payouts } = await makeApp();
+    const set = vi.spyOn(payouts, 'setDepositAddress');
+
+    const first = await put(app, { address: P2WPKH });
+    expect(first.status).toBe(200);
+    expect(await first.json()).toEqual({ address: P2WPKH });
+    expect(events).toEqual(['fond.deposit_address.changed']);
+
+    const repeat = await put(app, { address: P2WPKH.toUpperCase() });
+    expect(repeat.status).toBe(200);
+    expect(await repeat.json()).toEqual({ address: P2WPKH });
+    expect(await set.mock.results[1]!.value).toBe(false);
+    expect(events).toEqual(['fond.deposit_address.changed']);
+
+    const replaced = await put(app, { address: P2TR });
+    expect(replaced.status).toBe(200);
+    expect(await replaced.json()).toEqual({ address: P2TR });
+    expect(events).toEqual(['fond.deposit_address.changed', 'fond.deposit_address.changed']);
+    expect(await payouts.depositAddress('fond-account')).toBe(P2TR);
+
+    const summary = await app.request('/fond/summary');
+    await expect(summary.json()).resolves.toMatchObject({ onchainAddress: P2TR });
+  });
+
+  it('returns 503 when the store write throws', async () => {
+    const events = captureEvents();
+    const { app, payouts } = await makeApp();
+    vi.spyOn(payouts, 'setDepositAddress').mockRejectedValue(new Error('store down'));
+    const res = await put(app, { address: P2WPKH });
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ error: 'Wallet data is unavailable' });
+    expect(events).toEqual(['fond.deposit_address.failed']);
+  });
+
+  it('stores for the session account that passed the gate, without a username lookup', async () => {
+    const { app, auth, payouts } = await makeApp();
+    const lookup = vi.spyOn(auth, 'getAccountByUsername');
+    const res = await put(app, { address: P2WPKH });
+    expect(res.status).toBe(200);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(await payouts.depositAddress('fond-account')).toBe(P2WPKH);
   });
 });

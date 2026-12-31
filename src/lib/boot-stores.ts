@@ -1,9 +1,16 @@
 import { openAuthStore } from '@/lib/auth/open-store';
 import type { MergeDb } from '@/lib/account-merge';
 import type { SqlClient } from '@/lib/auth/sql';
-import { parseRecoveryShareKek } from '@/lib/auth/recovery-share';
+import { parsePreviousRecoveryShareKek, parseRecoveryShareKek } from '@/lib/auth/recovery-share';
 import type { AuthStore } from '@/lib/auth/store';
-import { parseNostrKek } from '@/lib/nostr/kek';
+import { rotateKeks } from '@/lib/kek-rotation';
+import { bindKekId, parseKekId, parseNostrKek, parsePreviousNostrKek } from '@/lib/nostr/kek';
+import {
+  migrateNostrRetiredKeySchema,
+  PostgresNostrRetiredKeyStore,
+  type NostrRetiredKeyStore,
+} from '@/lib/nostr/retired-key';
+import { forgetNostrAnnouncements } from '@/lib/nostr/worker';
 import { WebsocketNostrQuerier, type NostrQuerier } from '@/lib/nostr/query';
 import { resolveZapRelays } from '@/lib/nostr/relays';
 import { backfillExternalZappers, backfillZapPayments } from '@/lib/nostr/zap-index';
@@ -23,7 +30,7 @@ import {
   migrateFiatSchema,
   type FiatRateBook,
 } from '@/lib/usd-fiat-store';
-import { listDbChanges, migrateDbChangeSchema } from '@/lib/db-change';
+import { holdDbChangeBootLock, listDbChanges, migrateDbChangeSchema } from '@/lib/db-change';
 import { migrateShopPaymentSchema } from '@/lib/shop-payment-store';
 import {
   InMemoryFxSpotStore,
@@ -73,6 +80,7 @@ import {
   type NotificationStore,
 } from '@/lib/notification-store';
 import { migratePushSchema, PostgresPushStore, type PushStore } from '@/lib/push-store';
+import { removeUnadmittedDamusThreads } from '@/lib/conversation-push';
 import { migrateTrustSchema, PostgresTrustStore, type TrustStore } from '@/lib/trust-store';
 import { migrateFundingSchema, PostgresFundingStore, type FundingStore } from '@/lib/funding-store';
 import {
@@ -101,6 +109,12 @@ import {
   repairWalletPaymentPairs,
   type WalletStore,
 } from '@/lib/wallet-store';
+import { PostgresWalletUsageStore, type WalletUsageStore } from '@/lib/wallet-usage-store';
+import {
+  migrateOperatorLoginSchema,
+  PostgresOperatorLoginStore,
+  type OperatorLoginStore,
+} from '@/lib/operator-login-store';
 import {
   migrateLoginGateSchema,
   PostgresLoginGateStore,
@@ -116,6 +130,22 @@ import {
   PostgresShopIdentityStore,
   type ShopIdentityStore,
 } from '@/lib/shop-identity';
+import {
+  ensureSparkViewer,
+  migrateSparkViewerSchema,
+  type PreviousWalletReader,
+  type SparkViewer,
+} from '@/lib/spark-viewer';
+import {
+  PostgresWalletTransferStore,
+  type ObservedCounterpartyStore,
+  type TillReceiptStore,
+  type WalletTransferStore,
+} from '@/lib/wallet-transfer-store';
+import {
+  PostgresWelcomeInvoiceReservationStore,
+  type WelcomeInvoiceReservationStore,
+} from '@/lib/welcome-reservation';
 
 /** Auth, gift, forum, contact, conversation, notification, push, trust, funding, and FX persistence produced from `DATABASE_URL`. */
 export interface BootStores {
@@ -127,8 +157,9 @@ export interface BootStores {
    */
   giftStore: GiftStore | undefined;
   /**
-   * Inserts proven spend gifts into `gift`, or `undefined` when no SQL
-   * client was opened so `createApp` keeps the no-op recorder.
+   * Inserts proven gifts into `gift`, or `undefined` when no SQL client was
+   * opened. `src/index.ts` passes it to the Fond paid worker; without it,
+   * `persistProvenGift` uses `NoopGiftRecorder`.
    */
   giftRecorder: GiftRecorder | undefined;
   /** BTC-USD rate book (memory when no SQL; Postgres otherwise). */
@@ -242,6 +273,34 @@ export interface BootStores {
    * opened so `createApp` keeps the empty in-memory default.
    */
   walletStore: WalletStore | undefined;
+  /** Durable server-verified Spark transfer store, or undefined on memory boots. */
+  walletTransferStore:
+    (WalletTransferStore & ObservedCounterpartyStore & TillReceiptStore) | undefined;
+  /** Durable atomic welcome-invoice entitlement reservations, or undefined on memory boots. */
+  welcomeInvoiceReservationStore: WelcomeInvoiceReservationStore | undefined;
+  /** Read-only Spark viewer, ephemeral on memory boots. */
+  sparkViewer: SparkViewer | undefined;
+  /**
+   * Reader for previous wallets, and for current wallets while retired
+   * viewers exist: chooses per wallet the retired viewer KEK rotation kept or
+   * the current viewer, whichever returns data (`previousWalletSparkViewer`;
+   * current wallets try the current viewer first). The same object as
+   * `sparkViewer` on memory boots and when no viewer was retired.
+   */
+  previousWalletSparkViewer: SparkViewer | PreviousWalletReader | undefined;
+  /**
+   * Retired Nostr keys (`nostr_retired_key`) for NIP-09 deletions of notes
+   * signed before a KEK rotation, or `undefined` on memory boots.
+   */
+  nostrRetiredKeyStore: NostrRetiredKeyStore | undefined;
+  /** Public identity key wallets grant to the deployment viewer. */
+  walletViewerPublicKey: string | null;
+  /**
+   * Postgres-backed wallet-usage reads, or `undefined` when no SQL client was
+   * opened so `createApp` keeps the empty in-memory default. Read-only: the
+   * store does not migrate.
+   */
+  usageStore: WalletUsageStore | undefined;
   /**
    * Postgres-backed member interaction-log events, or `undefined` when no
    * SQL client was opened so `createApp` keeps the empty in-memory default.
@@ -253,6 +312,12 @@ export interface BootStores {
    * `createApp` keeps the empty in-memory default.
    */
   loginGateStore: LoginGateStore | undefined;
+  /**
+   * Postgres-backed challenges and tokens of the operator SSH key login
+   * (`operator_challenge`, `operator_token`), or `undefined` when no SQL
+   * client was opened so `createApp` keeps the in-memory default.
+   */
+  operatorLoginStore: OperatorLoginStore | undefined;
 }
 
 /** Optional boot wiring so tests never hit the network. */
@@ -306,8 +371,9 @@ export interface BootFxOptions {
  * {@link InMemoryFondPayoutStore} as `fondPayoutStore`, `bannerStore: undefined`,
  * `sparkInvoiceStore: undefined`,
  * `walletStore: undefined`,
+ * `usageStore: undefined`,
  * `memberEventStore: undefined`,
- * `loginGateStore: undefined`,
+ * `loginGateStore: undefined`, `operatorLoginStore: undefined`,
  * `listDbChange: undefined`,
  * `debugDbStore: undefined`, `shopIdentityStore: undefined`, `nostrKek: undefined`,
  * `recoveryShareKek: undefined`,
@@ -319,7 +385,7 @@ export interface BootFxOptions {
  * `message`, `shop_identity` (via `migrateShopIdentitySchema`), `contact`,
  * `member_habit` (via `migrateMemberHabitSchema`),
  * `pos_charge` and `pos_charge_invoice` (via `migratePosSchema`), `conversation`, `push`, `notification`, `trust_edge`,
- * `funding_grant`, `daily_roster`, `fond_payout`, `api_log`, `account_image`, `diagnostic_event`, `spark_invoice` / `member_spark_invoice`, wallet (`wallet_balance_snapshot` / `wallet_payment`), `member_event`, `app_setting` / `login_allowlist`, and `db_change` schemas (notification after push, trust
+ * `funding_grant`, `daily_roster`, `fond_payout` / `fond_deposit_address`, `api_log`, `account_image`, `diagnostic_event`, `spark_invoice` / `member_spark_invoice`, wallet (`wallet_balance_snapshot` / `wallet_payment`), `member_event`, `app_setting` / `login_allowlist`, and `db_change` schemas (notification after push, trust
  * after notification, funding after trust, `api_log` then `account_image` via
  * `migrateBannerSchema`, then `diagnostic_event`, `spark_invoice` / `member_spark_invoice`, wallet, `member_event`, `app_setting`, and `login_allowlist` between `account_image` and `db_change` so `trg_db_change` attaches), builds a {@link QueryGiftStore},
  * {@link SqlGiftRecorder}, {@link PostgresMessageStore},
@@ -332,6 +398,7 @@ export interface BootFxOptions {
  * {@link PostgresDailyRosterStore}, {@link PostgresFondPayoutStore},
  * {@link PostgresBannerStore},
  * {@link PostgresSparkInvoiceStore}, {@link PostgresWalletStore},
+ * {@link PostgresWalletUsageStore} (read-only; no migration),
  * {@link PostgresMemberEventStore}, and {@link PostgresLoginGateStore}, parses
  * `NOSTR_NSEC_KEK` into `nostrKek` and `RECOVERY_SHARE_KEK` into
  * `recoveryShareKek` right after the auth migration, constructs {@link PostgresBtcUsdStore} and
@@ -349,28 +416,67 @@ export interface BootFxOptions {
  * {@link PostgresFundingStore}, {@link PostgresBannerStore},
  * {@link PostgresApiLogStore}, {@link PostgresDiagnosticStore},
  * {@link PostgresDebugDbStore}, {@link PostgresWalletStore},
- * {@link PostgresMemberEventStore}, and {@link PostgresLoginGateStore}.
+ * {@link PostgresMemberEventStore}, {@link PostgresLoginGateStore}, and
+ * {@link PostgresOperatorLoginStore}.
  * `migrateTrustSchema` then `migrateFundingSchema` then
  * `migrateDailyRosterSchema` then `migrateFondPayoutSchema` run after
  * auth/`account` exists and before `migrateApiLogSchema` /
  * `migrateDbChangeSchema` so `trg_db_change` attaches to `trust_edge`,
- * `funding_grant`, `daily_roster`, `daily_roster_entry`, and `fond_payout`. `migrateShopIdentitySchema` runs right after
+ * `funding_grant`, `daily_roster`, `daily_roster_entry`, `fond_payout`, and `fond_deposit_address`. `migrateShopIdentitySchema` runs right after
  * `migrateMessageSchema` and before `migrateDbChangeSchema`, so
  * `trg_db_change` attaches to `shop_identity`.
+ * The auth schema also owns `welcome_invoice_reservation`, which every account
+ * merge references.
+ * The KEKs carry the ids `NOSTR_NSEC_KEK_ID` and `RECOVERY_SHARE_KEK_ID`
+ * (default 1, {@link parseKekId}, bound with {@link bindKekId});
+ * `RECOVERY_SHARE_KEK_PREVIOUS` is optional ({@link parsePreviousRecoveryShareKek}),
+ * and so is `NOSTR_NSEC_KEK_PREVIOUS` ({@link parsePreviousNostrKek}) until
+ * a Nostr key is stored under another id, when rotation requires it.
+ * `migrateNostrRetiredKeySchema` runs right after `migrateShopIdentitySchema`
+ * (`nostr_retired_key` and its cleanup triggers on `account` and
+ * `shop_identity`), and `migrateSparkViewerSchema` also creates
+ * `spark_viewer_retired_key`, both before `migrateDbChangeSchema`.
+ * Right after `migrateDbChangeSchema` and the release of the db_change boot
+ * lock ({@link holdDbChangeBootLock}), and before `ensureSparkViewer`,
+ * {@link rotateKeks} renews everything stored under another KEK id (keeping
+ * the old Nostr keys and the old viewer as retired keys) and the boot logs
+ * `kek.rotation.done` with its counts only. SQL boots return
+ * {@link PostgresNostrRetiredKeyStore} as `nostrRetiredKeyStore` and the
+ * viewer's `previousWalletViewer` as `previousWalletSparkViewer`; memory
+ * boots return `undefined` and the ephemeral viewer. The worker of the new
+ * process starts with empty publish caches and announces every key, the
+ * rotated ones included; once the shop store exists,
+ * {@link forgetNostrAnnouncements} still drops the rotated ids, which is a
+ * no-op at boot and only guards a later call in the same process.
  * After `migrateDbChangeSchema`,
  * `linkDailyRosterAccounts` links roster rows without an account (host of
  * `PUBLIC_BASE_URL` when the LNURL server resolves, else null) and logs
  * `daily_roster.accounts_linked` with `linked` and `unlinked`.
+ * Once the Postgres conversation, push, and notification stores exist,
+ * `removeUnadmittedDamusThreads` (only after a complete external-zapper
+ * backfill: no throw and below its ceiling; otherwise it logs
+ * `conversations.damus_cleanup.deferred` and a later boot runs it) removes,
+ * once per database, the
+ * `member_damus` threads that hold no message sent by the member and whose
+ * counterpart is not an entitled external zapper, writes the dismiss pushes in
+ * the same transaction (stores built on the transaction client), and logs
+ * `conversations.damus_cleanup`; a memory boot holds no stored thread and
+ * does not run it.
  * `migrateApiLogSchema` runs after `openAuthStore` (account exists).
  * `migrateBannerSchema` runs next, then `migrateDiagnosticSchema`, then
- * `migrateSparkInvoiceSchema`, then `migrateWalletSchema`, then
- * `migrateMemberEventSchema`, then `migrateLoginGateSchema`, then `migrateDbChangeSchema`, so
- * `diagnostic_event`, `spark_invoice` / `member_spark_invoice`, wallet tables, `member_event`,
- * `app_setting`, and `login_allowlist` are migrated between `account_image`
+ * `migrateSparkInvoiceSchema`, then `migrateWalletSchema`,
+ * `migrateSparkViewerSchema`, `migrateMemberEventSchema`, then
+ * `migrateLoginGateSchema`, then `migrateOperatorLoginSchema`, then
+ * `migrateDbChangeSchema`, so
+ * `diagnostic_event`, `spark_invoice` / `member_spark_invoice`, wallet tables,
+ * `member_event`,
+ * `app_setting`, `login_allowlist`, `operator_challenge`, and `operator_token` are migrated between `account_image`
  * and `db_change` and `trg_db_change` attaches to `api_log`,
  * `account_image`, `diagnostic_event`, `spark_invoice` / `member_spark_invoice`,
- * `wallet_balance_snapshot`, `wallet_payment`, `member_event`,
- * `app_setting`, and `login_allowlist`.
+ * `wallet_balance_snapshot`, `wallet_payment`, `wallet_transfer`,
+ * `wallet_token_transaction`, `wallet_transfer_sync`,
+ * `spark_viewer_key`, `welcome_invoice_reservation`, `member_event`,
+ * `app_setting`, `login_allowlist`, `operator_challenge`, and `operator_token`.
  *
  * @param databaseUrl - `postgres://` URL, or `undefined` / blank for memory.
  * @param createClient - SQL factory; required when `databaseUrl` is set.
@@ -382,7 +488,12 @@ export interface BootFxOptions {
  * @returns Stores to inject into `createApp`.
  * @throws If `databaseUrl` is set and `createClient` is omitted, if the SQL
  *   path has a missing or malformed `NOSTR_NSEC_KEK` or `RECOVERY_SHARE_KEK`, or
- *   a `RECOVERY_SHARE_KEK` equal to `NOSTR_NSEC_KEK`, or if a migration or
+ *   a `RECOVERY_SHARE_KEK` equal to `NOSTR_NSEC_KEK`, a KEK id that is not a
+ *   positive integer, a malformed `RECOVERY_SHARE_KEK_PREVIOUS` or one equal
+ *   to a current key, a malformed `NOSTR_NSEC_KEK_PREVIOUS` or one equal to
+ *   another KEK, if KEK rotation fails (for example a previous recovery key
+ *   that does not open a share, or Nostr keys under another id without a
+ *   `NOSTR_NSEC_KEK_PREVIOUS` that opens them), or if a migration or
  *   zap-payment backfill store operation fails.
  */
 export async function openBootStores(
@@ -403,6 +514,12 @@ export async function openBootStores(
     transactions,
   );
   if (sqlClient === undefined) {
+    let memoryViewer: Awaited<ReturnType<typeof ensureSparkViewer>> | undefined;
+    try {
+      memoryViewer = await ensureSparkViewer(undefined, undefined);
+    } catch {
+      logEvent('spark_viewer.unavailable');
+    }
     return {
       authStore,
       giftStore: undefined,
@@ -433,21 +550,52 @@ export async function openBootStores(
       bannerStore: undefined,
       sparkInvoiceStore: undefined,
       walletStore: undefined,
+      walletTransferStore: undefined,
+      welcomeInvoiceReservationStore: undefined,
+      sparkViewer: memoryViewer?.viewer,
+      previousWalletSparkViewer: memoryViewer?.previousWalletViewer,
+      nostrRetiredKeyStore: undefined,
+      walletViewerPublicKey: memoryViewer?.publicKey ?? null,
+      usageStore: undefined,
       memberEventStore: undefined,
       loginGateStore: undefined,
+      operatorLoginStore: undefined,
     };
   }
   const sql: SqlClient = sqlClient;
 
-  const nostrKek = parseNostrKek(process.env['NOSTR_NSEC_KEK']);
-  const recoveryShareKek = parseRecoveryShareKek(process.env['RECOVERY_SHARE_KEK'], nostrKek);
+  const nostrKek = bindKekId(
+    parseNostrKek(process.env['NOSTR_NSEC_KEK']),
+    parseKekId('NOSTR_NSEC_KEK_ID', process.env['NOSTR_NSEC_KEK_ID']),
+  );
+  const recoveryShareKek = bindKekId(
+    parseRecoveryShareKek(process.env['RECOVERY_SHARE_KEK'], nostrKek),
+    parseKekId('RECOVERY_SHARE_KEK_ID', process.env['RECOVERY_SHARE_KEK_ID']),
+  );
+  const previousRecoveryShareKek = parsePreviousRecoveryShareKek(
+    process.env['RECOVERY_SHARE_KEK_PREVIOUS'],
+    { recoveryShareKek, nostrKek },
+  );
+  const previousNostrKek = parsePreviousNostrKek(process.env['NOSTR_NSEC_KEK_PREVIOUS'], {
+    nostrKek,
+    recoveryShareKek,
+    previousRecoveryShareKek,
+  });
 
+  // The db_change history cleanup holds locks this DDL would wait for, and
+  // every write would queue behind the waiting DDL. Held in shared mode until
+  // the DDL below is done, the key keeps the cleanup (exclusive) out meanwhile
+  // and makes this boot wait while a cleanup of another process runs. A boot
+  // that throws before the release ends the process (or loses the connection),
+  // which ends the lock transaction.
+  const releaseBootLock = await holdDbChangeBootLock(sqlClient);
   await migrateBtcUsdSchema(sqlClient);
   await migrateFiatSchema(sqlClient);
   await migrateFxSpotSchema(sqlClient);
   await migrateGiftSchema(sqlClient);
   await migrateMessageSchema(sqlClient);
   await migrateShopIdentitySchema(sqlClient);
+  await migrateNostrRetiredKeySchema(sqlClient);
   await migrateContactSchema(sqlClient);
   const habitSql = {
     query: async (text: string, params?: unknown[]) => ({
@@ -469,8 +617,10 @@ export async function openBootStores(
   await migrateDiagnosticSchema(sqlClient);
   await migrateSparkInvoiceSchema(sqlClient);
   await migrateWalletSchema(sqlClient);
+  await migrateSparkViewerSchema(sqlClient);
   await migrateMemberEventSchema(sqlClient);
   await migrateLoginGateSchema(sqlClient);
+  await migrateOperatorLoginSchema(sqlClient);
   const logSql = fx?.logSql ?? sqlClient;
   const diagnosticStore = new PostgresDiagnosticStore(logSql);
   setDiagnosticSink((event, fields) => {
@@ -488,7 +638,29 @@ export async function openBootStores(
         );
       });
   });
-  await migrateDbChangeSchema(sqlClient);
+  // The one-time history cleanup runs in the background; the boot goes on.
+  // It starts once the boot lock below is released, after the last DDL on
+  // db_change or a table the cleanup reads (repairGiftKind's DDL on gift
+  // follows and takes no lock the cleanup holds).
+  await migrateDbChangeSchema(sqlClient, { compactHistory: true });
+  await releaseBootLock();
+  // KEK rotation writes rows only (no DDL); a cleanup running meanwhile copies
+  // its db_change rows like those of any other writer.
+  const rotation = await rotateKeks(sqlClient, {
+    nostrKek,
+    previousNostrKek,
+    recoveryShareKek,
+    previousRecoveryShareKek,
+  });
+  logEvent('kek.rotation.done', {
+    accounts: rotation.accounts,
+    shops: rotation.shops,
+    sparkViewer: rotation.sparkViewer,
+    retiredKeys: rotation.retiredKeys,
+    recoveryShares: rotation.recoveryShares,
+    recoverySharesPending: rotation.recoverySharesPending,
+  });
+  const sparkViewerKey = await ensureSparkViewer(sqlClient, nostrKek);
   await repairGiftKind(sqlClient);
   const rosterLnurlServer =
     fx?.lnurlServer === undefined ? resolveLnurlServerConfig(process.env) : fx.lnurlServer;
@@ -631,12 +803,16 @@ export async function openBootStores(
   const giftRecorder = new SqlGiftRecorder(giftSql);
   const messageStore = new PostgresMessageStore(sqlClient, { fetchImpl, fiatRates, now });
   const shopIdentityStore = new PostgresShopIdentityStore(sqlClient, messageStore);
+  // The worker these stores feed starts with empty caches and announces every key (kind 0,
+  // kind 10002); dropping the rotated ids is a no-op here and guards a later in-process call.
+  forgetNostrAnnouncements(authStore, shopIdentityStore, rotation);
   const translationStore = new PostgresTranslationStore(sqlClient);
   const conversationTranslationStore = new PostgresTranslationStore(
     sqlClient,
     'conversation_message_translation',
   );
   await backfillZapPayments(messageStore);
+  let zappersComplete = false;
   try {
     await backfillExternalZappers(messageStore, {
       auth: authStore,
@@ -644,6 +820,9 @@ export async function openBootStores(
       urls: fx?.zapRelayUrls ?? resolveZapRelays(process.env),
       timeoutMs: fx?.nostrRelayTimeoutMs ?? 5_000,
       now,
+      onComplete: (summary) => {
+        zappersComplete = !summary.reachedCeiling;
+      },
     });
   } catch {
     logEvent('nostr.zapper.backfill.failed');
@@ -663,6 +842,25 @@ export async function openBootStores(
   const conversationStore = new PostgresConversationStore(sqlClient, { fetchImpl, fiatRates, now });
   const pushStore = new PostgresPushStore(sqlClient);
   const notificationStore = new PostgresNotificationStore(sqlClient);
+  // The cleanup keeps zapper threads, so it waits for a complete zapper
+  // backfill; a failed or capped scan defers it to a later boot.
+  if (!zappersComplete) {
+    logEvent('conversations.damus_cleanup.deferred');
+  } else {
+    await removeUnadmittedDamusThreads({
+      conversations: conversationStore,
+      pushStore,
+      notifications: notificationStore,
+      zappers: messageStore,
+      auth: authStore,
+      nowMs: now(),
+      storesFor: (tx) => ({
+        conversations: new PostgresConversationStore(tx, { fetchImpl, fiatRates, now }),
+        pushStore: new PostgresPushStore(tx),
+        notifications: new PostgresNotificationStore(tx),
+      }),
+    });
+  }
   const trustStore = new PostgresTrustStore(sqlClient);
   const fundingStore = new PostgresFundingStore(sqlClient, transactions);
   const rosterStore = new PostgresDailyRosterStore(sqlClient, rosterLnurlServer?.host ?? null);
@@ -697,7 +895,15 @@ export async function openBootStores(
     bannerStore: new PostgresBannerStore(sqlClient),
     sparkInvoiceStore: new PostgresSparkInvoiceStore(sqlClient),
     walletStore: new PostgresWalletStore(sqlClient),
+    walletTransferStore: new PostgresWalletTransferStore(sqlClient),
+    welcomeInvoiceReservationStore: new PostgresWelcomeInvoiceReservationStore(sqlClient),
+    sparkViewer: sparkViewerKey.viewer,
+    previousWalletSparkViewer: sparkViewerKey.previousWalletViewer,
+    nostrRetiredKeyStore: new PostgresNostrRetiredKeyStore(sqlClient),
+    walletViewerPublicKey: sparkViewerKey.publicKey,
+    usageStore: new PostgresWalletUsageStore(sqlClient),
     memberEventStore: new PostgresMemberEventStore(sqlClient),
     loginGateStore: new PostgresLoginGateStore(sqlClient),
+    operatorLoginStore: new PostgresOperatorLoginStore(sqlClient),
   };
 }

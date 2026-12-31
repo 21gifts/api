@@ -50,13 +50,18 @@ shares give back the same 16 bytes, and BIP-39 of those bytes is the original
   in. There is no public holder page.
 - A person's share reaches the 21.gifts server only as an opaque box,
   encrypted in the holder's browser under a key from the holder's own 12
-  words, see [Held-share boxes](#held-share-boxes). The server cannot open it
-  and stores nothing about who protects whom: the owner's id and name exist
-  only inside the ciphertext, and nothing on the owner's account refers to a
-  box.
-- The 21.gifts share is a backup only. The api stores it encrypted and never
-  decrypts or returns it; it reads only whether one is stored, see
-  [Grant payouts](#grant-payouts). No release is planned; 21.gifts keeps it
+  words, see [Held-share boxes](#held-share-boxes). The server cannot open it.
+  It records next to each box the owner's account id that the holder's app
+  reports (`owner_account_id`), so the api knows which accounts protect which,
+  see [The owner label](#the-owner-label). The owner's name and the SLIP-39
+  identifier exist only inside the ciphertext, and the owner's account row
+  refers to no box.
+- The 21.gifts share is a backup only. The api stores it encrypted; no route
+  returns it and no request path decrypts it, and requests read only whether
+  one is stored, see [Grant payouts](#grant-payouts). Only the KEK rotation at
+  boot opens it: with the current key to check that key, and with the previous
+  key to seal it again under the current one, see
+  [The 21.gifts share](#the-21gifts-share). No release is planned; 21.gifts keeps it
   only as an option, see [The 21.gifts share](#the-21gifts-share).
 - Any two holders act at once. There is no waiting period and no cancel
   window. Person 1 and person 2 together can recover the account and move the
@@ -92,9 +97,11 @@ Setup may happen remotely, for example with the QR code shown in a video call.
    signed-in 21.gifts app (**Anteile, die ich für andere aufbewahre**). The
    app unlocks with the holder's passkey, encrypts the share code into a new
    box and stores it on the api under the holder's own login
-   (`PUT /me/held-shares/:id`). Only the box says whose share it is (the
-   owner's account id and name and the SLIP-39 identifier are inside the
-   ciphertext).
+   (`PUT /me/held-shares/:id`). The box says whose share it is (the owner's
+   account id and name and the SLIP-39 identifier are inside the
+   ciphertext). An app that also sends the owner's account id next to the
+   box gets it stored as the box's owner label; released apps send none
+   yet, see [The owner label](#the-owner-label).
 4. The same for share 2 and person 2. Before it stores a box, the holder's
    app opens all of its own boxes (`GET /me/held-shares`) and refuses a share
    with the same owner and identifier as one it already holds, so one holder
@@ -147,10 +154,34 @@ usable together with any other old share.
 - **A leak.** The database alone gives no share. The database together with
   the environment gives every stored 21.gifts share. This is accepted: one
   share alone rebuilds nothing.
-- **No use of its content.** No route returns the share, nothing in the api
-  decrypts it (there is no decrypt function), and no log contains it. The api
-  only checks whether one is stored for the current wallet, see
-  [Grant payouts](#grant-payouts).
+- **No use of its content.** No route returns the share, no request path
+  decrypts it, and no log contains it. The api only checks whether one is
+  stored for the current wallet, see [Grant payouts](#grant-payouts). Only the
+  key rotation below opens it: with the current key to check that key, and
+  with the previous key to seal it again under the current one.
+- **Key rotation.** The envelope records the KEK id of the key that sealed
+  it (`RECOVERY_SHARE_KEK_ID`, default 1). To rotate the key, the operator sets
+  a new `RECOVERY_SHARE_KEK` with a new `RECOVERY_SHARE_KEK_ID` and puts the
+  old key into `RECOVERY_SHARE_KEK_PREVIOUS` (which must differ from both
+  current keys), then restarts. The share content cannot be renewed without
+  the member, so at boot, before any worker, `rotateKeks`
+  (`src/lib/kek-rotation.ts`) opens every share under another id with the
+  previous key and seals the same bytes again under the new key and id, with
+  the same additional data (the account id); the plaintext is zeroed and never
+  logged. Each batch is one transaction under an advisory lock, every write is
+  a plain compare-and-set `UPDATE` that `db_change` records (hash only), and a
+  second boot changes nothing. When the previous key is not set, the shares
+  stay as they are and `kek.rotation.recovery_share.pending` logs their count.
+  Before the first share is written, a read-only pass opens every share under
+  another id with the previous key; when it does not open one of them, the
+  boot stops with the count only and no share is changed or deleted. A new key
+  value always needs a new id: when `RECOVERY_SHARE_KEK` does not open a share
+  already stored under `RECOVERY_SHARE_KEK_ID`, the boot stops before it
+  changes anything. Until a share is rotated it still counts as stored, so no member
+  loses the recovery-share state. After the boot log `kek.rotation.done`
+  shows the shares as rotated, the operator removes
+  `RECOVERY_SHARE_KEK_PREVIOUS` and restarts. The full operator procedure is
+  [docs/kek-rotation.md](kek-rotation.md).
 - **No planned release.** 21.gifts plans no release of its share and keeps it
   only as an option. Using it would be a manual process outside the api, with
   the key from the vault.
@@ -174,24 +205,31 @@ username>:<20 SLIP-39 words>`), with the additional data
   format (the counterpart pull request in the app repository); the api treats
   the bytes as opaque.
 - **On the api.** `held_share_box` keeps the box id, the holder's account id,
-  the ciphertext and the creation and update times. The routes act only on
-  the caller's own boxes, with the normal session: `GET /me/held-shares`,
-  `PUT /me/held-shares/:id` and `DELETE /me/held-shares/:id` (contracts in
-  [SPEC.md](../SPEC.md)). The api checks only the id format, a size of 29–1024
-  bytes, the version byte, that the id is not another account's, and at most
-  50 boxes per account. They need no LNURL server and are always mounted.
-- **Nothing on the owner's side.** No box id, label or count is stored on the
-  owner's account, and the payout gate is unchanged: it checks only the
-  21.gifts share. The api does not tell holders anything; the owner contacts
-  them, and a holder opens **Anteile, die ich für andere aufbewahre**,
-  unlocks, picks the owner's name and shows the QR code.
+  the ciphertext, the owner label (`owner_account_id`, see
+  [The owner label](#the-owner-label)) and the creation and update times. The
+  routes act only on the caller's own boxes, with the normal session:
+  `GET /me/held-shares`, `PUT /me/held-shares/:id`,
+  `PUT /me/held-shares/:id/owner` and `DELETE /me/held-shares/:id` (contracts
+  in [SPEC.md](../SPEC.md)). The api checks only the id format, a size of
+  29–1024 bytes, the version byte, that the id is not another account's, at
+  most 50 boxes per account, and that an owner label names an existing
+  account other than the caller. They need no LNURL server and are always
+  mounted.
+- **On the owner's side.** The owner's account row stores no box id, label or
+  count; the only link is the owner label on the holder's box. The payout
+  gate is unchanged: it checks only the 21.gifts share. The api does not tell
+  holders or owners anything; the owner contacts them, and a holder opens
+  **Anteile, die ich für andere aufbewahre**, unlocks, picks the owner's name
+  and shows the QR code.
 - **Secret column.** `ciphertext` is a secret column like
   `recovery_share_ciphertext`: `db_change` keeps only its SHA-256 and
   `GET /debug/db` shows only its length. No application log or request log
   contains a ciphertext or a box id; the request log shows the path as
-  `/me/held-shares/:id`. The row-change log `db_change` keeps the box id and
-  the holder's account id like every other row (it must stay
-  reconstructable); neither names the owner of the share.
+  `/me/held-shares/:id` (and `/me/held-shares/:id/owner`). The application
+  log does not contain the owner label either. The row-change log `db_change`
+  keeps the box id, the holder's account id and the owner label in plaintext
+  like every other column (it must stay reconstructable), so it names the
+  owner of a labelled box.
 - **The holder's own recovery.** The key comes from the holder's 12 words,
   not from the passkey. A holder who recovers their own account rebuilds the
   old words, opens the boxes with them and stores them again under the key of
@@ -201,11 +239,63 @@ username>:<20 SLIP-39 words>`), with the additional data
   boxes (`ON DELETE CASCADE`). An account merge deletes the boxes of the
   merged-away account (`mergeAccounts`), with its other social recovery rows:
   each box is sealed to that account's id and its words, so the surviving
-  account could never open them.
+  account could never open them. Deleting the owner's account keeps every box
+  labelled with it and sets the label to NULL (`ON DELETE SET NULL`): the box
+  belongs to the holder. A merge sets the label to NULL on every box labelled
+  with the merged-away account, see [The owner label](#the-owner-label).
 - **Accepted risk.** A holder who loses their passkey for good and never
   recovers loses the boxes, and nobody is told. The same holds for a holder
   whose account is merged away: its held shares are dropped. There is no machinery for
   this; the owner sets up shares with someone else.
+
+### The owner label
+
+Decided 2026-12-01. Until then the api stored nothing about whose share a box
+holds, so operators could not answer in support who holds shares for an
+account. The api now records the owner's account id next to each box, while
+it still cannot open a share: the box key, the sealing and the box format are
+unchanged.
+
+- **Where it comes from.** `PUT /me/held-shares/:id` takes an optional
+  `ownerAccountId` and stores it with the box. A new box stored without one
+  has no label; replacing a box without one keeps its stored label.
+  `PUT /me/held-shares/:id/owner` labels a box the caller already
+  stores: the holder's app opens the box, reads the owner's account id from
+  the share code and sends it, one small request per box, in the background.
+  Released apps send no owner id; the app change is separate work.
+- **Rules.** The owner must be an existing account other than the caller
+  (400 for the caller's own id, 404 for an unknown account). Labelling writes
+  only `owner_account_id`: never the ciphertext, the creation time or
+  `updatedAt`. `updatedAt` stays the time of the last ciphertext write; the
+  app reads it as part of the list but takes no decision on it. The same
+  owner again is accepted; a different owner on a labelled box is refused
+  (409). Storing the box again through `PUT` with an `ownerAccountId` sets the
+  label anew; a `PUT` without one keeps the stored label. A box of another
+  account answers 404 and stays unchanged.
+- **Listing.** `GET /me/held-shares` returns each box's `ownerAccountId`, or
+  `null`, so the app can tell which boxes still need a label.
+- **Operator read.** `GET /debug/accounts/:id/held-shares` (operator key
+  token, level `read`, as the other account reads under `/debug/accounts`;
+  `gifts-debug held-shares <account-id>`) answers both questions: the boxes
+  the account keeps for others (`holds`, labelled or not) and the boxes other
+  accounts keep labelled with it (`heldBy`), each with box id, holder account
+  id, owner account id (or `null` for no label) and creation time, never a
+  ciphertext. `unlabeledElsewhere` counts the other holders' boxes without a
+  label; any of them may hold a share of the account, so `heldBy` is complete
+  only when it is 0.
+- **Merge.** A merge never keeps the merged-away account's wallet: its
+  `recovery_share`, `previous_wallet` and pending recovery rows are deleted,
+  and the surviving account keeps its own `spark_pubkey`. A box labelled with
+  the merged-away account holds a share of that account's words, which no
+  longer open any wallet of the survivor, so the merge sets its label to NULL
+  instead of moving it. The holder side keeps its rule: the merged-away
+  account's own boxes are deleted.
+- **Limits.** The label is what the holder's app reports; the api cannot check
+  it against the ciphertext, so a modified app can store a wrong label. And
+  the api, and so anyone with its database, now knows which accounts protect
+  which, for every labelled box.
+- **No backfill.** Existing boxes stay as they are until the holder's app
+  labels them. No job re-seals, rewrites, moves or deletes a box.
 
 ## Grant payouts
 
@@ -268,7 +358,10 @@ new phone with the 21.gifts app.
    ceremonies. The server finds the account whose verified `spark_pubkey` is
    that key, refuses an account with `session_refused`, and returns WebAuthn
    creation options for a new passkey on that account: as for a seed passkey,
-   with a stored passkey challenge of the new type `recovery` and the same
+   except that the WebAuthn user id is 32 random bytes, drawn anew on every
+   begin and never stored, so the authenticator creates an independent
+   passkey instead of reusing an earlier one of the account; with a stored
+   passkey challenge of the new type `recovery` and the same
    `CHALLENGE_TTL_MS` window.
 4. The app creates the new passkey, derives the new 12 words from it and opens
    the new wallet. The new passkey is not linked to the account yet.
@@ -348,7 +441,9 @@ When the LNURL server accepts the address claim, one transaction:
   **previous wallets**,
 - stores the new key as verified `spark_pubkey` with its `spark_address`,
   keeping the first verification time, so the welcome gift does not start
-  again,
+  again, and sets `spark_pubkey_current_since` to the commit time (the
+  wallet worker needs when the new wallet became current, and the member may
+  later drop the previous-wallet row),
 - deletes the pending recovery.
 
 The username stays. An old key never moves the account again.
@@ -369,10 +464,10 @@ keeps these rules:
    (`Challenge already used`).
 2. **Only the newest ceremony.** Begin consumes the account's earlier
    `recovery` challenges and drops a pending recovery that was not forwarded;
-   one that was not forwarded also ends after `CHALLENGE_TTL_MS`. A new
-   passkey for the same account replaces the earlier one in the
-   authenticator, so begin hands out no options while a forwarded pending
-   recovery remains. It settles it first.
+   one that was not forwarded also ends after `CHALLENGE_TTL_MS`. Begin
+   hands out no options while a forwarded pending recovery remains, because
+   that recovery's passkey may still become the account's only one. It
+   settles it first.
 3. **Proof first.** Begin changes nothing unless the LNURL server verified the
    old wallet's lookup, and it starts a recovery only while the old key holds
    the username. Knowing the public wallet key is not enough.
@@ -407,9 +502,12 @@ The contracts are in [SPEC.md](../SPEC.md):
   the ceremony, behind the app build check and the login switch.
 - `POST /lnurlpay/:pubkey/transfer`: the address claim and the commit.
 - `PUT /me/recovery-share`: the 21.gifts share.
-- `GET /me/held-shares`, `PUT /me/held-shares/:id` and
-  `DELETE /me/held-shares/:id`: the holder's own boxes, see
+- `GET /me/held-shares`, `PUT /me/held-shares/:id`,
+  `PUT /me/held-shares/:id/owner` and `DELETE /me/held-shares/:id`: the
+  holder's own boxes and their owner labels, see
   [Held-share boxes](#held-share-boxes).
+- `GET /debug/accounts/:id/held-shares`: the operator read of who holds
+  shares for whom, see [The owner label](#the-owner-label).
 - `GET /me/previous-wallets` and `DELETE /me/previous-wallets/:sparkPubkey`:
   the previous wallets.
 - Changed: `POST /lnurlpay/:pubkey/recover` (rule 5),
@@ -538,8 +636,8 @@ each person to delete their old share by hand.
 No 12 words, no 16 bytes, no readable person's share and no PRF output, in no
 row and no log. No application log or request log contains the 21.gifts share,
 a held-share box id or a box's ciphertext. The row-change log `db_change`
-keeps only a SHA-256 of each box's ciphertext, and keeps the box id and the
-holder's account id as it does for every row.
+keeps only a SHA-256 of each box's ciphertext, and keeps the box id, the
+holder's account id and the owner label as it does for every row.
 
 - The 21.gifts share, encrypted, for the current wallet and for each previous
   wallet until the owner drops it (`recovery_share`).
@@ -552,8 +650,9 @@ holder's account id as it does for every row.
   secret.
 - Each holder's boxes, encrypted in the holder's browser, under the holder's
   account until the holder deletes them or the account is deleted
-  (`held_share_box`). The api cannot open them and does not know whose share
-  a box holds or that a box belongs to a set.
+  (`held_share_box`), each with the owner's account id the holder's app
+  reported, or none. The api cannot open them, cannot check the label against
+  the content, and does not know that a box belongs to a set.
 
 ## Security
 
@@ -570,8 +669,9 @@ holder's account id as it does for every row.
   which the server never sees.
 - **A stolen database** gives no share. A stolen database with the
   environment gives every 21.gifts share, still one per wallet, and no box.
-  It shows how many boxes each holder keeps and when they changed, not whose
-  shares they are.
+  It shows how many boxes each holder keeps, when they changed, and, for each
+  labelled box, whose share the holder's app said it is: which accounts
+  protect which.
 - **A holder's 12 words** open that holder's boxes. Whoever has them can
   already take the holder's whole account; with the boxes they also get the
   shares that holder keeps, one share per owner.
@@ -610,11 +710,14 @@ Later, not needed for a first version:
 - Setup stops when the words do not open the account's verified wallet, and
   the holder's app refuses a second share of the same set in its boxes.
 - A person's share reaches the api only as a held-share box encrypted in the
-  holder's browser; the api cannot open it, and nothing on the owner's
-  account refers to it. The api stores the 21.gifts share only
-  encrypted under its own key, with the account id as additional data, and
-  has no path that decrypts or returns it or uses its content; it only checks
-  whether one is stored. `db_change` holds only its
+  holder's browser; the api cannot open it, the owner's account row refers to
+  no box, and the only link to the owner is the box's owner label, which the
+  holder's app reports. The api stores the 21.gifts share only
+  encrypted under its own key, with the account id as additional data; no
+  route returns it, no request path decrypts it or uses its content, and
+  requests only check whether one is stored. Only the KEK rotation at boot
+  opens it: with the current key to check that key, and with the previous key
+  to seal it again under the current one. `db_change` holds only its
   SHA-256, and a previous wallet's share stays until the owner drops that
   wallet.
 - Recovery without a valid signature by the verified `spark_pubkey`, with a

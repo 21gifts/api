@@ -558,6 +558,92 @@ describe('serializeMessage', () => {
     ).not.toHaveProperty('goalRepayable');
   });
 
+  it('includes goalClosedAt as ISO only when the stored timestamp is set', () => {
+    const closedAt = new Date('2026-11-12T09:10:11.000Z');
+    const row: MessageRow = {
+      id: 'msg-closed',
+      accountId: 'acc-1',
+      name: 'Ada',
+      text: 'closed ask',
+      createdAt: new Date('2026-08-28T12:00:00.000Z'),
+      hasPhoto: false,
+      ...unsignedNostrDefaults(),
+      goalSats: 21000,
+      goalRepayable: true,
+      goalClosedAt: closedAt,
+    };
+    const deletedBy = { id: 'staff', name: 'Mod', role: 'moderator' as const };
+    expect(serializeMessage(row, NOT_PAYABLE, 'basis').goalClosedAt).toBe(closedAt.toISOString());
+    expect(serializeDebugMessage(row)['goalClosedAt']).toBe(closedAt.toISOString());
+    expect(serializeHiddenMessage(row, deletedBy)['goalClosedAt']).toBe(closedAt.toISOString());
+    expect(
+      serializeMessage({ ...row, goalClosedAt: null }, NOT_PAYABLE, 'basis'),
+    ).not.toHaveProperty('goalClosedAt');
+    expect(serializeDebugMessage({ ...row, goalClosedAt: null })).not.toHaveProperty(
+      'goalClosedAt',
+    );
+    expect(serializeHiddenMessage({ ...row, goalClosedAt: null }, deletedBy)).not.toHaveProperty(
+      'goalClosedAt',
+    );
+  });
+
+  it('includes goalFundedAt as ISO only when the stored goal_funded_at is set', () => {
+    const fundedAt = new Date('2026-11-10T08:09:10.123Z');
+    const row: MessageRow = {
+      id: 'msg-funded',
+      accountId: 'acc-1',
+      name: 'Ada',
+      text: 'funded fiat ask',
+      createdAt: new Date('2026-08-28T12:00:00.000Z'),
+      hasPhoto: false,
+      ...unsignedNostrDefaults(),
+      goalSats: 21000,
+      goalCurrency: 'USD',
+      goalAmount: '10.00',
+      goalRepayable: true,
+      goalTermDays: 30,
+      goalFundedAt: fundedAt,
+    };
+    const deletedBy = { id: 'staff', name: 'Mod', role: 'moderator' as const };
+    expect(serializeMessage(row, NOT_PAYABLE, 'basis').goalFundedAt).toBe(fundedAt.toISOString());
+    expect(serializeDebugMessage(row)['goalFundedAt']).toBe(fundedAt.toISOString());
+    expect(serializeHiddenMessage(row, deletedBy)['goalFundedAt']).toBe(fundedAt.toISOString());
+
+    // Still collecting (null, or a fixture without the field): the key is absent, not null.
+    const withoutFundedAt: MessageRow = { ...row };
+    delete withoutFundedAt.goalFundedAt;
+    const unfundedRows: MessageRow[] = [{ ...row, goalFundedAt: null }, withoutFundedAt];
+    for (const unfunded of unfundedRows) {
+      expect(serializeMessage(unfunded, NOT_PAYABLE, 'basis')).not.toHaveProperty('goalFundedAt');
+      expect(serializeDebugMessage(unfunded)).not.toHaveProperty('goalFundedAt');
+      expect(serializeHiddenMessage(unfunded, deletedBy)).not.toHaveProperty('goalFundedAt');
+    }
+
+    // A note without an ask and a reply never carry the key, even when a reply
+    // row arrives with a stray stamp.
+    const noAsk: MessageRow = {
+      id: 'msg-plain',
+      accountId: 'acc-1',
+      name: 'Ada',
+      text: 'plain note',
+      createdAt: new Date('2026-08-28T12:00:00.000Z'),
+      hasPhoto: false,
+      ...unsignedNostrDefaults(),
+    };
+    const reply: MessageRow = {
+      ...noAsk,
+      id: 'msg-reply',
+      parentId: row.id,
+      sats: 21,
+      goalFundedAt: fundedAt,
+    };
+    for (const other of [noAsk, reply]) {
+      expect(serializeMessage(other, NOT_PAYABLE, 'basis')).not.toHaveProperty('goalFundedAt');
+      expect(serializeDebugMessage(other)).not.toHaveProperty('goalFundedAt');
+      expect(serializeHiddenMessage(other, deletedBy)).not.toHaveProperty('goalFundedAt');
+    }
+  });
+
   it('includes goalTermDays only when the stored column is not null', () => {
     const row: MessageRow = {
       id: 'msg-term',

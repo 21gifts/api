@@ -5,7 +5,10 @@ on:
     branches: [develop, staging]
   workflow_dispatch:
 
+# actions: starts the checks of a release into main, because GitHub runs none by itself for a
+# pull request that a workflow opens.
 permissions:
+  actions: write
   contents: read
   pull-requests: write
 
@@ -47,8 +50,9 @@ jobs:
               echo "skip ${head}: ${base} is not on origin"
               return 0
             fi
+            # A branch of the same name in a fork is no release.
             local pr_count
-            pr_count="$(gh pr list --base "${base}" --head "${head}" --state open --json number --jq 'length')"
+            pr_count="$(gh pr list --base "${base}" --head "${head}" --state open --json isCrossRepository --jq 'map(select(.isCrossRepository | not)) | length')"
             if [ "${pr_count}" -gt 0 ]; then
               echo "release pull request for ${head} into ${base} is already open"
               return 0
@@ -72,6 +76,10 @@ jobs:
               "- [ ] Verify CI passes" \
               "- [ ] Merge when ready for ${ready_for}" \
               > "/tmp/pr-body-${head}.md"
+            # First the checks: when this fails, the next start tries both again.
+            if [ "${base}" = "main" ]; then
+              gh workflow run ci.yaml --ref "${head}"
+            fi
             gh pr create \
               --base "${base}" \
               --head "${head}" \

@@ -18,12 +18,10 @@ import { linksRoutes } from '@/routes/links';
 import { viewRoutes } from '@/routes/view';
 import { lightningAddressRoutes } from '@/routes/lightning-address';
 import { debugRoutes } from '@/routes/debug';
-import { bindGoalRateDay, giftsStatsRoutes } from '@/routes/stats';
+import { giftsStatsRoutes } from '@/routes/stats';
 import { walletStatsRoutes } from '@/routes/wallets';
 import { giftsRoutes } from '@/routes/gifts';
-import { invoiceRoutes } from '@/routes/invoices';
 import { fondRoutes } from '@/routes/fond';
-import { spendInstructionRoutes } from '@/routes/spend-instruction-route';
 import { messagesRoutes } from '@/routes/messages';
 import { resolveActivityPing } from '@/lib/ocp-activity';
 import { translateRoutes } from '@/routes/translate';
@@ -48,7 +46,10 @@ import { diagnosticsRoutes } from '@/routes/diagnostics';
 import { debugDbRoutes } from '@/routes/debug-db';
 import { debugWalletRoutes } from '@/routes/debug-wallet';
 import type { DebugDbStore } from '@/lib/debug-db';
-import { assertDistinctDebugTokens } from '@/lib/debug-token';
+import { debugAuthRoutes } from '@/routes/debug-auth';
+import { OperatorLogin } from '@/lib/operator-login';
+import { InMemoryOperatorLoginStore, type OperatorLoginStore } from '@/lib/operator-login-store';
+import { loadOperatorSigners, type OperatorSigners } from '@/lib/operator-signers';
 import type { MergeDb } from '@/lib/account-merge';
 import { debugContactsRoutes } from '@/routes/debug-contacts';
 import { debugMessagesRoutes } from '@/routes/debug-messages';
@@ -58,6 +59,7 @@ import type { WelcomeSweepSwitch } from '@/lib/welcome-media';
 import { pushRoutes } from '@/routes/push';
 import { walletReportRoutes } from '@/routes/wallet-report';
 import { walletHeartRoutes } from '@/routes/wallet-hearts';
+import { walletCounterpartyRoutes } from '@/routes/wallet-counterparties';
 import { memberEventRoutes } from '@/routes/member-events';
 import { myLoansRoutes } from '@/routes/repayment';
 import { debugPushRoutes } from '@/routes/debug-push';
@@ -86,6 +88,13 @@ import { InMemoryApiLogStore, type ApiLogStore } from '@/lib/api-log';
 import { InMemoryDiagnosticStore, type DiagnosticStore } from '@/lib/diagnostic-log';
 import { walletAccountKind } from '@/lib/wallet-category';
 import { InMemoryWalletStore, type WalletStore } from '@/lib/wallet-store';
+import {
+  InMemoryWalletTransferStore,
+  type ObservedCounterpartyStore,
+  type TillReceiptStore,
+  type WalletTransferStore,
+} from '@/lib/wallet-transfer-store';
+import { InMemoryWalletUsageStore, type WalletUsageStore } from '@/lib/wallet-usage-store';
 import { InMemoryMemberEventStore, type MemberEventStore } from '@/lib/member-event-store';
 import { InMemoryContactStore } from '@/lib/contact-store';
 import type { ContactStore } from '@/lib/contact-store';
@@ -124,14 +133,18 @@ import {
 } from '@/lib/config';
 import { InMemorySparkInvoiceStore, type SparkInvoiceStore } from '@/lib/spark-invoice-store';
 import { InMemoryInvoiceStore } from '@/lib/invoice-store';
+import {
+  InMemoryWelcomeInvoiceReservationStore,
+  type WelcomeInvoiceReservationStore,
+} from '@/lib/welcome-reservation';
 import type { InvoiceStore } from '@/lib/invoice-store';
-import type { GiftRecorder } from '@/lib/gift-recorder';
 import { InMemoryLnAddressCache } from '@/lib/ln-address-cache';
 import type { LnAddressCache } from '@/lib/ln-address-cache';
 import { requestLog, setAddressRefKey, setDiagnosticSink } from '@/lib/log';
 import { sundayRest } from '@/lib/sunday-rest';
 import type { FetchFn } from '@/lib/lnurlp';
 import type { NostrPublisher } from '@/lib/nostr/publish';
+import type { NostrRetiredKeyStore } from '@/lib/nostr/retired-key';
 import type { NostrQuerier } from '@/lib/nostr/query';
 import { InMemoryDailyRosterStore, type DailyRosterStore } from '@/lib/daily-roster-store';
 import { InMemoryFondPayoutStore, type FondPayoutStore } from '@/lib/fond-payout-store';
@@ -166,32 +179,18 @@ export interface AppDeps {
    */
   readBrand?: BrandReader;
   /**
-   * Operator debug token (default: `process.env.DEBUG_TOKEN`). Unset or
-   * blank → `GET /debug/accounts`, `POST /debug/accounts`,
-   * `PATCH /debug/accounts/:id`, `POST /debug/accounts/:id/session`,
-   * `POST /debug/accounts/merge`,
-   * `GET /debug/contacts`, `GET /debug/api-log`, `GET /debug/diagnostics`, `GET /debug/invoices`, `POST /debug/invoices/settle`, `POST /debug/spend-ping`,
-   * `GET /debug/zap-ingests`, `GET /debug/messages`,
-   * `GET /debug/messages/:id`, `GET /debug/messages/:id/photo`,
-   * `PUT /debug/messages/:id/video`, `POST /debug/messages/:id/restore`,
-   * `GET /debug/external-pubkeys`, `GET /debug/accounts/:id`,
-   * `GET /debug/trust-edges`, `GET /debug/dump`, `GET /debug/dump/:table`,
-   * `POST /debug/trust-edges`, `POST /debug/shop-keys`,
-   * `POST /debug/shop-notes`, and `POST /debug/passkey-renew/reopen`
-   * return 503. `GET /debug/db` and `GET /debug/accounts/:id/wallet` return
-   * 503 when this token and `debugReadToken` are both unset or blank.
+   * Allowed-signers lines of the operator SSH key login (default:
+   * {@link loadOperatorSigners} on `env`, read once here). `null` turns the
+   * key login off: `GET /debug/auth/challenge` and `POST /debug/auth` answer
+   * 503, and so does every operator-gated route.
    */
-  debugToken?: string;
+  operatorSigners?: OperatorSigners | null;
   /**
-   * Read-only bearer for `GET /debug/db`, `GET /debug/accounts/:id/wallet`,
-   * `GET /funding/goal`, the operator staff GET reads, and
-   * `GET /funding/daily-roster/links`
-   * (default: `process.env.DEBUG_READ_TOKEN`).
-   * Trim. Empty → omitted. Non-empty and equal to `debugToken` after trim
-   * throws `DEBUG_READ_TOKEN matches DEBUG_TOKEN` before routes mount, without
-   * interpolating either value. No write route receives this value.
+   * Challenges and tokens of the operator SSH key login (default: a fresh
+   * {@link InMemoryOperatorLoginStore}). Boot injects
+   * {@link PostgresOperatorLoginStore} when `DATABASE_URL` is set.
    */
-  debugReadToken?: string;
+  operatorLoginStore?: OperatorLoginStore;
   /**
    * Reserved-connection transaction port for `POST /debug/accounts/merge`.
    * Omitted on a memory boot. A valid merge body
@@ -200,7 +199,7 @@ export interface AppDeps {
   mergeDb?: MergeDb;
   /**
    * Whole-database reader for `GET /debug/db`. Omitted on a memory boot;
-   * the route then returns 503 after the debug token matches.
+   * the route then returns 503 after the operator check passes.
    */
   debugDbStore?: DebugDbStore;
   /**
@@ -219,6 +218,34 @@ export interface AppDeps {
    * when `DATABASE_URL` is set.
    */
   walletStore?: WalletStore;
+  /** Server-verified Spark transfers (default: empty in-memory store). */
+  walletTransferStore?: WalletTransferStore;
+  /**
+   * Server-observed transfers that `POST /me/wallet/counterparties` names counterparties from
+   * (default: the in-memory transfer store created when `walletTransferStore` is omitted; SQL
+   * boot passes the same `PostgresWalletTransferStore` as `walletTransferStore`).
+   */
+  walletCounterparties?: ObservedCounterpartyStore;
+  /**
+   * Server-observed payments received without a till charge, listed by `GET /pos` as
+   * `received` (default: the in-memory transfer store created when `walletTransferStore` is
+   * omitted; SQL boot passes the same `PostgresWalletTransferStore`).
+   */
+  tillReceipts?: TillReceiptStore;
+  /**
+   * Ask the wallet transfer worker to read one wallet now. `POST /webhooks/lnurl` calls it
+   * with the receiving wallet key of a signed payment notice. Omitted → the notice reads
+   * nothing and the wallet is read on the worker's next pass.
+   */
+  walletReadNow?: (walletPubkey: string) => void;
+  /** Spark viewer identity key returned in owner JSON, or null when unavailable. */
+  walletViewerPublicKey?: string | null;
+  /**
+   * Public wallet-usage reads (default: empty {@link InMemoryWalletUsageStore}).
+   * Boot injects {@link PostgresWalletUsageStore} when `DATABASE_URL` is set.
+   * `GET /wallets/usage` is the only reader.
+   */
+  usageStore?: WalletUsageStore;
   /**
    * Member interaction-log events (default: empty
    * {@link InMemoryMemberEventStore}). Boot injects
@@ -227,8 +254,8 @@ export interface AppDeps {
   memberEventStore?: MemberEventStore;
   /**
    * Outbound gifts for public statistics; the same store tells the welcome
-   * check (invoices, trust, me, messages) that a welcome gift was already paid
-   * (default: empty {@link InMemoryGiftStore}).
+   * check (the `/fond` gift actions, trust, me, messages) that a welcome gift
+   * was already paid (default: empty {@link InMemoryGiftStore}).
    */
   giftStore?: GiftStore;
   /**
@@ -245,17 +272,17 @@ export interface AppDeps {
    */
   passkeyCeremony?: PasskeyCeremony;
   /**
-   * Spend-worker shared secret (default: `process.env.SPEND_API_TOKEN`).
-   * Unset → `GET /invoices/passkey`, `GET /invoices/eligible`, `GET /invoices/posted`, `POST /invoices`,
-   * and `POST /invoices/proof` return 503.
+   * Key that turns `address` into `addressRef` on log lines and derives the
+   * public payment ids of `GET /fond/payments` (default:
+   * `process.env.SPEND_API_TOKEN`); unset or blank prints the address marker
+   * and makes that list answer 503. It authenticates no request.
    */
   spendApiToken?: string;
   /**
    * Payout ping after a new top-level forum post or a `moderator_group`
-   * persist (default: `resolveSpendPing` with env, fetch, gift store, clock,
-   * roster store, payout store, accounts, and LNURL server). With
-   * `PAYOUT_SIGNER` unset/`spend`, unset `SPEND_URL` or `SPEND_API_TOKEN`
-   * omits it; `PAYOUT_SIGNER=fond` needs neither and queues into
+   * persist (default: `resolveSpendPing` with env, gift store, clock,
+   * roster store, payout store, accounts, and LNURL server). Unset or blank
+   * `PAYOUT_SIGNER` omits it; `PAYOUT_SIGNER=fond` queues into
    * `fond_payout`. `POST /messages` and `POST /conversations/:id` still 200
    * when omitted.
    */
@@ -279,7 +306,7 @@ export interface AppDeps {
   fondPayoutStore?: FondPayoutStore;
   /**
    * Payout signer (default: `resolvePayoutSigner(env)`). `fond` queues
-   * decided instructions instead of POSTing to spend.
+   * decided instructions for the Fond member; `none` has no payout sink.
    */
   payoutSigner?: PayoutSigner;
   /**
@@ -306,13 +333,10 @@ export interface AppDeps {
    * default limiters (1/s, 20/h).
    */
   invoiceRateCaps?: InvoiceRateCaps | null;
-  /** Gift invoices issued for the spend worker (default: in-memory). */
+  /** Gift invoices issued for Fond payouts (default: in-memory). */
   invoiceStore?: InvoiceStore;
-  /**
-   * Persist proven spend gifts into `gift` (default: no-op). Boot injects
-   * {@link SqlGiftRecorder} when `DATABASE_URL` is set.
-   */
-  giftRecorder?: GiftRecorder;
+  /** Atomic welcome-exception entitlement reservations (default: in-memory). */
+  welcomeInvoiceReservationStore?: WelcomeInvoiceReservationStore;
   /**
    * Historical BTC-USD rates for gift stats (default: empty
    * {@link InMemoryBtcUsdStore} — empty boots stay empty 200).
@@ -325,9 +349,9 @@ export interface AppDeps {
    */
   fiatRates?: FiatRateBook;
   /**
-   * Last good BTC spot quote for `GET /fx/spot` (default: empty
-   * {@link InMemoryFxSpotStore} — answers `rates: {}`). Boot keeps it fresh
-   * with the spot worker.
+   * Last good BTC spot quote for `GET /fx/spot`, ask freezing, and fiat loan
+   * share pricing (default: empty {@link InMemoryFxSpotStore} — answers
+   * `rates: {}`). Boot keeps it fresh with the spot worker.
    */
   fxSpotStore?: FxSpotStore;
   /**
@@ -363,6 +387,12 @@ export interface AppDeps {
    * publishes NIP-09 kind:5. Memory/unit boots may omit.
    */
   nostrPublisher?: NostrPublisher;
+  /**
+   * Retired Nostr keys KEK rotation kept (`nostr_retired_key`), used only to
+   * sign the NIP-09 deletion of a note signed before the rotation. SQL boots
+   * pass `PostgresNostrRetiredKeyStore`; omitted → current key only.
+   */
+  nostrRetiredKeys?: NostrRetiredKeyStore | undefined;
   /**
    * Kind:0 querier for `GET /messages/:id/external-profile`. Omitted →
    * that route returns the stored name and npub and does not open a relay.
@@ -459,10 +489,12 @@ export interface AppDeps {
   bannerStore?: BannerStore;
   /**
    * Issued Spark invoices (default: empty {@link InMemorySparkInvoiceStore}).
-   * Used only when free in-app payments are on: `LNURL_SERVER_URL` and
-   * `PUBLIC_BASE_URL` resolve through {@link resolveLnurlServerConfig} and
-   * `LNURL_ZAP_NSEC_HEX` through {@link resolveFreePaymentsConfig}. The
-   * same instance is passed to the Spark invoice worker.
+   * New ones are issued only when free in-app payments are on:
+   * `LNURL_SERVER_URL` and `PUBLIC_BASE_URL` resolve through
+   * {@link resolveLnurlServerConfig} and `LNURL_ZAP_NSEC_HEX` through
+   * {@link resolveFreePaymentsConfig}. The repayment routes look up the stored
+   * ones also when they are off. The same instance is passed to the Spark
+   * invoice worker.
    */
   sparkInvoiceStore?: SparkInvoiceStore;
 }
@@ -484,11 +516,12 @@ function debugList(store: object, limit: number): Promise<unknown[]> {
  * `/notifications`, `/debug/dump`, and the rest of the surface.
  *
  * @param deps - Optional overrides for the auth store, clock,
- *   LNURL-pay fetch, LN-Address cache, brand reader, debugToken,
- *   debugReadToken (optional; default `process.env.DEBUG_READ_TOKEN`;
- *   equal to debugToken after trim throws before routes mount),
+ *   LNURL-pay fetch, LN-Address cache, brand reader,
+ *   operatorSigners (optional; default {@link loadOperatorSigners} on env),
+ *   operatorLoginStore (optional; default {@link InMemoryOperatorLoginStore};
+ *   SQL boot injects {@link PostgresOperatorLoginStore}),
  *   mergeDb, gift store,
- *   gift recorder, BTC-USD rates, USD-fiat rates, message store,
+ *   BTC-USD rates, USD-fiat rates, message store,
  *   translationStore (optional; default InMemoryTranslationStore; SQL boot
  *   injects PostgresTranslationStore), contact store,
  *   memberHabitStore (optional; default InMemoryMemberHabitStore; SQL boot
@@ -496,7 +529,7 @@ function debugList(store: object, limit: number): Promise<unknown[]> {
  *   conversation store, notification store, push store, trust store,
  *   debugDbStore (`GET /debug/db`; omitted on a memory boot),
  *   funding store (injected into `/funding`, `/me`, `/auth`, `/members`,
- *   `/messages`, `/conversations`, `/invoices`, and `debugPaymentsRoutes`; `debugPaymentsRoutes` also
+ *   `/messages`, `/conversations`, `/fond`, and `debugPaymentsRoutes`; `debugPaymentsRoutes` also
  *   receives the conversation, trust, and gift stores for the window replay), vapidPublicKey, nostrKek,
  *   shopKek (optional; default nostrKek; new shop keys in `/messages`, `/me`,
  *   and `/debug/messages`),
@@ -504,11 +537,12 @@ function debugList(store: object, limit: number): Promise<unknown[]> {
  *   `LNURL_SERVER_URL` and `PUBLIC_BASE_URL` resolve through
  *   {@link resolveLnurlServerConfig}; otherwise they are not mounted; `webhookRoutes`
  *   is mounted at `/webhooks` only when `LNURL_WEBHOOK_SECRET` is set),
- *   sparkInvoiceStore (used only when free in-app payments are on; default
+ *   sparkInvoiceStore (issues only when free in-app payments are on; the
+ *   repayment routes always look up its stored rows; default
  *   {@link InMemorySparkInvoiceStore}), WebAuthn RP,
- *   spend token, spend ping, daily roster store (optional; default a fresh
- *   {@link InMemoryDailyRosterStore}, shared by funding routes,
- *   `POST /spend/daily-instruction`, and the default spend ping), postLimiter
+ *   log reference key, spend ping, daily roster store (optional; default a fresh
+ *   {@link InMemoryDailyRosterStore}, shared by funding routes and the default
+ *   spend ping), postLimiter
  *   (optional; default `new PostRateLimiter()`, shared with `messagesRoutes`
  *   and the Nostr worker), replyLimiter (optional; default
  *   `new PostRateLimiter(REPLY_POST_CAPS)`, shared the same way), invoiceRateCaps (optional; default
@@ -517,9 +551,13 @@ function debugList(store: object, limit: number): Promise<unknown[]> {
  *   diagnosticStore (optional; default {@link InMemoryDiagnosticStore};
  *   mounts `POST /diagnostics` and `GET /debug/diagnostics`),
  *   walletStore (optional; default {@link InMemoryWalletStore}; mounts
- *   `POST /me/wallet/report`, `GET /wallets/stats`, and
- *   `GET /debug/accounts/:id/wallet`; SQL boot injects
+ *   `POST /me/wallet/report`, `GET /wallets/stats`, `GET /wallets/usage`,
+ *   `GET /debug/accounts/:id/wallet`, and `POST /me/wallet/counterparties`;
+ *   SQL boot injects
  *   {@link PostgresWalletStore}),
+ *   usageStore (optional; default empty {@link InMemoryWalletUsageStore};
+ *   `GET /wallets/usage` reads it; SQL boot injects
+ *   {@link PostgresWalletUsageStore}),
  *   and memberEventStore (optional; default {@link InMemoryMemberEventStore};
  *   mounts `POST /me/events`; SQL boot injects
  *   {@link PostgresMemberEventStore}), and loginGateStore (optional; default
@@ -528,9 +566,13 @@ function debugList(store: object, limit: number): Promise<unknown[]> {
  *   routes and backs `/debug/logins` and `DELETE /debug/sessions`).
  * @throws {@link Error}
  * When `LOGINS_OPEN_DEFAULT` is set to a value other than `open` or `closed`,
- * or `RECOVERY_SHARE_REQUIRED_FROM` to anything but an ISO date.
- * @throws {@link Error}
- * When the trimmed read token is non-empty and equal to the trimmed write token, before routes mount. The message is `DEBUG_READ_TOKEN matches DEBUG_TOKEN` and includes neither token value. An empty or missing read token does not throw.
+ * `RECOVERY_SHARE_REQUIRED_FROM` to anything but an ISO date,
+ * `PAYOUT_SIGNER` to anything but `fond` (unset or blank is allowed;
+ * `spend` throws too) unless both `payoutSigner` and `spendPing` are
+ * injected, or, on a local test boot
+ * without an injected `invoiceRateCaps`, `TEST_INVOICE_BURST_CAP` or
+ * `TEST_INVOICE_HOUR_CAP` to anything but an integer from the default
+ * through 100000.
  * @returns A Hono app with all routes and middleware attached.
  */
 export function createApp(deps: AppDeps = {}): Hono {
@@ -540,9 +582,6 @@ export function createApp(deps: AppDeps = {}): Hono {
   const fetchImpl = deps.fetchImpl ?? globalThis.fetch;
   const lnAddressCache = deps.lnAddressCache ?? new InMemoryLnAddressCache();
   const readBrand = deps.readBrand ?? readPublicBrandFile;
-  const debugToken = deps.debugToken ?? process.env['DEBUG_TOKEN'];
-  const debugReadToken = deps.debugReadToken ?? process.env['DEBUG_READ_TOKEN'];
-  assertDistinctDebugTokens(debugToken, debugReadToken);
   const giftStore = deps.giftStore ?? new InMemoryGiftStore();
   const btcUsdRates = deps.btcUsdRates ?? new InMemoryBtcUsdStore();
   const fiatRates = deps.fiatRates ?? new InMemoryFiatStore();
@@ -555,6 +594,11 @@ export function createApp(deps: AppDeps = {}): Hono {
     deps.loginGateStore ?? new InMemoryLoginGateStore(),
     resolveLoginsOpenDefault(env),
   );
+  const operatorLogin = new OperatorLogin({
+    signers: deps.operatorSigners === undefined ? loadOperatorSigners(env) : deps.operatorSigners,
+    store: deps.operatorLoginStore ?? new InMemoryOperatorLoginStore(),
+    now,
+  });
   const requiredAppBuild = resolveRequiredAppBuild(env);
   const recoveryShareRequiredFrom = resolveRecoveryShareRequiredFrom(env);
   const invoiceRateCaps =
@@ -566,10 +610,10 @@ export function createApp(deps: AppDeps = {}): Hono {
   }
   const lnurlServer = resolveLnurlServerConfig(env);
   const receivingDeps = lnurlServer === null ? {} : { lnurlServer };
-  const sparkInvoices =
-    lnurlServer !== null && resolveFreePaymentsConfig(env) !== null
-      ? (deps.sparkInvoiceStore ?? new InMemorySparkInvoiceStore())
-      : undefined;
+  const freePayments = lnurlServer === null ? null : resolveFreePaymentsConfig(env);
+  // The repayment routes look up stored rows even while no new ones are issued.
+  const storedSparkInvoices = deps.sparkInvoiceStore ?? new InMemorySparkInvoiceStore();
+  const sparkInvoices = freePayments === null ? undefined : storedSparkInvoices;
   const sparkDeps = sparkInvoices === undefined ? {} : { sparkInvoices };
   const translationStore = deps.translationStore ?? new InMemoryTranslationStore();
   if (messageStore instanceof InMemoryMessageStore) {
@@ -632,6 +676,11 @@ export function createApp(deps: AppDeps = {}): Hono {
     new InMemoryWalletStore((accountId) =>
       walletAccountKind({ authStore: store, messages: messageStore }, accountId),
     );
+  const memoryTransfers = new InMemoryWalletTransferStore();
+  const walletTransferStore = deps.walletTransferStore ?? memoryTransfers;
+  const walletCounterparties = deps.walletCounterparties ?? memoryTransfers;
+  const tillReceipts = deps.tillReceipts ?? memoryTransfers;
+  const usageStore = deps.usageStore ?? new InMemoryWalletUsageStore();
   const memberEventStore = deps.memberEventStore ?? new InMemoryMemberEventStore();
   setDiagnosticSink((event, fields) => {
     void diagnosticStore
@@ -670,7 +719,7 @@ export function createApp(deps: AppDeps = {}): Hono {
   const fondUsername = deps.fondUsername ?? resolveFondUsername(env);
   const spendPing =
     deps.spendPing ??
-    resolveSpendPing(env, fetchImpl, {
+    resolveSpendPing(env, {
       gifts: giftStore,
       now,
       rosterStore,
@@ -681,11 +730,12 @@ export function createApp(deps: AppDeps = {}): Hono {
   const postLimiter = deps.postLimiter ?? new PostRateLimiter();
   const replyLimiter = deps.replyLimiter ?? new PostRateLimiter(REPLY_POST_CAPS);
   const invoiceStore = deps.invoiceStore ?? new InMemoryInvoiceStore();
-  const giftRecorder = deps.giftRecorder;
+  const welcomeInvoiceReservationStore =
+    deps.welcomeInvoiceReservationStore ?? new InMemoryWelcomeInvoiceReservationStore();
 
   const app = new Hono();
 
-  app.use('*', requestLog({ apiLogStore, authStore: store, debugToken, spendApiToken, now }));
+  app.use('*', requestLog({ apiLogStore, authStore: store, operatorLogin, now }));
   // NIP-05 must stay CORS `*` for any Origin (Damus / browsers). Register this
   // before the restrictive allowlist cors so `*` is applied last on the way out
   // (Hono middleware registered first wraps later middleware).
@@ -744,13 +794,6 @@ export function createApp(deps: AppDeps = {}): Hono {
     })(c, next);
   });
   app.use('*', sundayRest(now));
-  const goalRateDay = bindGoalRateDay({
-    store: giftStore,
-    rates: btcUsdRates,
-    fiatRates,
-    now,
-  });
-
   app.route('/', brandRoutes({ read: readBrand }));
   app.route('/', pushRoutes({ authStore: store, pushStore, now, vapidPublicKey }));
   const webhookSecret = resolvePaymentWebhookSecret(env);
@@ -766,6 +809,7 @@ export function createApp(deps: AppDeps = {}): Hono {
         notifications: notificationStore,
         inboxUnreadCount: inboxUnreadCountFor(conversationStore, store),
         now,
+        ...(deps.walletReadNow === undefined ? {} : { readWallet: deps.walletReadNow }),
       }),
     );
   }
@@ -781,6 +825,15 @@ export function createApp(deps: AppDeps = {}): Hono {
     }),
   );
   app.route('/', walletHeartRoutes({ authStore: store, messages: messageStore, now }));
+  app.route(
+    '/',
+    walletCounterpartyRoutes({
+      authStore: store,
+      walletStore,
+      walletTransfers: walletCounterparties,
+      now,
+    }),
+  );
   app.route('/', memberEventRoutes({ authStore: store, store: memberEventStore, now }));
   app.route(
     '/',
@@ -788,8 +841,9 @@ export function createApp(deps: AppDeps = {}): Hono {
       store: messageStore,
       authStore: store,
       now,
-      goalRateDay,
+      fxSpot: fxSpotStore,
       ...receivingDeps,
+      storedSparkInvoices,
     }),
   );
   app.route('/healthz', healthRoute(walletFeatures(env, webAuthnRpId, allowedOrigins)));
@@ -867,6 +921,10 @@ export function createApp(deps: AppDeps = {}): Hono {
       rates: btcUsdRates,
       fiatRates,
       fundingStore,
+      rosterStore,
+      fxSpotStore,
+      walletTransfers: walletTransferStore,
+      walletViewerPublicKey: deps.walletViewerPublicKey ?? null,
       recoveryShareRequiredFrom,
       fetchImpl,
       ...receivingDeps,
@@ -889,8 +947,7 @@ export function createApp(deps: AppDeps = {}): Hono {
       giftStore,
       rates: btcUsdRates,
       fiatRates,
-      ...(debugToken === undefined ? {} : { debugToken }),
-      ...(debugReadToken === undefined ? {} : { debugReadToken }),
+      operatorLogin,
     }),
   );
   app.route('/mentions', mentionsRoutes({ auth: store, now }));
@@ -918,8 +975,7 @@ export function createApp(deps: AppDeps = {}): Hono {
     debugWalletRoutes({
       walletStore,
       authStore: store,
-      debugToken,
-      ...(debugReadToken === undefined ? {} : { debugReadToken }),
+      operatorLogin,
       now,
     }),
   );
@@ -927,7 +983,7 @@ export function createApp(deps: AppDeps = {}): Hono {
     '/debug/accounts',
     debugRoutes({
       store,
-      debugToken,
+      operatorLogin,
       ...receivingDeps,
       conversationStore,
       messageStore,
@@ -937,41 +993,49 @@ export function createApp(deps: AppDeps = {}): Hono {
       ...(deps.mergeDb === undefined ? {} : { mergeDb: deps.mergeDb }),
     }),
   );
-  app.route('/debug', debugLoginsRoutes({ authStore: store, loginGate, now, debugToken }));
-  app.route('/debug/contacts', debugContactsRoutes({ store: contactStore, debugToken }));
-  app.route('/debug/api-log', debugApiLogRoutes({ store: apiLogStore, debugToken }));
-  app.route('/debug/diagnostics', debugDiagnosticsRoutes({ store: diagnosticStore, debugToken }));
+  app.route('/debug/auth', debugAuthRoutes({ operatorLogin, now }));
+  app.route('/debug', debugLoginsRoutes({ authStore: store, loginGate, now, operatorLogin }));
+  app.route('/debug/contacts', debugContactsRoutes({ store: contactStore, operatorLogin }));
+  app.route('/debug/api-log', debugApiLogRoutes({ store: apiLogStore, operatorLogin }));
+  app.route(
+    '/debug/diagnostics',
+    debugDiagnosticsRoutes({ store: diagnosticStore, operatorLogin }),
+  );
   app.route('/diagnostics', diagnosticsRoutes({ store: diagnosticStore, now }));
   app.route(
     '/debug/db',
     debugDbRoutes({
       store: deps.debugDbStore,
-      debugToken,
-      ...(debugReadToken === undefined ? {} : { debugReadToken }),
+      operatorLogin,
+      authStore: store,
+      now,
     }),
   );
   app.route(
     '/debug/messages',
     debugMessagesRoutes({
       store: messageStore,
-      debugToken,
+      operatorLogin,
       shopIdentities: shopIdentityStore,
       ...(shopKek === undefined ? {} : { shopKek }),
     }),
   );
-  app.route('/debug/external-pubkeys', debugExternalRoutes({ store: messageStore, debugToken }));
+  app.route('/debug/external-pubkeys', debugExternalRoutes({ store: messageStore, operatorLogin }));
   app.route(
     '/debug',
     debugPaymentsRoutes({
       store: messageStore,
       auth: store,
       now,
-      debugToken,
+      operatorLogin,
       pushStore,
       notificationStore,
       ...(spendPing === undefined ? {} : { spendPing }),
       fundingStore,
+      walletTransfers: walletTransferStore,
       recoveryShareRequiredFrom,
+      rosterStore,
+      fxSpotStore,
       conversationStore,
       trustStore,
       giftStore,
@@ -985,7 +1049,7 @@ export function createApp(deps: AppDeps = {}): Hono {
       authStore: store,
       pushStore,
       now,
-      debugToken,
+      operatorLogin,
       vapidPublicKey,
     }),
   );
@@ -995,7 +1059,7 @@ export function createApp(deps: AppDeps = {}): Hono {
       authStore: store,
       pushStore,
       now,
-      debugToken,
+      operatorLogin,
       vapidPublicKey,
     }),
   );
@@ -1003,7 +1067,7 @@ export function createApp(deps: AppDeps = {}): Hono {
     '/debug/passkey-renew',
     debugPasskeyRenewRoutes({
       authStore: store,
-      debugToken,
+      operatorLogin,
     }),
   );
   app.route(
@@ -1012,7 +1076,7 @@ export function createApp(deps: AppDeps = {}): Hono {
       identities: shopIdentityStore,
       messages: messageStore,
       kek: shopKek,
-      debugToken,
+      operatorLogin,
     }),
   );
   app.route(
@@ -1022,11 +1086,11 @@ export function createApp(deps: AppDeps = {}): Hono {
       messages: messageStore,
       identities: shopIdentityStore,
       kek: shopKek,
-      debugToken,
+      operatorLogin,
       now,
     }),
   );
-  app.route('/debug/trust-edges', debugTrustRoutes({ store, trustStore, debugToken, now }));
+  app.route('/debug/trust-edges', debugTrustRoutes({ store, trustStore, operatorLogin, now }));
   app.route(
     '/debug/dump',
     debugCatalogRoutes({
@@ -1045,7 +1109,7 @@ export function createApp(deps: AppDeps = {}): Hono {
       listUsdFiatDaily: (limit) => debugList(fiatRates, limit),
       ...(deps.listDbChange === undefined ? {} : { listDbChange: deps.listDbChange }),
       ...receivingDeps,
-      debugToken,
+      operatorLogin,
     }),
   );
   app.route('/trust-chain', trustChainRoutes({ authStore: store, trustStore, now }));
@@ -1062,8 +1126,7 @@ export function createApp(deps: AppDeps = {}): Hono {
       ...receivingDeps,
       giftStore,
       ...(spendPing === undefined ? {} : { spendPing }),
-      ...(debugToken === undefined ? {} : { debugToken }),
-      ...(debugReadToken === undefined ? {} : { debugReadToken }),
+      operatorLogin,
     }),
   );
   app.route(
@@ -1071,16 +1134,16 @@ export function createApp(deps: AppDeps = {}): Hono {
     fundingRoutes({
       authStore: store,
       fundingStore,
+      walletTransfers: walletTransferStore,
       recoveryShareRequiredFrom,
       messageStore,
       ...receivingDeps,
       now,
       gifts: giftStore,
-      ...(spendApiToken === undefined ? {} : { spendApiToken }),
       rosterStore,
+      fxSpotStore,
       ...(spendPing === undefined ? {} : { spendPing }),
-      ...(debugToken === undefined ? {} : { debugToken }),
-      ...(debugReadToken === undefined ? {} : { debugReadToken }),
+      operatorLogin,
     }),
   );
   app.route('/gifts', giftsRoutes({ store: giftStore, rates: btcUsdRates, fiatRates, now }));
@@ -1088,31 +1151,35 @@ export function createApp(deps: AppDeps = {}): Hono {
     '/gifts/stats',
     giftsStatsRoutes({ store: giftStore, rates: btcUsdRates, fiatRates, now }),
   );
-  app.route('/wallets', walletStatsRoutes({ store: walletStore, now }));
+  app.route('/wallets', walletStatsRoutes({ store: walletStore, usageStore, now }));
   app.route('/fx', fxRoutes({ store: fxSpotStore }));
   app.route(
     '/messages',
     messagesRoutes({
       store: messageStore,
       authStore: store,
+      walletTransfers: walletTransferStore,
       now,
       fetchImpl,
       ...receivingDeps,
       ...sparkDeps,
+      storedSparkInvoices,
+      ...(freePayments === null ? {} : { sparkOperatorUrl: freePayments.operatorUrl }),
       pushStore,
       notificationStore,
       conversationStore,
       env,
       translationStore,
       fundingStore,
+      rosterStore,
       recoveryShareRequiredFrom,
       giftStore,
       shopIdentities: shopIdentityStore,
       fxSpot: fxSpotStore,
-      goalRateDay,
       ...(nostrKek === undefined ? {} : { nostrKek }),
       ...(shopKek === undefined ? {} : { shopKek }),
       ...(deps.nostrPublisher === undefined ? {} : { nostrPublisher: deps.nostrPublisher }),
+      nostrRetiredKeys: deps.nostrRetiredKeys,
       ...(deps.nostrQuerier === undefined ? {} : { nostrQuerier: deps.nostrQuerier }),
       ...(deps.nostrRelayUrls === undefined ? {} : { nostrRelayUrls: deps.nostrRelayUrls }),
       ...(spendPing === undefined ? {} : { spendPing }),
@@ -1124,8 +1191,7 @@ export function createApp(deps: AppDeps = {}): Hono {
             invoiceLimiter: new InvoiceRateLimiter(invoiceRateCaps),
             repaymentLimiter: new InvoiceRateLimiter(invoiceRateCaps),
           }),
-      ...(debugToken === undefined ? {} : { debugToken }),
-      ...(debugReadToken === undefined ? {} : { debugReadToken }),
+      operatorLogin,
     }),
   );
   app.route(
@@ -1159,17 +1225,24 @@ export function createApp(deps: AppDeps = {}): Hono {
       fetchImpl,
       spot: fxSpotStore,
       messageStore,
+      received: tillReceipts,
       ...(activity === undefined ? {} : { activity }),
       ...receivingDeps,
       ...shopDeps,
     }),
   );
   if (shopPayments !== undefined) {
-    app.route('/debug/shop-proofs', debugShopProofsRoutes({ shop: shopPayments, debugToken }));
+    app.route('/debug/shop-proofs', debugShopProofsRoutes({ shop: shopPayments, operatorLogin }));
   }
   app.route(
     '/shops/activity',
-    shopActivityRoutes({ authStore: store, now, messages: messageStore, pos: posStore }),
+    shopActivityRoutes({
+      authStore: store,
+      now,
+      messages: messageStore,
+      pos: posStore,
+      identities: shopIdentityStore,
+    }),
   );
   app.route(
     '/shops',
@@ -1189,8 +1262,7 @@ export function createApp(deps: AppDeps = {}): Hono {
       now,
       messages: messageStore,
       pos: posStore,
-      debugToken,
-      ...(debugReadToken === undefined ? {} : { debugReadToken }),
+      operatorLogin,
     }),
   );
   app.route(
@@ -1198,6 +1270,7 @@ export function createApp(deps: AppDeps = {}): Hono {
     conversationRoutes({
       store: conversationStore,
       authStore: store,
+      walletTransfers: walletTransferStore,
       messageStore,
       now,
       fetchImpl,
@@ -1227,25 +1300,6 @@ export function createApp(deps: AppDeps = {}): Hono {
     }),
   );
   app.route(
-    '/invoices',
-    invoiceRoutes({
-      spendApiToken,
-      store: invoiceStore,
-      authStore: store,
-      messageStore,
-      now,
-      fetchImpl,
-      conversationStore,
-      fundingStore,
-      recoveryShareRequiredFrom,
-      fiatRates,
-      gifts: giftStore,
-      ...receivingDeps,
-      giftStore,
-      ...(giftRecorder === undefined ? {} : { giftRecorder }),
-    }),
-  );
-  app.route(
     '/fond',
     fondRoutes({
       authStore: store,
@@ -1260,6 +1314,8 @@ export function createApp(deps: AppDeps = {}): Hono {
       ...(sparkInvoices === undefined ? {} : { freePayments: true }),
       actions: {
         store: invoiceStore,
+        welcomeReservations: welcomeInvoiceReservationStore,
+        walletTransfers: walletTransferStore,
         authStore: store,
         messageStore,
         now,
@@ -1267,25 +1323,12 @@ export function createApp(deps: AppDeps = {}): Hono {
         ...receivingDeps,
         conversationStore,
         fundingStore,
+        rosterStore,
+        fxSpotStore,
         recoveryShareRequiredFrom,
         gifts: giftStore,
         giftStore,
-        ...(giftRecorder === undefined ? {} : { giftRecorder }),
       },
-    }),
-  );
-  app.route(
-    '/spend',
-    spendInstructionRoutes({
-      spendApiToken,
-      authStore: store,
-      messageStore,
-      fundingStore,
-      recoveryShareRequiredFrom,
-      gifts: giftStore,
-      rosterStore,
-      now,
-      ...receivingDeps,
     }),
   );
 

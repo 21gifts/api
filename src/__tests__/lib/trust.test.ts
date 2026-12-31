@@ -35,6 +35,7 @@ describe('isStaffRole', () => {
     const roles: AccountRole[] = [
       'basis',
       'verified',
+      'director',
       'moderator',
       'software_developer',
       'fond',
@@ -56,6 +57,7 @@ describe('isChainAccount', () => {
     const roles: AccountRole[] = [
       'basis',
       'verified',
+      'director',
       'moderator',
       'software_developer',
       'fond',
@@ -64,6 +66,7 @@ describe('isChainAccount', () => {
     ];
     expect(roles.filter((role) => isChainAccount(account({ id: role, role })))).toEqual([
       'verified',
+      'director',
       'moderator',
       'software_developer',
       'fond',
@@ -135,6 +138,15 @@ describe('isProjectedTrustEdge', () => {
       expect(isProjectedTrustEdge(appoint, subject, [propose, appoint])).toBe(false);
     },
   );
+
+  it('omits moderator_propose when the subject is a director (not a confirmed moderator)', () => {
+    const propose = edge({ id: 'e', subjectId: 'd', actorId: 'p', kind: 'moderator_propose' });
+    const director = account({ id: 'd', role: 'director' });
+    expect(isProjectedTrustEdge(propose, director)).toBe(false);
+    expect(
+      buildTrustChain([account({ id: 'p', role: 'moderator' }), director], [propose]).edges,
+    ).toEqual([]);
+  });
 
   it('omits moderator_propose when the subject is verified', () => {
     expect(
@@ -317,6 +329,19 @@ describe('buildTrustChain', () => {
     expect(buildTrustChain([account({ id: 'i', role: 'initiator', name: 'I' })], []).nodes).toEqual(
       [{ id: 'i', name: 'I', role: 'initiator' }],
     );
+  });
+
+  it('sorts a director between moderator and verified', () => {
+    const chain = buildTrustChain(
+      [
+        account({ id: 'v', role: 'verified', createdAt: 1, name: 'V' }),
+        account({ id: 'dir', role: 'director', createdAt: 2, name: 'Dir' }),
+        account({ id: 'm', role: 'moderator', createdAt: 3, name: 'M' }),
+      ],
+      [],
+    );
+    expect(chain.nodes.map((node) => node.id)).toEqual(['m', 'dir', 'v']);
+    expect(chain.nodes[1]).toEqual({ id: 'dir', name: 'Dir', role: 'director' });
   });
 
   it('sorts founder, initiator, software developer, fond, moderator, then verified; oldest createdAt then id', () => {
@@ -631,6 +656,15 @@ describe('pendingModeratorProposals', () => {
       edge({ id: 'pm', subjectId: 'm', actorId: 'a', kind: 'moderator_propose' }),
     ];
     expect(pendingModeratorProposals([founder, moderator, actor], edges)).toEqual([]);
+  });
+
+  it('omits a director subject that still has a stale propose', () => {
+    const director = account({ id: 'd', role: 'director', name: 'D' });
+    const actor = account({ id: 'a', role: 'founder', name: 'Actor' });
+    const edges: TrustEdge[] = [
+      edge({ id: 'pd', subjectId: 'd', actorId: 'a', kind: 'moderator_propose' }),
+    ];
+    expect(pendingModeratorProposals([director, actor], edges)).toEqual([]);
   });
 
   it('keeps the latest propose per subject by createdAt then id', () => {
