@@ -223,7 +223,7 @@ async function makeApp(options: AppOptions = {}): Promise<{
   const auth = new InMemoryAuthStore();
   const now = options.now ?? (() => NOW);
   if (options.seedFond !== false) {
-    await fondAccount(auth);
+    await fondAccount(auth, { walletRequired: true });
   }
   if (options.seedRecipient === true) {
     await verifiedRecipient(auth);

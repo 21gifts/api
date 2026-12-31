@@ -54,7 +54,7 @@ function observed(id: string): ObservedPayment {
 
 /** Feed with one listener, the Fond account, and the payments nobody reported. */
 function setup(
-  fond: Account | undefined | Error = account(),
+  fond: Account | null | Error = account(),
   unreported: ObservedPayment[] = [],
 ): {
   deps: Parameters<typeof publishWalletRead>[0];
@@ -73,7 +73,7 @@ function setup(
           if (fond instanceof Error) {
             throw fond;
           }
-          return fond;
+          return fond ?? undefined;
         },
       },
       fondUsername: FOND,
@@ -128,7 +128,7 @@ describe('publishWalletReport', () => {
   });
 
   it.each([
-    ['is missing', undefined],
+    ['is missing', null],
     ['cannot sign payouts', account({ role: 'basis' })],
   ])('publishes nothing when the Fond account %s', async (_name, fond) => {
     const { deps, heard } = setup(fond);
@@ -175,7 +175,7 @@ describe('publishWalletRead', () => {
 
   it.each([
     ['another account', 'ada', account()],
-    ['no Fond account', 'fond-account', undefined],
+    ['no Fond account', 'fond-account', null],
   ])('publishes nothing for %s', async (_name, accountId, fond) => {
     const { deps, heard } = setup(fond);
     await publishWalletRead(deps, accountId, ['t1'], true);

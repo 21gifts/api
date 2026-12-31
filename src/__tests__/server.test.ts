@@ -1324,6 +1324,7 @@ describe('LNURL server wiring', () => {
       createdAt: now,
       rulesAgreedAt: now,
       username: 'tondo-fond',
+      walletRequired: true,
     });
     await auth.claimSparkPubkey('fond-account', wallet);
     await auth.markSparkPubkeyVerified('fond-account', wallet, 'tondo-fond', now);
