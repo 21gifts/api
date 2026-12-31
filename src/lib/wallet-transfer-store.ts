@@ -138,6 +138,18 @@ export interface WalletTransferStore {
    */
   shopPaymentSats(accountId: string, fromUtcDay: string, toUtcDay: string): Promise<number>;
   /**
+   * Sum the member's shop payments that are sent but not completed: the rows
+   * of {@link WalletTransferStore.shopPaymentSats} with status `pending`
+   * instead of `completed`. A transfer stays `pending` until the shop's wallet
+   * claims it. It never counts toward a minimum.
+   *
+   * @param accountId - Paying member account id.
+   * @param fromUtcDay - First UTC day (`YYYY-MM-DD`, inclusive).
+   * @param toUtcDay - Last UTC day (`YYYY-MM-DD`, inclusive).
+   * @returns The summed `amount_sats`, or 0 when none qualify.
+   */
+  shopPaymentPendingSats(accountId: string, fromUtcDay: string, toUtcDay: string): Promise<number>;
+  /**
    * Whether the member made at least `minSats` of qualifying shop payments in
    * the window of {@link WalletTransferStore.shopPaymentSats}.
    *
@@ -613,13 +625,27 @@ export class InMemoryWalletTransferStore
     return Promise.resolve();
   }
 
-  async shopPaymentSats(accountId: string, fromUtcDay: string, toUtcDay: string): Promise<number> {
+  shopPaymentSats(accountId: string, fromUtcDay: string, toUtcDay: string): Promise<number> {
+    return this.#shopSats('completed', accountId, fromUtcDay, toUtcDay);
+  }
+
+  shopPaymentPendingSats(accountId: string, fromUtcDay: string, toUtcDay: string): Promise<number> {
+    return this.#shopSats('pending', accountId, fromUtcDay, toUtcDay);
+  }
+
+  /** Sum the member's outgoing shop transfers of one status in an inclusive UTC-day window. */
+  async #shopSats(
+    status: WalletTransferStatus,
+    accountId: string,
+    fromUtcDay: string,
+    toUtcDay: string,
+  ): Promise<number> {
     let total = 0;
     for (const row of this.#rows.values()) {
       if (
         row.accountId !== accountId ||
         row.direction !== 'out' ||
-        row.status !== 'completed' ||
+        row.status !== status ||
         row.type !== 'transfer'
       ) {
         continue;
@@ -1094,6 +1120,28 @@ export class PostgresWalletTransferStore
        WHERE wallet_transfer.account_id = $1
          AND wallet_transfer.direction = 'out'
          AND wallet_transfer.status = 'completed'
+         AND wallet_transfer.type = 'transfer'
+         AND ${SHOP_EXISTS_SQL}
+         AND (COALESCE(wallet_transfer.transfer_updated_at, wallet_transfer.transfer_created_at)
+              AT TIME ZONE 'UTC')::date BETWEEN $2::date AND $3::date`,
+      [accountId, fromUtcDay, toUtcDay],
+    );
+    return Number(rows[0]?.sats ?? 0);
+  }
+
+  // The status is a literal so `wallet_transfer_pending_idx` (partial on
+  // `status = 'pending'`, prefix `account_id`) serves the statement.
+  async shopPaymentPendingSats(
+    accountId: string,
+    fromUtcDay: string,
+    toUtcDay: string,
+  ): Promise<number> {
+    const rows = await this.sql.query<{ sats: number | string | bigint }>(
+      `SELECT COALESCE(SUM(wallet_transfer.amount_sats), 0) AS sats
+       FROM wallet_transfer
+       WHERE wallet_transfer.account_id = $1
+         AND wallet_transfer.direction = 'out'
+         AND wallet_transfer.status = 'pending'
          AND wallet_transfer.type = 'transfer'
          AND ${SHOP_EXISTS_SQL}
          AND (COALESCE(wallet_transfer.transfer_updated_at, wallet_transfer.transfer_created_at)

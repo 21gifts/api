@@ -3137,6 +3137,7 @@ stays `null`)).
 | `funding`                         | object \| null  | Funding-program grant. `null` for `basis`. Otherwise always an object; no row and a withdrawn grant are both `{ status: "none", trialUtcDate: null, admittedAt: null, reviewedByName: null, dailyPayoutStoppedNotice: false }` (never `withdrawn`). A failed owner grant read is `{ status: "unknown", trialUtcDate: null, admittedAt: null, reviewedByName: null, dailyPayoutStoppedNotice: false }`; it never fabricates `none`. `dailyPayoutStoppedNotice` is true only for the six legacy daily accounts with no grant row. Admitted includes live `reviewedByName`.                           |
 | `funding.shopPaymentDue`          | boolean \| null | Present inside non-`basis` `funding`. True exactly when the account is in the grant program today and its qualifying server-verified shop payments today and yesterday UTC sum to less than half its daily grant, rounded up in whole sats, and also true (fail closed, like `payoutToday`'s `shop_payment`) when no stored quote with a USD rate exists or the roster decides a skip, which wins over a failed transfer read; otherwise `null` when the transfer, roster, or stored-spot read failed or the grant read failed, because the required amount or program membership is then unknown. |
 | `funding.shopPaymentSats`         | number \| null  | Present inside non-`basis` `funding`. The owner's qualifying server-verified shop payments today and yesterday UTC together, in whole sats; `null` when the account is not in the grant program today, the owner grant read failed, or the transfer read failed (a failed roster or stored-spot read leaves it set). Owner-only wallet data.                                                                                                                                                                                                                                                       |
+| `funding.shopPaymentPendingSats`  | number \| null  | Present inside non-`basis` `funding`. The owner's outgoing Spark transfers to 21.gifts shops that are sent but not completed (`wallet_transfer.status` `pending`: the shop's wallet has not claimed them yet), in whole sats, over the same two UTC days and with the same shop rules as `shopPaymentSats`. Information only: they never count toward `shopPaymentRequiredSats`, `shopPaymentDue`, or `payoutToday`. `null` whenever `shopPaymentSats` is, and when only the pending read failed. Owner-only wallet data.                                                                          |
 | `funding.shopPaymentRequiredSats` | number \| null  | Present inside non-`basis` `funding`. The whole sats those payments must reach: half the daily grant, rounded up, at least 1; `null` when the account is not in the grant program today, no stored BTC-USD quote with a USD rate exists, the roster decides a skip, or the grant, roster, or stored-spot read failed (a failed transfer read leaves it set). With `shopPaymentSats` it lets the grant page show what is still missing. Owner-only wallet data.                                                                                                                                     |
 | `funding.payoutToday`             | object \| null  | Present inside non-`basis` `funding`. Exactly one explanation for today's daily grant: `{ state: "paid" \| "due" \| "blocked", reason }`, or `null` when a required store read failed. Paid daily and welcome gifts win first; otherwise the first missing condition is `verify`, `admission`, `wallet`, `recovery_share`, `shop_payment`, then `media_post`. A withdrawn grant is owner-visible `none`, stops at `blocked` / `admission`, and never reaches `due`. All conditions with no recorded payout are `due`; `payments_paused` is the only due reason.                                    |
 | `grantPayoutToday`                | object \| null  | Compatibility field for `basis`, whose documented `funding: null` contract is unchanged. It carries the same payout object (normally `{ state: "blocked", reason: "verify" }`) for `basis` and is `null` for every other role. A recorded daily or welcome gift today still wins before the current role.                                                                                                                                                                                                                                                                                          |
@@ -3179,7 +3180,10 @@ fields null/false as documented above; `funding.shopPaymentDue` is also null.
 When only the shop-payment read fails, `funding.shopPaymentDue` is likewise
 `null` because absence is unknown, never conservatively reported as true,
 unless the required amount is already unknown without a stored USD quote or on
-a roster skip, which stays true; `funding.shopPaymentSats` is then null.
+a roster skip, which stays true; `funding.shopPaymentSats` and
+`funding.shopPaymentPendingSats` are then null. The pending sum is a second
+read of `wallet_transfer`, at most once per request; when only it fails,
+`funding.shopPaymentPendingSats` alone is null.
 
 The long-standing contract that `funding` is null for `basis` protects the
 grant record and is retained. Therefore `basis` receives the same explanation
@@ -6086,7 +6090,11 @@ server's spot value of the sats, not amounts the payer was shown.
 `result` is one of `ok`, `noZap`, `not_zap`, `unreachable`, `no_event`,
 `no_author`, `no_key`,
 `sign_failed`, `rate_limited`, `bad_body`, `not_found`, `self_heart`,
-`self_reply`, `heart_unavailable`, `spot_unavailable`. `isNip57Invoice` is
+`self_reply`, `credit_closed`, `heart_unavailable`, `spot_unavailable`, and
+`replaced_bill_unpaid`. The last is no attempt: it records that an expired
+repayment invoice for a wallet its giver has replaced is known to be unpaid
+(see `POST /messages/:id/repayment`), with the payment hash of that invoice and
+`pr` null. `isNip57Invoice` is
 true only when `descriptionHash` equals SHA-256 of the zap-request JSON string
 (serialised with NIP-01 field order `id, pubkey, created_at, kind, tags,
 content, sig`) sent as LNURL `nostr=`. Failure rows have `pr` null and
@@ -7754,12 +7762,14 @@ ingest is not guaranteed:
   while its note is still among the queried notes, and by a hot pass for its
   note. Once its note leaves those, no pass reads it and it is never stored.
 - A Spark receipt is built and ingested only by the Spark invoice worker. The
-  worker ingests it again on each tick while its invoice is within
-  `SPARK_INVOICE_WINDOW_MS` (1 hour) of issue, and publishes it to relays only
-  after it was credited. A Spark receipt still rejected when that hour ends is
-  never ingested again on any path: its sats reached the author, but the note
-  gets no receipt and no sats, and the payer no repayment claim. The worker
-  does not publish a rejected receipt, because a published 9735 would show a
+  worker ingests it again with growing delays (2 s, doubling up to 5 minutes)
+  while its invoice is within `SPARK_INVOICE_WINDOW_MS` (1 hour) of issue, and
+  after that hour, up to 90 days after issue, only when the recovery pass finds
+  a stored outgoing Spark transfer of the payer that names the invoice. After 24 refusals the process
+  stops trying it until it restarts. It publishes the receipt to relays only
+  after it was credited. While a Spark receipt stays rejected its sats reached
+  the author, but the note gets no receipt and no sats, and the payer no
+  repayment claim. The worker does not publish a rejected receipt, because a published 9735 would show a
   gift on Nostr that 21.gifts did not count, and whether a relay pass would
   ever read it depends on the zap request's relays and on its note still being
   queried.
@@ -8642,13 +8652,87 @@ nothing, so the share cannot be paid twice; once it has expired, a new invoice
 is minted for the wallet. A returned outstanding invoice carries the same Spark invoice
 (issued on demand if it was minted before the feature was on).
 
+An invoice that pays a wallet the giver has replaced since is never handed out
+again. It is one whose `spark_invoice.receiver_pubkey` is not the giver's
+current `account.spark_pubkey`, or, without a `spark_invoice` row, one for an
+address of the LNURL server whose `message_invoice.created_at` is at or before
+a `previous_wallet.replaced_at` of the giver. While that old invoice is
+still payable, the share is held: the route answers the **409** below, mints
+nothing, and asks nobody. It counts as payable until 10 minutes after its
+BOLT11 expiry, because a Lightning payment sent just before expiry can settle
+after it. So after a wallet change of the giver a share is held at most for the
+remaining lifetime of the old invoice plus these 10 minutes, and is then billed
+to the new wallet, provided the old invoice is known to be unpaid.
+
+After that a pay request asks whether the old invoice was paid. It is known to
+be unpaid only when the Spark coordinator reports its Spark invoice, if it has
+one, `not_found` or `returned`, and the LNURL server answers
+`/verify/<payment_hash>` with **200** and a JSON body that holds
+`settled: false` and no `status: "ERROR"`. Any other answer counts as possibly
+paid: a body without a boolean `settled`, an error body, the **404**
+`{ "status": "ERROR", "reason": "Not found" }` the LNURL server sends for a
+payment hash it does not know, any other coordinator status, and a failed or
+missing answer. An old invoice with a `spark_invoice` row also counts as
+possibly paid while free in-app payments are off: the row is still read, but
+there is no coordinator to ask, and the LNURL server cannot tell a payment
+through Spark. The share then stays held with the same **409** and
+`repayment.replaced_wallet_bill.open` is logged. When the coordinator reports
+`finalized`, the api also sets `spark_invoice.created_at` of that open row to
+now, so the Spark invoice worker watches it again and credits the payment (see
+[Free in-app payments](#free-in-app-payments)); after that the share counts as
+paid. An old invoice stored without a payment hash cannot be asked about and
+counts as unpaid once it is no longer payable.
+
+An old invoice known to be unpaid is remembered, so no later request asks about
+it: the api inserts one `message_invoice` row with
+`result = 'replaced_bill_unpaid'`, the `payment_hash`, `description`, accounts,
+address, and sats of the old invoice, and `pr` null. That row is no invoice and
+settles nothing. The `ok` row of the old invoice and its open `spark_invoice`
+row are not changed, so when the coordinator reports the old Spark invoice
+`finalized` after all, the worker's recovery pass still credits it, within that
+pass's own bounds (a row at most 90 days old, with a stored outgoing transfer
+of the payer that names the invoice). When the row cannot be stored, the share
+stays held for this request and `message.invoice.record_failed` is logged.
+
+The questions are asked before the per-message lock is taken; under the lock
+only stored rows count. The answers are inserted under that lock after the
+stored rows are read again, so requests that ask at the same time store one row
+per invoice. Whether an invoice pays a replaced wallet is decided again under
+the lock from the giver's current wallet, right before an invoice is handed out
+or minted, so a wallet replaced while the request plans holds the share as
+well. One request asks about at most **60** old invoices, in
+plan order and only those of shares it can bill, and spends at most **6 s** on
+all questions together: one coordinator query, then the LNURL server 10 at a
+time and not again after 10 without any answer, each question aborted after
+3 s. A share whose old invoice was not reached stays held for this request. Every
+request starts again with the first 60 in plan order that are not yet known to
+be unpaid, so later ones are reached once earlier ones are known to be unpaid or
+their shares are paid. When 60 or more never get a clear answer, the same 60 are
+asked about on every request, later ones are not reached, and their shares stay
+held.
+
+Limits. A Spark invoice carries no expiry of its own. If a payer still pays the
+old Spark invoice after the share was billed again and paid, both payments go
+through and only the first one settles the share. The api never hands the old
+one out again. A share also stays held, however old the invoice is, when the
+old invoice was paid over Lightning to the replaced wallet (the receipt from
+the relay is signed for the old wallet and stays refused), when the coordinator
+reports `mismatched` or an unknown status, or when the LNURL server no longer
+knows the payment hash. In the last case the data cannot tell a paid invoice
+from an unpaid one: a Lightning receipt in `wallet_transfer` carries no payment
+hash, and the hash a wallet reports itself (`wallet_payment`) can be missing.
+`POST /debug/invoices/settle` credits the share and is right only when an
+operator has established that the invoice was really paid. For an unpaid invoice
+the LNURL server no longer knows there is no release yet, and the share stays
+held.
+
 Missing or invalid Bearer → **401** `{ "error": "Unauthorized" }`, including when `:id` is not a UUID.
 Unknown id, a non-UUID after a valid session, a note that is not a live repayable ask, a credit that is not funded yet, or a caller who is not the author → **404** `{ "error": "Not found" }`. GET of that same unfunded credit stays **200**.
 Nothing left to pay → **400** `{ "error": "Nothing is due" }`.
 Note not payable yet → **400** `{ "error": "This message cannot be paid yet" }`.
 Every due share belongs to a giver without a receiving address → **400** `{ "error": "A giver has no Lightning address", "code": "cannot_receive" }`. The same answer comes when the picked giver has lost the receiving address by the time the invoice is made (the pay-time check stays).
 Giver without a Nostr key → **400** `{ "error": "A giver has no Lightning address" }` (no `code`).
-An open invoice for this share minted for another address → **409** `{ "error": "A payment for this share is still open" }`. A repayment invoice whose payment hash is claimed but whose exact settlement row is missing reserves its share regardless of invoice expiry: it is not counted as paid, and the no-body, due, and amount forms all return this same 409 before minting. Once receipt retry writes the exact row, the share counts as paid.
+An open invoice for this share minted for another address, or an old invoice for a replaced wallet of the giver that is still payable or may be paid → **409** `{ "error": "A payment for this share is still open" }`. A repayment invoice whose payment hash is claimed but whose exact settlement row is missing reserves its share regardless of invoice expiry: it is not counted as paid, and the no-body, due, and amount forms all return this same 409 before minting. Once receipt retry writes the exact row, the share counts as paid.
 Recipient wallet cannot take the payment → **400** `{ "error": "The recipient's wallet cannot receive this Bitcoin payment", "code": "cannot_receive" }`.
 Other payment start failure → **400** `{ "error": "Could not start the Bitcoin payment" }`.
 Author missing forum pay → **409** `{ "error": "missing_requirements", "missing": ["rules"] }`.
@@ -8691,6 +8775,8 @@ Success → **Response** `200`:
 ```
 
 `bills` has one entry for every due (day index below `daysDue`), unpaid share whose giver can receive, oldest day first, then the order of the repayment list. A partially settled share exposes and bills only its unpaid remainder. Each bill uses the legacy or part description as appropriate. An open, still-payable part bill is returned again, never a second one; an open legacy full-share bill after a partial settlement is a 409 conflict until it expires. A claim-only legacy or part invoice remains a 409 conflict after expiry until its exact settlement row is repaired. `waiting` lists due shares whose giver cannot receive. Its `amountSats` and fiat `amount` always describe the whole unpaid share remainder (`share.units - share.paidUnits`), even when a smaller open bill already reserves part of it. Bill amounts describe the returned or newly minted bill only. Nothing due → **200** with both lists empty.
+
+A share whose old invoice pays a replaced wallet of the giver and is still payable or may be paid (see `POST /messages/:id/repayment`) is left out of both lists, so the other shares and later days stay payable. When that leaves no bill at all, the answer is **409** `{ "error": "A payment for this share is still open" }`. The bounds on asking about old invoices are the ones given there.
 
 At most **60** bills per call. The remaining payable shares come on the next call. The repayment invoice limiter is asked once per call, by the first bill that has to be minted; a call that only returns open bills does not ask it.
 
@@ -8745,9 +8831,9 @@ The guards are the same as the no-body form (session, `forum.pay`, Sunday rest, 
 
 BTC loans take a whole positive sat string. Fiat loans take a decimal string in the loan currency with at most two decimals, comma or dot; cents are stored per [docs/fiat-amounts.md](docs/fiat-amounts.md), and each part is priced in sats at the rate `POST /messages/:id/repayment` uses now. Amount 0, negative, malformed, more than two decimals on a fiat loan, or a non-integer on a BTC loan → **400** `{ "error": "Invalid amount", "code": "invalid_amount" }`.
 
-The amount is applied to unpaid remainder shares in plan order: day ascending, then the order of the repayment list within a day. Shares whose giver cannot receive are skipped and listed in `waiting`; they never consume amount. When a wallet refuses, its unused allocation is immediately reallocated to later receivers in the same request. Every bill already created or reused earlier in that request remains a fixed reservation, consumes the requested amount, and is returned even when a later share of the same giver refuses. The replacement allocation has only the unused slots of the 60-bill limit; if the requested remainder does not fit, no replacement is minted and the bills completed before the refusal are returned. The last share reached may be paid partially. An open part bill is returned through the common bill path, including its Spark invoice and current-address conflict check. Fiat open parts are validated by their reserved cents even when their fixed sats differ from today's rate; exact sat matching applies only to BTC. An oversized open part, a conflicting legacy full-share bill, an expired claim-only bill, or a plan made stale by another reservation before it acquired the message lock is **409** `{ "error": "A payment for this share is still open" }` and mints nothing.
+The amount is applied to unpaid remainder shares in plan order: day ascending, then the order of the repayment list within a day. Shares whose giver cannot receive are skipped and listed in `waiting`; they never consume amount. When a wallet refuses, its unused allocation is immediately reallocated to later receivers in the same request. Every bill already created or reused earlier in that request remains a fixed reservation, consumes the requested amount, and is returned even when a later share of the same giver refuses. The replacement allocation has only the unused slots of the 60-bill limit; if the requested remainder does not fit, no replacement is minted and the bills completed before the refusal are returned. The last share reached may be paid partially. An open part bill is returned through the common bill path, including its Spark invoice and current-address conflict check. Fiat open parts are validated by their reserved cents even when their fixed sats differ from today's rate; exact sat matching applies only to BTC. An oversized open part, a conflicting legacy full-share bill, an expired claim-only bill, an old invoice of a reached share that pays a replaced wallet of the giver and is still payable or may be paid, or a plan made stale by another reservation before it acquired the message lock is **409** `{ "error": "A payment for this share is still open" }` and mints nothing. When only the reallocation after a wallet refusal reaches an old invoice that holds its share, the answer is the same **409** and no bill of that reallocation is minted; bills made earlier in the request, before the refusal, stay stored and are returned again by a later request.
 
-`max` walks the plan in allocation order, skipping givers who cannot receive, and stops before the first receivable share whose legacy, oversized, or claim-only reservation would return 409. It is the accepted prefix before that conflict (0 when the first share blocks); later payable shares do not increase it. An amount above that blocked prefix is **409** `{ "error": "A payment for this share is still open" }` with nothing minted. When no blocking share stopped the prefix, an amount above everything receivable is **400** `{ "error": "Amount is above what is left", "code": "amount_too_high", "maxSats": <int|null>, "maxAmount": <string|null> }`; `maxSats` is the sum of each bill's separately rounded sat price. With no receivable remainder at all the response is **400** `{ "error": "Nothing is due" }`. More than 60 parts are needed → **400** `{ "error": "Too many shares for one payment", "code": "too_many_shares", "maxSats": <int|null>, "maxAmount": <string|null> }`, where the max is the largest amount that fits in 60 bills and `maxSats` sums exactly those bills.
+`max` walks the plan in allocation order, skipping givers who cannot receive, and stops before the first receivable share whose legacy, oversized, or claim-only reservation, or whose still payable old invoice for a replaced wallet of the giver, would return 409. An old invoice for a replaced wallet that is no longer payable does not stop it: whether that one was paid is only asked by a pay request, so an amount within `max` that reaches such a share can still answer the 409. `GET /me/loans` uses the same rule and asks nobody. It is the accepted prefix before that conflict (0 when the first share blocks); later payable shares do not increase it. An amount above that blocked prefix is **409** `{ "error": "A payment for this share is still open" }` with nothing minted. When no blocking share stopped the prefix, an amount above everything receivable is **400** `{ "error": "Amount is above what is left", "code": "amount_too_high", "maxSats": <int|null>, "maxAmount": <string|null> }`; `maxSats` is the sum of each bill's separately rounded sat price. With no receivable remainder at all the response is **400** `{ "error": "Nothing is due" }`. More than 60 parts are needed → **400** `{ "error": "Too many shares for one payment", "code": "too_many_shares", "maxSats": <int|null>, "maxAmount": <string|null> }`, where the max is the largest amount that fits in 60 bills and `maxSats` sums exactly those bills.
 
 Success → **Response** `200`:
 
@@ -10348,7 +10434,11 @@ URL; any other `SPARK_OPERATOR_URL` turns the feature off
 every `sparkInvoice` is `null` and no worker runs, and a heart
 (`POST /messages/:id/invoice` with `heart: true`) is refused with **503**
 `{ "error": "HEART_UNAVAILABLE" }` instead of falling back to Lightning (see
-[Hearts](#hearts)).
+[Hearts](#hearts)). `spark_invoice` rows stored while the feature was on stay
+as they are: the repayment routes still read them, so a bill that may have been
+paid through Spark is not billed again, and a payment of one is credited only
+after the feature is on again, within the bounds under **Recovery** or when a
+repayment request finds it `finalized`.
 
 **Spark invoice.** For a wallet-backed recipient, when `pr` is for exactly the
 invoiced amount, the three invoice routes store and return a Spark invoice next
@@ -10365,7 +10455,7 @@ open Spark invoices issued in the last 60 minutes and asks the Spark
 coordinator in batches of up to 100
 (`POST <SPARK_OPERATOR_URL>/spark.SparkService/query_spark_invoices`, gRPC-web,
 no authentication). Only `FINALIZED` settles; not found, pending, returned,
-mismatched, and unknown-status invoices stay open until they leave the window. For a
+mismatched, and unknown-status invoices stay open. For a
 finalized invoice it builds a kind 9735 receipt for the zap invoice: tags
 `p`, `P` (zap request pubkey), `e`, `bolt11` (`pr`), `description` (the exact
 zap request string sent to the LNURL server), no `preimage`, empty content,
@@ -10378,11 +10468,51 @@ secret key); its public key is the `nostrPubkey` the LNURL server advertises
 for that member. The receipt is fed straight into the receipt ingest. When the ingest credited this receipt and it holds the payment hash claim, it
 is published to the relays named in the zap request (if any) and the row is
 settled (transfer id and receipt id). Publishing is best effort: when no relay accepts the receipt, the api logs `spark.receipt.publish_failed` and the row is still settled. When another receipt already owns the payment hash of `pr`, the
-row is settled without publishing. Otherwise the row stays open and the next
-tick ingests the same receipt again. Crediting is the existing
+row is settled without publishing. Otherwise the row stays open, the api logs
+`spark.receipt.not_credited`, and a later tick ingests the same receipt again.
+Crediting is the existing
 receipt path; the payment hash is claimed once, so a second receipt for the
 same payment hash (for example `pr` also paid over Lightning) credits
 nothing.
+
+**Replaced wallet.** A receipt read from a relay or any other outside source
+must be signed with the `nostrPubkey` the LNURL server advertises for the
+recipient now, else it is `rejected` / `pubkey`. For a receipt the worker built
+itself, the worker hands the ingest the `payment_hash` and `receiver_pubkey` of
+the `spark_invoice` row next to the event, inside the process; nothing in the
+event can claim that. Such a receipt is also accepted when that key belongs to
+the recipient account of the `message_invoice` row with that payment hash: it
+is the account's current verified `spark_pubkey`, or the key of one of its
+`previous_wallet` rows with `replaced_at` at or after
+`message_invoice.created_at`, the time the bill was first issued
+(`spark_invoice.created_at` moves when a bill is handed out again). So a
+payment to a wallet that was replaced between the bill and the payment is
+credited, for gifts, hearts, and repayments alike. A key of a wallet replaced
+before the bill was issued and a key of any other account stay refused.
+
+**Refused receipts.** A row whose receipt was not credited, or whose zap
+request cannot become a receipt (`spark.receipt.invalid`), is tried again after
+2 s, then after a delay that doubles up to 5 minutes. After 24 refusals the
+process logs `spark.receipt.given_up { paymentHash, refusals }` once and does
+not try that row again until it restarts. The counts live in the process; at
+the end of each recovery pass the counts of rows that neither the 60-minute
+read nor that pass returned are dropped.
+
+**Recovery.** Every 10 s the worker also reads one page of at most 100 open
+rows older than the 60 minutes and at most 90 days old
+(`SPARK_RECOVERY_MAX_AGE_MS`, by `spark_invoice.created_at`), oldest first;
+after the last page it pauses 5 minutes and starts again. Only rows whose Spark
+invoice an outgoing `wallet_transfer` row of the bill's payer names (`pending`
+or `completed`: a transfer stays `pending` until the receiver claims it; both
+invoice strings are compared trimmed and in lower case) are asked about, and
+only `FINALIZED` settles one, through the same steps as above. A settled row
+is no longer open and its payment hash is claimed once, so running the pass
+again credits nothing twice. A failure logs `spark.recovery.failed` and does
+not stop the tick.
+
+**Payment time.** A repayment the worker credits carries in `paid_at` the
+`transfer_created_at` of that stored transfer, never later than now; without a
+stored transfer it carries the time it was credited.
 
 **Storage.** `spark_invoice` (`docs/schema/spark_invoice.sql`): `payment_hash`
 (primary key), `invoice`, `receiver_pubkey`, `amount_sats`, `bolt11`,

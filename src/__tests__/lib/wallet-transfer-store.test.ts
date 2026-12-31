@@ -567,6 +567,36 @@ describe('InMemoryWalletTransferStore', () => {
     await expect(store.shopPaymentSats('account', '2026-11-12', '2026-11-12')).resolves.toBe(250);
   });
 
+  it('sums pending shop payments apart from completed ones, with the same window and shop rules', async () => {
+    const store = new InMemoryWalletTransferStore({
+      verifiedAccountForPubkey: async (pubkey) => (pubkey === SHOP ? 'shop-account' : 'member'),
+      isShop: async (accountId) => accountId === 'shop-account',
+    });
+    const other = { counterpartyPubkey: MEMBER, counterpartyPubkeys: [MEMBER] };
+    const at = new Date('2026-11-10T08:00:00.000Z');
+    for (const record of [
+      row({ transferId: 'pending', status: 'pending', amountSats: 100 }),
+      row({ transferId: 'completed', status: 'completed', amountSats: 30 }),
+      row({ transferId: 'returned', status: 'returned', amountSats: 7 }),
+      row({ transferId: 'in', status: 'pending', direction: 'in', amountSats: 7 }),
+      row({ transferId: 'swap', status: 'pending', type: 'preimage_swap', amountSats: 7 }),
+      row({ transferId: 'member', status: 'pending', amountSats: 7, ...other }),
+      row({
+        transferId: 'earlier',
+        status: 'pending',
+        amountSats: 7,
+        transferCreatedAt: at,
+        transferUpdatedAt: at,
+      }),
+    ]) {
+      await store.upsertTransfer(record);
+    }
+    const window = ['account', '2026-11-11', '2026-11-12'] as const;
+    await expect(store.shopPaymentPendingSats(...window)).resolves.toBe(100);
+    await expect(store.shopPaymentSats(...window)).resolves.toBe(30);
+    await expect(store.hasShopPayment(...window, 31)).resolves.toBe(false);
+  });
+
   it('deterministically prefers a verified current owner over previous_wallet', async () => {
     const previous = vi.fn(async () => 'old-shop');
     const store = new InMemoryWalletTransferStore({
@@ -729,6 +759,18 @@ describe('PostgresWalletTransferStore', () => {
     expect(query.mock.calls.at(-1)?.[0]).toContain('spark_pubkey_verified_at IS NOT NULL');
     expect(query.mock.calls.at(-1)?.[0]).toContain('ORDER BY replaced_at DESC, account_id');
     expect(query.mock.calls.at(-1)?.[0]).toContain("AT TIME ZONE 'UTC'");
+    const completedSql = query.mock.calls.at(-1)?.[0] ?? '';
+    expect(completedSql).toContain("wallet_transfer.status = 'completed'");
+    await expect(store.shopPaymentPendingSats('account', '2026-11-11', '2026-11-12')).resolves.toBe(
+      42,
+    );
+    // Same statement but for the status, a literal the partial pending index matches.
+    expect(query.mock.calls.at(-1)?.[0]).toBe(
+      completedSql.replace(
+        "wallet_transfer.status = 'completed'",
+        "wallet_transfer.status = 'pending'",
+      ),
+    );
   });
 
   it('maps empty sync state and a false shop query', async () => {
@@ -751,6 +793,9 @@ describe('PostgresWalletTransferStore', () => {
     });
     await expect(store.hasShopPayment('account', '2026-11-11', '2026-11-12')).resolves.toBe(false);
     await expect(store.shopPaymentSats('account', '2026-11-11', '2026-11-12')).resolves.toBe(0);
+    await expect(store.shopPaymentPendingSats('account', '2026-11-11', '2026-11-12')).resolves.toBe(
+      0,
+    );
   });
 
   it('parses a bigint shop sum and defaults a missing row to zero', async () => {

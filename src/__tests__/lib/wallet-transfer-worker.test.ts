@@ -81,6 +81,7 @@ describe('runWalletTransferTick', () => {
       upsertTokenTransaction: vi.fn(async () => undefined),
       markFullSync: vi.fn(async () => undefined),
       shopPaymentSats: vi.fn(async () => 500),
+      shopPaymentPendingSats: async () => 0,
       hasShopPayment: vi.fn(async () => true),
     };
     const transfers = vi
@@ -309,6 +310,7 @@ describe('runWalletTransferTick', () => {
         markFullSync,
         hasShopPayment,
         shopPaymentSats,
+        shopPaymentPendingSats: async () => 0,
       },
       balances: { recordBalance },
       auth: {
@@ -449,6 +451,7 @@ describe('runWalletTransferTick', () => {
         upsertTokenTransaction: noTokenWrite,
         markFullSync,
         shopPaymentSats: async () => 0,
+        shopPaymentPendingSats: async () => 0,
         hasShopPayment: async () => false,
       },
       balances: { recordBalance: async () => undefined },
@@ -490,6 +493,7 @@ describe('runWalletTransferTick', () => {
       upsertTokenTransaction: noTokenWrite,
       markFullSync: noFullSyncWrite,
       shopPaymentSats: async () => 0,
+      shopPaymentPendingSats: async () => 0,
       hasShopPayment: async () => false,
     };
     const base = {
@@ -549,6 +553,7 @@ describe('runWalletTransferTick', () => {
       upsertTokenTransaction: noTokenWrite,
       markFullSync,
       shopPaymentSats: async () => 500,
+      shopPaymentPendingSats: async () => 0,
       hasShopPayment: async () => true,
     };
     const account = {
@@ -676,6 +681,7 @@ describe('runWalletTransferTick', () => {
       upsertTokenTransaction: noTokenWrite,
       markFullSync: noFullSyncWrite,
       shopPaymentSats: async () => 500,
+      shopPaymentPendingSats: async () => 0,
       hasShopPayment: async () => true,
     };
     return {
@@ -871,6 +877,7 @@ describe('runWalletTransferTick', () => {
       upsertTokenTransaction: noTokenWrite,
       markFullSync: noFullSyncWrite,
       shopPaymentSats: vi.fn(async () => 500),
+      shopPaymentPendingSats: async () => 0,
       hasShopPayment: vi.fn(async () => true),
     };
     const account = {
@@ -972,6 +979,7 @@ describe('runWalletTransferTick', () => {
       upsertTokenTransaction: noTokenWrite,
       markFullSync: noFullSyncWrite,
       shopPaymentSats: async () => 500,
+      shopPaymentPendingSats: async () => 0,
       hasShopPayment: async () => true,
     };
     const account = {
@@ -1245,6 +1253,7 @@ describe('runWalletTransferTick', () => {
       upsertTokenTransaction: noTokenWrite,
       markFullSync: noFullSyncWrite,
       shopPaymentSats: async () => 0,
+      shopPaymentPendingSats: async () => 0,
       hasShopPayment: async () => false,
     };
     const recordBalance = vi.fn(async () => undefined);
@@ -1369,6 +1378,7 @@ describe('runWalletTransferTick', () => {
       upsertTokenTransaction: noTokenWrite,
       markFullSync: noFullSyncWrite,
       shopPaymentSats: async () => 0,
+      shopPaymentPendingSats: async () => 0,
       hasShopPayment: async () => false,
     };
     const transfers = vi.fn(async () => ({ transfers: [transfer()], offset: -1, rawCount: 1 }));
@@ -1417,6 +1427,7 @@ describe('runWalletTransferTick', () => {
       upsertTokenTransaction: noTokenWrite,
       markFullSync: noFullSyncWrite,
       shopPaymentSats: async () => 0,
+      shopPaymentPendingSats: async () => 0,
       hasShopPayment: async () => false,
     };
     const failed = await runWalletTransferTick({
@@ -1463,6 +1474,7 @@ describe('runWalletTransferTick', () => {
       upsertTokenTransaction: noTokenWrite,
       markFullSync: noFullSyncWrite,
       shopPaymentSats: async () => 0,
+      shopPaymentPendingSats: async () => 0,
       hasShopPayment: async () => false,
     };
     const base = {
@@ -1534,6 +1546,7 @@ describe('runWalletTransferTick', () => {
       upsertTokenTransaction: noTokenWrite,
       markFullSync: noFullSyncWrite,
       shopPaymentSats: async () => 0,
+      shopPaymentPendingSats: async () => 0,
       hasShopPayment: async () => false,
     };
     const pending = runWalletTransferTick({
@@ -1617,6 +1630,7 @@ describe('startWalletTransferWorker', () => {
       upsertTokenTransaction: vi.fn(noTokenWrite),
       markFullSync: vi.fn(noFullSyncWrite),
       shopPaymentSats: vi.fn(async () => 0),
+      shopPaymentPendingSats: async () => 0,
       hasShopPayment: vi.fn(async () => false),
     };
     const handle = startWalletTransferWorker({
@@ -1682,6 +1696,7 @@ describe('startWalletTransferWorker', () => {
           upsertTokenTransaction: noTokenWrite,
           markFullSync: noFullSyncWrite,
           shopPaymentSats: async () => 0,
+          shopPaymentPendingSats: async () => 0,
           hasShopPayment: async () => false,
         },
         balances: { recordBalance: async () => undefined },
@@ -1741,6 +1756,7 @@ describe('startWalletTransferWorker', () => {
           upsertTokenTransaction: noTokenWrite,
           markFullSync: noFullSyncWrite,
           shopPaymentSats: async () => 0,
+          shopPaymentPendingSats: async () => 0,
           hasShopPayment: async () => false,
         },
         balances: { recordBalance: async () => undefined },
@@ -1801,6 +1817,7 @@ describe('startWalletTransferWorker', () => {
           upsertTokenTransaction: noTokenWrite,
           markFullSync: noFullSyncWrite,
           shopPaymentSats: async () => 0,
+          shopPaymentPendingSats: async () => 0,
           hasShopPayment: async () => false,
         },
         balances: { recordBalance: async () => undefined },
@@ -1858,6 +1875,7 @@ describe('startWalletTransferWorker', () => {
           upsertTokenTransaction: noTokenWrite,
           markFullSync: noFullSyncWrite,
           shopPaymentSats: async () => 0,
+          shopPaymentPendingSats: async () => 0,
           hasShopPayment: async () => false,
         },
         balances: { recordBalance: async () => undefined },
@@ -1918,6 +1936,7 @@ describe('wallet transfer worker edge decisions', () => {
       upsertTokenTransaction: noTokenWrite,
       markFullSync: noFullSyncWrite,
       shopPaymentSats: async () => 0,
+      shopPaymentPendingSats: async () => 0,
       hasShopPayment: async () => false,
     };
     const failed = await runWalletTransferTick({
@@ -2232,6 +2251,7 @@ describe('startWalletTransferWorker readNow', () => {
       upsertTokenTransaction: vi.fn(noTokenWrite),
       markFullSync: vi.fn(noFullSyncWrite),
       shopPaymentSats: vi.fn(async () => 0),
+      shopPaymentPendingSats: async () => 0,
       hasShopPayment: vi.fn(async () => false),
     };
     const handle = startWalletTransferWorker({
@@ -2407,6 +2427,7 @@ describe('previous wallets', () => {
       upsertTokenTransaction: noTokenWrite,
       markFullSync: noFullSyncWrite,
       shopPaymentSats: async () => 0,
+      shopPaymentPendingSats: async () => 0,
       hasShopPayment: async () => false,
     };
     return runWalletTransferTick({
@@ -2547,6 +2568,7 @@ describe('previous wallets', () => {
         fullSyncs += 1;
       },
       shopPaymentSats: async () => 0,
+      shopPaymentPendingSats: async () => 0,
       hasShopPayment: async () => false,
     };
     try {

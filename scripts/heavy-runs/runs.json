@@ -355,6 +355,7 @@
         "integration/sql-driver.test.ts": [
           "PostgresSparkInvoiceStore",
           "PostgresSparkInvoiceStore member invoices",
+          "PostgresSparkInvoiceStore sent invoices",
           "wallet transfer sync: a repeated full scan of the same day",
           "PostgresWalletTransferStore re-read of an unchanged observation",
           "PostgresWalletTransferStore UTC shop window",

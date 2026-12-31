@@ -2199,9 +2199,15 @@ export interface UnattributedIndexedReceipt {
   receipt: Record<string, unknown>;
 }
 
-/** Outcome of POST /messages/:id/invoice after auth. */
+/**
+ * Outcome of one invoice attempt after auth. `replaced_bill_unpaid` is no
+ * attempt: the repayment routes store it when an expired repayment bill for a
+ * wallet its giver has replaced is known to be unpaid, so that it is not asked
+ * about again.
+ */
 export type MessageInvoiceResult =
   | 'ok'
+  | 'replaced_bill_unpaid'
   | 'noZap'
   | 'not_zap'
   | 'unreachable'

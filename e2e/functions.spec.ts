@@ -3598,6 +3598,7 @@ test('Function: ownerFundingStatus — GET /me reads none and POST /funding/with
     dailyPayoutStoppedNotice: false,
     shopPaymentDue: false,
     shopPaymentSats: null,
+    shopPaymentPendingSats: null,
     shopPaymentRequiredSats: null,
     payoutToday: { state: 'blocked', reason: 'admission' },
   });
@@ -5419,6 +5420,7 @@ test('Function: dailyShopSatsRequired — a trial member without a stored spot o
     status: 'trial',
     shopPaymentDue: true,
     shopPaymentSats: 0,
+    shopPaymentPendingSats: 0,
     shopPaymentRequiredSats: null,
     payoutToday: { state: 'blocked', reason: 'wallet' },
   });
@@ -5433,6 +5435,7 @@ test('Function: dailyShopSatsRequiredForGrant — the trial default amount has n
   expect(((await me.json()) as { funding: unknown }).funding).toMatchObject({
     status: 'trial',
     shopPaymentSats: 0,
+    shopPaymentPendingSats: 0,
     shopPaymentRequiredSats: null,
   });
 });
