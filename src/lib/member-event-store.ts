@@ -191,7 +191,8 @@ export class PostgresMemberEventStore implements MemberEventStore {
     const values: string[] = [];
     const params: unknown[] = [];
     let index = 0;
-    for (const row of rows) {
+    // One order for every statement: two overlapping batches cannot wait for each other's ids.
+    for (const row of [...rows].sort((a, b) => a.id.localeCompare(b.id))) {
       const base = index * 7;
       index += 1;
       values.push(

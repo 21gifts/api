@@ -4889,7 +4889,7 @@ A missing pin and an empty label tell the caller the same thing. The create and 
 
 ## Function: PostgresMemberEventStore
 
-- **Purpose:** Postgres `member_event` store. `appendMany` writes all rows in one multi-row `INSERT … ON CONFLICT (id) DO NOTHING` (props as `jsonb`), so a row whose id is already stored is skipped, also inside one call; an empty array runs nothing. `listForAccount` reads one account newest-first with `LIMIT`, maps `Date` or string timestamps, and keeps only scalar or `null` prop values (unparseable props become `{}`).
+- **Purpose:** Postgres `member_event` store. `appendMany` writes all rows in one multi-row `INSERT … ON CONFLICT (id) DO NOTHING` (props as `jsonb`), so a row whose id is already stored is skipped, also inside one call; the rows go in by id, so two overlapping batches cannot deadlock; an empty array runs nothing. `listForAccount` reads one account newest-first with `LIMIT`, maps `Date` or string timestamps, and keeps only scalar or `null` prop values (unparseable props become `{}`).
 - **Inputs:** Constructor takes a migrated `SqlClient`.
 - **Returns / side effects:** Query failures propagate (the route answers 503). Every inserted row is logged by `trg_db_change`; a skipped row writes nothing. Needs `DATABASE_URL`; not reached on the default boot.
 - **Used by:** `openBootStores` → `createApp` → `memberEventRoutes`.

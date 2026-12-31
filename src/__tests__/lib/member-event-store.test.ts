@@ -213,6 +213,16 @@ describe('PostgresMemberEventStore', () => {
     ]);
   });
 
+  it('inserts by id, whatever the order of the batch, so overlapping batches cannot deadlock', async () => {
+    const sql = new MockSql();
+    const batch = [row({ id: 'b' }), row({ id: 'a', path: '/first' }), row({ id: 'a' })];
+    await new PostgresMemberEventStore(sql).appendMany(batch);
+    const params = sql.executes[0]?.params ?? [];
+    expect([params[0], params[7], params[14]]).toEqual(['a', 'a', 'b']);
+    expect(params[4]).toBe('/first');
+    expect(batch.map((item) => item.id)).toEqual(['b', 'a', 'a']);
+  });
+
   it('listForAccount maps driver values and keeps only scalar or null props', async () => {
     const sql = new MockSql();
     sql.nextRows = [
