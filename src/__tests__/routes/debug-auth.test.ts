@@ -10,6 +10,7 @@ import {
   type MockInstance,
 } from 'vitest';
 import { InMemoryApiLogStore } from '@/lib/api-log';
+import { resolveTrustedProxies } from '@/lib/client-address';
 import { IpRateLimiter } from '@/lib/ip-rate-limit';
 import { OperatorLogin } from '@/lib/operator-login';
 import { InMemoryOperatorLoginStore } from '@/lib/operator-login-store';
@@ -29,6 +30,7 @@ import {
 } from '@/__tests__/helpers/ssh-operator-keys';
 
 const NS = '21gifts-debug-dev';
+const TRUSTED = resolveTrustedProxies({});
 /** Value the removed static operator token used to have; it opens nothing now. */
 const OLD_STATIC_TOKEN = 'static-operator-token';
 const ring = new TestKeyring();
@@ -167,7 +169,7 @@ describe('debugAuthRoutes', () => {
     });
     return new Hono().route(
       '/debug/auth',
-      debugAuthRoutes({ operatorLogin, now: Date.now, ...overrides }),
+      debugAuthRoutes({ operatorLogin, now: Date.now, trustedProxies: TRUSTED, ...overrides }),
     );
   }
 
@@ -188,6 +190,7 @@ describe('debugAuthRoutes', () => {
     const off = new Hono().route(
       '/debug/auth',
       debugAuthRoutes({
+        trustedProxies: TRUSTED,
         operatorLogin: new OperatorLogin({
           signers: null,
           store: new InMemoryOperatorLoginStore(),
@@ -217,6 +220,7 @@ describe('debugAuthRoutes', () => {
     const off = new Hono().route(
       '/debug/auth',
       debugAuthRoutes({
+        trustedProxies: TRUSTED,
         operatorLogin: new OperatorLogin({
           signers: null,
           store: new InMemoryOperatorLoginStore(),

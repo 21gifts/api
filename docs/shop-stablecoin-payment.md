@@ -601,7 +601,7 @@ a charge, the route list, mint, and quotes run outside it. The payer's creation
 skips the route list and quotes; its offers fill runs them after the insert, in
 the background. No Orchestra call is awaited while the lock is held. Order 7
 runs only there, once per creation. `IpRateLimiter.allow` records every allowed
-call with a non-null key. The shop creation counters call it with `'api'` and the
+call. The shop creation counters call it with `'api'` and the
 account id, so every creation they allow is recorded.
 The api-wide counter is asked first, and the account counter only when
 it allows, so a refusal by the account counter leaves one extra hit on the
@@ -983,8 +983,8 @@ open amount: OpenCryptoPay needs a details callback that answers
 by replacing the `cb` path segment with `tx`, which the existing path
 cannot give. CORS `*`, methods `GET, OPTIONS`,
 `Cache-Control: no-store`, 120 requests per minute per client address.
-The client address is `readClientRequestMeta(headers).clientIp`
-(`src/lib/request-meta.ts`), as the pay link's limiter uses it; the
+The client address is the key of `clientRateLimitKey`
+(`src/lib/client-address.ts`), as the pay link's limiter uses it; the
 proof and wait routes key their limits the same way. Over that limit it
 answers **503**, reason `Too many requests`, as the
 proof route does, because Tether 1.11.0 reads a 400 or 404 here as a

@@ -1142,8 +1142,16 @@ session; the wallet sends signature data in the body or
 `x-breez-signature` / `x-breez-timestamp` headers. Rate limit
 30/min/client. Body cap 1 MB (1 048 576 bytes); a
 larger body gets 413 `{ "error": "Request body is too large" }` and the
-upstream is not contacted. A request without a validated
-`cf-connecting-ip` is not counted by the per-address limits.
+upstream is not contacted.
+
+**Client address of every per-address limit** (the LNURL forwards, the
+shop payment routes, the wallet pay request, social recovery, and the operator
+login): the address in `cf-connecting-ip` counts only when the transport
+peer of the request is a trusted proxy (`TRUSTED_PROXY_CIDRS`; unset or blank →
+loopback and the private ranges, `none` → no peer). From any other peer the
+header is ignored and the peer's own address counts, as it does when a trusted
+proxy sends no valid address. An IPv6 address counts as its /64 network.
+Requests whose peer is unknown share one count.
 
 **Gate** (fail → 404 `{ "error": "Not found" }`, upstream not contacted):
 `normalizeSparkPubkey(:pubkey)` not null; body is a JSON object with

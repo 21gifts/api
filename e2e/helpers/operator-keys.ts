@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -150,6 +151,17 @@ export function registerOperatorBaseURL(request: APIRequestContext, baseURL: str
   }
 }
 
+/**
+ * A client address of its own as the proxy in front of the api names it, so
+ * the per-address limits of tests on one server do not share a bucket.
+ *
+ * @returns `cf-connecting-ip` with a random IPv6 address (each in another /64).
+ */
+export function ownClientAddress(): { 'cf-connecting-ip': string } {
+  const [a, b] = randomBytes(4).toString('hex').match(/.{4}/g) ?? [];
+  return { 'cf-connecting-ip': `2001:db8:${a}:${b}::1` };
+}
+
 async function logIn(
   request: APIRequestContext,
   baseURL: string,
@@ -157,10 +169,14 @@ async function logIn(
 ): Promise<{ headers: E2eOperatorHeaders; expiresAt: number }> {
   const keys = e2eOperatorKeys();
   const keyPath = { read: keys.readKey, write: keys.writeKey, admin: keys.adminKey }[level];
-  const issued = await request.get(new URL('/debug/auth/challenge', baseURL).toString());
+  const headers = ownClientAddress();
+  const issued = await request.get(new URL('/debug/auth/challenge', baseURL).toString(), {
+    headers,
+  });
   expect(issued.status(), 'GET /debug/auth/challenge').toBe(200);
   const { challenge } = (await issued.json()) as { challenge: string };
   const login = await request.post(new URL('/debug/auth', baseURL).toString(), {
+    headers,
     data: { challenge, signature: e2eSign(keyPath, challenge) },
   });
   expect(login.status(), `POST /debug/auth (${level})`).toBe(200);

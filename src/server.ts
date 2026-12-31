@@ -45,6 +45,7 @@ import { debugDiagnosticsRoutes } from '@/routes/debug-diagnostics';
 import { diagnosticsRoutes } from '@/routes/diagnostics';
 import { debugDbRoutes } from '@/routes/debug-db';
 import { debugWalletRoutes } from '@/routes/debug-wallet';
+import { resolveTrustedProxies } from '@/lib/client-address';
 import type { DebugDbStore } from '@/lib/debug-db';
 import { debugAuthRoutes } from '@/routes/debug-auth';
 import { OperatorLogin } from '@/lib/operator-login';
@@ -585,6 +586,7 @@ function debugList(store: object, limit: number): Promise<unknown[]> {
  * @throws {@link Error}
  * When `LOGINS_OPEN_DEFAULT` is set to a value other than `open` or `closed`,
  * `RECOVERY_SHARE_REQUIRED_FROM` to anything but an ISO date,
+ * `TRUSTED_PROXY_CIDRS` to anything but `none` or a list of CIDR ranges,
  * `PAYOUT_SIGNER` to anything but `fond` (unset or blank is allowed;
  * `spend` throws too) unless both `payoutSigner` and `spendPing` are
  * injected, or, on a local test boot
@@ -619,6 +621,7 @@ export function createApp(deps: AppDeps = {}): Hono {
   });
   const requiredAppBuild = resolveRequiredAppBuild(env);
   const recoveryShareRequiredFrom = resolveRecoveryShareRequiredFrom(env);
+  const trustedProxies = resolveTrustedProxies(env);
   const invoiceRateCaps =
     deps.invoiceRateCaps === undefined ? resolveTestInvoiceRateCaps(env) : deps.invoiceRateCaps;
   if (invoiceRateCaps !== null) {
@@ -884,6 +887,7 @@ export function createApp(deps: AppDeps = {}): Hono {
     '/.well-known',
     wellKnownRoutes({
       auth: store,
+      trustedProxies,
       env,
       fetchImpl,
       posStore,
@@ -901,6 +905,7 @@ export function createApp(deps: AppDeps = {}): Hono {
         config: lnurlServer,
         fetchImpl,
         now,
+        trustedProxies,
         posStore,
         ...shopDeps,
       }),
@@ -924,6 +929,7 @@ export function createApp(deps: AppDeps = {}): Hono {
     authRoutes({
       store,
       now,
+      trustedProxies,
       allowedOrigins,
       webAuthnRpId,
       webAuthnRpName,
@@ -1024,7 +1030,7 @@ export function createApp(deps: AppDeps = {}): Hono {
       ...(deps.mergeDb === undefined ? {} : { mergeDb: deps.mergeDb }),
     }),
   );
-  app.route('/debug/auth', debugAuthRoutes({ operatorLogin, now }));
+  app.route('/debug/auth', debugAuthRoutes({ operatorLogin, now, trustedProxies }));
   app.route('/debug', debugLoginsRoutes({ authStore: store, loginGate, now, operatorLogin }));
   app.route('/debug/contacts', debugContactsRoutes({ store: contactStore, operatorLogin }));
   app.route('/debug/api-log', debugApiLogRoutes({ store: apiLogStore, operatorLogin }));
