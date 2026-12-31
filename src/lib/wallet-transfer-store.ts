@@ -3,6 +3,7 @@
 import type { SqlClient } from '@/lib/auth/sql';
 import { utcDayKey } from '@/lib/funding';
 import { postgresTextArrayLiteral } from '@/lib/postgres-text-array';
+import type { WalletStore } from '@/lib/wallet-store';
 
 /** Direction as seen from the wallet that granted the viewer key. */
 export type WalletTransferDirection = 'in' | 'out';
@@ -182,6 +183,55 @@ export interface ObservedCounterpartyStore {
     accountId: string,
     keys: readonly { id: string; direction: WalletTransferDirection }[],
   ): Promise<Map<string, string[]>>;
+}
+
+/** One completed payment of a wallet that the server saw at the source and the wallet has not reported. */
+export interface ObservedPayment {
+  /** Spark transfer id, the payment id the wallet will report. */
+  id: string;
+  direction: WalletTransferDirection;
+  /** Amount in whole sats, as the server observed it. */
+  amountSats: number;
+  /** Operator creation time in whole seconds, the precision of a wallet report. */
+  paidAt: Date;
+  sparkInvoice: string | null;
+}
+
+/** Part of the observed payments to read, newest first. */
+export interface ObservedPaymentWindow {
+  /** Only rows strictly after this keyset position. */
+  after?: { paidAt: Date; paymentId: string } | undefined;
+  /** Only rows created at or after this time. */
+  since?: Date | undefined;
+  /** Only rows created at exactly this time. */
+  paidAt?: Date | undefined;
+  /** Only the row of this payment. */
+  paymentId?: string | undefined;
+}
+
+/** Read port over completed payments the source knows and no wallet report brought yet. */
+export interface ObservedPaymentStore {
+  /**
+   * List completed payments of one wallet without a completed report of the
+   * account for the same id and direction, by creation time then id, newest
+   * first. Plain Spark transfers count in both directions, Lightning only
+   * incoming: the leaves of an outgoing Lightning payment include its fee, and
+   * only the wallet that sent it knows the paid amount. Other operator types
+   * are no payments.
+   *
+   * @param accountId - Account of the wallet.
+   * @param walletPubkey - Wallet identity key.
+   * @param limit - Maximum rows.
+   * @param window - Optional bounds.
+   * @returns Caller-owned rows.
+   * @throws Propagates storage failures.
+   */
+  listObservedPayments(
+    accountId: string,
+    walletPubkey: string,
+    limit: number,
+    window?: ObservedPaymentWindow,
+  ): Promise<ObservedPayment[]>;
 }
 
 /** How a till receipt reached the wallet: over Lightning through the SSP, or as a plain Spark transfer. */
@@ -375,6 +425,23 @@ function selectTillReceipts(
     .slice(0, query.limit);
 }
 
+/**
+ * Order of a payment list: by time then id in byte order (`COLLATE "C"`), newest first.
+ *
+ * @param left - One payment.
+ * @param right - Another payment.
+ * @returns Below 0 when `left` stands first, above 0 when `right` does, 0 for the same position.
+ */
+export function newestFirst(
+  left: { paidAt: Date; id: string },
+  right: { paidAt: Date; id: string },
+): number {
+  return (
+    right.paidAt.getTime() - left.paidAt.getTime() ||
+    Buffer.compare(Buffer.from(right.id, 'utf8'), Buffer.from(left.id, 'utf8'))
+  );
+}
+
 function dateCopy(value: Date | null): Date | null {
   return value === null ? null : new Date(value.getTime());
 }
@@ -447,7 +514,7 @@ function transferObservationIsOlder(
 
 /** Process-local adapter used by database-free boots and tests. */
 export class InMemoryWalletTransferStore
-  implements WalletTransferStore, ObservedCounterpartyStore, TillReceiptStore
+  implements WalletTransferStore, ObservedCounterpartyStore, ObservedPaymentStore, TillReceiptStore
 {
   readonly #rows = new Map<string, WalletTransferRecord>();
   readonly #tokens = new Map<string, WalletTokenTransactionRecord>();
@@ -457,12 +524,14 @@ export class InMemoryWalletTransferStore
   readonly #previousAccountForPubkey: (pubkey: string) => Promise<string | null>;
   readonly #isShop: (accountId: string) => Promise<boolean>;
   readonly #tillContext: (accountId: string) => Promise<TillReceiptContext>;
+  readonly #completedReports: WalletStore['findCompletedPayments'];
 
   /**
    * Create an in-memory transfer store.
    *
    * @param options - Optional wallets, verified-current and previous-key resolvers,
-   *   shop predicate, and till receipt context (default: no own keys, charges, or reports).
+   *   shop predicate, till receipt context (default: no own keys, charges, or reports), and
+   *   the lookup of completed wallet reports (default: none).
    */
   constructor(
     options: {
@@ -471,6 +540,7 @@ export class InMemoryWalletTransferStore
       previousAccountForPubkey?: (pubkey: string) => Promise<string | null>;
       isShop?: (accountId: string) => Promise<boolean>;
       tillContext?: (accountId: string) => Promise<TillReceiptContext>;
+      completedReports?: WalletStore['findCompletedPayments'];
     } = {},
   ) {
     this.#wallets = (options.wallets ?? []).map((wallet) => ({ ...wallet }));
@@ -480,6 +550,7 @@ export class InMemoryWalletTransferStore
       options.previousAccountForPubkey ?? (() => Promise.resolve(null));
     this.#isShop = options.isShop ?? (() => Promise.resolve(false));
     this.#tillContext = options.tillContext ?? (() => Promise.resolve(NO_TILL_CONTEXT));
+    this.#completedReports = options.completedReports ?? (() => Promise.resolve(new Set()));
   }
 
   listWallets(): Promise<WalletTransferWallet[]> {
@@ -692,6 +763,52 @@ export class InMemoryWalletTransferStore
     return result;
   }
 
+  async listObservedPayments(
+    accountId: string,
+    walletPubkey: string,
+    limit: number,
+    window: ObservedPaymentWindow = {},
+  ): Promise<ObservedPayment[]> {
+    const { after, since, paidAt, paymentId } = window;
+    const payments: ObservedPayment[] = [];
+    for (const row of this.#rows.values()) {
+      if (
+        row.accountId !== accountId ||
+        row.walletPubkey !== walletPubkey ||
+        row.status !== 'completed' ||
+        !(row.type === 'transfer' || (row.type === 'preimage_swap' && row.direction === 'in')) ||
+        row.transferCreatedAt === null
+      ) {
+        continue;
+      }
+      const at = Math.floor(row.transferCreatedAt.getTime() / 1000) * 1000;
+      if (
+        (paymentId !== undefined && row.transferId !== paymentId) ||
+        (since !== undefined && at < since.getTime()) ||
+        (paidAt !== undefined && at !== paidAt.getTime()) ||
+        (after !== undefined &&
+          newestFirst(
+            { paidAt: new Date(at), id: row.transferId },
+            { paidAt: after.paidAt, id: after.paymentId },
+          ) <= 0)
+      ) {
+        continue;
+      }
+      payments.push({
+        id: row.transferId,
+        direction: row.direction,
+        amountSats: row.amountSats,
+        paidAt: new Date(at),
+        sparkInvoice: row.sparkInvoice,
+      });
+    }
+    const reported = await this.#completedReports(accountId, payments);
+    return payments
+      .filter((payment) => !reported.has(payment.id))
+      .sort(newestFirst)
+      .slice(0, limit);
+  }
+
   async listTillReceipts(query: TillReceiptQuery): Promise<TillReceipt[]> {
     const context = await this.#tillContext(query.accountId);
     return selectTillReceipts([...this.#rows.values()], context, query);
@@ -883,7 +1000,7 @@ function recordFromSql(
 
 /** Durable Postgres adapter for viewer-sourced wallet transfers. */
 export class PostgresWalletTransferStore
-  implements WalletTransferStore, ObservedCounterpartyStore, TillReceiptStore
+  implements WalletTransferStore, ObservedCounterpartyStore, ObservedPaymentStore, TillReceiptStore
 {
   /**
    * Create a durable transfer store.
@@ -1200,6 +1317,64 @@ export class PostgresWalletTransferStore
     }
     return result;
   }
+
+  async listObservedPayments(
+    accountId: string,
+    walletPubkey: string,
+    limit: number,
+    window: ObservedPaymentWindow = {},
+  ): Promise<ObservedPayment[]> {
+    const params: unknown[] = [accountId, walletPubkey, limit];
+    let bounds = '';
+    if (window.after !== undefined) {
+      params.push(window.after.paidAt, window.after.paymentId);
+      bounds += ` AND (date_trunc('second', t.transfer_created_at) < $4 OR (date_trunc('second', t.transfer_created_at) = $4 AND t.transfer_id COLLATE "C" < $5))`;
+    }
+    if (window.since !== undefined) {
+      params.push(window.since);
+      bounds += ` AND date_trunc('second', t.transfer_created_at) >= $${params.length}`;
+    }
+    if (window.paidAt !== undefined) {
+      params.push(window.paidAt);
+      bounds += ` AND date_trunc('second', t.transfer_created_at) = $${params.length}`;
+    }
+    if (window.paymentId !== undefined) {
+      params.push(window.paymentId);
+      bounds += ` AND t.transfer_id = $${params.length}`;
+    }
+    const rows = await this.sql.query<{
+      transfer_id: string;
+      direction: WalletTransferDirection;
+      amount_sats: number | string | bigint;
+      paid_at: Date | string;
+      spark_invoice: string | null;
+    }>(
+      `SELECT t.transfer_id, t.direction, t.amount_sats,
+              date_trunc('second', t.transfer_created_at) AS paid_at, t.spark_invoice
+       FROM wallet_transfer AS t
+       WHERE t.account_id = $1
+         AND t.wallet_pubkey = $2
+         AND t.status = 'completed'
+         AND (t.type = 'transfer' OR (t.type = 'preimage_swap' AND t.direction = 'in'))
+         AND t.transfer_created_at IS NOT NULL${bounds}
+         AND NOT EXISTS (
+           SELECT 1 FROM wallet_payment AS p
+           WHERE p.account_id = t.account_id AND p.payment_id = t.transfer_id
+             AND p.direction = t.direction AND p.status = 'completed'
+         )
+       ORDER BY paid_at DESC, t.transfer_id COLLATE "C" DESC
+       LIMIT $3`,
+      params,
+    );
+    return rows.map((row) => ({
+      id: row.transfer_id,
+      direction: row.direction,
+      amountSats: Number(row.amount_sats),
+      paidAt: new Date(row.paid_at),
+      sparkInvoice: row.spark_invoice,
+    }));
+  }
+
   async listTillReceipts(query: TillReceiptQuery): Promise<TillReceipt[]> {
     const rows = await this.sql.query<{
       id: string;

@@ -4,7 +4,8 @@
  *
  *   response-time <when> <duration>ms <status> <METHOD> <pattern of the route>
  *
- * The time runs from sending the request until its whole answer is read.
+ * The time runs from sending the request until its whole answer is read, or
+ * until the first bytes of a stream of events, which has no end.
  * `scripts/response-times/measure.mjs` runs this file in its container.
  */
 import { SQL } from 'bun';
@@ -27,6 +28,8 @@ export interface Input {
   json?: unknown;
   /** Body, sent as it is. */
   body?: string | Uint8Array<ArrayBuffer> | FormData;
+  /** The answer is a stream of events: only its first bytes are read. */
+  stream?: true;
 }
 
 /** An answer; `json` is undefined when the body is no JSON. */
@@ -73,7 +76,14 @@ export class Session {
       redirect: 'manual',
       ...(body === undefined ? {} : { body }),
     });
-    const answer = Buffer.from(await response.arrayBuffer()).toString('utf8');
+    let answer: string;
+    if (input.stream === true && response.ok) {
+      const reader = response.body!.getReader();
+      answer = Buffer.from((await reader.read()).value ?? []).toString('utf8');
+      void reader.cancel();
+    } else {
+      answer = Buffer.from(await response.arrayBuffer()).toString('utf8');
+    }
     const ms = performance.now() - start;
     const { status } = response;
     process.stdout.write(`response-time ${when} ${ms.toFixed(3)}ms ${status} ${endpoint}\n`);

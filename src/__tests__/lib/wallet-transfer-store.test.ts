@@ -1350,3 +1350,133 @@ describe('PostgresWalletTransferStore.listTillReceipts', () => {
     expect(text).toContain("bool_or(type = 'preimage_swap') AS lightning");
   });
 });
+
+describe('listObservedPayments', () => {
+  const at = (time: string): Date => new Date(`2026-11-12T${time}Z`);
+
+  async function seeded(reported: string[] = []): Promise<InMemoryWalletTransferStore> {
+    const store = new InMemoryWalletTransferStore({
+      completedReports: async (_accountId, keys) =>
+        new Set(keys.map((key) => key.id).filter((id) => reported.includes(id))),
+    });
+    const done = { status: 'completed' } as const;
+    for (const partial of [
+      { ...done, transferId: 'a', transferCreatedAt: at('08:00:00.900') },
+      { ...done, transferId: 'b', transferCreatedAt: at('08:00:00.100'), direction: 'in' },
+      { ...done, transferId: 'c', transferCreatedAt: at('09:00:00.000'), sparkInvoice: 'spark1c' },
+      { ...done, transferId: 'swap-in', type: 'preimage_swap', direction: 'in' },
+      { ...done, transferId: 'swap-out', type: 'preimage_swap' },
+      { ...done, transferId: 'exit', type: 'cooperative_exit' },
+      { ...done, transferId: 'timeless', transferCreatedAt: null },
+      { ...done, transferId: 'other-account', accountId: 'other' },
+      { ...done, transferId: 'other-wallet', walletPubkey: MEMBER },
+      { transferId: 'pending' },
+    ] satisfies Partial<WalletTransferRecord>[]) {
+      await store.upsertTransfer(
+        row({ transferCreatedAt: at('07:00:00.000'), ...partial } as Partial<WalletTransferRecord>),
+      );
+    }
+    return store;
+  }
+
+  it('lists completed unreported payments of one wallet newest first', async () => {
+    const store = await seeded();
+    await expect(store.listObservedPayments('account', OWNER, 10)).resolves.toEqual([
+      {
+        id: 'c',
+        direction: 'out',
+        amountSats: 21,
+        paidAt: at('09:00:00.000'),
+        sparkInvoice: 'spark1c',
+      },
+      { id: 'b', direction: 'in', amountSats: 21, paidAt: at('08:00:00.000'), sparkInvoice: null },
+      { id: 'a', direction: 'out', amountSats: 21, paidAt: at('08:00:00.000'), sparkInvoice: null },
+      {
+        id: 'swap-in',
+        direction: 'in',
+        amountSats: 21,
+        paidAt: at('07:00:00.000'),
+        sparkInvoice: null,
+      },
+    ]);
+  });
+
+  it('leaves out reported payments and keeps the bounds', async () => {
+    const store = await seeded(['c']);
+    const ids = async (
+      limit: number,
+      window?: Parameters<InMemoryWalletTransferStore['listObservedPayments']>[3],
+    ): Promise<string[]> =>
+      (await store.listObservedPayments('account', OWNER, limit, window)).map((entry) => entry.id);
+    expect(await ids(2)).toEqual(['b', 'a']);
+    expect(await ids(9, { since: at('08:00:00.000') })).toEqual(['b', 'a']);
+    expect(await ids(9, { paidAt: at('07:00:00.000') })).toEqual(['swap-in']);
+    expect(await ids(9, { paymentId: 'a' })).toEqual(['a']);
+    // A reported payment and one that is not completed.
+    expect(await ids(9, { paymentId: 'c' })).toEqual([]);
+    expect(await ids(9, { paymentId: 'pending' })).toEqual([]);
+    expect(await ids(9, { after: { paidAt: at('08:00:00.000'), paymentId: 'b' } })).toEqual([
+      'a',
+      'swap-in',
+    ]);
+  });
+
+  it('treats every payment as unreported without a report lookup', async () => {
+    const store = new InMemoryWalletTransferStore();
+    await store.upsertTransfer(row({ status: 'completed' }));
+    await expect(store.listObservedPayments('account', OWNER, 1)).resolves.toHaveLength(1);
+  });
+
+  it('runs one bound query in Postgres and maps rows', async () => {
+    const query = vi.fn(async (): Promise<unknown[]> => [
+      {
+        transfer_id: 'b',
+        direction: 'in',
+        amount_sats: '2100',
+        paid_at: '2026-11-12T10:00:00.000Z',
+        spark_invoice: null,
+      },
+    ]);
+    const store = new PostgresWalletTransferStore({
+      query,
+      execute: vi.fn(async () => undefined),
+    } as unknown as SqlClient);
+    const found = await store.listObservedPayments('account', OWNER, 5, {
+      after: { paidAt: at('11:00:00.000'), paymentId: 'z' },
+      since: at('01:00:00.000'),
+      paidAt: at('10:00:00.000'),
+      paymentId: 'b',
+    });
+    expect(found).toEqual([
+      {
+        id: 'b',
+        direction: 'in',
+        amountSats: 2100,
+        paidAt: at('10:00:00.000'),
+        sparkInvoice: null,
+      },
+    ]);
+    const [text, params] = query.mock.calls[0] as unknown as [string, unknown[]];
+    expect(params).toEqual([
+      'account',
+      OWNER,
+      5,
+      at('11:00:00.000'),
+      'z',
+      at('01:00:00.000'),
+      at('10:00:00.000'),
+      'b',
+    ]);
+    expect(text).toContain('AND t.transfer_id = $8');
+    expect(text).toContain('t.transfer_id COLLATE "C" < $5');
+    expect(text).toContain("date_trunc('second', t.transfer_created_at) >= $6");
+    expect(text).toContain("date_trunc('second', t.transfer_created_at) = $7");
+    expect(text).toContain('LIMIT $3');
+    await store.listObservedPayments('account', OWNER, 1);
+    expect((query.mock.calls[1] as unknown as [string, unknown[]])[1]).toEqual([
+      'account',
+      OWNER,
+      1,
+    ]);
+  });
+});
