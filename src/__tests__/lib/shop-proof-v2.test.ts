@@ -20,9 +20,12 @@ import {
   SHOP_V2_PROOF_WINDOW_MS,
   SHOP_V2_SPARK_REREAD_MS,
   SHOP_V2_SPARK_REST_MS,
+  handleShopProofV2,
   rereadShopSparkProofs,
   shopSparkTransferSeen,
 } from '@/lib/shop-proof-v2';
+import { viewerShopSpark } from '@/lib/shop-spark';
+import type { SparkViewer } from '@/lib/spark-viewer';
 import {
   ACCOUNT_ID,
   OFFER_USDT,
@@ -45,9 +48,11 @@ import {
   userOpReceiptJson,
 } from '@/__tests__/helpers/shop-proof-fixture';
 import {
+  CLIENT,
   OTHER_CLIENT,
   OTHER_SCAN_QUOTE,
   SCAN_QUOTE,
+  SHOP,
   TRANSFER,
   TRANSFER_2,
   callback,
@@ -1478,6 +1483,47 @@ describe('Spark transfers that arrive without a request', () => {
     expect(h.findAll).toHaveBeenCalledTimes(1);
     expect(h.findAll.mock.calls[0]?.[1]).toHaveLength(11);
     expect(await stored(h)).toMatchObject({ status: 'paid', paidBy: 'spark' });
+  });
+
+  it('gives a seen transfer its event stream while one client reports invented ones at fifty shops', async () => {
+    fakeTimers();
+    const h = v2Harness();
+    const followed: string[] = [];
+    const viewer = {
+      watchTransfers: ({ walletPubkey }: { walletPubkey: string }) => {
+        followed.push(walletPubkey);
+        return new Promise<void>(() => undefined);
+      },
+    } as unknown as SparkViewer;
+    const { watch, unwatch } = viewerShopSpark({ viewer, now: () => h.clock.now });
+    const v2 = new ShopPaymentsV2(h.shop, { ...h.v2.spark, watch, unwatch });
+    const wallet = (n: number): string => `02${n.toString(16).padStart(64, '0')}`;
+    const report = async (n: number, transferId: string, client: string): Promise<void> => {
+      const paymentId = uid(0x1000 + n);
+      const accountId = uid(0x1100 + n);
+      await open(h, {
+        id: paymentId,
+        accountId,
+        paymentHash: n.toString(16).padStart(64, '0'),
+        v2QuoteKey: uid(0x1200 + n),
+        walletPubkey: wallet(n),
+      });
+      const quote = await moreDetails(h, { id: uid(0x1300 + n), paymentId, closedAt: null });
+      const asked = query(spark(quote, transferId));
+      const response = await handleShopProofV2(v2, { ...SHOP, id: accountId }, asked, false, client);
+      expect(response?.status).toBe(503);
+    };
+    h.clock.now = T0 + 10_000;
+    for (let n = 0; n < 50; n += 1) {
+      await report(n, invented(n), CLIENT);
+    }
+    sendSpark(h, { state: 'settling' });
+    await report(50, TRANSFER, OTHER_CLIENT);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(followed).toContain(wallet(50));
+    expect(events()).not.toContain('shop.defect.spark_watch_full');
+    // The invented reports of one client hold five places, not all of them.
+    expect(followed).toHaveLength(6);
   });
 
   it('reads the wallets of at most four payments in one run and the rest in the next', async () => {
