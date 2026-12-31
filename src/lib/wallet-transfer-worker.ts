@@ -67,6 +67,13 @@ export interface WalletTransferWorkerDeps {
   onTransfers?: (accountId: string, transferIds: readonly string[], isPass: boolean) => void;
 }
 
+/**
+ * Why a wallet is read: the periodic pass, an event (`readNow`), or a visitor
+ * (`compareNow`). Anybody can ask for a comparison, so it stores a balance only
+ * when it found a change.
+ */
+type WalletReadReason = 'pass' | 'event' | 'comparison';
+
 /** What one wallet read changed. */
 interface WalletReadChanges {
   inserted: number;
@@ -403,6 +410,7 @@ async function syncWallet(
   deps: WalletTransferWorkerDeps,
   wallet: WalletTransferWallet,
   changes: WalletReadChanges,
+  reason: WalletReadReason,
 ): Promise<void> {
   const { viewer, reader } = await viewerOf(deps, wallet);
   // Any transfer, token transaction, or balance above 0 this read returned.
@@ -575,14 +583,16 @@ async function syncWallet(
     throw walletUnreadable(wallet);
   }
   const observedAt = new Date(deps.now());
-  await deps.balances.recordBalance({
-    id: crypto.randomUUID(),
-    accountId: wallet.accountId,
-    walletPubkey: wallet.sparkPubkey,
-    balanceSats: balance,
-    syncedAt: observedAt,
-    receivedAt: observedAt,
-  });
+  if (reason !== 'comparison' || changes.transferIds.length > 0) {
+    await deps.balances.recordBalance({
+      id: crypto.randomUUID(),
+      accountId: wallet.accountId,
+      walletPubkey: wallet.sparkPubkey,
+      balanceSats: balance,
+      syncedAt: observedAt,
+      receivedAt: observedAt,
+    });
+  }
   if (fullScan && !unresolvedTokenInputs) {
     await deps.transfers.markFullSync(wallet.accountId, wallet.sparkPubkey, observedAt);
   }
@@ -593,18 +603,18 @@ async function syncWallet(
  *
  * @param deps - Worker collaborators.
  * @param wallet - Wallet to read.
- * @param isPass - `true` for the periodic pass, `false` for a requested read.
+ * @param reason - Who asked for the read.
  * @returns `false` when the read failed (logged as `wallet_transfer.failed`).
  */
 async function syncAndLog(
   deps: WalletTransferWorkerDeps,
   wallet: WalletTransferWallet,
-  isPass: boolean,
+  reason: WalletReadReason,
 ): Promise<boolean> {
   const changes: WalletReadChanges = { inserted: 0, updated: 0, transferIds: [] };
   let isRead = false;
   try {
-    await syncWallet(deps, wallet, changes);
+    await syncWallet(deps, wallet, changes, reason);
     if (changes.transferIds.length > 0) {
       logEvent('wallet_transfer.synced', {
         accountId: wallet.accountId,
@@ -621,7 +631,7 @@ async function syncAndLog(
   }
   // A read that failed on the way may have stored transfers before.
   if (changes.transferIds.length > 0) {
-    deps.onTransfers?.(wallet.accountId, changes.transferIds, isPass);
+    deps.onTransfers?.(wallet.accountId, changes.transferIds, reason === 'pass');
   }
   return isRead;
 }
@@ -647,7 +657,7 @@ export async function runWalletTransferTick(
           failed.set(key, false);
           return;
         }
-        if (!(await syncAndLog(deps, wallet, true))) failed.set(key, true);
+        if (!(await syncAndLog(deps, wallet, 'pass'))) failed.set(key, true);
       }),
     );
   }
@@ -671,7 +681,7 @@ export interface WalletTransferWorkerHandle {
    * Compare one wallet with the source now and wait for the result. One
    * comparison runs per wallet; callers that come while it runs share one more
    * after it, so every answer comes from a read that started after the call.
-   * Never rejects.
+   * Never rejects. It stores a balance only when it stored or changed a transfer.
    *
    * @returns `true` when the wallet was read completely; `false` when a read
    *   failed, the key is no wallet, or after `stop`.
@@ -702,7 +712,7 @@ export function startWalletTransferWorker(
     }
     if (reading.size >= WALLET_TRANSFER_CONCURRENCY) return;
     reading.add(key);
-    void readWallets(deps, key).finally(() => {
+    void readWallets(deps, key, 'event').finally(() => {
       reading.delete(key);
       if (again.delete(key)) readNow(key);
     });
@@ -712,7 +722,7 @@ export function startWalletTransferWorker(
     { running: Promise<boolean>; next?: Promise<boolean> | undefined }
   >();
   const compare = (key: string): Promise<boolean> => {
-    const running = stopped ? Promise.resolve(false) : readWallets(deps, key);
+    const running = stopped ? Promise.resolve(false) : readWallets(deps, key, 'comparison');
     comparisons.set(key, { running });
     // Runs before the follower of this comparison starts and enters itself.
     return running.finally(() => comparisons.delete(key));
@@ -771,9 +781,14 @@ export function startWalletTransferWorker(
  *
  * @param deps - Worker collaborators.
  * @param walletPubkey - Lower-case wallet identity key.
+ * @param reason - Who asked for the read.
  * @returns `true` when there is such a wallet and every read succeeded; never rejects.
  */
-async function readWallets(deps: WalletTransferWorkerDeps, walletPubkey: string): Promise<boolean> {
+async function readWallets(
+  deps: WalletTransferWorkerDeps,
+  walletPubkey: string,
+  reason: 'event' | 'comparison',
+): Promise<boolean> {
   let wallets: WalletTransferWallet[];
   try {
     wallets = (await deps.transfers.listWallets()).filter(
@@ -788,7 +803,7 @@ async function readWallets(deps: WalletTransferWorkerDeps, walletPubkey: string)
   }
   let ok = wallets.length > 0;
   for (const wallet of wallets) {
-    if (!(await syncAndLog(deps, wallet, false))) ok = false;
+    if (!(await syncAndLog(deps, wallet, reason))) ok = false;
   }
   return ok;
 }

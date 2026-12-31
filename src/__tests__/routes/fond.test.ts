@@ -3329,6 +3329,20 @@ describe('GET /fond/payments/events', () => {
     expect(paymentFeed.size).toBe(0);
   });
 
+  it('answers HEAD without a connection or a comparison', async () => {
+    const paymentFeed = new FondPaymentFeed();
+    const compareWallet = vi.fn(async () => true);
+    const { app, auth } = await makeApp({ paymentFeed, compareWallet });
+    await auth.claimSparkPubkey('fond-account', WALLET);
+    await auth.markSparkPubkeyVerified('fond-account', WALLET, FOND, 1);
+    const res = await app.request('/fond/payments/events', { method: 'HEAD' });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Content-Type')).toBe('text/event-stream; charset=utf-8');
+    expect(res.body).toBeNull();
+    expect(paymentFeed.size).toBe(0);
+    expect(compareWallet).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['the wallet is not verified', {}, false],
     ['there is no Fond account', { seedFond: false }, false],

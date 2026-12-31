@@ -795,6 +795,10 @@ export function fondRoutes(deps: FondRouteDeps): Hono {
         logEvent('fond.payments.events_unavailable');
         return c.json({ error: PAYMENTS_UNAVAILABLE }, 503, FOND_NO_STORE);
       }
+      // `HEAD` runs this handler too, and nobody would read or end its stream.
+      if (c.req.method === 'HEAD') {
+        return c.body(null, 200, EVENT_STREAM_HEADERS);
+      }
       const compare = async (): Promise<boolean> => {
         const account = await deps.authStore.getAccountByUsername(deps.fondUsername);
         const wallet =
