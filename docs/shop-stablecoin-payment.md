@@ -1599,7 +1599,7 @@ v1 case in `docs/response-times.csv`; the text asks for 100 ms.
 | `metadata`                                 | The string of the wallet's pay request at the mint, stored on the payment. The BOLT11 commits to it.                                                                                                                                                                                                                                              |
 | `requestedAmount`                          | BTC, as in v1.                                                                                                                                                                                                                                                                                                                                    |
 | Lightning                                  | Available with its amount, `minSendable`, and `maxSendable`.                                                                                                                                                                                                                                                                                      |
-| Spark                                      | Available with its amount when a stored transfer of the shop's current wallet proves that the viewer reads this wallet ([Spark](#spark)).                                                                                                                                                                                                         |
+| Spark                                      | Available with its amount when a read of the shop's current wallet returned data in the last 10 minutes ([Spark](#spark)).                                                                                                                                                                                                                        |
 | EVM methods                                | Listed without amounts. Available when stablecoins are configured, the username may have them, and `SHOP_EVM_RPC` has an endpoint for the chain.                                                                                                                                                                                                  |
 | Not available                              | The method is listed with `available` false and no assets.                                                                                                                                                                                                                                                                                        |
 | Unknown username, or no verified wallet    | `UNKNOWN_LINK`.                                                                                                                                                                                                                                                                                                                                   |
@@ -1739,10 +1739,26 @@ retired viewers exist, the per-wallet reader chooses the viewer.
 
 **Offered only when a read is proven.** The Spark SDK returns an empty list,
 not an error, for a wallet that granted the viewer no access. A payment to
-such a wallet could never be confirmed. Spark is therefore available only
-when `wallet_transfer` already holds a row the viewer returned for the
-wallet's current public key. A new shop's first payment through Spark needs
-one earlier transfer of any kind.
+such a wallet could never be confirmed. The wallet transfer worker reads
+every wallet about once a minute and asks each time for its newest stored
+transfer again. Spark is available only when such a read returned data
+(a transfer, a token transaction, or a balance) in the last 10 minutes. The
+scan makes no outside call for it: the process keeps the time of the last
+data in memory. A new shop's first payment through Spark needs one earlier
+transfer of any kind, and after a start Spark is offered from the first read
+of the wallet on.
+
+**When the viewer grant ends.** The next read returns nothing although the
+wallet had data. From then on Spark is listed with `available` `false`, its
+issued details are not repeated (`METHOD_UNAVAILABLE`), and
+`shop.alert.spark_unreadable` is logged once with the account. The other
+methods of the open payment stay. A payer who already sent the sats gets
+`PROOF_PENDING`, never a rejection, because an empty read says nothing about
+the transfer. When the shop grants the viewer again before the proof window
+ends, the next read decides the reported transfer. Otherwise the payment
+ends, `shop.spark.unseen` is logged, and the sats are in the shop's wallet,
+whose own app shows them. A read that fails is no evidence either way: the
+last data counts until it is 10 minutes old.
 
 **Which status is final.** `@buildonspark/spark-sdk` 0.15.0 lists in
 `src/services/transfer.ts`, as `SENDER_PENDING_STATUSES`, the statuses in

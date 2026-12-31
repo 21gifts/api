@@ -124,15 +124,6 @@ export interface WalletTransferStore {
   upsertTokenTransaction(row: WalletTokenTransactionRecord): Promise<void>;
   markFullSync(accountId: string, walletPubkey: string, syncedAt: Date): Promise<void>;
   /**
-   * Whether a transfer of this wallet is stored. Rows come only from the
-   * deployment viewer, so one row proves that a viewer can read the wallet.
-   *
-   * @param accountId - Wallet owner.
-   * @param walletPubkey - Lowercase wallet identity key.
-   * @returns `true` when at least one row exists.
-   */
-  hasStoredTransfer(accountId: string, walletPubkey: string): Promise<boolean>;
-  /**
    * Sum the member's qualifying shop payments in an inclusive UTC-day window.
    *
    * A payment is outgoing, `completed`, of type `transfer`, and its day
@@ -709,14 +700,6 @@ export class InMemoryWalletTransferStore
     return Promise.resolve();
   }
 
-  hasStoredTransfer(accountId: string, walletPubkey: string): Promise<boolean> {
-    return Promise.resolve(
-      [...this.#rows.values()].some(
-        (row) => row.accountId === accountId && row.walletPubkey === walletPubkey,
-      ),
-    );
-  }
-
   shopPaymentSats(accountId: string, fromUtcDay: string, toUtcDay: string): Promise<number> {
     return this.#shopSats('completed', accountId, fromUtcDay, toUtcDay);
   }
@@ -1249,16 +1232,6 @@ export class PostgresWalletTransferStore
          last_full_sync_at = EXCLUDED.last_full_sync_at`,
       [accountId, walletPubkey, syncedAt],
     );
-  }
-
-  async hasStoredTransfer(accountId: string, walletPubkey: string): Promise<boolean> {
-    const rows = await this.sql.query<{ found: boolean }>(
-      `SELECT EXISTS (
-         SELECT 1 FROM wallet_transfer WHERE account_id = $1 AND wallet_pubkey = $2
-       ) AS found`,
-      [accountId, walletPubkey],
-    );
-    return rows[0]?.found === true;
   }
 
   async shopPaymentSats(accountId: string, fromUtcDay: string, toUtcDay: string): Promise<number> {

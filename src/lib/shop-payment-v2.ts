@@ -688,7 +688,7 @@ export class ShopPaymentsV2 {
         return (
           payment.walletPubkey !== null &&
           payment.walletPubkey === account.sparkPubkey &&
-          (await this.spark.readable(account.id, payment.walletPubkey))
+          (await this.spark.readable(payment.walletPubkey))
         );
       case 'evm':
         return (
@@ -953,10 +953,11 @@ export class ShopPaymentsV2 {
     if (payment === null || choice === null) {
       return { kind: 'error', code: 'PAYMENT_NOT_PENDING' };
     }
-    // Details of a replaced wallet are not repeated either: nobody pays it any more.
+    // Spark details are repeated only while a payment to them can be confirmed:
+    // not once the shop has another wallet or the viewer cannot read this one.
     if (
       first.stored !== null &&
-      (choice.kind !== 'spark' || payment.walletPubkey === account.sparkPubkey)
+      (choice.kind !== 'spark' || (await this.#available(account, username, payment, choice)))
     ) {
       return first.stored;
     }

@@ -227,7 +227,7 @@ describe('scan', () => {
     expect(h.find).not.toHaveBeenCalled();
     expect(h.rpcCalls).toEqual([]);
     expect(h.verifyReads.calls).toBe(0);
-    expect(h.readable).toHaveBeenCalledWith(ACCOUNT_ID, WALLET_PUBKEY);
+    expect(h.readable).toHaveBeenCalledWith(WALLET_PUBKEY);
   });
 
   it('lists a method that cannot be paid with available false and no assets', async () => {
@@ -589,6 +589,28 @@ describe('callback', () => {
       await callback(h, 'Spark', 'BTC', {}, { ...SHOP, sparkPubkey: `03${'1'.repeat(64)}` }),
     ).toMatchObject({ body: { code: 'METHOD_UNAVAILABLE' } });
     expect(h.quote).not.toHaveBeenCalled();
+  });
+
+  it('stops offering and repeating Spark when the viewer grant ends, and goes on after a new one', async () => {
+    const h = v2Harness();
+    await open(h);
+    const first = await callback(h, 'Spark', 'BTC');
+    expect(first.status).toBe(200);
+    h.readable.mockResolvedValue(false);
+    const { body } = await scan(h);
+    expect((body['methods'] as unknown[])[1]).toEqual({
+      method: 'Spark',
+      available: false,
+      proofKinds: ['tx'],
+      assets: [],
+    });
+    expect(await callback(h, 'Spark', 'BTC')).toMatchObject({
+      status: 400,
+      body: { code: 'METHOD_UNAVAILABLE' },
+    });
+    expect((await callback(h, 'Lightning', 'BTC')).status).toBe(200);
+    h.readable.mockResolvedValue(true);
+    expect(await callback(h, 'Spark', 'BTC')).toEqual(first);
   });
 
   for (const row of SHOP_METHODS) {

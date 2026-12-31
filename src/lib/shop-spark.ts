@@ -4,10 +4,13 @@
  * that wallet by its ID, read through the existing Spark viewer.
  */
 
+import { logEvent } from '@/lib/log';
 import { encodeSparkAddress } from '@/lib/spark-address';
 import type { PreviousWalletReader, SparkViewer, SparkViewerTransfer } from '@/lib/spark-viewer';
-import type { WalletTransferStore } from '@/lib/wallet-transfer-store';
 import { normalizedTransfer } from '@/lib/wallet-transfer-worker';
+
+/** Data a read returned proves for this long that the viewer reads the wallet (one pass a minute). */
+const EVIDENCE_MAX_AGE_MS = 10 * 60_000;
 
 /** Transfers per page of one lookup. */
 const PAGE_SIZE = 100;
@@ -49,11 +52,20 @@ export type ShopSparkLookup =
 /** What the v2 shop payment needs of Spark. */
 export interface ShopSpark {
   /**
-   * Whether stored data proves that a deployment viewer reads this wallet. No
-   * outside call: the Spark SDK answers empty pages, not an error, for a
-   * wallet that granted no viewer, so only a transfer it returned is proof.
+   * Whether a deployment viewer read data from this wallet lately. No outside
+   * call: it answers from the last {@link walletRead}.
    */
-  readable(accountId: string, walletPubkey: string): Promise<boolean>;
+  readable(walletPubkey: string): Promise<boolean>;
+  /**
+   * The wallet transfer worker read a wallet. The Spark SDK answers empty
+   * pages, not an error, for a wallet that granted no viewer, so only a read
+   * that returned data is evidence, and an empty one ends it.
+   *
+   * @param accountId - Wallet owner, for the log.
+   * @param walletPubkey - Lowercase wallet identity key.
+   * @param hasData - Whether the read returned any data.
+   */
+  walletRead(accountId: string, walletPubkey: string, hasData: boolean): void;
   /** Read one transfer of the wallet, created after `createdAfter`, until `deadlineMs`. */
   find(
     walletPubkey: string,
@@ -80,8 +92,6 @@ export interface ViewerShopSparkDeps {
   viewer: SparkViewer;
   /** The reader that chooses a viewer per wallet while retired viewers exist, or a viewer. */
   previousWalletViewer?: SparkViewer | PreviousWalletReader | undefined;
-  /** Stored transfers the viewer returned. */
-  transfers: Pick<WalletTransferStore, 'hasStoredTransfer'>;
   /** Clock in epoch milliseconds. */
   now: () => number;
 }
@@ -89,6 +99,7 @@ export interface ViewerShopSparkDeps {
 /** Spark for an api without a viewer: never offered, never read. */
 export const NO_SHOP_SPARK: ShopSpark = {
   readable: () => Promise.resolve(false),
+  walletRead: () => undefined,
   find: () => Promise.resolve({ kind: 'unavailable' }),
   findAll: (_walletPubkey, transferIds) =>
     Promise.resolve(
@@ -114,10 +125,12 @@ function sparkTransferState(transfer: Pick<SparkViewerTransfer, 'status'>): Spar
 /**
  * {@link ShopSpark} over the deployment viewer.
  *
- * @param deps - Viewer, per-wallet reader, stored transfers, and clock.
+ * @param deps - Viewer, per-wallet reader, and clock.
  * @returns The Spark reader of the shop payment.
  */
 export function viewerShopSpark(deps: ViewerShopSparkDeps): ShopSpark {
+  /** When a read last returned data, by wallet key. */
+  const lastData = new Map<string, number>();
   const viewerOf = async (
     sparkAddress: string,
     walletPubkey: string,
@@ -207,8 +220,16 @@ export function viewerShopSpark(deps: ViewerShopSparkDeps): ShopSpark {
     return new Map(transferIds.map((id) => [id, found.get(id) ?? others]));
   };
   return {
-    readable: (accountId, walletPubkey) =>
-      deps.transfers.hasStoredTransfer(accountId, walletPubkey),
+    readable: (walletPubkey) =>
+      Promise.resolve(deps.now() - (lastData.get(walletPubkey) ?? -Infinity) < EVIDENCE_MAX_AGE_MS),
+    walletRead: (accountId, walletPubkey, hasData) => {
+      if (hasData) {
+        lastData.set(walletPubkey, deps.now());
+      } else if (lastData.delete(walletPubkey)) {
+        // The wallet had data and shows none: its viewer grant ended.
+        logEvent('shop.alert.spark_unreadable', { accountId });
+      }
+    },
     find: async (walletPubkey, transferId, createdAfter, deadlineMs) =>
       (await findAll(walletPubkey, [transferId], createdAfter, deadlineMs)).get(transferId)!,
     findAll,

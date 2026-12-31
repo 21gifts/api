@@ -52,14 +52,14 @@ const viewer: SparkViewer = {
   balance: () => Promise.resolve(0),
 };
 
-Object.assign(
-  NO_SHOP_SPARK,
-  viewerShopSpark({
-    viewer,
-    transfers: {
-      hasStoredTransfer: async (_accountId, walletPubkey) =>
-        (await transfersOf(encodeSparkAddress(walletPubkey))).some((row) => row.stored),
-    },
-    now: Date.now,
-  }),
-);
+const spark = viewerShopSpark({ viewer, now: Date.now });
+
+Object.assign(NO_SHOP_SPARK, spark, {
+  // The read of the wallet transfer worker, which this api does not run.
+  readable: async (walletPubkey: string): Promise<boolean> => {
+    const rows = await transfersOf(encodeSparkAddress(walletPubkey));
+    const hasData = rows.some((row) => row.stored);
+    spark.walletRead('', walletPubkey, hasData);
+    return spark.readable(walletPubkey);
+  },
+});

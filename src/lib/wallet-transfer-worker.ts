@@ -66,6 +66,13 @@ export interface WalletTransferWorkerDeps {
    * the read does not wait for it.
    */
   onTransfer?: (accountId: string, transferId: string, isPass: boolean) => void;
+  /**
+   * Hears after a read of a current wallet whether the read returned any
+   * data. A read asks for the newest stored transfer again, so a wallet that
+   * had one and now returns nothing no longer grants the viewer access. A
+   * failed read is not reported. It must not throw.
+   */
+  onWalletRead?: (accountId: string, walletPubkey: string, hasData: boolean) => void;
 }
 
 /** What one wallet read changed. */
@@ -403,6 +410,7 @@ async function viewerOf(
       // No viewer returned data: the 0 and empty pages are true for every viewer.
       return { viewer: deps.viewer, reader: undefined };
     }
+    if (!previous) deps.onWalletRead?.(wallet.accountId, wallet.sparkPubkey, false);
     throw walletUnreadable(wallet);
   }
   return { viewer, reader: candidate };
@@ -566,6 +574,9 @@ async function syncWallet(
 
   const balance = await timed(viewer.balance(wallet.sparkAddress));
   if (balance > 0) sawData = true;
+  if (wallet.previous !== true) {
+    deps.onWalletRead?.(wallet.accountId, wallet.sparkPubkey, sawData);
+  }
   // With retired viewers, a read that returned nothing through a viewer the
   // wallet may not (or no longer) grant never stores a 0 balance nor
   // completes a full scan: a previous wallet read through any viewer, or a

@@ -52,7 +52,6 @@ function reader(
 ): ReturnType<typeof viewerShopSpark> {
   return viewerShopSpark({
     viewer: { transfers } as SparkViewer,
-    transfers: { hasStoredTransfer: async () => true },
     now: () => NOW,
     ...over,
   });
@@ -74,7 +73,8 @@ afterEach(() => {
 
 describe('NO_SHOP_SPARK', () => {
   it('reads nothing', async () => {
-    expect(await NO_SHOP_SPARK.readable('a', WALLET_PUBKEY)).toBe(false);
+    NO_SHOP_SPARK.walletRead('account', WALLET_PUBKEY, true);
+    expect(await NO_SHOP_SPARK.readable(WALLET_PUBKEY)).toBe(false);
     expect(await NO_SHOP_SPARK.find(WALLET_PUBKEY, TRANSFER, AFTER, NOW)).toEqual({
       kind: 'unavailable',
     });
@@ -85,11 +85,38 @@ describe('NO_SHOP_SPARK', () => {
 });
 
 describe('viewerShopSpark', () => {
-  it('asks the stored transfers whether a wallet is readable', async () => {
-    const hasStoredTransfer = vi.fn(async () => false);
-    const spark = reader(page(), { transfers: { hasStoredTransfer } });
-    expect(await spark.readable('account', WALLET_PUBKEY)).toBe(false);
-    expect(hasStoredTransfer).toHaveBeenCalledWith('account', WALLET_PUBKEY);
+  it('calls a wallet readable for ten minutes after a read returned data', async () => {
+    let now = NOW;
+    const transfers = vi.fn(page());
+    const spark = reader(transfers, { now: () => now });
+    expect(await spark.readable(WALLET_PUBKEY)).toBe(false);
+    spark.walletRead('account', WALLET_PUBKEY, true);
+    expect(await spark.readable(WALLET_PUBKEY)).toBe(true);
+    expect(await spark.readable(PAYER_PUBKEY)).toBe(false);
+    now += 600_000 - 1;
+    expect(await spark.readable(WALLET_PUBKEY)).toBe(true);
+    now += 1;
+    expect(await spark.readable(WALLET_PUBKEY)).toBe(false);
+    expect(transfers).not.toHaveBeenCalled();
+  });
+
+  it('ends the evidence with the first empty read and alerts once', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const spark = reader(page());
+    spark.walletRead('account', WALLET_PUBKEY, false);
+    expect(warn).not.toHaveBeenCalled();
+    spark.walletRead('account', WALLET_PUBKEY, true);
+    spark.walletRead('account', WALLET_PUBKEY, false);
+    spark.walletRead('account', WALLET_PUBKEY, false);
+    expect(await spark.readable(WALLET_PUBKEY)).toBe(false);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(warn.mock.calls[0]![0]))).toMatchObject({
+      event: 'shop.alert.spark_unreadable',
+      accountId: 'account',
+    });
+    warn.mockRestore();
+    spark.walletRead('account', WALLET_PUBKEY, true);
+    expect(await spark.readable(WALLET_PUBKEY)).toBe(true);
   });
 
   it('finds a transfer to the wallet by its ID, without regard to case', async () => {

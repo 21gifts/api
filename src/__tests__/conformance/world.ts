@@ -305,6 +305,7 @@ export async function openWorld(pair: EvmPair, cancelIsFinal = false): Promise<C
   };
   const v2 = new ShopPaymentsV2(shop, {
     readable: async () => true,
+    walletRead: () => undefined,
     find: async (_walletPubkey, id) => lookup(id),
     findAll: async (_walletPubkey, ids) => new Map(ids.map((id) => [id, lookup(id)])),
   });

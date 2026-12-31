@@ -611,30 +611,6 @@ describe('InMemoryWalletTransferStore', () => {
   });
 });
 
-describe('hasStoredTransfer', () => {
-  it('finds a stored transfer of exactly this account and wallet', async () => {
-    const store = new InMemoryWalletTransferStore();
-    expect(await store.hasStoredTransfer('account', OWNER)).toBe(false);
-    await store.upsertTransfer(row({}));
-    expect(await store.hasStoredTransfer('account', OWNER)).toBe(true);
-    expect(await store.hasStoredTransfer('account', SHOP)).toBe(false);
-    expect(await store.hasStoredTransfer('other', OWNER)).toBe(false);
-  });
-
-  it('asks Postgres with one bound existence query', async () => {
-    const query = vi.fn(async (): Promise<unknown[]> => [{ found: true }]);
-    const sql = { query, execute: vi.fn(async () => undefined) } as unknown as SqlClient;
-    const store = new PostgresWalletTransferStore(sql);
-    expect(await store.hasStoredTransfer('account', OWNER)).toBe(true);
-    expect(query).toHaveBeenCalledWith(expect.stringContaining('SELECT EXISTS'), [
-      'account',
-      OWNER,
-    ]);
-    query.mockResolvedValueOnce([{ found: false }]);
-    expect(await store.hasStoredTransfer('account', OWNER)).toBe(false);
-  });
-});
-
 describe('InMemoryWalletTransferStore.findObservedCounterparties', () => {
   it('names only the resolved other account of the caller’s completed observed transfers', async () => {
     const PREVIOUS = `03${'e'.repeat(64)}`;

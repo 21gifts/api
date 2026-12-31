@@ -306,7 +306,6 @@ if (import.meta.main) {
       : viewerShopSpark({
           viewer: sparkViewer,
           previousWalletViewer: previousWalletSparkViewer,
-          transfers: walletTransferStore,
           now: Date.now,
         });
   // The workers' own instance: it holds no state the routes' one needs.
@@ -337,7 +336,8 @@ if (import.meta.main) {
             fxSpot: fxSpotStore,
           },
           now: Date.now,
-          onTransfer: (accountId, transferId, isPass) => {
+          onWalletRead: shopSpark.walletRead,
+          onTransfer:(accountId, transferId, isPass) => {
             if (payoutSigner === 'fond') {
               void publishWalletRead(
                 {

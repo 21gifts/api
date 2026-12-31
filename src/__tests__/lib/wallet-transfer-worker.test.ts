@@ -81,7 +81,6 @@ describe('runWalletTransferTick', () => {
       upsertTokenTransaction: vi.fn(async () => undefined),
       markFullSync: vi.fn(async () => undefined),
       shopPaymentSats: vi.fn(async () => 500),
-      hasStoredTransfer: async () => false,
       shopPaymentPendingSats: async () => 0,
       hasShopPayment: vi.fn(async () => true),
     };
@@ -311,7 +310,6 @@ describe('runWalletTransferTick', () => {
         markFullSync,
         hasShopPayment,
         shopPaymentSats,
-        hasStoredTransfer: async () => false,
         shopPaymentPendingSats: async () => 0,
       },
       balances: { recordBalance },
@@ -453,7 +451,6 @@ describe('runWalletTransferTick', () => {
         upsertTokenTransaction: noTokenWrite,
         markFullSync,
         shopPaymentSats: async () => 0,
-        hasStoredTransfer: async () => false,
         shopPaymentPendingSats: async () => 0,
         hasShopPayment: async () => false,
       },
@@ -496,7 +493,6 @@ describe('runWalletTransferTick', () => {
       upsertTokenTransaction: noTokenWrite,
       markFullSync: noFullSyncWrite,
       shopPaymentSats: async () => 0,
-      hasStoredTransfer: async () => false,
       shopPaymentPendingSats: async () => 0,
       hasShopPayment: async () => false,
     };
@@ -557,7 +553,6 @@ describe('runWalletTransferTick', () => {
       upsertTokenTransaction: noTokenWrite,
       markFullSync,
       shopPaymentSats: async () => 500,
-      hasStoredTransfer: async () => false,
       shopPaymentPendingSats: async () => 0,
       hasShopPayment: async () => true,
     };
@@ -686,7 +681,6 @@ describe('runWalletTransferTick', () => {
       upsertTokenTransaction: noTokenWrite,
       markFullSync: noFullSyncWrite,
       shopPaymentSats: async () => 500,
-      hasStoredTransfer: async () => false,
       shopPaymentPendingSats: async () => 0,
       hasShopPayment: async () => true,
     };
@@ -883,7 +877,6 @@ describe('runWalletTransferTick', () => {
       upsertTokenTransaction: noTokenWrite,
       markFullSync: noFullSyncWrite,
       shopPaymentSats: vi.fn(async () => 500),
-      hasStoredTransfer: async () => false,
       shopPaymentPendingSats: async () => 0,
       hasShopPayment: vi.fn(async () => true),
     };
@@ -986,7 +979,6 @@ describe('runWalletTransferTick', () => {
       upsertTokenTransaction: noTokenWrite,
       markFullSync: noFullSyncWrite,
       shopPaymentSats: async () => 500,
-      hasStoredTransfer: async () => false,
       shopPaymentPendingSats: async () => 0,
       hasShopPayment: async () => true,
     };
@@ -1261,7 +1253,6 @@ describe('runWalletTransferTick', () => {
       upsertTokenTransaction: noTokenWrite,
       markFullSync: noFullSyncWrite,
       shopPaymentSats: async () => 0,
-      hasStoredTransfer: async () => false,
       shopPaymentPendingSats: async () => 0,
       hasShopPayment: async () => false,
     };
@@ -1387,7 +1378,6 @@ describe('runWalletTransferTick', () => {
       upsertTokenTransaction: noTokenWrite,
       markFullSync: noFullSyncWrite,
       shopPaymentSats: async () => 0,
-      hasStoredTransfer: async () => false,
       shopPaymentPendingSats: async () => 0,
       hasShopPayment: async () => false,
     };
@@ -1438,7 +1428,6 @@ describe('runWalletTransferTick', () => {
       upsertTokenTransaction: noTokenWrite,
       markFullSync: noFullSyncWrite,
       shopPaymentSats: async () => 0,
-      hasStoredTransfer: async () => false,
       shopPaymentPendingSats: async () => 0,
       hasShopPayment: async () => false,
     };
@@ -1492,7 +1481,6 @@ describe('runWalletTransferTick', () => {
       upsertTokenTransaction: noTokenWrite,
       markFullSync: noFullSyncWrite,
       shopPaymentSats: async () => 0,
-      hasStoredTransfer: async () => false,
       shopPaymentPendingSats: async () => 0,
       hasShopPayment: async () => false,
     };
@@ -1540,7 +1528,6 @@ describe('runWalletTransferTick', () => {
       upsertTokenTransaction: noTokenWrite,
       markFullSync: noFullSyncWrite,
       shopPaymentSats: async () => 0,
-      hasStoredTransfer: async () => false,
       shopPaymentPendingSats: async () => 0,
       hasShopPayment: async () => false,
     };
@@ -1613,7 +1600,6 @@ describe('runWalletTransferTick', () => {
       upsertTokenTransaction: noTokenWrite,
       markFullSync: noFullSyncWrite,
       shopPaymentSats: async () => 0,
-      hasStoredTransfer: async () => false,
       shopPaymentPendingSats: async () => 0,
       hasShopPayment: async () => false,
     };
@@ -1698,7 +1684,6 @@ describe('startWalletTransferWorker', () => {
       upsertTokenTransaction: vi.fn(noTokenWrite),
       markFullSync: vi.fn(noFullSyncWrite),
       shopPaymentSats: vi.fn(async () => 0),
-      hasStoredTransfer: async () => false,
       shopPaymentPendingSats: async () => 0,
       hasShopPayment: vi.fn(async () => false),
     };
@@ -1765,7 +1750,6 @@ describe('startWalletTransferWorker', () => {
           upsertTokenTransaction: noTokenWrite,
           markFullSync: noFullSyncWrite,
           shopPaymentSats: async () => 0,
-          hasStoredTransfer: async () => false,
           shopPaymentPendingSats: async () => 0,
           hasShopPayment: async () => false,
         },
@@ -1826,7 +1810,6 @@ describe('startWalletTransferWorker', () => {
           upsertTokenTransaction: noTokenWrite,
           markFullSync: noFullSyncWrite,
           shopPaymentSats: async () => 0,
-          hasStoredTransfer: async () => false,
           shopPaymentPendingSats: async () => 0,
           hasShopPayment: async () => false,
         },
@@ -1888,7 +1871,6 @@ describe('startWalletTransferWorker', () => {
           upsertTokenTransaction: noTokenWrite,
           markFullSync: noFullSyncWrite,
           shopPaymentSats: async () => 0,
-          hasStoredTransfer: async () => false,
           shopPaymentPendingSats: async () => 0,
           hasShopPayment: async () => false,
         },
@@ -1947,7 +1929,6 @@ describe('startWalletTransferWorker', () => {
           upsertTokenTransaction: noTokenWrite,
           markFullSync: noFullSyncWrite,
           shopPaymentSats: async () => 0,
-          hasStoredTransfer: async () => false,
           shopPaymentPendingSats: async () => 0,
           hasShopPayment: async () => false,
         },
@@ -2009,7 +1990,6 @@ describe('wallet transfer worker edge decisions', () => {
       upsertTokenTransaction: noTokenWrite,
       markFullSync: noFullSyncWrite,
       shopPaymentSats: async () => 0,
-      hasStoredTransfer: async () => false,
       shopPaymentPendingSats: async () => 0,
       hasShopPayment: async () => false,
     };
@@ -2333,7 +2313,6 @@ describe('startWalletTransferWorker readNow', () => {
       upsertTokenTransaction: vi.fn(noTokenWrite),
       markFullSync: vi.fn(noFullSyncWrite),
       shopPaymentSats: vi.fn(async () => 0),
-      hasStoredTransfer: async () => false,
       shopPaymentPendingSats: async () => 0,
       hasShopPayment: vi.fn(async () => false),
     };
@@ -2606,7 +2585,6 @@ describe('previous wallets', () => {
       upsertTokenTransaction: noTokenWrite,
       markFullSync: noFullSyncWrite,
       shopPaymentSats: async () => 0,
-      hasStoredTransfer: async () => false,
       shopPaymentPendingSats: async () => 0,
       hasShopPayment: async () => false,
     };
@@ -2717,6 +2695,8 @@ describe('previous wallets', () => {
     fullScan: boolean,
     wallet: Awaited<ReturnType<WalletTransferStore['listWallets']>>[number] = PREVIOUS_WALLET,
     viewer: SparkViewer = sdkLikeViewer(EMPTY),
+    onWalletRead: (accountId: string, walletPubkey: string, hasData: boolean) => void = () =>
+      undefined,
   ): Promise<{
     failed: Map<string, boolean>;
     balances: number[];
@@ -2748,7 +2728,6 @@ describe('previous wallets', () => {
         fullSyncs += 1;
       },
       shopPaymentSats: async () => 0,
-      hasStoredTransfer: async () => false,
       shopPaymentPendingSats: async () => 0,
       hasShopPayment: async () => false,
     };
@@ -2775,12 +2754,40 @@ describe('previous wallets', () => {
           authStore: { hasRecoveryShareForVerifiedWallet: async () => false },
         },
         now: () => NOW,
+        onWalletRead,
       });
       return { failed, balances, fullSyncs, events };
     } finally {
       warn.mockRestore();
     }
   }
+
+  it('tells whether a read of a current wallet returned data, and nothing of a previous one', async () => {
+    const plain = fakeReader(async () => null, false);
+    const reads = async (
+      reader: PreviousWalletReader,
+      data: Parameters<typeof sdkLikeViewer>[0],
+      wallet = CURRENT_WALLET,
+    ): Promise<unknown[]> => {
+      const onWalletRead = vi.fn();
+      await previousPass(reader, false, wallet, sdkLikeViewer(data), onWalletRead);
+      return onWalletRead.mock.calls;
+    };
+    for (const data of [
+      { balance: 1, transfers: 0, tokens: 0 },
+      { balance: 0, transfers: 1, tokens: 0 },
+      { balance: 0, transfers: 0, tokens: 1 },
+    ]) {
+      expect(await reads(plain, data)).toEqual([['account', OWNER, true]]);
+    }
+    expect(await reads(plain, EMPTY)).toEqual([['account', OWNER, false]]);
+    // No viewer in the chain returned data.
+    const none = fakeReader(async () => null);
+    expect(await reads(none, EMPTY)).toEqual([['account', OWNER, false]]);
+    expect(await reads(none, EMPTY, PREVIOUS_WALLET)).toEqual([]);
+    const one = fakeReader(async () => sdkLikeViewer({ balance: 1, transfers: 0, tokens: 0 }));
+    expect(await reads(one, EMPTY, PREVIOUS_WALLET)).toEqual([]);
+  });
 
   it('reads a previous wallet with the viewer the reader chose, passing its replacement time', async () => {
     const reader = fakeReader(async () => sdkLikeViewer({ balance: 0, transfers: 1, tokens: 0 }));

@@ -174,7 +174,12 @@ export function v2Harness(options: { config?: boolean; orchestra?: boolean } = {
     }
     return found;
   });
-  const v2 = new ShopPaymentsV2(h.shop, { readable, find, findAll });
+  const v2 = new ShopPaymentsV2(h.shop, {
+    readable,
+    walletRead: () => undefined,
+    find,
+    findAll,
+  });
   return { ...h, v2, routes, quote, transfers, readable, find, findAll };
 }
 
