@@ -50,6 +50,8 @@ export interface FondPaidWorkerDeps {
   fondUsername: string;
   /** Gift, forum, and group settlement collaborators. */
   actions: GiftActionDeps;
+  /** Hears that a payout became `paid`, so its stored amount shows in the public list. */
+  onPaid?: () => void;
 }
 
 /** Rows this tick may settle: today's and yesterday's invoiced or settling rows. */
@@ -90,6 +92,7 @@ async function recoverStaleSettling(
         return undefined;
       }
       logEvent('fond.payout.paid', { id: row.id });
+      deps.onPaid?.();
     } catch {
       logEvent('fond.proof.failed', { id: row.id });
     }
@@ -206,6 +209,7 @@ async function settleConfirmed(deps: FondPaidWorkerDeps, row: FondPayoutRow): Pr
     return;
   }
   logEvent('fond.payout.paid', { id: claimed.id });
+  deps.onPaid?.();
 }
 
 /**
