@@ -162,6 +162,7 @@ function details(partial: Partial<ShopDetails> = {}): ShopDetails {
   return {
     id: uid(0x601),
     paymentId: uid(1),
+    scanId: uid(0x5a1),
     method: 'Spark',
     asset: 'BTC',
     expiresAt: new Date(T0 + 300_000),
@@ -1104,7 +1105,7 @@ describe('InMemoryShopPaymentStore', () => {
     });
   });
 
-  it('details: one open row per payment, method, and asset; v1 readers never list them', async () => {
+  it('details: one open row per scan, method, and asset; v1 readers never list them', async () => {
     await run(async (tx) => {
       await tx.insertPayment(payment({ v2QuoteId: uid(0x701) }));
       expect((await tx.paymentForV2Quote(uid(0x701)))?.id).toBe(uid(1));
@@ -1112,6 +1113,11 @@ describe('InMemoryShopPaymentStore', () => {
       expect(await tx.insertDetails(details())).toBe(true);
       expect(await tx.insertDetails(details({ id: uid(0x602) }))).toBe(false);
       expect(await tx.insertDetails(details({ id: uid(0x603), method: 'Lightning' }))).toBe(true);
+      expect(
+        await tx.insertDetails(
+          details({ id: uid(0x604), scanId: uid(0x5a2), createdAt: new Date(T0 + 4) }),
+        ),
+      ).toBe(true);
       await tx.closeDetails(uid(0x601), T0 + 1);
       await tx.closeDetails(uid(0x601), T0 + 2);
       await tx.closeDetails(uid(0x6ff), T0 + 2);
@@ -1124,6 +1130,7 @@ describe('InMemoryShopPaymentStore', () => {
         uid(0x601),
         uid(0x603),
         uid(0x602),
+        uid(0x604),
       ]);
       expect(await tx.quotesOf(uid(1))).toEqual([]);
       expect(await tx.getQuote(uid(0x601))).toEqual({
@@ -1162,6 +1169,13 @@ describe('InMemoryShopPaymentStore', () => {
       expect(await tx.updateSparkProof(uid(0x802), { status: 'accepted' })).toBe('conflict');
       expect(await tx.updateSparkProof(uid(0x8ff), { status: 'accepted' })).toBeNull();
       expect((await tx.sparkProofsOf(uid(1)))[1]?.status).toBe('reported');
+      // A double payment keeps its transfer ID, too.
+      await tx.updateSparkProof(uid(0x801), { status: 'rejected', reason: 'double' });
+      expect(await tx.updateSparkProof(uid(0x802), { status: 'accepted' })).toBe('conflict');
+      await tx.updateSparkProof(uid(0x801), { status: 'rejected', reason: 'time' });
+      expect(await tx.updateSparkProof(uid(0x802), { status: 'accepted' })).toMatchObject({
+        status: 'accepted',
+      });
     });
   });
 
@@ -2054,6 +2068,7 @@ describe('PostgresShopPaymentStore', () => {
       expires_at: ISO(300_000),
       created_at: ISO(0),
       closed_at: null,
+      scan_id: uid(0x5a1),
     };
     tx.respond = () => [row];
     await store.transaction(async (t) => {
@@ -2073,7 +2088,7 @@ describe('PostgresShopPaymentStore', () => {
     });
     expect(tx.calls).toHaveLength(7);
     expect(tx.calls[0]?.text).toMatch(
-      /VALUES \(\$1, \$2, \$3, \$4, \$5, \$6, \$7, '\[\]'::jsonb, 2\)\nON CONFLICT \(payment_id, method, asset\) WHERE version = 2 AND closed_at IS NULL DO NOTHING\nRETURNING id$/,
+      /VALUES \(\$1, \$2, \$3, \$4, \$5, \$6, \$7, \$8, '\[\]'::jsonb, 2\)\nON CONFLICT \(payment_id, scan_id, method, asset\) WHERE version = 2 AND closed_at IS NULL DO NOTHING\nRETURNING id$/,
     );
     expect(tx.calls[0]?.params).toEqual([
       uid(0x601),
@@ -2083,6 +2098,7 @@ describe('PostgresShopPaymentStore', () => {
       ISO(300_000),
       ISO(0),
       null,
+      uid(0x5a1),
     ]);
     expect(tx.calls[1]?.text).toMatch(/WHERE id = \$1 AND version = 2$/);
     expect(tx.calls[2]?.text).toMatch(

@@ -2695,6 +2695,24 @@ describe('creation procedure steps 1–8 (Creation procedure, By the payer, By a
     ).toHaveLength(1);
   });
 
+  it('a fetch between the insert of a charge payment and its offers fill starts the only fill', async () => {
+    const h = await setup();
+    const charge = chargeRow();
+    await h.pos.create(charge);
+    let fetched: Promise<unknown> | undefined;
+    h.store.hooks.insertPayment = async (tx, payment) => {
+      // Queued right behind this transaction, before the creation reads its payment.
+      fetched = h.svc.currentQuote(h.account, USER, payment);
+      return tx.insertPayment(payment);
+    };
+    const created = await h.svc.createForCharge(h.account, USER, charge, clock);
+    await fetched;
+    await settle();
+    expect(created.kind).toBe('payment');
+    expect(h.orchestra.routesCalls).toHaveLength(1);
+    expect(await quotesOf(h, (created as { payment: ShopPayment }).payment.id)).toHaveLength(2);
+  });
+
   it('an offers fill that throws logs shop.creation.failed and leaves the first quote', async () => {
     const h = await setup();
     h.orchestra.routesImpl = async () => {
@@ -5498,7 +5516,7 @@ describe('callback order table (Callback)', () => {
     return { h, payment, quote: quote! };
   }
 
-  it('LNURL amount path: the open amount’s BOLT11 for its millisats, otherwise 400; never mints', async () => {
+  it('LNURL amount path: the open amount’s BOLT11 for its millisats, otherwise 400, and 404 when nothing is open; never mints', async () => {
     const { h, payment } = await opened();
     const ok = await responseJson(
       await h.svc.callback(h.account, USER, {
@@ -5521,17 +5539,22 @@ describe('callback order table (Callback)', () => {
     );
     expect(wrong).toEqual({
       status: 400,
-      json: shopErrorBody(400, 'Amount does not match this payment'),
+      json: { status: 'ERROR', reason: 'Amount does not match this payment' },
     });
     clock = T0 + 300_000;
-    const none = await h.svc.callback(h.account, USER, {
-      amount: String(SATS * 1000),
-      quote: null,
-      method: null,
-      asset: null,
-      repeated: false,
+    const none = await responseJson(
+      await h.svc.callback(h.account, USER, {
+        amount: String(SATS * 1000),
+        quote: null,
+        method: null,
+        asset: null,
+        repeated: false,
+      }),
+    );
+    expect(none).toEqual({
+      status: 404,
+      json: { status: 'ERROR', reason: 'No pending payment found' },
     });
-    expect(none.status).toBe(400);
     expect(h.net.issued).toHaveLength(1);
   });
 

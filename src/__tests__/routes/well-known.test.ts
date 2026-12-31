@@ -21,7 +21,7 @@ import { wellKnownRoutes } from '@/routes/well-known';
 import { resolveWriteSet, writeRelayUrls } from '@/lib/nostr/relays';
 import { PAYMENT_ID } from '@/__tests__/helpers/shop-proof-fixture';
 import {
-  SCAN_QUOTE,
+  PAYMENT_QUOTE,
   SHOP,
   USER,
   open,
@@ -619,7 +619,10 @@ describe('GET /.well-known/lnurlp/:username with shop payments', () => {
       expect(await res.json()).toMatchObject({
         version: 2,
         id: USER,
-        quote: { id: SCAN_QUOTE, payment: PAYMENT_ID },
+        quote: {
+          id: expect.stringMatching(new RegExp(`^${PAYMENT_QUOTE}\\.`)),
+          payment: PAYMENT_ID,
+        },
       });
       expect(fetchImpl).not.toHaveBeenCalled();
       expect(h.routes).not.toHaveBeenCalled();

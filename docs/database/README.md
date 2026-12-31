@@ -5,7 +5,7 @@
 The pages are generated from the schema the server creates at boot. `ENUM` means a fixed set of values: a CHECK constraint that pins the column to a literal list, or a Postgres enum type; the stored type is shown under Database type. Regenerate with `DATABASE_URL=postgres://… bun run db:docs`. Tables created outside this service are built from their `docs/schema/*.sql` definition.
 
 - Tables: 77
-- Columns: 715
+- Columns: 716
 - Foreign keys: 71
 
 | Table                                                                            | Source                                                                   | Columns | Foreign keys |
@@ -73,7 +73,7 @@ The pages are generated from the schema the server creates at boot. `ENUM` means
 | [`shop_payment`](tables/shop_payment.md)                                         | [src/lib/shop-payment-store.ts](../../src/lib/shop-payment-store.ts)     | 24      | 2            |
 | [`shop_proof`](tables/shop_proof.md)                                             | [src/lib/shop-payment-store.ts](../../src/lib/shop-payment-store.ts)     | 27      | 2            |
 | [`shop_proof_lookup`](tables/shop_proof_lookup.md)                               | [src/lib/shop-payment-store.ts](../../src/lib/shop-payment-store.ts)     | 10      | 1            |
-| [`shop_quote`](tables/shop_quote.md)                                             | [src/lib/shop-payment-store.ts](../../src/lib/shop-payment-store.ts)     | 9       | 1            |
+| [`shop_quote`](tables/shop_quote.md)                                             | [src/lib/shop-payment-store.ts](../../src/lib/shop-payment-store.ts)     | 10      | 1            |
 | [`shop_second_receipt`](tables/shop_second_receipt.md)                           | [src/lib/shop-payment-store.ts](../../src/lib/shop-payment-store.ts)     | 6       | 1            |
 | [`shop_spark_proof`](tables/shop_spark_proof.md)                                 | [src/lib/shop-payment-store.ts](../../src/lib/shop-payment-store.ts)     | 10      | 2            |
 | [`spark_invoice`](tables/spark_invoice.md)                                       | [src/lib/spark-invoice-store.ts](../../src/lib/spark-invoice-store.ts)   | 10      | 0            |

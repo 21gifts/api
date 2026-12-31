@@ -22,8 +22,14 @@ import { WALLET_PUBKEY } from './wallet-lnurl';
 
 /** Username of the v2 shop. */
 export const USER = 'shop';
-/** Id of the v2 scan quote of the seeded payment. */
-export const SCAN_QUOTE = uid(0x501);
+/** `v2QuoteId` of the seeded payment, the first part of its scan quotes. */
+export const PAYMENT_QUOTE = uid(0x501);
+/** Second part of the scan quote the tests use. */
+export const SCAN_ID = uid(0x5a1);
+/** A v2 scan quote of the seeded payment. */
+export const SCAN_QUOTE = `${PAYMENT_QUOTE}.${SCAN_ID}`;
+/** A scan quote of another scan of the seeded payment. */
+export const OTHER_SCAN_QUOTE = `${PAYMENT_QUOTE}.${uid(0x5a2)}`;
 /** Metadata string of the seeded payment. */
 export const METADATA = '[["text/plain","Pay to Corner Shop"]]';
 /** BNB Chain RPC endpoint (tokens with 18 decimals). */
@@ -154,7 +160,7 @@ export async function open(h: V2Harness, over: Partial<ShopPayment> = {}): Promi
   const row = paymentRow({
     metadata: METADATA,
     walletPubkey: WALLET_PUBKEY,
-    v2QuoteId: SCAN_QUOTE,
+    v2QuoteId: PAYMENT_QUOTE,
     nextSettleAt: new Date(T0 + 5_000),
     ...over,
   });

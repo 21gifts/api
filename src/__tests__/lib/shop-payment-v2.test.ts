@@ -11,6 +11,7 @@ import {
 import type { ShopSparkProof } from '@/lib/shop-payment-store';
 import {
   SHOP_V2_MAX_EVM_DETAILS,
+  SHOP_V2_MAX_LOCAL_DETAILS,
   ShopPaymentsV2,
   isShopV2,
   paymentSeen,
@@ -35,6 +36,8 @@ import {
 } from '@/__tests__/helpers/shop-proof-fixture';
 import {
   METADATA,
+  OTHER_SCAN_QUOTE,
+  PAYMENT_QUOTE,
   SCAN_QUOTE,
   SHOP,
   TRANSFER,
@@ -180,7 +183,11 @@ describe('scan', () => {
         standard: 'OpenCryptoPay',
         possibleStandards: ['OpenCryptoPay'],
         recipient: { name: 'Corner Shop' },
-        quote: { id: SCAN_QUOTE, expiration: WINDOW_END, payment: PAYMENT_ID },
+        quote: {
+          id: expect.stringMatching(new RegExp(`^${PAYMENT_QUOTE}\\.[0-9a-f-]{36}$`)),
+          expiration: WINDOW_END,
+          payment: PAYMENT_ID,
+        },
         requestedAmount: { asset: 'BTC', amount: '0.000021' },
         methods: [
           {
@@ -243,14 +250,31 @@ describe('scan', () => {
     expect(spark((await scan(old)).body)).toBe(false);
   });
 
-  it('serves a payment opened before the deployment without Lightning and gives it one scan quote', async () => {
+  it('gives every answer its own quote id for the same payment', async () => {
+    const h = v2Harness();
+    await open(h);
+    const ids = new Set<string>();
+    for (let n = 0; n < 5; n += 1) {
+      const { id, payment } = (await scan(h)).body['quote'] as { id: string; payment: string };
+      expect(payment).toBe(PAYMENT_ID);
+      ids.add(id);
+    }
+    expect(ids.size).toBe(5);
+    for (const quote of ids) {
+      expect((await callback(h, 'Lightning', 'BTC', { quote })).status).toBe(200);
+    }
+  });
+
+  it('serves a payment opened before the deployment without Lightning and gives it one quote part', async () => {
     const h = v2Harness();
     await open(h, { metadata: null, walletPubkey: null, v2QuoteId: null });
     const [first, second] = await Promise.all([scan(h), scan(h)]);
-    expect(first).toEqual(second);
+    const { v2QuoteId } = await stored(h);
+    const quotes = [first, second].map(({ body }) => (body['quote'] as { id: string }).id);
+    expect(quotes.map((id) => id.split('.')[0])).toEqual([v2QuoteId, v2QuoteId]);
     expect(first.body).toMatchObject({
       metadata: '[["text/plain","Corner Shop"]]',
-      quote: { id: (await stored(h)).v2QuoteId, expiration: WINDOW_END },
+      quote: { expiration: WINDOW_END },
     });
     expect(first.body).not.toHaveProperty('minSendable');
     expect(first.body).not.toHaveProperty('maxSendable');
@@ -260,19 +284,21 @@ describe('scan', () => {
       proofKinds: [],
       assets: [],
     });
-    expect(
-      (await callback(h, 'Lightning', 'BTC', { quote: (await stored(h)).v2QuoteId! })).body,
-    ).toMatchObject({ code: 'METHOD_UNAVAILABLE' });
+    expect((await callback(h, 'Lightning', 'BTC', { quote: quotes[0]! })).body).toMatchObject({
+      code: 'METHOD_UNAVAILABLE',
+    });
   });
 
-  it('keeps the scan quote another container stored first', async () => {
+  it('keeps the quote part another container stored first', async () => {
     const h = v2Harness();
     await open(h, { v2QuoteId: null });
     hookTx(h, 'lockPayment', async (tx, id: string) => {
       await tx.updatePayment(id, {}, { v2QuoteId: uid(0x777) });
       return tx.lockPayment(id);
     });
-    expect((await scan(h)).body).toMatchObject({ quote: { id: uid(0x777) } });
+    expect((await scan(h)).body).toMatchObject({
+      quote: { id: expect.stringMatching(new RegExp(`^${uid(0x777)}\\.`)) },
+    });
   });
 
   it('answers NO_PENDING_PAYMENT with the link fields', async () => {
@@ -377,8 +403,16 @@ describe('scan', () => {
     const { body } = await callback(h, 'Lightning', 'BTC');
     expect(simple).toEqual({
       status: 200,
-      body: { ...body, displayName: 'Corner Shop', metadata: METADATA },
+      body: {
+        ...body,
+        quote: expect.any(String),
+        displayName: 'Corner Shop',
+        metadata: METADATA,
+      },
     });
+    // The simplified flow has its own details; a repeat gets the same ones.
+    expect(simple.body['quote']).not.toBe(body['quote']);
+    expect(await scan(h, { method: 'Lightning', asset: 'BTC' })).toEqual(simple);
     expect((await scan(h, { method: 'Lightning' })).body).toMatchObject({
       code: 'INVALID_REQUEST',
       field: 'asset',
@@ -421,8 +455,16 @@ describe('callback', () => {
     await v1Quote(h);
     const expired = { status: 404, body: { code: 'QUOTE_EXPIRED' } };
     expect(await callback(h, 'Nope', 'BTC', { quote: 'x' })).toMatchObject(expired);
-    expect(await callback(h, 'Lightning', 'BTC', { quote: uid(9) })).toMatchObject(expired);
-    expect(await callback(h, 'Lightning', 'BTC', { quote: QUOTE_ID })).toMatchObject(expired);
+    for (const quote of [
+      uid(9),
+      QUOTE_ID,
+      PAYMENT_QUOTE,
+      `${PAYMENT_QUOTE}.x`,
+      `${uid(9)}.${uid(8)}`,
+      `${SCAN_QUOTE}.${uid(8)}`,
+    ]) {
+      expect(await callback(h, 'Lightning', 'BTC', { quote })).toMatchObject(expired);
+    }
     expect(
       await callback(h, 'Lightning', 'BTC', {}, { ...SHOP, id: OTHER_ACCOUNT_ID }),
     ).toMatchObject(expired);
@@ -582,6 +624,22 @@ describe('callback', () => {
     expect(await h.store.transaction((tx) => tx.quotesOf(PAYMENT_ID))).toEqual([]);
   });
 
+  it('gives two scans their own details and deposit addresses, and neither ends the other', async () => {
+    const h = v2Harness();
+    await open(h);
+    const first = await callback(h, 'Polygon', 'USDT');
+    const second = await callback(h, 'Polygon', 'USDT', { quote: OTHER_SCAN_QUOTE });
+    expect(second.status).toBe(200);
+    expect(second.body['quote']).not.toBe(first.body['quote']);
+    expect(second.body['uri']).not.toBe(first.body['uri']);
+    expect(await callback(h, 'Polygon', 'USDT')).toEqual(first);
+    // Expired details are replaced only within their own scan.
+    h.clock.now = T0 + 90_000;
+    await callback(h, 'Polygon', 'USDT');
+    const details = await h.store.transaction((tx) => tx.detailsOf(PAYMENT_ID));
+    expect(details.map((row) => row.closedAt)).toEqual([new Date(T0 + 90_000), null, null]);
+  });
+
   it('keeps the order watch time of a payment that is already followed', async () => {
     const h = v2Harness();
     await open(h);
@@ -726,6 +784,22 @@ describe('callback', () => {
     expect((await callback(h, 'Spark', 'BTC')).status).toBe(200);
   });
 
+  it('limits the Lightning and Spark details of one payment over all scans', async () => {
+    const h = v2Harness();
+    await open(h);
+    const quote = (n: number): string => `${PAYMENT_QUOTE}.${uid(0x2000 + n)}`;
+    for (let n = 0; n < SHOP_V2_MAX_LOCAL_DETAILS; n += 1) {
+      const method = n % 2 === 0 ? 'Lightning' : 'Spark';
+      expect((await callback(h, method, 'BTC', { quote: quote(n) })).status).toBe(200);
+    }
+    expect(await callback(h, 'Lightning', 'BTC')).toMatchObject({
+      status: 503,
+      body: { code: 'RATE_LIMITED', retryAfter: 300 },
+    });
+    expect((await callback(h, 'Lightning', 'BTC', { quote: quote(0) })).status).toBe(200);
+    expect((await callback(h, 'Polygon', 'USDT')).status).toBe(200);
+  });
+
   it('hands out no details, new or repeated, while another payment is being confirmed', async () => {
     const h = v2Harness();
     await open(h);
@@ -814,7 +888,7 @@ describe('status', () => {
   it('refuses a malformed wait and does not know a foreign id', async () => {
     const h = v2Harness();
     await open(h);
-    for (const wait of ['26', '-1', '1.5', '', 'x', ['1', '1']]) {
+    for (const wait of ['-1', '1.5', '', 'x', ['1', '1']]) {
       expect(await status(h, { wait })).toMatchObject({
         status: 400,
         body: { code: 'INVALID_REQUEST', field: 'wait' },
@@ -845,12 +919,12 @@ describe('status', () => {
     expect(h.store.signal.size).toBe(0);
   });
 
-  it('answers Pending after the wait with one fresh read', async () => {
+  it.each(['25', '26', '9999'])('answers Pending after 25 s for wait=%s', async (wait) => {
     vi.useFakeTimers();
     const h = v2Harness();
     await open(h);
     const reads = vi.spyOn(h.store, 'transaction');
-    const answer = status(h, { wait: '25' });
+    const answer = status(h, { wait });
     await vi.advanceTimersByTimeAsync(24_999);
     expect(reads).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1);

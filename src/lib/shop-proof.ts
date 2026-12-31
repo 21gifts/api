@@ -1705,6 +1705,14 @@ export async function handleShopProof(
       url === undefined ? stored : await bringForward(shop, stored, url, deadlineMs),
     );
   }
+  // A signed transaction for a payment that another one completed would pay
+  // twice: refused before anything is broadcast.
+  if (
+    form.kind === 'hex' &&
+    (context.payment.status === 'accepted' || context.payment.status === 'paid')
+  ) {
+    return shopError(400, NOT_ACCEPTED);
+  }
   if (url === undefined) {
     return shopError(503, BEING_CONFIRMED);
   }

@@ -1950,9 +1950,9 @@ describe('shop payment routes', () => {
       const h = harness();
       const { app } = await shopApp(h.shop);
       const res = await app.request('/lnurlp/cb/Ada?amount=1000');
-      expect(res.status).toBe(400);
+      expect(res.status).toBe(404);
       expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*');
-      expect(await res.json()).toEqual(shopErrorBody(400, 'Amount does not match this payment'));
+      expect(await res.json()).toEqual({ status: 'ERROR', reason: 'No pending payment found' });
     });
 
     it('passes the query and the repeated keys to the service', async () => {
@@ -2063,23 +2063,32 @@ describe('shop payment routes', () => {
         { quote: QUOTE_ID, method: 'Polygon', asset: 'USDT', tx: 't', hex: 'h', repeated: false },
         false,
       );
-      await app.request('/lnurlp/tx/ada');
+      await app.request(`/lnurlp/tx/ada?quote=${QUOTE_ID}`);
       expect(proof.mock.lastCall?.[3]).toEqual({
-        quote: null,
+        quote: QUOTE_ID,
         method: null,
         asset: null,
         tx: null,
         hex: null,
         repeated: false,
       });
-      for (const key of ['quote', 'method', 'asset', 'tx', 'hex']) {
-        await app.request(`/lnurlp/tx/ada?${key}=${QUOTE_ID}&${key}=${QUOTE_ID}`);
+      for (const key of ['method', 'asset', 'tx', 'hex']) {
+        await app.request(`/lnurlp/tx/ada?quote=${QUOTE_ID}&${key}=1&${key}=2`);
         expect(proof.mock.lastCall?.[3]).toMatchObject({ repeated: true });
       }
+      // Without exactly one quote the request has no version: the v2 text decides.
+      const calls = proof.mock.calls.length;
+      for (const query of ['', `?quote=${QUOTE_ID}&quote=${QUOTE_ID}`]) {
+        const res = await app.request(`/lnurlp/tx/ada${query}`);
+        expect(res.status).toBe(400);
+        expect(await res.json()).toMatchObject({ code: 'INVALID_REQUEST', field: 'quote' });
+      }
+      expect(proof).toHaveBeenCalledTimes(calls);
     });
 
     it('answers 404 for an unknown username, and 503 once over the limit', async () => {
       const h = harness();
+      await seed(h);
       const proof = vi
         .spyOn(shopProof, 'handleShopProof')
         .mockImplementation(async () => new Response('ok', { status: 200 }));
@@ -2088,19 +2097,14 @@ describe('shop payment routes', () => {
       for (let i = 0; i < 120; i += 1) {
         const res = await app.request('/lnurlp/tx/missing', { headers });
         expect(res.status).toBe(404);
-        // No quote of a shop payment of an unknown username exists.
-        expect(await res.json()).toMatchObject({
-          version: 2,
-          code: 'QUOTE_EXPIRED',
-          message: 'Quote expired',
-        });
+        expect(await res.json()).toMatchObject({ version: 2, code: 'UNKNOWN_LINK' });
       }
       const limited = await app.request('/lnurlp/tx/missing', { headers });
       expect(limited.status).toBe(503);
-      expect(await limited.json()).toEqual(shopErrorBody(503, 'Too many requests'));
+      expect(await limited.json()).toMatchObject({ code: 'RATE_LIMITED', retryAfter: 60 });
       expect(proof).not.toHaveBeenCalled();
       // A known username over the limit still reaches the handler, which may answer from a stored row.
-      await app.request('/lnurlp/tx/ada', { headers });
+      await app.request(`/lnurlp/tx/ada?quote=${QUOTE_ID}`, { headers });
       expect(proof.mock.lastCall?.[4]).toBe(true);
     });
 
@@ -2125,7 +2129,7 @@ describe('shop payment routes', () => {
 
     it('answers a version=2 callback, its proof, and the status', async () => {
       const { app } = await v2App();
-      const scan = `quote=${uid(0x501)}&method=Lightning&asset=BTC`;
+      const scan = `quote=${uid(0x501)}.${uid(0x5a1)}&method=Lightning&asset=BTC`;
       const details = await app.request(`/lnurlp/cb/Ada?version=2&${scan}`);
       expect(details.status).toBe(200);
       expect(details.headers.get('Access-Control-Allow-Origin')).toBe('*');
@@ -2179,7 +2183,10 @@ describe('shop payment routes', () => {
       const { app, h } = await v2App();
       vi.spyOn(h.store, 'transaction').mockRejectedValue(storeError());
       for (const [path, route] of [
-        [`/lnurlp/cb/ada?version=2&quote=${uid(0x501)}&method=Spark&asset=BTC`, 'callback'],
+        [
+          `/lnurlp/cb/ada?version=2&quote=${uid(0x501)}.${uid(0x5a1)}&method=Spark&asset=BTC`,
+          'callback',
+        ],
         [`/lnurlp/status/${PAYMENT_ID}`, 'status'],
       ]) {
         const res = await app.request(path!);

@@ -42,6 +42,8 @@ export const SHOP_V2_CALLBACK_BUDGET_MS = 8_000;
 export const SHOP_V2_MIN_VALIDITY_MS = 30_000;
 /** EVM details one payment may get. */
 export const SHOP_V2_MAX_EVM_DETAILS = 10;
+/** Lightning and Spark details one payment may get, over all its scans. */
+export const SHOP_V2_MAX_LOCAL_DETAILS = 100;
 /** `retryAfter` of a refused client, in seconds (the limiter's window). */
 export const SHOP_V2_RETRY_SECONDS = 60;
 /** `retryAfter` while another payment for the same amount is being confirmed. */
@@ -196,6 +198,19 @@ const SHOP_V2_PROOF_KINDS: Readonly<Record<ShopV2Choice['kind'], readonly string
   evm: ['tx', 'hex', 'userOp'],
 };
 
+/**
+ * The two parts of a v2 scan quote, `<payment part>.<scan part>`. Every pay
+ * request answer makes up its own scan part, so each has its own `quote.id`
+ * and its own details, and the scan stays a pure read.
+ *
+ * @param raw - `quote` of a callback.
+ * @returns Both UUIDs, lowercase, or `null` when it is no scan quote.
+ */
+function parseScanQuote(raw: string): { quoteId: string; scanId: string } | null {
+  const [quoteId, scanId, ...rest] = raw.split('.').map(normalizeUuid);
+  return quoteId && scanId && rest.length === 0 ? { quoteId, scanId } : null;
+}
+
 /** Outcome of issuing or repeating details. */
 type DetailsResult =
   | { kind: 'details'; payment: ShopPayment; details: ShopDetails; offer: ShopOffer | null }
@@ -242,7 +257,7 @@ export class ShopPaymentsV2 {
   readonly shop: ShopPayments;
   /** Spark reads of the shop's wallet. */
   readonly spark: ShopSpark;
-  /** Details being issued, by payment, method, and asset; a second callback joins. */
+  /** Details being issued, by payment, scan, method, and asset; a second callback joins. */
   readonly #issuing = new Map<string, Promise<DetailsResult>>();
 
   /**
@@ -297,9 +312,10 @@ export class ShopPaymentsV2 {
     }
     if (query['method'] !== undefined || query['asset'] !== undefined) {
       const choice = this.#choiceOf(query, []);
+      // A repeat gets the same details, so the simplified flow is one scan.
       return choice instanceof Response
         ? choice
-        : this.#answer(account, username, payment, choice.found, true);
+        : this.#answer(account, username, payment, payment.v2QuoteId!, choice.found, true);
     }
     return shopResponse(await this.#payRequest(account, username, payment), 200);
   }
@@ -317,24 +333,25 @@ export class ShopPaymentsV2 {
     if (choice instanceof Response) {
       return choice;
     }
-    const quoteId = normalizeUuid(query['quote']![0]!);
+    const quote = parseScanQuote(query['quote']![0]!);
     const payment =
-      quoteId === null
+      quote === null
         ? null
-        : await this.shop.store.transaction((tx) => tx.paymentForV2Quote(quoteId));
+        : await this.shop.store.transaction((tx) => tx.paymentForV2Quote(quote.quoteId));
     if (
+      quote === null ||
       payment === null ||
       payment.accountId !== account.id ||
       payment.windowEndsAt.getTime() <= this.shop.deps.now()
     ) {
       return shopV2Error('QUOTE_EXPIRED');
     }
-    return this.#answer(account, username, payment, choice.found, false);
+    return this.#answer(account, username, payment, quote.scanId, choice.found, false);
   }
 
   /**
    * `GET /lnurlp/status/:payment`: the payment's status, held up to `wait`
-   * seconds while it is `Pending`. A committed change wakes the request; the
+   * seconds (at most 25) while it is `Pending`. A committed change wakes the request; the
    * read at the end of the wait covers a change made by another container.
    *
    * @param rawPayment - Path parameter.
@@ -344,11 +361,7 @@ export class ShopPaymentsV2 {
   async status(rawPayment: string, query: ShopV2Query): Promise<Response> {
     const values = query['wait'] ?? ['0'];
     const wait = values[0]!;
-    if (
-      values.length !== 1 ||
-      !/^[0-9]{1,2}$/.test(wait) ||
-      Number(wait) > SHOP_V2_MAX_WAIT_SECONDS
-    ) {
+    if (values.length !== 1 || !/^[0-9]+$/.test(wait)) {
       return shopV2Error('INVALID_REQUEST', { field: 'wait' });
     }
     const paymentId = normalizeUuid(rawPayment);
@@ -357,7 +370,7 @@ export class ShopPaymentsV2 {
     }
     const status = await this.#held(
       paymentId,
-      Number(wait) * 1000,
+      Math.min(Number(wait), SHOP_V2_MAX_WAIT_SECONDS) * 1000,
       async () => {
         const payment = await this.shop.store.transaction((tx) => tx.getPayment(paymentId));
         return payment === null ? 'unknown' : dfxPaymentStatus(payment);
@@ -591,7 +604,7 @@ export class ShopPaymentsV2 {
       possibleStandards: ['OpenCryptoPay'],
       recipient: { name },
       quote: {
-        id: payment.v2QuoteId,
+        id: `${payment.v2QuoteId}.${this.shop.newId()}`,
         expiration: payment.windowEndsAt.toISOString(),
         payment: payment.id,
       },
@@ -618,6 +631,7 @@ export class ShopPaymentsV2 {
    * @param account - Shop account.
    * @param username - Its username.
    * @param payment - The payment the quote belongs to.
+   * @param scanId - The scan the details belong to.
    * @param choice - Method and asset, or `null` when never offered.
    * @param simplified - Whether the simplified flow asked (it adds
    *   `displayName` and `metadata`).
@@ -627,13 +641,14 @@ export class ShopPaymentsV2 {
     account: Account,
     username: string,
     payment: ShopPayment,
+    scanId: string,
     choice: ShopV2Choice | null,
     simplified: boolean,
   ): Promise<Response> {
-    const key = `${payment.id}|${choice?.method ?? ''}|${choice?.asset ?? ''}`;
+    const key = `${payment.id}|${scanId}|${choice?.method ?? ''}|${choice?.asset ?? ''}`;
     let run = this.#issuing.get(key);
     if (run === undefined) {
-      run = this.#issue(account, username, payment.id, choice).finally(() => {
+      run = this.#issue(account, username, payment.id, scanId, choice).finally(() => {
         this.#issuing.delete(key);
       });
       this.#issuing.set(key, run);
@@ -709,6 +724,7 @@ export class ShopPaymentsV2 {
    *
    * @param tx - Transaction.
    * @param payment - The payment as read in this transaction.
+   * @param scanId - The scan the details belong to.
    * @param choice - Method and asset, or `null` when never offered.
    * @param nowMs - Clock.
    * @returns The outcome, or `null`.
@@ -716,6 +732,7 @@ export class ShopPaymentsV2 {
   async #stored(
     tx: ShopTx,
     payment: ShopPayment | null,
+    scanId: string,
     choice: ShopV2Choice | null,
     nowMs: number,
   ): Promise<DetailsResult | null> {
@@ -735,6 +752,7 @@ export class ShopPaymentsV2 {
     const details = (await tx.detailsOf(payment.id)).find(
       (row) =>
         row.closedAt === null &&
+        row.scanId === scanId &&
         row.method === choice.method &&
         row.asset === choice.asset &&
         row.expiresAt.getTime() > nowMs,
@@ -754,6 +772,7 @@ export class ShopPaymentsV2 {
    * @param account - Shop account.
    * @param username - Its username.
    * @param paymentId - Payment id.
+   * @param scanId - The scan the details belong to.
    * @param choice - Method and asset, or `null` when never offered.
    * @returns The details or an error.
    */
@@ -761,16 +780,18 @@ export class ShopPaymentsV2 {
     account: Account,
     username: string,
     paymentId: string,
+    scanId: string,
     choice: ShopV2Choice | null,
   ): Promise<DetailsResult> {
     const { now } = this.shop.deps;
     const startMs = now();
     const first = await this.shop.store.transaction(async (tx) => {
       const payment = await tx.getPayment(paymentId);
-      const evm = (await tx.detailsOf(paymentId)).filter((row) =>
-        SHOP_METHODS.some((method) => method.method === row.method),
+      const evm = (method: string): boolean => SHOP_METHODS.some((row) => row.method === method);
+      const issued = (await tx.detailsOf(paymentId)).filter(
+        (row) => evm(row.method) === (choice?.kind === 'evm'),
       ).length;
-      return { payment, evm, stored: await this.#stored(tx, payment, choice, startMs) };
+      return { payment, issued, stored: await this.#stored(tx, payment, scanId, choice, startMs) };
     });
     const { payment } = first;
     if (first.stored?.kind === 'error') {
@@ -794,16 +815,14 @@ export class ShopPaymentsV2 {
     if (!(await this.#available(account, username, payment, choice))) {
       return { kind: 'error', code: 'METHOD_UNAVAILABLE' };
     }
+    if (
+      first.issued >= (choice.kind === 'evm' ? SHOP_V2_MAX_EVM_DETAILS : SHOP_V2_MAX_LOCAL_DETAILS)
+    ) {
+      return { kind: 'error', code: 'RATE_LIMITED', retryAfter: Math.ceil(windowLeftMs / 1000) };
+    }
     let offer: ShopOffer | null = null;
     let expiresAt = payment.windowEndsAt;
     if (choice.kind === 'evm') {
-      if (first.evm >= SHOP_V2_MAX_EVM_DETAILS) {
-        return {
-          kind: 'error',
-          code: 'RATE_LIMITED',
-          retryAfter: Math.ceil(windowLeftMs / 1000),
-        };
-      }
       offer = await this.shop.offerForPair(
         payment,
         choice.method,
@@ -820,7 +839,7 @@ export class ShopPaymentsV2 {
       );
     }
     try {
-      return await this.#insert(payment.id, choice, offer, expiresAt);
+      return await this.#insert(payment.id, scanId, choice, offer, expiresAt);
     } catch (error) {
       if (!(error instanceof SharedDepositError)) {
         throw error;
@@ -839,6 +858,7 @@ export class ShopPaymentsV2 {
    * callback stored meanwhile.
    *
    * @param paymentId - Payment id.
+   * @param scanId - The scan the details belong to.
    * @param choice - Method and asset.
    * @param offer - The Orchestra offer of an EVM method.
    * @param expiresAt - `expiryDate`.
@@ -847,6 +867,7 @@ export class ShopPaymentsV2 {
    */
   #insert(
     paymentId: string,
+    scanId: string,
     choice: ShopV2Choice,
     offer: ShopOffer | null,
     expiresAt: Date,
@@ -854,7 +875,7 @@ export class ShopPaymentsV2 {
     return this.shop.store.transaction(async (tx): Promise<DetailsResult> => {
       const payment = await tx.lockPayment(paymentId);
       const nowMs = this.shop.deps.now();
-      const stored = await this.#stored(tx, payment, choice, nowMs);
+      const stored = await this.#stored(tx, payment, scanId, choice, nowMs);
       if (stored !== null) {
         return stored;
       }
@@ -872,13 +893,19 @@ export class ShopPaymentsV2 {
         };
       }
       for (const row of await tx.detailsOf(paymentId)) {
-        if (row.closedAt === null && row.method === choice.method && row.asset === choice.asset) {
+        if (
+          row.closedAt === null &&
+          row.scanId === scanId &&
+          row.method === choice.method &&
+          row.asset === choice.asset
+        ) {
           await tx.closeDetails(row.id, nowMs);
         }
       }
       const details: ShopDetails = {
         id: this.shop.newId(),
         paymentId,
+        scanId,
         method: choice.method,
         asset: choice.asset,
         expiresAt,

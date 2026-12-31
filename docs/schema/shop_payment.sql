@@ -138,8 +138,9 @@ CREATE TABLE IF NOT EXISTS shop_proof_lookup (
 CREATE INDEX IF NOT EXISTS shop_proof_lookup_due_idx
   ON shop_proof_lookup (next_try_at) WHERE done_at IS NULL;
 
--- OpenCryptoPay v2: the BOLT11's metadata and wallet, the payment's one scan
--- quote, and how it was paid. Issued details are shop_quote rows with version 2.
+-- OpenCryptoPay v2: the BOLT11's metadata and wallet, the first part
+-- of its scan quotes, and how it was paid. Issued details are shop_quote rows
+-- with version 2; scan_id is the second part of the scan quote they belong to.
 ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS metadata text;
 ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS wallet_pubkey text;
 ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS v2_quote_id uuid;
@@ -154,8 +155,9 @@ ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS version smallint NOT NULL DEFAUL
 ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS method text;
 ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS asset text;
 ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS closed_at timestamptz;
+ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS scan_id uuid;
 CREATE UNIQUE INDEX IF NOT EXISTS shop_quote_details_idx
-  ON shop_quote (payment_id, method, asset) WHERE version = 2 AND closed_at IS NULL;
+  ON shop_quote (payment_id, scan_id, method, asset) WHERE version = 2 AND closed_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS shop_spark_proof (
   id           uuid PRIMARY KEY,
@@ -163,7 +165,8 @@ CREATE TABLE IF NOT EXISTS shop_spark_proof (
   quote_id     uuid NOT NULL REFERENCES shop_quote (id),
   transfer_id  text NOT NULL,
   status       text NOT NULL CHECK (status IN ('reported', 'settling', 'accepted', 'rejected')),
-  reason       text CHECK (reason IN ('returned', 'mismatch', 'amount', 'time', 'used')),
+  reason       text CHECK (reason IN ('returned', 'mismatch', 'amount', 'time', 'used',
+               'double')),
   next_try_at  timestamptz,
   give_up_at   timestamptz NOT NULL,
   resolved_at  timestamptz,
@@ -173,7 +176,8 @@ CREATE TABLE IF NOT EXISTS shop_spark_proof (
   UNIQUE (quote_id, transfer_id)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS shop_spark_proof_transfer_idx
-  ON shop_spark_proof (transfer_id) WHERE status IN ('settling', 'accepted');
+  ON shop_spark_proof (transfer_id)
+  WHERE status IN ('settling', 'accepted') OR reason = 'double';
 CREATE INDEX IF NOT EXISTS shop_spark_proof_payment_idx
   ON shop_spark_proof (payment_id, created_at);
 CREATE INDEX IF NOT EXISTS shop_spark_proof_due_idx

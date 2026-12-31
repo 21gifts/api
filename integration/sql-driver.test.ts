@@ -9986,6 +9986,7 @@ describe('PostgresShopPaymentStore', () => {
     const details: ShopDetails = {
       id: crypto.randomUUID(),
       paymentId: payment.id,
+      scanId: crypto.randomUUID(),
       method: 'Spark',
       asset: 'BTC',
       expiresAt: payment.windowEndsAt,
@@ -10022,15 +10023,23 @@ describe('PostgresShopPaymentStore', () => {
         expect((await tx.paymentForV2Quote(payment.v2QuoteId ?? ''))?.id).toBe(payment.id);
         expect(await tx.paymentForV2Quote(crypto.randomUUID())).toBeNull();
 
-        // One open details row per method and asset; a closed one makes room.
+        // One open details row per scan, method, and asset; a closed one makes room.
         const second = { ...details, id: crypto.randomUUID(), createdAt: new Date(now) };
+        const otherScan = {
+          ...second,
+          id: crypto.randomUUID(),
+          scanId: crypto.randomUUID(),
+          createdAt: new Date(now + 1),
+        };
         expect(await tx.insertDetails(second)).toBe(false);
+        expect(await tx.insertDetails(otherScan)).toBe(true);
         await tx.closeDetails(details.id, now);
         expect(await tx.insertDetails(second)).toBe(true);
         expect(await tx.getDetails(details.id)).toEqual({ ...details, closedAt: new Date(now) });
         expect((await tx.detailsOf(payment.id)).map((row) => row.id)).toEqual([
           details.id,
           second.id,
+          otherScan.id,
         ]);
 
         // v1 readers never see a v2 row, and v2 readers never a v1 quote.
@@ -10086,6 +10095,14 @@ describe('PostgresShopPaymentStore', () => {
         expect(await tx.updateSparkProof(foreign.id, { status: 'settling' })).toBe('conflict');
         const used = { ...accepted, status: 'rejected' as const, reason: 'used' as const };
         expect(await tx.updateSparkProof(foreign.id, used)).toEqual({ ...foreign, ...used });
+        // A double payment holds its transfer, too.
+        const double = { ...accepted, status: 'rejected' as const, reason: 'double' as const };
+        expect(await tx.updateSparkProof(foreign.id, double)).toBe('conflict');
+        expect(await tx.updateSparkProof(proof.id, double)).toEqual({ ...proof, ...double });
+        expect(await tx.updateSparkProof(foreign.id, { ...accepted, reason: null })).toBe(
+          'conflict',
+        );
+        await tx.updateSparkProof(proof.id, { ...accepted, reason: null });
         expect(await tx.updateSparkProof(crypto.randomUUID(), accepted)).toBeNull();
         expect(await tx.sparkProofsOf(payment.id)).toEqual([{ ...proof, ...accepted }]);
 
@@ -10106,7 +10123,7 @@ describe('PostgresShopPaymentStore', () => {
     }
   });
 
-  test('a payment and a quote an earlier version inserts work: two containers give it one v2 scan quote', async () => {
+  test('a payment and a quote an earlier version inserts work: two containers give it one v2 quote part', async () => {
     const { client, mergeDb, sql, store, pos, newAccount } = await setup();
     try {
       const accountId = await newAccount();
@@ -10152,13 +10169,14 @@ describe('PostgresShopPaymentStore', () => {
         Record<string, unknown>,
         Record<string, unknown>,
       ];
-      expect(second).toEqual(first);
       const stored = await store.transaction((tx) => tx.getPayment(id));
-      expect(first['quote']).toEqual({
-        id: stored?.v2QuoteId,
-        expiration: new Date(now + 300_000).toISOString(),
-        payment: id,
-      });
+      for (const answer of [first, second]) {
+        expect(answer['quote']).toEqual({
+          id: expect.stringMatching(new RegExp(`^${stored?.v2QuoteId}\\.[0-9a-f-]{36}$`)),
+          expiration: new Date(now + 300_000).toISOString(),
+          payment: id,
+        });
+      }
       // Its BOLT11 commits to a metadata string nobody stored.
       expect(first['methods']).toContainEqual({
         method: 'Lightning',
@@ -10176,10 +10194,11 @@ describe('PostgresShopPaymentStore', () => {
     const warn = spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
       const { payment, account } = await sparkPayable(client, store, await newAccount());
+      const quote = `${payment.v2QuoteId}.${crypto.randomUUID()}`;
       const callback = (): Promise<Response> =>
         v2Container(client, mergeDb, pos).callback(account, account.username ?? '', {
           version: ['2'],
-          quote: [payment.v2QuoteId ?? ''],
+          quote: [quote],
           method: ['Lightning'],
           asset: ['BTC'],
         });
@@ -10275,13 +10294,13 @@ describe('PostgresShopPaymentStore', () => {
         notified.shop.settleNotice(payment.paymentHash),
         notified.shop.settleNotice(payment.paymentHash),
       ]);
-      expect(answer?.status).toBe(200);
       expect(settled).toEqual([true, true]);
       const after = await store.transaction(async (tx) => ({
         payment: await tx.getPayment(payment.id),
         receipts: await tx.secondReceiptsOf(payment.id),
       }));
       expect(after.payment?.status).toBe('paid');
+      expect(answer?.status).toBe(after.payment?.paidBy === 'spark' ? 200 : 400);
       expect((await pos.findChargeForPayment({ chargeId: charge.id }))?.status).toBe('paid');
       // Whichever came second is the one second receipt.
       expect(after.receipts.map(({ kind, ref }) => ({ kind, ref }))).toEqual([

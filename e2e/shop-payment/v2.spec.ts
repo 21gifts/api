@@ -230,7 +230,12 @@ test('a v2 scan makes no outside call, and a callback quotes only the pair it na
   const before = await control.state(shop.username);
   for (let scan = 0; scan < 3; scan += 1) {
     const again = await wallet.scan(sticker(shop.username));
-    expect(again.body).toEqual(scene.request);
+    const body = again.body as V2PayRequest;
+    // Only the quote id differs: every scan gets its own.
+    expect(body.quote.id).not.toBe(scene.request.quote.id);
+    expect({ ...body, quote: { ...body.quote, id: scene.request.quote.id } }).toEqual(
+      scene.request,
+    );
   }
   const after = await control.state(shop.username);
   expect(after.lnurlRequests).toBe(before.lnurlRequests);
@@ -311,7 +316,7 @@ test('Function: parseProofForm — a malformed hash and two proof kinds are INVA
     userOp: `0x${'2'.repeat(64)}`,
   });
   expect(both.status).toBe(400);
-  expect(both.body).toMatchObject({ code: 'INVALID_REQUEST', field: 'userOp' });
+  expect(both.body).toMatchObject({ code: 'INVALID_REQUEST', field: 'proof' });
 });
 
 test('Function: findRepeat — a repeated proof gets the recorded answer and is submitted once', async ({
@@ -478,4 +483,22 @@ test('Function: recordSecondReceipt — a BOLT11 paid after a Spark transfer lea
     status: 200,
     body: { version: 2, txId: sent.id },
   });
+});
+
+test('a Spark transfer after the BOLT11 was paid is rejected, also when it is asked again', async ({
+  request,
+}) => {
+  const scene = await scanned(request, 'v2late', 2_280);
+  const details = await detailsOf(scene, 'Spark', 'BTC');
+  await payInvoice(scene, request);
+  const sent = await scene.control.sparkTransfer({
+    sparkAddress: scene.sparkAddress,
+    amountSats: 2_280,
+  });
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const refused = await scene.wallet.prove(details, { tx: sent.id });
+    expect(refused.status).toBe(400);
+    expect(refused.body).toMatchObject({ code: 'PROOF_REJECTED' });
+  }
+  expect((await scene.wallet.status(details)).body).toEqual({ version: 2, status: 'Completed' });
 });

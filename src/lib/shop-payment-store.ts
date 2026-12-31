@@ -107,9 +107,10 @@ export interface ShopPayment {
   /** The shop's Spark identity key when the BOLT11 was minted, or `null` as above. */
   walletPubkey: string | null;
   /**
-   * The payment's OpenCryptoPay v2 scan quote (`quote.id` of the v2 pay
-   * request; it expires at {@link ShopPayment.windowEndsAt}), or `null` until
-   * the first v2 scan of a payment that was opened without one.
+   * First part of every OpenCryptoPay v2 scan quote of the payment (each v2
+   * pay request adds its own second part; they expire at
+   * {@link ShopPayment.windowEndsAt}), or `null` until the first v2 scan of a
+   * payment that was opened without one.
    */
   v2QuoteId: string | null;
   /** How a `paid` payment was paid, or `null` (not paid, or paid before the column existed). */
@@ -121,14 +122,18 @@ export type ShopPaidBy = 'lightning' | 'spark';
 
 /**
  * Transaction details issued to an OpenCryptoPay v2 callback: a `shop_quote`
- * row with `version` 2. Its parent is the payment's one scan quote
- * ({@link ShopPayment.v2QuoteId}). An EVM row owns one `shop_offer`.
+ * row with `version` 2. An EVM row owns one `shop_offer`.
  */
 export interface ShopDetails {
   /** UUID; `quote` of the details. */
   id: string;
   /** Owning payment. */
   paymentId: string;
+  /**
+   * The scan the details belong to: the second part of its `quote.id`, or
+   * {@link ShopPayment.v2QuoteId} for the simplified flow.
+   */
+  scanId: string;
   /** Method name as the registry writes it. */
   method: string;
   /** Asset name. */
@@ -144,8 +149,12 @@ export interface ShopDetails {
 /** `shop_spark_proof.status`. */
 export type ShopSparkProofStatus = 'reported' | 'settling' | 'accepted' | 'rejected';
 
-/** `shop_spark_proof.reason` of a rejected row. */
-export type ShopSparkRejection = 'returned' | 'mismatch' | 'amount' | 'time' | 'used';
+/**
+ * `shop_spark_proof.reason` of a rejected row. `double` is a valid transfer
+ * that arrived after another payment had paid the shop: the sats are a
+ * second receipt, and the transfer ID stays taken.
+ */
+export type ShopSparkRejection = 'returned' | 'mismatch' | 'amount' | 'time' | 'used' | 'double';
 
 /** One row of `shop_spark_proof`: one Spark transfer ID reported for one details quote. */
 export interface ShopSparkProof {
@@ -598,7 +607,7 @@ export interface ShopTx {
   /**
    * Insert v2 transaction details.
    *
-   * @returns `false` when the payment already has details for the method and
+   * @returns `false` when the scan already has details for the method and
    *   asset that are not closed; nothing is written then.
    */
   insertDetails(row: ShopDetails): Promise<boolean>;
@@ -623,8 +632,8 @@ export interface ShopTx {
    * Update one Spark proof.
    *
    * @returns The updated row, `null` when it does not exist, or `'conflict'`
-   *   when another row already holds the transfer ID as `settling` or
-   *   `accepted` (nothing changed).
+   *   when another row already holds the transfer ID as `settling`,
+   *   `accepted`, or `double` (nothing changed).
    */
   updateSparkProof(
     id: string,
@@ -807,15 +816,17 @@ export const SHOP_PAYMENT_SCHEMA_SQL: readonly string[] = [
   `ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS method text`,
   `ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS asset text`,
   `ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS closed_at timestamptz`,
+  `ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS scan_id uuid`,
   `CREATE UNIQUE INDEX IF NOT EXISTS shop_quote_details_idx
-  ON shop_quote (payment_id, method, asset) WHERE version = 2 AND closed_at IS NULL`,
+  ON shop_quote (payment_id, scan_id, method, asset) WHERE version = 2 AND closed_at IS NULL`,
   `CREATE TABLE IF NOT EXISTS shop_spark_proof (
   id           uuid PRIMARY KEY,
   payment_id   uuid NOT NULL REFERENCES shop_payment (id),
   quote_id     uuid NOT NULL REFERENCES shop_quote (id),
   transfer_id  text NOT NULL,
   status       text NOT NULL CHECK (status IN ('reported', 'settling', 'accepted', 'rejected')),
-  reason       text CHECK (reason IN ('returned', 'mismatch', 'amount', 'time', 'used')),
+  reason       text CHECK (reason IN ('returned', 'mismatch', 'amount', 'time', 'used',
+               'double')),
   next_try_at  timestamptz,
   give_up_at   timestamptz NOT NULL,
   resolved_at  timestamptz,
@@ -825,7 +836,8 @@ export const SHOP_PAYMENT_SCHEMA_SQL: readonly string[] = [
   UNIQUE (quote_id, transfer_id)
 )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS shop_spark_proof_transfer_idx
-  ON shop_spark_proof (transfer_id) WHERE status IN ('settling', 'accepted')`,
+  ON shop_spark_proof (transfer_id)
+  WHERE status IN ('settling', 'accepted') OR reason = 'double'`,
   `CREATE INDEX IF NOT EXISTS shop_spark_proof_payment_idx
   ON shop_spark_proof (payment_id, created_at)`,
   `CREATE INDEX IF NOT EXISTS shop_spark_proof_due_idx
@@ -1033,7 +1045,7 @@ interface ShopTables {
 
 /** True when a Spark proof row holds its transfer ID for its payment. */
 function holdsTransfer(row: ShopSparkProof): boolean {
-  return row.status === 'settling' || row.status === 'accepted';
+  return row.status === 'settling' || row.status === 'accepted' || row.reason === 'double';
 }
 
 /** Keys of the signal a changed payment raises: its id and its account's id. */
@@ -1497,7 +1509,7 @@ class InMemoryShopTx implements ShopTx {
     return this.#payment((row) => row.v2QuoteId === quoteId);
   }
 
-  /** Store a copy unless open details of the payment, method, and asset exist. */
+  /** Store a copy unless open details of the scan, method, and asset exist. */
   async insertDetails(row: ShopDetails): Promise<boolean> {
     if (
       row.closedAt === null &&
@@ -1505,6 +1517,7 @@ class InMemoryShopTx implements ShopTx {
         (other) =>
           other.closedAt === null &&
           other.paymentId === row.paymentId &&
+          other.scanId === row.scanId &&
           other.method === row.method &&
           other.asset === row.asset,
       )
@@ -1747,6 +1760,7 @@ interface DetailsSqlRow {
   expires_at: SqlTime;
   created_at: SqlTime;
   closed_at: SqlTime | null;
+  scan_id: string;
 }
 
 /** Row shape selected from `shop_spark_proof`. */
@@ -1855,7 +1869,7 @@ const PAYMENT_COLUMNS =
   'successor_wait_until, created_at, accepted_at, paid_at, ended_at, closed_at, metadata, ' +
   'wallet_pubkey, v2_quote_id, paid_by';
 /** Columns of `shop_quote` for v2 details (`version` is 2). */
-const DETAILS_COLUMNS = 'id, payment_id, method, asset, expires_at, created_at, closed_at';
+const DETAILS_COLUMNS = 'id, payment_id, method, asset, expires_at, created_at, closed_at, scan_id';
 /** Columns of `shop_spark_proof`. */
 const SPARK_PROOF_COLUMNS =
   'id, payment_id, quote_id, transfer_id, status, reason, next_try_at, give_up_at, ' +
@@ -2034,6 +2048,7 @@ function mapDetails(row: DetailsSqlRow): ShopDetails {
   return {
     id: row.id,
     paymentId: row.payment_id,
+    scanId: row.scan_id,
     method: row.method,
     asset: row.asset,
     expiresAt: asDate(row.expires_at),
@@ -2871,8 +2886,8 @@ LIMIT $2`,
   async insertDetails(row: ShopDetails): Promise<boolean> {
     const rows = await this.#tx.query<{ id: string }>(
       `INSERT INTO shop_quote (${DETAILS_COLUMNS}, transfer_amounts, version)
-VALUES ($1, $2, $3, $4, $5, $6, $7, '[]'::jsonb, 2)
-ON CONFLICT (payment_id, method, asset) WHERE version = 2 AND closed_at IS NULL DO NOTHING
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '[]'::jsonb, 2)
+ON CONFLICT (payment_id, scan_id, method, asset) WHERE version = 2 AND closed_at IS NULL DO NOTHING
 RETURNING id`,
       [
         row.id,
@@ -2882,6 +2897,7 @@ RETURNING id`,
         row.expiresAt,
         row.createdAt,
         row.closedAt,
+        row.scanId,
       ].map(bind),
     );
     return rows.length > 0;

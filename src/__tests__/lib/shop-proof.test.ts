@@ -965,6 +965,23 @@ describe('handleShopProof with hex', () => {
     expect(h.rpcCalls.map((call) => call.method)).not.toContain('eth_sendRawTransaction');
   });
 
+  it.each([
+    ['accepted', { acceptedAt: new Date(T0) }],
+    ['paid', { paidAt: new Date(T0) }],
+  ] as const)(
+    'refuses a new transaction for a payment that is %s, without sending it',
+    async (status, times) => {
+      const h = harness();
+      await seed(h, { status, ...times });
+      expect(await answer(await prove(h, { hex: await signedTransfer() }))).toMatchObject({
+        status: 400,
+        body: { reason: 'Payment was not accepted' },
+      });
+      expect(await proofsOf(h)).toEqual([]);
+      expect(h.rpcCalls).toEqual([]);
+    },
+  );
+
   it('answers 503 when the gas price cannot be read', async () => {
     const h = harness();
     await seed(h);

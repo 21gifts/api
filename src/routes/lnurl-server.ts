@@ -741,7 +741,9 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
         const overLimit = !proofLimiter.allow(clientIp, deps.now());
         const found = await shopAccount(deps, c.req.param('username'));
         if (found === null) {
-          return overLimit ? shopError(503, 'Too many requests') : shopV2Error('QUOTE_EXPIRED');
+          return overLimit
+            ? shopV2Error('RATE_LIMITED', { retryAfter: SHOP_V2_RETRY_SECONDS })
+            : shopV2Error('UNKNOWN_LINK');
         }
         // The version is the quote's: null leaves a v1 quote to v1.
         const answer = await handleShopProofV2(v2, found.account, c.req.queries(), overLimit);

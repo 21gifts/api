@@ -416,6 +416,18 @@ export function shopError(statusCode: number, text: string): Response {
 }
 
 /**
+ * LUD-06 error response of the callback's amount path: exactly `status` and
+ * `reason` (OpenCryptoPay v2, sections 8.1 and 16.4).
+ *
+ * @param statusCode - HTTP status.
+ * @param reason - Error text.
+ * @returns The response.
+ */
+function lud06Error(statusCode: number, reason: string): Response {
+  return shopResponse({ status: 'ERROR', reason }, statusCode);
+}
+
+/**
  * The standard's 404 for no pending payment.
  *
  * @param username - Pay-link username.
@@ -1767,6 +1779,7 @@ export class ShopPayments {
     deadlineMs: number,
   ): Promise<ShopOffer | null> {
     const config = this.#deps.config;
+    /* v8 ignore next 3 -- callers check offersStablecoins first */
     if (config === null || this.#deps.orchestra === null) {
       return null;
     }
@@ -3255,10 +3268,12 @@ export class ShopPayments {
     const state = await this.#linkState(account.id, nowMs);
     const open = state.kind === 'open' ? state.payment : null;
     if (query.method === null) {
-      if (open !== null && query.amount === String(open.amountSats * 1000)) {
-        return shopResponse({ pr: open.bolt11, routes: [] }, 200);
+      if (open === null) {
+        return lud06Error(404, 'No pending payment found');
       }
-      return shopError(400, 'Amount does not match this payment');
+      return query.amount === String(open.amountSats * 1000)
+        ? shopResponse({ pr: open.bolt11, routes: [] }, 200)
+        : lud06Error(400, 'Amount does not match this payment');
     }
     if (query.quote === null || query.asset === null || query.repeated) {
       return shopError(400, 'That payment is not offered');

@@ -30,7 +30,6 @@ import type {
 import {
   SHOP_V2_RETRY_SECONDS,
   paymentSeen,
-  repeatedShopV2Key,
   shopV2Error,
   type ShopPaymentsV2,
   type ShopV2Query,
@@ -68,8 +67,6 @@ const SPARK_LOOKBACK_MS = 60 * 60_000;
 /** `retryAfter` of an undecided proof, in seconds. */
 export const SHOP_V2_PROOF_RETRY_SECONDS = 5;
 
-/** Keys of a proof request that may appear once. */
-const PROOF_KEYS = ['quote', 'method', 'asset', 'tx', 'hex', 'userOp', 'sender'] as const;
 /** The proof kinds of the v2 text. */
 const PROOF_KINDS = ['tx', 'hex', 'userOp', 'sender'] as const;
 
@@ -77,12 +74,25 @@ const PROOF_KINDS = ['tx', 'hex', 'userOp', 'sender'] as const;
 type Verdict = { kind: 'accepted'; txId: string } | { kind: 'pending' } | { kind: 'rejected' };
 
 /**
- * The verdict of a stored EVM proof.
+ * The verdict of a stored EVM proof. A proof that was not accepted before a
+ * Spark transfer paid the payment is a double payment: rejected once its
+ * transfer was seen, whatever Orchestra makes of it. A payment paid over
+ * Lightning is left to the proof's own order, because Orchestra pays the
+ * shop that way.
  *
  * @param proof - Stored proof.
+ * @param payment - Its payment, or `null` when it is gone.
  * @returns Accepted, still undecided, or rejected.
  */
-function evmVerdict(proof: ShopProof): Verdict {
+function evmVerdict(proof: ShopProof, payment: ShopPayment | null): Verdict {
+  if (
+    payment !== null &&
+    payment.paidBy === 'spark' &&
+    proof.logIndex !== null &&
+    !(proof.result === 'accepted' && proof.resolvedAt! < payment.paidAt!)
+  ) {
+    return { kind: 'rejected' };
+  }
   if (proof.result === 'accepted') {
     return { kind: 'accepted', txId: proof.txHash };
   }
@@ -111,8 +121,8 @@ async function answer(v2: ShopPaymentsV2, quoteId: string, verdict: Verdict): Pr
 }
 
 /**
- * `GET /lnurlp/tx/:username` for a v2 quote. The version is taken from the
- * quote: a v1 quote, and a request without `quote`, is left to v1.
+ * `GET /lnurlp/tx/:username`, checked in the order of section 11.3. The
+ * version is taken from the quote: a v1 quote is left to v1.
  *
  * @param v2 - Service.
  * @param account - The username's account.
@@ -127,32 +137,33 @@ export async function handleShopProofV2(
   query: ShopV2Query,
   overLimit: boolean,
 ): Promise<Response | null> {
-  const deadlineMs = v2.shop.deps.now() + SHOP_V2_PROOF_BUDGET_MS;
-  const rawQuote = query['quote']?.[0];
-  if (rawQuote === undefined) {
-    return null;
+  const startMs = v2.shop.deps.now();
+  const deadlineMs = startMs + SHOP_V2_PROOF_BUDGET_MS;
+  const refuse = (code: 'INVALID_REQUEST' | 'QUOTE_EXPIRED', field?: string): Response =>
+    overLimit
+      ? shopV2Error('RATE_LIMITED', { retryAfter: SHOP_V2_RETRY_SECONDS })
+      : shopV2Error(code, field === undefined ? {} : { field });
+  const quotes = query['quote'] ?? [];
+  if (quotes.length !== 1 || quotes[0] === '') {
+    return refuse('INVALID_REQUEST', 'quote');
   }
-  const quoteId = normalizeUuid(rawQuote);
+  const quoteId = normalizeUuid(quotes[0]!);
   const context = quoteId === null ? null : await shopProofContext(v2.shop, quoteId);
-  const details =
-    context === null
-      ? null
-      : await v2.shop.store.transaction((tx) => tx.getDetails(context.quote.id));
-  if (context !== null && details === null) {
+  if (context === null) {
+    return refuse('QUOTE_EXPIRED');
+  }
+  const details = await v2.shop.store.transaction((tx) => tx.getDetails(context.quote.id));
+  if (details === null) {
     return null;
   }
-  const limited = (): Response =>
-    shopV2Error('RATE_LIMITED', { retryAfter: SHOP_V2_RETRY_SECONDS });
-  const repeated = repeatedShopV2Key(query, PROOF_KEYS);
-  if (repeated !== null) {
-    return overLimit ? limited() : shopV2Error('INVALID_REQUEST', { field: repeated });
-  }
-  if (context === null || details === null || context.payment.accountId !== account.id) {
-    return overLimit ? limited() : shopV2Error('QUOTE_EXPIRED');
+  if (context.payment.accountId !== account.id) {
+    return refuse('QUOTE_EXPIRED');
   }
   const invalid = invalidProofField(query, details);
   if (invalid !== null) {
-    return overLimit ? limited() : shopV2Error('INVALID_REQUEST', { field: invalid });
+    return startMs >= details.expiresAt.getTime() + SHOP_V2_PROOF_WINDOW_MS
+      ? refuse('QUOTE_EXPIRED')
+      : refuse('INVALID_REQUEST', invalid);
   }
   return details.method === 'Spark'
     ? sparkProof(v2, context, details, query['tx']![0]!, overLimit ? null : deadlineMs)
@@ -160,9 +171,10 @@ export async function handleShopProofV2(
 }
 
 /**
- * The parameter at fault of a proof request whose keys appear once: a method
- * or asset that is not the details', no or more than one proof kind, a kind
- * the details do not accept, or a malformed value.
+ * The parameter at fault of a proof request: a method or asset that is
+ * missing, repeated, or not the details'; `proof` for none or more than one
+ * proof kind; else a kind that is repeated, that the details do not accept,
+ * or whose value is malformed.
  *
  * @param query - All query values.
  * @param details - The details the quote names.
@@ -170,16 +182,19 @@ export async function handleShopProofV2(
  */
 function invalidProofField(query: ShopV2Query, details: ShopDetails): string | null {
   for (const key of ['method', 'asset'] as const) {
-    if (query[key]?.[0]?.toLowerCase() !== details[key].toLowerCase()) {
+    const values = query[key] ?? [];
+    if (values.length !== 1 || values[0]!.toLowerCase() !== details[key].toLowerCase()) {
       return key;
     }
   }
-  const kinds = PROOF_KINDS.filter((kind) => query[kind] !== undefined);
-  const kind = kinds[0] ?? 'tx';
-  if (kinds.length !== 1) {
-    return kinds[1] ?? kind;
+  const [kind, ...others] = PROOF_KINDS.filter((name) => query[name] !== undefined);
+  if (kind === undefined || others.length > 0) {
+    return 'proof';
   }
-  const value = query[kind]![0]!;
+  const [value, ...repeats] = query[kind]!;
+  if (value === undefined || repeats.length > 0) {
+    return kind;
+  }
   if (details.method === 'Spark') {
     return kind === 'tx' && normalizeUuid(value) !== null ? null : kind;
   }
@@ -246,7 +261,9 @@ async function recordHash(
  * A proof of an EVM method. A recorded result wins over every other rule; a
  * hash is accepted until the proof window ends, a `hex` transaction only when
  * the api received it before `expiryDate`. A signed transaction is not
- * broadcast once the payment is paid, ended, or being paid another way.
+ * broadcast once the payment is paid, ended, or being paid another way; for
+ * a payment that was already completed it is a double payment and rejected,
+ * also after `expiryDate`.
  *
  * @param v2 - Service.
  * @param context - Quote context.
@@ -269,13 +286,15 @@ async function evmProof(
     hex: query['hex']?.[0] ?? null,
   })!;
   const url = shop.deps.config?.evmRpc.get(method.chainId);
+  const verdictOf = async (proof: ShopProof): Promise<Verdict> =>
+    evmVerdict(proof, await shop.store.transaction((tx) => tx.getPayment(context.payment.id)));
   const stored = await findRepeat(shop, context, method.chainId, form, details.asset);
   if (stored !== null) {
     const row =
       url === undefined || deadlineMs === null
         ? stored
         : await bringForward(shop, stored, url, deadlineMs);
-    return answer(v2, details.id, evmVerdict(row));
+    return answer(v2, details.id, await verdictOf(row));
   }
   const lookup = await shop.store.transaction((tx) =>
     tx.findLookup(method.chainId, form.hash, details.id),
@@ -292,21 +311,24 @@ async function evmProof(
   }
   const nowMs = shop.deps.now();
   const expiresMs = details.expiresAt.getTime();
-  if (
-    nowMs >= expiresMs + SHOP_V2_PROOF_WINDOW_MS ||
-    (form.kind === 'hex' && lookup === null && nowMs >= expiresMs)
-  ) {
+  if (nowMs >= expiresMs + SHOP_V2_PROOF_WINDOW_MS) {
     return shopV2Error('QUOTE_EXPIRED');
   }
-  if (
-    form.kind === 'hex' &&
-    (await shop.store.transaction(async (tx) => {
-      const payment = await tx.getPayment(context.payment.id);
-      return payment?.status !== 'open' || (await paymentSeen(tx, payment.id));
-    }))
-  ) {
-    await recordHash(v2, context, details, method.chainId, form.hash, true);
-    return answer(v2, details.id, { kind: 'rejected' });
+  if (form.kind === 'hex') {
+    const other = await shop.store.transaction(async (tx) => {
+      const status = (await tx.getPayment(context.payment.id))?.status;
+      return {
+        completed: status === 'accepted' || status === 'paid',
+        blocked: status !== 'open' || (await paymentSeen(tx, context.payment.id)),
+      };
+    });
+    if (!other.completed && lookup === null && nowMs >= expiresMs) {
+      return shopV2Error('QUOTE_EXPIRED');
+    }
+    if (other.blocked) {
+      await recordHash(v2, context, details, method.chainId, form.hash, true);
+      return answer(v2, details.id, { kind: 'rejected' });
+    }
   }
   if (url === undefined) {
     await recordHash(v2, context, details, method.chainId, form.hash, false);
@@ -315,7 +337,7 @@ async function evmProof(
   const outcome = await newEvmProof(shop, context, method, details.asset, form, url, deadlineMs);
   switch (outcome.kind) {
     case 'proof': {
-      const verdict = evmVerdict(outcome.proof);
+      const verdict = await verdictOf(outcome.proof);
       // The first answer to a transaction this request may have broadcast is
       // never a refusal; a repeat gets the recorded result.
       return answer(
@@ -397,8 +419,9 @@ function nextSparkRead(giveUpAt: Date, settling: boolean, nowMs: number): Date |
 /**
  * Apply one read of a Spark transfer to the proof of a details quote, under
  * the account, charge, and payment locks, once: an accepted transfer pays the
- * payment and its till charge, or is recorded as a second receipt when the
- * payment was already paid.
+ * payment and its till charge. When another payment already paid it, the
+ * transfer is a double payment: rejected, and its sats are recorded as a
+ * second receipt.
  *
  * @param v2 - Service.
  * @param details - The details the wallet named.
@@ -456,7 +479,7 @@ function applySparkLookup(
       await tx.insertSparkProof(row);
     }
     const others = (await tx.sparkProofsFor(transferId)).filter((other) => other.id !== row.id);
-    const used = others.some((other) => other.status === 'accepted');
+    const used = others.some((other) => other.status === 'accepted' || other.reason === 'double');
     const sparkDetails = (await tx.detailsOf(payment.id)).filter(
       (other) => other.method === 'Spark',
     );
@@ -483,26 +506,34 @@ function applySparkLookup(
         { ...row, nextTryAt },
       );
     }
+    const decided = { nextTryAt: null, resolvedAt: new Date(nowMs) };
     if (rejection === null) {
-      const accepted = await tx.updateSparkProof(row.id, {
-        status: 'accepted',
-        nextTryAt: null,
-        resolvedAt: new Date(nowMs),
-      });
-      if (accepted !== null && accepted !== 'conflict') {
-        await receiveSpark(tx, v2, { payment, charge }, accepted, nowMs);
-        return accepted;
+      const double = payment.status === 'paid';
+      const taken = await tx.updateSparkProof(
+        row.id,
+        double
+          ? { ...decided, status: 'rejected', reason: 'double' }
+          : { ...decided, status: 'accepted' },
+      );
+      if (taken !== null && taken !== 'conflict') {
+        if (double) {
+          await tx.closeDetails(details.id, nowMs);
+          await recordSecondReceipt(
+            tx,
+            payment,
+            { id: v2.shop.newId(), kind: 'spark', ref: transferId },
+            nowMs,
+          );
+        } else {
+          await receiveSpark(tx, { payment, charge }, taken, nowMs);
+        }
+        return taken;
       }
     }
     const reason = rejection ?? 'used';
     await tx.closeDetails(details.id, nowMs);
     logEvent('shop.spark.rejected', { paymentId: payment.id, sparkProofId: row.id, reason });
-    const patch = {
-      status: 'rejected',
-      reason,
-      nextTryAt: null,
-      resolvedAt: new Date(nowMs),
-    } as const;
+    const patch = { ...decided, status: 'rejected', reason } as const;
     return updated(await tx.updateSparkProof(row.id, patch), { ...row, ...patch });
   });
 }
@@ -522,18 +553,16 @@ function updated(
 }
 
 /**
- * The shop holds the sats of an accepted transfer: pay the payment, or record
- * them when it was already paid or closed.
+ * The shop holds the sats of an accepted transfer: pay the payment, or log
+ * them when it was already closed.
  *
  * @param tx - Transaction with the locks of `markPaymentPaid`.
- * @param v2 - Service.
  * @param locked - The payment and its charge.
  * @param proof - The accepted proof.
  * @param nowMs - Clock.
  */
 async function receiveSpark(
   tx: ShopTx,
-  v2: ShopPaymentsV2,
   locked: NonNullable<Awaited<ReturnType<typeof lockPaymentAndCharge>>>,
   proof: ShopSparkProof,
   nowMs: number,
@@ -541,15 +570,6 @@ async function receiveSpark(
   const { payment, charge } = locked;
   const ids = { paymentId: payment.id, sparkProofId: proof.id };
   logEvent('shop.spark.accepted', ids);
-  if (payment.status === 'paid') {
-    await recordSecondReceipt(
-      tx,
-      payment,
-      { id: v2.shop.newId(), kind: 'spark', ref: proof.transferId },
-      nowMs,
-    );
-    return;
-  }
   if (
     (await markPaymentPaid(tx, payment, nowMs, { before: charge, marked: false }, 'spark')) === null
   ) {
@@ -575,14 +595,17 @@ async function readSpark(
   transferId: string,
   deadlineMs: number,
 ): Promise<ShopSparkProof | null> {
-  const [first] = (await v2.shop.store.transaction((tx) => tx.detailsOf(payment.id))).filter(
+  const issued = (await v2.shop.store.transaction((tx) => tx.detailsOf(payment.id))).filter(
     (row) => row.method === 'Spark',
   );
-  const from = first ?? details;
+  const firstMs = Math.min(
+    details.createdAt.getTime(),
+    ...issued.map((row) => row.createdAt.getTime()),
+  );
   const lookup = await v2.spark.find(
     payment.walletPubkey!,
     transferId,
-    new Date(from.createdAt.getTime() - SPARK_LOOKBACK_MS),
+    new Date(firstMs - SPARK_LOOKBACK_MS),
     deadlineMs,
   );
   return applySparkLookup(v2, details, transferId, lookup);

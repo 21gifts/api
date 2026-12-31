@@ -17,14 +17,15 @@ Source: [src/lib/shop-payment-store.ts](../../../src/lib/shop-payment-store.ts)
 | `method`           | Free text          | `text`                     | Yes      | –       | –                                      |
 | `asset`            | Free text          | `text`                     | Yes      | –       | –                                      |
 | `closed_at`        | Date/time          | `timestamp with time zone` | Yes      | –       | –                                      |
+| `scan_id`          | UUID               | `uuid`                     | Yes      | –       | –                                      |
 
 ## Indexes
 
-| Columns                         | Unique | Where                                     | Definition                                                                                                                                              |
-| ------------------------------- | ------ | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `id`                            | Yes    | –                                         | `CREATE UNIQUE INDEX shop_quote_pkey ON public.shop_quote USING btree (id)`                                                                             |
-| `payment_id`, `created_at`      | No     | –                                         | `CREATE INDEX shop_quote_payment_idx ON public.shop_quote USING btree (payment_id, created_at)`                                                         |
-| `payment_id`, `method`, `asset` | Yes    | `((version = 2) AND (closed_at IS NULL))` | `CREATE UNIQUE INDEX shop_quote_details_idx ON public.shop_quote USING btree (payment_id, method, asset) WHERE ((version = 2) AND (closed_at IS NULL))` |
+| Columns                                    | Unique | Where                                     | Definition                                                                                                                                                       |
+| ------------------------------------------ | ------ | ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `id`                                       | Yes    | –                                         | `CREATE UNIQUE INDEX shop_quote_pkey ON public.shop_quote USING btree (id)`                                                                                      |
+| `payment_id`, `created_at`                 | No     | –                                         | `CREATE INDEX shop_quote_payment_idx ON public.shop_quote USING btree (payment_id, created_at)`                                                                  |
+| `payment_id`, `scan_id`, `method`, `asset` | Yes    | `((version = 2) AND (closed_at IS NULL))` | `CREATE UNIQUE INDEX shop_quote_details_idx ON public.shop_quote USING btree (payment_id, scan_id, method, asset) WHERE ((version = 2) AND (closed_at IS NULL))` |
 
 ## Referenced by
 
