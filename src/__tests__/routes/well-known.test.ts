@@ -443,7 +443,10 @@ describe('GET /.well-known/lnurlp/:username', () => {
       const auth = new InMemoryAuthStore();
       await seedVerifiedWallet(auth);
       const fetchImpl = vi.fn<FetchFn>();
-      const app = new Hono().route('/.well-known', wellKnownRoutes({ trustedProxies: TRUSTED, auth, fetchImpl }));
+      const app = new Hono().route(
+        '/.well-known',
+        wellKnownRoutes({ trustedProxies: TRUSTED, auth, fetchImpl }),
+      );
       const res = await app.request('/.well-known/lnurlp/ada');
       expect(res.status).toBe(404);
       expect(fetchImpl).not.toHaveBeenCalled();

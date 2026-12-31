@@ -79,7 +79,7 @@ function parseAddress(value: string): ParsedAddress | null {
  *   or covers a whole address family (`/0`).
  */
 export function resolveTrustedProxies(env: Record<string, string | undefined>): TrustedProxies {
-  const configured = env.TRUSTED_PROXY_CIDRS?.trim() ?? '';
+  const configured = env['TRUSTED_PROXY_CIDRS']?.trim() ?? '';
   if (configured === 'none') {
     return { ranges: [] };
   }

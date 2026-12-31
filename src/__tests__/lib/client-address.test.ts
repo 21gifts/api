@@ -1,5 +1,14 @@
 import { Hono } from 'hono';
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+  type MockInstance,
+} from 'vitest';
 import { clientRateLimitKey, resolveTrustedProxies } from '@/lib/client-address';
 import { DEBUG_AUTH_LOGINS_PER_MINUTE } from '@/routes/debug-auth';
 import { createApp } from '@/server';
@@ -7,7 +16,9 @@ import { TestKeyring, signerLine } from '@/__tests__/helpers/ssh-operator-keys';
 
 /** The server object Bun passes to the app, answering with one fixed transport peer. */
 function serverWithPeer(address: string): object {
-  return { requestIP: () => ({ address, family: address.includes(':') ? 'IPv6' : 'IPv4', port: 1 }) };
+  return {
+    requestIP: () => ({ address, family: address.includes(':') ? 'IPv6' : 'IPv4', port: 1 }),
+  };
 }
 
 /** The limiter key of a request from `peer` that carries `header` as `cf-connecting-ip`. */
