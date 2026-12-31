@@ -275,7 +275,7 @@ default boot): `ShopPayments`, `InMemoryShopPaymentStore`, `endPayment`, `lockAc
 `readProofReceipt`, `handleShopProof`, `retryStuckProof`, `runShopPaymentTick`,
 `startShopPaymentWorker`, `verifyLightningPayment`, `debugShopProofsRoutes`, `normalizeUuid`,
 `lockPaymentAndCharge`, `recordSecondReceipt`, `parseProofForm`, `findRepeat`, `bringForward`, `newEvmProof`,
-`ShopSignal`, `ShopPaymentsV2`, `shopV2Error`, `shopNotFound`, `isShopV2`, `repeatedShopV2Key`, `paymentSeen`,
+`ShopSignal`, `shopChangePayloads`, `ShopPaymentsV2`, `shopV2Error`, `shopNotFound`, `isShopV2`, `repeatedShopV2Key`, `paymentSeen`,
 `handleShopProofV2`, `rereadShopSparkProofs`, `viewerShopSpark`, `shopSparkTransferSeen`, and
 `normalizedTransfer`
 (the second Playwright project `shop-payment` reaches them over HTTP);

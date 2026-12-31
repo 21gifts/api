@@ -497,8 +497,8 @@ export class ShopPaymentsV2 {
 
   /**
    * `GET /lnurlp/status/:payment`: the payment's status, held up to `wait`
-   * seconds (at most 25) while it is `Pending`. A committed change wakes the request; the
-   * read at the end of the wait covers a change made by another container.
+   * seconds (at most 25) while it is `Pending`. A committed change of any container wakes
+   * the request; the read at the end of the wait covers a lost notification.
    *
    * @param rawPayment - Path parameter.
    * @param query - All query values.

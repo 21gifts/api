@@ -5449,6 +5449,8 @@ Extra fields in a request entry are ignored. Duplicate ids are compared after tr
 - **Returns / side effects:** `numeric(78, 0)` columns map to decimal strings, integer columns to numbers, `transfer_amounts` to the array (parsed jsonb or JSON text), timestamps to fresh `Date`s; instants are bound as ISO strings. A malformed UUID passed to a get, lock, find, list, or update method answers `null`, `[]`, `0`, or `false` without a query (`UUID_PATTERN`); an upper-case UUID is accepted. `offersOf` orders by `created_at, id` (the table has no insertion-sequence column). `duePayments` joins the watcher's `nextReads` map as `unnest($3::uuid[], $4::timestamptz[]) AS next_read (payment_id, at)` (both bound as array literals); the settlement duty leaves out a payment whose `next_read.at` is later than now and orders the rest by `COALESCE(next_read.at, next_settle_at), id` after the `accepted` and charge-backed keys. Every write lands in `db_change` through `trg_db_change`, except an UPDATE that changes only `next_settle_at` or `next_history_at` (operational columns).
 - **Used by:** The boot in `src/index.ts` when `DATABASE_URL` is set (the store of its `ShopPayments`).
 
+A transaction that opened or changed a payment ends with `pg_notify` on `shop_payment_changed`, which carries the ids to the other container of a deploy (`ShopSignal`).
+
 ## Function: OrchestraClient
 
 - **Purpose:** Client for the Orchestra calls of the shop stablecoin payment (`src/lib/orchestra.ts`): `routes` (`GET /v2/orchestration/routes`), `quote` (`POST /v1/orchestration/quote`, exact out to the payment's BOLT11), `submit` (`POST /v1/orchestration/submit` with `{ quoteId, txHash }` only), `history` (`GET /v1/orchestration/history?address=<BOLT11>&limit=200&offset=…`, one page per call), and `status` (`GET /v1/orchestration/status?id=<orderId>`). It also exports the budgets (`ORCHESTRA_QUOTES_PER_MINUTE` 240, `ORCHESTRA_SUBMITS_PER_MINUTE` 30, `ORCHESTRA_PROOF_SUBMITS_PER_MINUTE` 20, `ORCHESTRA_STATUS_READS_PER_MINUTE` 50, `ORCHESTRA_ROUTES_PER_MINUTE` 25) and the status sets `ORCHESTRA_FINAL_STATUSES` (`completed`, `refunded`, `failed`, `fallback_delivered`, `expired`) and `ORCHESTRA_PROGRESSING_STATUSES` (`processing`, `confirming`, `awaiting_approval`, `swapping`, `bridging`, `delivering`).
@@ -5723,12 +5725,21 @@ The change is one conditional update on `result = 'stuck'` under the payment row
 
 ## Function: ShopSignal
 
-- **Purpose:** In-process signal of shop payment changes, so that a held request wakes at once and never re-reads the store at intervals.
-- **Inputs:** `subscribe(key)` takes a payment id or an account id; `raise(keys)` the ids of a committed change.
+- **Purpose:** Signal of shop payment changes, so that a held request wakes at once and never re-reads the store at intervals.
+- **Inputs:** `subscribe(key)` takes a payment id or an account id; `raise(keys)` the ids of a committed change; `receive(payload)` the ids of a database notification; `raiseAll()` nothing.
 - **Returns / side effects:** A subscription with `wait(ms)`, which resolves `true` as soon as its key is raised, also when that happened between the subscription and the wait, or `false` when the time passed; and `close()`. `size` counts the keys with a subscriber.
-- **Used by:** Both shop payment stores raise it after a commit; `ShopPaymentsV2` waits on it.
+- **Used by:** Both shop payment stores raise it after a commit; the listener of `src/index.ts` hands it the notifications; `ShopPaymentsV2` waits on it.
 
-A change made by the other container of a deploy raises no signal here. The request's last read, at the end of its hold, covers it.
+A change made by the other container of a deploy arrives as a Postgres notification on the channel `shop_payment_changed`. Each time the listening connection opens, `raiseAll()` makes every held request read again, because Postgres does not repeat a notification. The request's last read, at the end of its hold, is the safety net.
+
+## Function: shopChangePayloads
+
+- **Purpose:** Turn the ids one transaction changed into payloads of the notification `shop_payment_changed`.
+- **Inputs:** Payment ids and account ids.
+- **Returns / side effects:** The ids separated by a space, at most 100 per payload, because Postgres refuses payloads of 8000 bytes or more; an empty list without a changed id. No side effect.
+- **Used by:** `PostgresShopPaymentStore.transaction`, as the last statement before the commit.
+
+The payload names ids only, never a status or an amount. The receiver reads the payment itself.
 
 ## Function: ShopPaymentsV2
 

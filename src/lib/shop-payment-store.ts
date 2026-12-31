@@ -23,7 +23,7 @@ import {
 } from '@/lib/payment-hash-claim';
 import { InMemoryPosStore, PostgresPosStore, type PosStore } from '@/lib/pos-store';
 import { postgresTextArrayLiteral } from '@/lib/postgres-text-array';
-import { ShopSignal } from '@/lib/shop-signal';
+import { SHOP_CHANGE_CHANNEL, shopChangePayloads, ShopSignal } from '@/lib/shop-signal';
 import { UUID_PATTERN } from '@/lib/uuid';
 
 /** `shop_payment.status`. */
@@ -3063,17 +3063,22 @@ export class PostgresShopPaymentStore implements ShopPaymentStore {
   }
 
   /**
-   * Run `run` in one Postgres transaction.
+   * Run `run` in one Postgres transaction. Its last statement tells the
+   * changed payments to every container; Postgres sends that with the commit.
    *
    * @param run - Callback receiving the transaction.
    * @returns The callback result; a rejection rolls the transaction back.
    */
   async transaction<T>(run: (tx: ShopTx) => Promise<T>): Promise<T> {
     let changed: ReadonlySet<string> = new Set();
-    const result = await this.#db.begin((tx) => {
+    const result = await this.#db.begin(async (tx) => {
       const shopTx = new PostgresShopTx(tx);
       changed = shopTx.changed;
-      return run(shopTx);
+      const value = await run(shopTx);
+      for (const payload of shopChangePayloads(changed)) {
+        await tx.query('SELECT pg_notify($1, $2)', [SHOP_CHANGE_CHANNEL, payload]);
+      }
+      return value;
     });
     this.signal.raise(changed);
     return result;

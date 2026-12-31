@@ -66,6 +66,7 @@ import { ShopPayments } from './lib/shop-payment';
 import { InMemoryShopPaymentStore, PostgresShopPaymentStore } from './lib/shop-payment-store';
 import { ShopPaymentsV2 } from './lib/shop-payment-v2';
 import { shopSparkTransferSeen } from './lib/shop-proof-v2';
+import { SHOP_CHANGE_CHANNEL, type ShopSignal } from './lib/shop-signal';
 import { NO_SHOP_SPARK, viewerShopSpark, type ShopSpark } from './lib/shop-spark';
 import { InMemorySparkInvoiceStore } from './lib/spark-invoice-store';
 import { startMemberSparkInvoicePrune, startSparkInvoiceWorker } from './lib/spark-worker';
@@ -88,7 +89,18 @@ interface BunDatabase {
   client: SqlClient;
   log: SqlClient;
   mergeDb: MergeDb;
+  /** Hand the shop payment changes of every container to this process's signal. */
+  listenShopChanges(signal: ShopSignal): Promise<void>;
   close(): Promise<void>;
+}
+
+/** `SQL.listen` of Bun 1.4, which the pinned `@types/bun` does not declare yet. */
+interface ListeningSql {
+  listen(
+    channel: string,
+    onnotify: (payload: string) => void,
+    onlisten: () => void,
+  ): Promise<unknown>;
 }
 
 /** Keep a rejection handler on the driver query. The caller still sees the rejection. */
@@ -142,6 +154,22 @@ function createBunDatabase(databaseUrl: string): BunDatabase {
           ),
         );
       },
+    },
+    async listenShopChanges(signal: ShopSignal): Promise<void> {
+      // Once it listens, Bun reconnects by itself and calls `onlisten` again.
+      for (;;) {
+        try {
+          await (sql as unknown as ListeningSql).listen(
+            SHOP_CHANGE_CHANNEL,
+            (payload) => signal.receive(payload),
+            () => signal.raiseAll(),
+          );
+          return;
+        } catch (error) {
+          logEvent('shop.signal.listen_failed', errorLogFields(error));
+          await Bun.sleep(POSTGRES_REOPEN_MS);
+        }
+      }
     },
     close(): Promise<void> {
       return Promise.all([sql.close({ timeout: 0 }), logSql.close({ timeout: 0 })]).then(
@@ -300,6 +328,9 @@ if (import.meta.main) {
           fetchImpl: globalThis.fetch,
           now: Date.now,
         });
+  if (bun !== undefined && shopPayments !== undefined) {
+    void bun.listenShopChanges(shopPayments.store.signal);
+  }
   const shopSpark: ShopSpark =
     walletTransferStore === undefined || sparkViewer === undefined
       ? NO_SHOP_SPARK
@@ -337,7 +368,7 @@ if (import.meta.main) {
           },
           now: Date.now,
           onWalletRead: shopSpark.walletRead,
-          onTransfer:(accountId, transferId, isPass) => {
+          onTransfer: (accountId, transferId, isPass) => {
             if (payoutSigner === 'fond') {
               void publishWalletRead(
                 {

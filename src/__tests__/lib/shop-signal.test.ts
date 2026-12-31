@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ShopSignal } from '@/lib/shop-signal';
+import { shopChangePayloads, ShopSignal } from '@/lib/shop-signal';
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -39,6 +39,23 @@ describe('ShopSignal', () => {
     expect(await Promise.all(waits)).toEqual([true, true]);
   });
 
+  it('wakes the subscribers a database notification names', async () => {
+    const signal = new ShopSignal();
+    const waits = ['a', 'b', 'c'].map((key) => signal.subscribe(key).wait(1_000));
+    for (const payload of shopChangePayloads(new Set(['a', 'c']))) {
+      signal.receive(payload);
+    }
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(await Promise.all(waits)).toEqual([true, false, true]);
+  });
+
+  it('wakes everybody after a break of the listening connection', async () => {
+    const signal = new ShopSignal();
+    const waits = ['a', 'b'].map((key) => signal.subscribe(key).wait(1_000));
+    signal.raiseAll();
+    expect(await Promise.all(waits)).toEqual([true, true]);
+  });
+
   it('ends a running wait on close and forgets the key with its last subscriber', async () => {
     const signal = new ShopSignal();
     const first = signal.subscribe('a');
@@ -57,5 +74,19 @@ describe('ShopSignal', () => {
     const woken = later.wait(1_000);
     signal.raise(['a']);
     expect(await woken).toBe(true);
+  });
+});
+
+describe('shopChangePayloads', () => {
+  it('has no payload without a change', () => {
+    expect(shopChangePayloads(new Set())).toEqual([]);
+  });
+
+  it('splits many ids into payloads Postgres accepts', () => {
+    const ids = Array.from({ length: 201 }, () => crypto.randomUUID());
+    const payloads = shopChangePayloads(ids);
+    expect(payloads).toHaveLength(3);
+    expect(payloads.every((payload) => payload.length < 8000)).toBe(true);
+    expect(payloads.flatMap((payload) => payload.split(' '))).toEqual(ids);
   });
 });

@@ -65,6 +65,7 @@ import {
 } from '@/lib/shop-payment-store';
 import { ShopPaymentsV2 } from '@/lib/shop-payment-v2';
 import { handleShopProofV2 } from '@/lib/shop-proof-v2';
+import { SHOP_CHANGE_CHANNEL } from '@/lib/shop-signal';
 import type { ShopSparkLookup, ShopSparkTransfer } from '@/lib/shop-spark';
 import { encodeSparkAddress } from '@/lib/spark-address';
 import {
@@ -10489,6 +10490,78 @@ describe('PostgresShopPaymentStore', () => {
       await closeIfPossible(sql);
     }
   });
+
+  test('a change another container commits wakes a held v2 status request at once', async () => {
+    const { client, mergeDb, sql, store, pos, newAccount } = await setup();
+    const other = createBunSqlClient(databaseUrl);
+    try {
+      const { payment } = await sparkPayable(client, store, await newAccount());
+      const container = v2Container(client, mergeDb, pos);
+      const { signal } = container.shop.store;
+      // The listener of `createBunDatabase(...)` in `src/index.ts`; the pinned types lack it.
+      let listened = 0;
+      await (
+        sql as unknown as {
+          listen(
+            channel: string,
+            onnotify: (payload: string) => void,
+            onlisten: () => void,
+          ): Promise<unknown>;
+        }
+      ).listen(
+        SHOP_CHANGE_CHANNEL,
+        (payload) => signal.receive(payload),
+        () => {
+          listened += 1;
+          signal.raiseAll();
+        },
+      );
+      expect(listened).toBe(1);
+
+      const change = async (replacements: number, fail: boolean): Promise<void> => {
+        await new PostgresShopPaymentStore(other.client, other.mergeDb).transaction(async (tx) => {
+          await tx.updatePayment(
+            payment.id,
+            {},
+            fail ? { replacements } : { status: 'paid', paidAt: new Date() },
+          );
+          if (fail) {
+            throw new Error('rolled back');
+          }
+        });
+      };
+      const began = Date.now();
+      let answered = false;
+      const held = container.status(payment.id, { wait: ['20'] }).then((response) => {
+        answered = true;
+        return response;
+      });
+      await Bun.sleep(300);
+      // A change that is rolled back tells nobody.
+      const quiet = signal.subscribe(payment.id);
+      await expect(change(1, true)).rejects.toThrow('rolled back');
+      expect(await quiet.wait(500)).toBe(false);
+      quiet.close();
+      expect(answered).toBe(false);
+
+      await change(0, false);
+      expect(await (await held).json()).toEqual({ version: 2, status: 'Completed' });
+      expect(Date.now() - began).toBeLessThan(5_000);
+
+      // Postgres repeats no notification: after a lost connection everybody reads again.
+      const waiting = signal.subscribe('any');
+      await client.query(
+        `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+         WHERE datname = current_database() AND query ILIKE 'LISTEN%shop_payment_changed%'`,
+      );
+      expect(await waiting.wait(10_000)).toBe(true);
+      expect(listened).toBe(2);
+      waiting.close();
+    } finally {
+      await closeIfPossible(other.sql);
+      await closeIfPossible(sql);
+    }
+  }, 30_000);
 
   test('one Spark transfer proven for two payments in two containers pays exactly one', async () => {
     const { client, mergeDb, sql, store, pos, newAccount } = await setup();

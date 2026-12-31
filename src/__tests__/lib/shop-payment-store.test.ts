@@ -2202,7 +2202,13 @@ describe('PostgresShopPaymentStore', () => {
       }),
     ).rejects.toThrow('boom');
     expect(await changes.wait(0)).toBe(false);
+    expect(tx.texts().some((text) => text.includes('pg_notify'))).toBe(false);
     await store.transaction((t) => t.insertPayment(payment()));
+    // The other container learns it from the transaction's last statement.
+    expect(tx.calls.at(-1)).toEqual({
+      text: 'SELECT pg_notify($1, $2)',
+      params: ['shop_payment_changed', `${uid(1)} ${ACC}`],
+    });
     expect(await changes.wait(1_000)).toBe(true);
     expect(await account.wait(1_000)).toBe(true);
     await store.transaction((t) => t.updatePayment(uid(1), {}, { replacements: 1 }));

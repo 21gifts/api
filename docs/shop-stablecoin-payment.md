@@ -1852,9 +1852,13 @@ open for 40 s, longer than any held request.
 The hold of the status route and of the scan's `timeout` reads no row at
 intervals. The store raises an in-process signal after the commit of every
 transaction that changed a payment or opened one. A waiting request
-subscribes before its first read, so it misses no change. One read at the
-end of the hold covers a change that the other container made during a
-deploy.
+subscribes before its first read, so it misses no change. The same
+transaction sends the ids of the payment and its account as a Postgres
+notification (`pg_notify`, channel `shop_payment_changed`), so a change that
+the other container made during a deploy wakes the request at once, too.
+Each container keeps one connection that listens. When it listens again
+after a break, every waiting request reads once, because Postgres repeats no
+notification. One read at the end of the hold stays as the safety net.
 
 ### Races
 
@@ -2492,8 +2496,8 @@ OpenCryptoPay v2 adds:
 
 - `src/lib/shop-payment-v2.ts` (scan, callback, simplified flow, status, and
   error body), `src/lib/shop-proof-v2.ts` (proof), `src/lib/shop-spark.ts`
-  (the Spark transfer read), and `src/lib/shop-signal.ts` (the in-process
-  signal);
+  (the Spark transfer read), and `src/lib/shop-signal.ts` (the signal of
+  changes);
 - the route `GET /lnurlp/status/:payment`, and the v2 cases of
   `GET /.well-known/lnurlp/:username`, `GET /lnurlp/cb/:username`, and
   `GET /lnurlp/tx/:username`;
