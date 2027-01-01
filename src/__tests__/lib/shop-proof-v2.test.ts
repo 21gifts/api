@@ -16,6 +16,7 @@ import type {
 import { SHOP_V2_COMPARE_WAIT_MS, ShopPaymentsV2 } from '@/lib/shop-payment-v2';
 import { parseProofForm } from '@/lib/shop-proof';
 import {
+  SHOP_V2_DEBT_RETRY_MS,
   SHOP_V2_MAX_SPARK_REPORTS,
   SHOP_V2_PROOF_WINDOW_MS,
   SHOP_V2_SPARK_REREAD_MS,
@@ -1199,11 +1200,13 @@ describe('a Spark transfer whose invoice the viewer does not return', () => {
     expect(events()).not.toContain('shop.alert.spark_unassigned');
   });
 
-  it('waits while the coordinator cannot say, and is decided by the next read', async () => {
-    for (const [answer, status] of [
-      ['none', 'paid'],
-      ['debt', 'open'],
-    ] as const) {
+  it.each([
+    ['none', 'paid'],
+    ['debt', 'open'],
+  ] as const)(
+    'waits while the coordinator cannot say, and asks it again a moment later: %s',
+    async (answer, status) => {
+      fakeTimers();
       const { h, quote } = await ready('Spark', 'BTC');
       sendSpark(h, { expiresAt: new Date(T0 + 60_000) });
       h.debts.mockResolvedValueOnce('undecided');
@@ -1211,12 +1214,101 @@ describe('a Spark transfer whose invoice the viewer does not return', () => {
       expect(await sparkProofs(h)).toMatchObject([
         { status: 'settling', resolvedAt: null, transferExpiresAt: null },
       ]);
-      expect(await stored(h)).toMatchObject({ status: 'open' });
       h.debts.mockResolvedValueOnce(answer);
-      h.clock.now += SHOP_V2_SPARK_REREAD_MS;
-      await rereadShopSparkProofs(h.v2);
+      await vi.advanceTimersByTimeAsync(SHOP_V2_DEBT_RETRY_MS - 1);
+      expect(h.debts).toHaveBeenCalledTimes(1);
+      expect(await stored(h)).toMatchObject({ status: 'open' });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.debts).toHaveBeenCalledTimes(2);
       expect(await stored(h)).toMatchObject({ status });
-    }
+      expect(await sparkProofs(h)).toMatchObject([{ resolvedAt: expect.any(Date) }]);
+      // No person had to ask, no safety net found it, and nothing goes on.
+      expect(events()).not.toContain('shop.defect.spark_proof_missed');
+      await vi.advanceTimersByTimeAsync(SHOP_V2_SPARK_REST_MS);
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it('asks the coordinator again only once for a proof; then a request or the safety net does', async () => {
+    fakeTimers();
+    const { h, quote } = await ready('Spark', 'BTC');
+    sendSpark(h);
+    h.debts.mockResolvedValue('undecided');
+    expect(await prove(h, spark(quote))).toMatchObject(PENDING);
+    await vi.advanceTimersByTimeAsync(10 * SHOP_V2_DEBT_RETRY_MS);
+    expect(h.debts).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(await prove(h, spark(quote))).toMatchObject(PENDING);
+    await vi.advanceTimersByTimeAsync(10 * SHOP_V2_DEBT_RETRY_MS);
+    expect(h.debts).toHaveBeenCalledTimes(3);
+    h.clock.now += SHOP_V2_SPARK_REREAD_MS;
+    await rereadShopSparkProofs(h.v2);
+    expect(h.debts).toHaveBeenCalledTimes(4);
+    expect(vi.getTimerCount()).toBe(0);
+    h.debts.mockResolvedValue('none');
+    h.clock.now += SHOP_V2_SPARK_REREAD_MS;
+    await rereadShopSparkProofs(h.v2);
+    expect(await stored(h)).toMatchObject({ status: 'paid', paidBy: 'spark' });
+    expect(events()).toContain('shop.defect.spark_proof_missed');
+  });
+
+  it('asks again with one read for all reports of a transfer', async () => {
+    fakeTimers();
+    const { h, quote } = await ready('Spark', 'BTC');
+    const second = await moreDetails(h);
+    sendSpark(h);
+    h.debts.mockResolvedValueOnce('undecided').mockResolvedValueOnce('undecided');
+    expect(await prove(h, spark(quote))).toMatchObject(PENDING);
+    expect(await prove(h, spark(second))).toMatchObject(PENDING);
+    await vi.advanceTimersByTimeAsync(10 * SHOP_V2_DEBT_RETRY_MS);
+    expect(h.findAll).toHaveBeenCalledTimes(1);
+    expect(h.debts).toHaveBeenCalledTimes(3);
+    const statuses = (await sparkProofs(h)).map((row) => row.status).sort();
+    expect(statuses).toEqual(['accepted', 'rejected']);
+    expect(await stored(h)).toMatchObject({ status: 'paid', paidBy: 'spark' });
+  });
+
+  it('asks again about a transfer that holds back no other details', async () => {
+    fakeTimers();
+    const { h, quote } = await ready('Spark', 'BTC');
+    sendSpark(h, { createdAt: new Date(T0 - 1) });
+    h.debts.mockResolvedValueOnce('undecided');
+    expect(await prove(h, spark(quote))).toMatchObject(PENDING);
+    expect(await sparkProofs(h)).toMatchObject([{ status: 'reported' }]);
+    await vi.advanceTimersByTimeAsync(SHOP_V2_DEBT_RETRY_MS);
+    expect(await sparkProofs(h)).toMatchObject([{ status: 'rejected', reason: 'time' }]);
+  });
+
+  it('asks again when the event of the transfer met a coordinator that could not say', async () => {
+    fakeTimers();
+    const { h, quote } = await ready('Spark', 'BTC');
+    expect(await prove(h, spark(quote))).toMatchObject(PENDING);
+    // A transfer nobody has seen plans nothing.
+    expect(vi.getTimerCount()).toBe(0);
+    sendSpark(h);
+    h.debts.mockResolvedValueOnce('undecided');
+    h.watch.mock.calls[0]![0].onTransfer(TRANSFER);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await sparkProofs(h)).toMatchObject([{ status: 'settling' }]);
+    await vi.advanceTimersByTimeAsync(SHOP_V2_DEBT_RETRY_MS);
+    expect(await stored(h)).toMatchObject({ status: 'paid', paidBy: 'spark' });
+    expect(events()).not.toContain('shop.defect.spark_proof_missed');
+  });
+
+  it('leaves a transfer only a periodic pass found to the safety net, which logs the missed event', async () => {
+    fakeTimers();
+    const { h, quote } = await ready('Spark', 'BTC');
+    expect(await prove(h, spark(quote))).toMatchObject(PENDING);
+    sendSpark(h);
+    h.debts.mockResolvedValueOnce('undecided');
+    await shopSparkTransferSeen(h.v2, TRANSFER, true);
+    expect(await sparkProofs(h)).toMatchObject([{ status: 'settling' }]);
+    expect(vi.getTimerCount()).toBe(0);
+    await rereadShopSparkProofs(h.v2);
+    h.clock.now += SHOP_V2_SPARK_REREAD_MS;
+    await rereadShopSparkProofs(h.v2);
+    expect(await stored(h)).toMatchObject({ status: 'paid' });
+    expect(events()).toContain('shop.defect.spark_proof_missed');
   });
 
   it('asks the coordinator only about an incoming, final transfer over the price', async () => {

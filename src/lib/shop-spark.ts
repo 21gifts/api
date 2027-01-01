@@ -68,6 +68,11 @@ export interface ShopSparkTransfer {
    * viewer never sets it.
    */
   debt?: 'own' | 'foreign';
+  /**
+   * `true` when that check had no answer, so a final transfer counts as
+   * settling. The viewer never sets it.
+   */
+  isDebtOpen?: true;
   /** Sats this wallet receives. */
   amountSats: number;
   /** Creation time the Spark network recorded, or `null`. */

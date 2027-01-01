@@ -35,7 +35,8 @@ CREATE INDEX IF NOT EXISTS spark_invoice_open_created_idx
 -- one account can briefly leave more open rows; the account's next store
 -- trims back. A row whose payment was confirmed (status notified, or
 -- claimed_at set) stays until two days after expires_at, whoever deletes it:
--- a shop proof of the same transfer asks the coordinator about it.
+-- a shop proof of the same transfer asks the coordinator about it. The
+-- worker's delete leaves such a row out by the trigger's condition.
 CREATE TABLE IF NOT EXISTS member_spark_invoice (
   invoice text PRIMARY KEY,
   kind text NOT NULL CHECK (kind IN ('pay')),

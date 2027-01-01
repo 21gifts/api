@@ -1685,7 +1685,8 @@ transfer paid the api's own Spark invoices over the same sats to that wallet
 (only when there are any), and the transfer is claimed in
 `spark_transfer_claim`, which every crediting of a Spark transfer shares: a
 transfer that paid another debt is `PROOF_REJECTED`, and one the coordinator
-cannot place yet is `PROOF_PENDING`. A transfer with a Spark invoice the api
+cannot place yet is `PROOF_PENDING`; the coordinator is then asked once more
+2 s later. A transfer with a Spark invoice the api
 did not issue is refused too and logs `shop.alert.spark_unassigned`
 ([One transfer, one debt](docs/shop-stablecoin-payment.md#one-transfer-one-debt)).
 A second payment of a payment that is already paid is `PROOF_REJECTED`, and
@@ -10846,7 +10847,9 @@ call logs `payment_received.failed` and moves the row back to `open` with its
 `expires_at` is not pushed for any more. An unpaid invoice is never pushed for.
 On Postgres the trigger `trg_keep_paid_member_spark_invoice` keeps a paid row
 (`notified`, or with a `claimed_at`) until 2 days after `expires_at`, so a
-Spark proof of a purchase still finds the debt its transfer paid. Before the
+Spark proof of a purchase still finds the debt its transfer paid. The delete
+above leaves those rows out by the same condition; the trigger holds against a
+container of an earlier version. Before the
 push the worker claims the transfer like for a zap invoice; a transfer that
 already paid a purchase gets no push (`spark.alert.transfer_claimed`, once).
 A boot with `DATABASE_URL` whose Spark invoice worker is off (free in-app

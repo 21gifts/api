@@ -637,6 +637,12 @@ describe('PostgresSparkInvoiceStore', () => {
     expect(sql.queries[0]?.text).toContain(
       'WHERE expires_at <= $1 AND (claimed_at IS NULL OR expires_at <= $2)',
     );
+    // The rows the trigger keeps are left out, by the trigger's own condition.
+    const [, kept] = /AND NOT \(([^]*)\)\nRETURNING/.exec(sql.queries[0]?.text ?? '') ?? [];
+    expect(kept).toContain("interval '2 days'");
+    expect(SPARK_INVOICE_SCHEMA_SQL.at(-1)).toContain(
+      `IF ${kept?.replaceAll('member_spark_invoice.', 'OLD.')} THEN`,
+    );
     expect(sql.queries[0]?.params).toEqual([
       new Date(T0).toISOString(),
       new Date(T0 - MEMBER_SPARK_PUSH_RETRY_MS).toISOString(),

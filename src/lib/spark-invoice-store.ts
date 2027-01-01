@@ -257,6 +257,19 @@ export interface SparkInvoiceStore {
 const MEMBER_SPARK_KEEP_MIGRATION_LOCK = 1_297_303_883;
 
 /**
+ * The SQL condition of a paid member invoice that is kept for two days after
+ * its expiry. The trigger and the prune share it, so the prune never touches a
+ * row the trigger would keep.
+ *
+ * @param row - The row in the statement: `OLD`, or the table's name.
+ * @returns The condition.
+ */
+function keptMemberRowSql(row: string): string {
+  return `(${row}.status = 'notified' OR ${row}.claimed_at IS NOT NULL)
+AND ${row}.expires_at > now() - interval '2 days'`;
+}
+
+/**
  * Idempotent DDL for `spark_invoice` and `member_spark_invoice` (matches
  * `docs/schema/spark_invoice.sql`). The trigger keeps a paid member invoice
  * for two days after its expiry, whichever version of the api prunes: a shop
@@ -302,8 +315,7 @@ BEGIN
   PERFORM pg_advisory_xact_lock(${String(MEMBER_SPARK_KEEP_MIGRATION_LOCK)});
   CREATE OR REPLACE FUNCTION keep_paid_member_spark_invoice() RETURNS trigger AS $$
   BEGIN
-    IF (OLD.status = 'notified' OR OLD.claimed_at IS NOT NULL)
-       AND OLD.expires_at > now() - interval '2 days' THEN
+    IF ${keptMemberRowSql('OLD')} THEN
       RETURN NULL;
     END IF;
     RETURN OLD;
@@ -1069,8 +1081,9 @@ RETURNING invoice`,
   /**
    * Delete member invoices with `expires_at` at or before `now`, except
    * claimed rows whose `expires_at` plus {@link MEMBER_SPARK_PUSH_RETRY_MS}
-   * is after `now`. The table's trigger keeps a paid row for two days after
-   * its expiry; a row it keeps is not counted and is deleted by a later call.
+   * is after `now`, and except paid rows until two days after their expiry.
+   * The table's trigger would keep those too, but only after the `DELETE` had
+   * locked them; it stays for a container of an earlier version.
    *
    * @param now - Current time.
    * @returns How many rows were deleted.
@@ -1080,6 +1093,7 @@ RETURNING invoice`,
     const rows = await this.#sql.query<{ invoice: string }>(
       `DELETE FROM member_spark_invoice
 WHERE expires_at <= $1 AND (claimed_at IS NULL OR expires_at <= $2)
+AND NOT (${keptMemberRowSql('member_spark_invoice')})
 RETURNING invoice`,
       [now.toISOString(), new Date(now.getTime() - MEMBER_SPARK_PUSH_RETRY_MS).toISOString()],
     );

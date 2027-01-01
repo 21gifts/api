@@ -2010,7 +2010,15 @@ refuses the transfer with `used`.
    saying by which transfer, nothing is accepted: in the first case and for
    one being paid the proof stays `PROOF_PENDING`, for one paid it is
    refused. Only a proof request or a read it caused asks; no scan does, and
-   nothing polls.
+   nothing polls. When the coordinator could not say, it is asked once more 2 s
+   later (`planDebtRetry`), so neither the payer's next request nor the safety
+   net has to. This timer carries no event: the transfer's event has arrived,
+   and the api repeats its own question. Each proof gets one retry, which takes
+   part in the shared read of its payment; then the next request or the safety
+   net asks. Only a transfer seen final at the wallet gets one, never an
+   invented one. It is kept in memory, so after a restart the safety net asks.
+   A read of the safety net plans none either: it asks again itself, and logs
+   the missed event when it decides.
 3. **The claim.** `spark_transfer_claim` holds every transfer ID once, for
    the one debt it paid (`spark-transfer-claim.ts`). Every place that credits
    a Spark transfer claims it first and credits nothing when another debt
@@ -2059,7 +2067,9 @@ credited:
   credited already, is about to be, or never will be. The invoices of bills,
   charges, and payouts are never deleted. A paid member invoice was deleted
   at its expiry; the trigger `trg_keep_paid_member_spark_invoice` now keeps it
-  two days longer, also against the earlier container. That is longer than a
+  two days longer, also against the earlier container. The prune of this
+  version leaves such a row out by the same condition, so it does not lock it
+  on every run. Two days are longer than a
   proof can take: 15 minutes after the details, and 24 hours more while the
   transfer settles.
 - A transfer credited before this version is older than every v2 detail,

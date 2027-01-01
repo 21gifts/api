@@ -2773,6 +2773,60 @@ describe('PostgresSparkInvoiceStore member invoices', () => {
       await closeIfPossible(sql);
     }
   });
+
+  test('the prune neither locks nor deletes a paid row for two days, then deletes it', async () => {
+    const { client, sql } = createBunSqlClient(databaseUrl);
+    try {
+      await migrateAuthSchema(client);
+      await migrateSparkInvoiceSchema(client);
+      const store = new PostgresSparkInvoiceStore(client);
+      const accountId = crypto.randomUUID();
+      const stamp = crypto.randomUUID().replaceAll('-', '');
+      const pushed = `spark1a${stamp}`;
+      const handedBack = `spark1b${stamp}`;
+      const unpaid = `spark1c${stamp}`;
+      // Expired two hours ago, so every retry window is over.
+      const issuedAt = new Date(Date.now() - 3 * 60 * 60_000);
+      for (const invoice of [pushed, handedBack, unpaid]) {
+        await store.issueMember({
+          invoice,
+          kind: 'pay',
+          accountId,
+          receiverPubkey: `02${'a'.repeat(64)}`,
+          amountSats: 21,
+          createdAt: issuedAt,
+          expiresAt: new Date(issuedAt.getTime() + 60 * 60_000),
+        });
+      }
+      for (const invoice of [pushed, handedBack]) {
+        expect(await store.claimMemberNotified(invoice, issuedAt)).toBe(true);
+      }
+      expect(await store.completeMemberNotified(pushed, issuedAt)).toBe(true);
+      expect(await store.releaseMemberNotified(handedBack, issuedAt)).toBe(true);
+      // A row lock leaves the locking transaction in xmax, also after its commit.
+      const rows = (): Promise<{ invoice: string; xmax: string }[]> =>
+        client.query(
+          `SELECT invoice, xmax::text AS xmax FROM member_spark_invoice
+           WHERE account_id = $1 ORDER BY invoice`,
+          [accountId],
+        );
+      const before = await rows();
+      expect(before.map((row) => row.invoice)).toEqual([pushed, handedBack, unpaid]);
+      await store.pruneMember(new Date());
+      await store.pruneMember(new Date());
+      expect(await rows()).toEqual(before.slice(0, 2));
+
+      await client.execute(
+        `UPDATE member_spark_invoice SET expires_at = now() - interval '2 days 1 minute'
+         WHERE account_id = $1`,
+        [accountId],
+      );
+      await store.pruneMember(new Date());
+      expect(await rows()).toEqual([]);
+    } finally {
+      await closeIfPossible(sql);
+    }
+  });
 });
 
 describe('PostgresPosStore paid tracking', () => {
