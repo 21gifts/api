@@ -817,6 +817,39 @@ export function proofWithinBounds(proof: ShopProof, offer: ShopOffer): boolean {
 }
 
 /**
+ * Whether another way of paying this payment was already seen and can still
+ * complete: a verified EVM transfer within its offer's bounds whose proof has
+ * no final loss, a signed transaction the api took for broadcast, or a Spark
+ * transfer that is still settling. A reported hash nobody verified and a
+ * transfer of the wrong amount do not count.
+ *
+ * @param tx - Transaction.
+ * @param paymentId - Payment id.
+ * @returns `true` while no details may be handed out.
+ */
+export async function paymentSeen(tx: ShopTx, paymentId: string): Promise<boolean> {
+  if ((await tx.sparkProofsOf(paymentId)).some((proof) => proof.status === 'settling')) {
+    return true;
+  }
+  for (const proof of await tx.proofsOf(paymentId)) {
+    if (
+      (proof.logIndex === null && proof.source !== 'hex') ||
+      proof.result === 'refunded' ||
+      proof.result === 'failed' ||
+      proof.result === 'refused' ||
+      proof.result === 'late'
+    ) {
+      continue;
+    }
+    const offer = await tx.getOffer(proof.offerId);
+    if (offer !== null && proofWithinBounds(proof, offer)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Log one shop event (never a key, an RPC URL, raw hex, or a BOLT11).
  *
  * @param event - Event name.

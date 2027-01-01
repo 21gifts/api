@@ -15,6 +15,7 @@ import { errorLogFields, logEvent } from '@/lib/log';
 import {
   lockPaymentAndCharge,
   markPaymentPaid,
+  paymentSeen,
   recordSecondReceipt,
   shopMethodByName,
   shopResponse,
@@ -30,7 +31,6 @@ import type {
 import {
   SHOP_V2_COMPARE_WAIT_MS,
   SHOP_V2_RETRY_SECONDS,
-  paymentSeen,
   shopV2Error,
   type ShopPaymentsV2,
   type ShopV2Query,
@@ -189,7 +189,7 @@ export async function handleShopProofV2(
   }
   return details.method === 'Spark'
     ? sparkProof(v2, context, details, query['tx']![0]!, overLimit ? null : deadlineMs, clientKey)
-    : evmProof(v2, context, details, query, overLimit ? null : deadlineMs);
+    : evmProof(v2, context, details, query, startMs, overLimit ? null : deadlineMs);
 }
 
 /**
@@ -242,6 +242,8 @@ function invalidProofField(query: ShopV2Query, details: ShopDetails): string | n
  * @param chainId - Chain id.
  * @param hash - Normalised hash.
  * @param rejected - `true` closes the row as rejected.
+ * @param hexReceivedAt - When its signed bytes arrived in time, or `null` for
+ *   a hash alone and for bytes that came too late.
  */
 async function recordHash(
   v2: ShopPaymentsV2,
@@ -250,15 +252,17 @@ async function recordHash(
   chainId: number,
   hash: string,
   rejected: boolean,
+  hexReceivedAt: Date | null,
 ): Promise<void> {
   await v2.shop.store.transaction(async (tx) => {
     const now = new Date(v2.shop.deps.now());
     await tx.lockQuote(context.quote.id);
     const row = await tx.findLookup(chainId, hash, context.quote.id);
     if (row !== null) {
-      if (rejected && row.doneAt === null) {
-        await tx.updateLookup(row.id, { doneAt: now });
-      }
+      await tx.updateLookup(row.id, {
+        doneAt: row.doneAt ?? (rejected ? now : null),
+        hexReceivedAt: row.hexReceivedAt ?? hexReceivedAt,
+      });
       return;
     }
     if ((await tx.countLookups(context.quote.id)) >= SHOP_MAX_LOOKUPS_PER_QUOTE) {
@@ -275,6 +279,7 @@ async function recordHash(
       tries: 0,
       doneAt: rejected ? now : null,
       createdAt: now,
+      hexReceivedAt,
     });
   });
 }
@@ -282,7 +287,8 @@ async function recordHash(
 /**
  * A proof of an EVM method inside its proof window. A recorded result wins
  * over every other rule; a hash is accepted until the window ends, a `hex`
- * transaction only when the api received it before `expiryDate`. A signed
+ * transaction only when the api received its signed bytes before `expiryDate`
+ * (a repeat counts from that first receipt; its hash alone proves none). A signed
  * transaction is not broadcast once the payment is paid, ended, or being paid
  * another way; when another payment completed it or is being confirmed, the
  * transaction is rejected, also after `expiryDate`.
@@ -291,6 +297,7 @@ async function recordHash(
  * @param context - Quote context.
  * @param details - The details.
  * @param query - A well-formed query.
+ * @param receivedMs - When the request arrived.
  * @param deadlineMs - Request deadline, or `null` over the rate limit.
  * @returns The response.
  */
@@ -299,6 +306,7 @@ async function evmProof(
   context: ShopProofContext,
   details: ShopDetails,
   query: ShopV2Query,
+  receivedMs: number,
   deadlineMs: number | null,
 ): Promise<Response> {
   const { shop } = v2;
@@ -331,6 +339,10 @@ async function evmProof(
   if (deadlineMs === null) {
     return shopV2Error('RATE_LIMITED', { retryAfter: SHOP_V2_RETRY_SECONDS });
   }
+  const hexReceivedAt =
+    form.kind === 'hex' && receivedMs < details.expiresAt.getTime() ? new Date(receivedMs) : null;
+  const record = (rejected: boolean): Promise<void> =>
+    recordHash(v2, context, details, method.chainId, form.hash, rejected, hexReceivedAt);
   if (form.kind === 'hex') {
     // A Spark transfer that was returned meanwhile must not refuse this one.
     await compareSettlingSpark(v2, context.payment.id, SHOP_V2_COMPARE_WAIT_MS);
@@ -342,16 +354,17 @@ async function evmProof(
           status === 'accepted' || status === 'paid' || (await paymentSeen(tx, context.payment.id)),
       };
     });
-    if (!other.paid && lookup === null && shop.deps.now() >= details.expiresAt.getTime()) {
+    // A lookup row may come from the hash alone, so it proves no timely receipt.
+    if (!other.paid && hexReceivedAt === null && (lookup?.hexReceivedAt ?? null) === null) {
       return shopV2Error('QUOTE_EXPIRED');
     }
     if (other.paid || other.ended) {
-      await recordHash(v2, context, details, method.chainId, form.hash, true);
+      await record(true);
       return answer(v2, details.id, { kind: 'rejected' });
     }
   }
   if (url === undefined) {
-    await recordHash(v2, context, details, method.chainId, form.hash, false);
+    await record(false);
     return answer(v2, details.id, { kind: 'pending' });
   }
   // Again under the payment's lock: the verification above took RPC time.
@@ -382,11 +395,11 @@ async function evmProof(
     case 'not_found':
       return answer(v2, details.id, { kind: 'pending' });
     case 'unavailable':
-      await recordHash(v2, context, details, method.chainId, form.hash, false);
+      await record(false);
       return answer(v2, details.id, { kind: 'pending' });
     case 'used':
     case 'rejected':
-      await recordHash(v2, context, details, method.chainId, form.hash, true);
+      await record(true);
       return answer(v2, details.id, { kind: 'rejected' });
   }
 }
@@ -826,7 +839,7 @@ async function sparkProof(
   if (
     proof !== null &&
     proof.nextTryAt !== null &&
-    watchSpark(v2, payment, [proof], clientKey) &&
+    watchSpark(v2, payment, [proof]) &&
     known === undefined
   ) {
     // The open stream may have told of it after the read and before the row was stored.
@@ -1053,16 +1066,12 @@ function planExpiryReads(v2: ShopPaymentsV2, rows: readonly ShopSparkProof[]): v
  * @param v2 - Service.
  * @param payment - The payment.
  * @param rows - Its undecided proofs, at least one.
- * @param clientKey - `clientRateLimitKey` of the request that reports them;
- *   `null` when no request does, as the store keeps no client of another
- *   payment recognisable.
  * @returns `true` when the stream is open already.
  */
 function watchSpark(
   v2: ShopPaymentsV2,
   payment: ShopPayment,
   rows: readonly ShopSparkProof[],
-  clientKey: string | null,
 ): boolean {
   const walletPubkey = payment.walletPubkey!;
   const catchUp = async (): Promise<void> => {
@@ -1079,8 +1088,6 @@ function watchSpark(
     walletPubkey,
     paymentId: payment.id,
     untilMs: Math.max(...ends),
-    seen: rows.some((row) => row.status === 'settling'),
-    clientKey,
     onConnected: () => void inBackground(catchUp()),
     onTransfer: (transferId) => void inBackground(shopSparkTransferSeen(v2, transferId)),
   });
@@ -1133,7 +1140,7 @@ async function rereadSpark(
     if (open.length === 0) {
       v2.spark.unwatch(payment!.walletPubkey!, paymentId);
     } else {
-      watchSpark(v2, payment!, open, null);
+      watchSpark(v2, payment!, open);
     }
   }
   return decided;
@@ -1210,7 +1217,6 @@ export async function rereadShopSparkProofs(v2: ShopPaymentsV2): Promise<void> {
         v2,
         payment!,
         rows.filter((row) => row.paymentId === paymentId),
-        null,
       );
     }
     resumed.add(v2);

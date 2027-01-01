@@ -63,6 +63,7 @@ import {
 import { resolveRecoveryShareRequiredFrom } from './lib/funding';
 import { errorLogFields, logEvent } from './lib/log';
 import { OrchestraClient } from './lib/orchestra';
+import { startShopEvmEvents } from './lib/shop-evm-events';
 import { ShopPayments } from './lib/shop-payment';
 import { InMemoryShopPaymentStore, PostgresShopPaymentStore } from './lib/shop-payment-store';
 import { ShopPaymentsV2 } from './lib/shop-payment-v2';
@@ -627,12 +628,14 @@ if (import.meta.main) {
       });
     }
   }
+  const shopEvmEvents = shopPayments === undefined ? undefined : startShopEvmEvents(shopPayments);
   // On stop: end the Nostr worker and close the relay sockets, then let the
   // signal terminate the process as it would without this handler.
   for (const signal of ['SIGTERM', 'SIGINT'] as const) {
     process.once(signal, () => {
       nostrWorker?.stop();
       walletTransferWorker?.stop();
+      shopEvmEvents?.stop();
       relayPool.close();
       process.kill(process.pid, signal);
     });

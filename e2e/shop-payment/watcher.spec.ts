@@ -1,5 +1,6 @@
 /**
- * Orders the api learns about from Orchestra's history, not from a proof
+ * The watcher as the safety net, with every event of the shop lost: orders the
+ * api learns about from Orchestra's history, not from a proof
  * (`docs/shop-stablecoin-payment.md`, Implementation › Tests, and Watcher):
  * an order created without a submit makes the payment `accepted`; a second
  * completed order moves acceptance to it; a dust transfer to the deposit
@@ -36,7 +37,7 @@ test('an order Orchestra created without a submit makes the payment accepted', a
   test.setTimeout(WATCHER_TIMEOUT_MS + 60_000);
   const control = new Control(request);
   const shop = await verifiedShop(request, 'watch');
-  await control.behave(shop.username, { completeAfterMs: null });
+  await control.behave(shop.username, { completeAfterMs: null, silent: true });
   const opened = await openPayerPayment(request, shop.username, 3_000);
   await waitForStablecoinOffers(request, shop.username, ['polygon-usdt']);
   const detail = await fetchDetail(request, shop.username, 'polygon-usdt');
@@ -69,7 +70,7 @@ test('a second completed order moves acceptance to it', async ({ request }) => {
   test.setTimeout(WATCHER_TIMEOUT_MS + 60_000);
   const control = new Control(request);
   const shop = await verifiedShop(request, 'second');
-  await control.behave(shop.username, { submit: 'accept', completeAfterMs: null });
+  await control.behave(shop.username, { submit: 'accept', completeAfterMs: null, silent: true });
   const opened = await openPayerPayment(request, shop.username, 3_100);
   await waitForStablecoinOffers(request, shop.username, ['arbitrum-usdt', 'polygon-usdt']);
   // Payer B scans first and holds an Arbitrum detail of the same quote.
@@ -125,7 +126,7 @@ test('a dust transfer to the deposit address does not take acceptance from the p
   test.setTimeout(WATCHER_TIMEOUT_MS + 60_000);
   const control = new Control(request);
   const shop = await verifiedShop(request, 'dust');
-  await control.behave(shop.username, { submit: 'accept', completeAfterMs: null });
+  await control.behave(shop.username, { submit: 'accept', completeAfterMs: null, silent: true });
   const opened = await openPayerPayment(request, shop.username, 3_200);
   await waitForStablecoinOffers(request, shop.username, ['polygon-usdt']);
   const runA = await tetherWallet(request, control).pay(sticker(shop.username), {
@@ -178,7 +179,7 @@ test('a replaced order: the successor is stored as its own proof and takes the p
   test.setTimeout(WATCHER_TIMEOUT_MS + 60_000);
   const control = new Control(request);
   const shop = await verifiedShop(request, 'replaced');
-  await control.behave(shop.username, { submit: 'accept', completeAfterMs: null });
+  await control.behave(shop.username, { submit: 'accept', completeAfterMs: null, silent: true });
   const opened = await openPayerPayment(request, shop.username, 3_300);
   await waitForStablecoinOffers(request, shop.username, ['polygon-usdt']);
   const run = await tetherWallet(request, control).pay(sticker(shop.username), {

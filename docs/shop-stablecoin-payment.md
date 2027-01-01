@@ -724,6 +724,7 @@ One procedure creates a shop payment, for a charge or for a payer:
    row, as `POST /pos` does. The first quote is Lightning-only: its
    `transferAmounts` has only the Lightning entry, and its expiry is
    `window_ends_at`. In that transaction:
+
    - For a charge, the api locks the `pos_charge` row too
      (`SELECT … FOR UPDATE`) and inserts only while the charge is still
      `pending`. A charge that was cancelled, expired, or paid meanwhile
@@ -1325,12 +1326,13 @@ body above. `POST /pay/:username/payment` uses the repository's
 
 ### Configuration
 
-| Variable              | Kind   | Rule                                                                                                                                                 |
-| --------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ORCHESTRA_BASE_URL`  | config | Absolute `https` origin without a path. The documented origin is `https://orchestration.flashnet.xyz`.                                               |
-| `ORCHESTRA_API_KEY`   | secret | The server key (`fn_…`). A client key (`fnp_…`) is refused. Never logged.                                                                            |
-| `SHOP_EVM_RPC`        | secret | A JSON object from decimal `chainId` to an absolute `https` JSON-RPC URL. A URL may hold a provider key, so the whole value is secret. Never logged. |
-| `SHOP_REFUND_ADDRESS` | config | One EVM address, `0x` and 40 hexadecimal characters, that 21.gifts controls. It is sent as `refundAddress` on every quote.                           |
+| Variable              | Kind   | Rule                                                                                                                                                                                                               |
+| --------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ORCHESTRA_BASE_URL`  | config | Absolute `https` origin without a path. The documented origin is `https://orchestration.flashnet.xyz`.                                                                                                             |
+| `ORCHESTRA_API_KEY`   | secret | The server key (`fn_…`). A client key (`fnp_…`) is refused. Never logged.                                                                                                                                          |
+| `SHOP_EVM_RPC`        | secret | A JSON object from decimal `chainId` to an absolute `https` JSON-RPC URL. A URL may hold a provider key, so the whole value is secret. Never logged.                                                               |
+| `SHOP_EVM_WS`         | secret | Optional. A JSON object from decimal `chainId` to an absolute `wss` URL, for a chain whose events do not come from its `SHOP_EVM_RPC` URL with `wss` instead of `https` ([EVM events](#evm-events)). Never logged. |
+| `SHOP_REFUND_ADDRESS` | config | One EVM address, `0x` and 40 hexadecimal characters, that 21.gifts controls. It is sent as `refundAddress` on every quote.                                                                                         |
 
 `resolveShopPaymentConfig` in `config.ts` reads them, following
 `resolveLnurlServerConfig`: an invalid value turns the feature off, and
@@ -1338,7 +1340,8 @@ the process still boots. Secrets go to the secret store and config goes
 to the deployment environment, as for the existing variables. The
 endpoint of a chain must answer `eth_getTransactionReceipt`,
 `eth_getTransactionByHash`, `eth_gasPrice`, `eth_sendRawTransaction`,
-and `eth_getUserOperationReceipt`.
+and `eth_getUserOperationReceipt`, and over WebSocket `eth_subscribe` and
+`eth_unsubscribe` for `logs` and `newHeads`, and `eth_chainId`.
 
 ### Calls
 
@@ -1457,18 +1460,66 @@ absolute time in milliseconds.
   other HTTP error change nothing. An unknown status is logged once per
   order.
 
-The api registers no webhook today, although Orchestra documents webhooks
-(`docs.flashnet.xyz`, Webhook events, read on 2026-12-30). Following an
-order by timer instead is a defect against the
-[hard rule](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based),
-not the intended design. The api does not call
-`/v1/orchestration/estimate`.
+- **Event stream**: `GET {base}/v1/sse/operations/<orderId>?token=<key>`
+  (server-sent events; the documented form takes the key only in the
+  query). Each event names a status of the order. The stream repeats no
+  earlier event, ends after a final status other than `expired`, and sends a
+  sign of life every 15 s; one that is silent for 40 s is ended. The api opens
+  at most 14 per minute, below Orchestra's 30 per IP, so that two containers
+  fit during a deploy. [EVM events](#evm-events) states how it is used.
+
+The api registers no webhook, because the stream brings the same statuses
+without a public address. It does not call `/v1/orchestration/estimate`.
+
+## EVM events
+
+The api learns a deposit, the end of a broadcast transaction, and the
+status of an order from their source, as the
+[hard rule](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)
+demands. `src/lib/shop-evm-events.ts` follows the offers of both versions
+from the moment a payer got their details until the order watch of the offer
+ends.
+
+| Change                                  | Event                                                                                                                                                        | What the api does                                                                                                                                                                                                         |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A transfer reaches a deposit address    | `eth_subscribe` `logs` on the token contract, with the `Transfer` topic and the deposit address as the receiver                                              | Stores the transfer as a `detected` proof or fills in the payer's own, closes the lookup of its hash, and submits it to Orchestra. Neither a proof of the payer nor a tick is needed. A log with `removed` is left alone. |
+| A broadcast `hex` transaction was mined | Every new block of its chain (`eth_subscribe` `newHeads`), only while such a transaction waits. A reverted one emits no log, so its block is the only event. | Reads the receipts of the waiting transactions, at most once a second per chain.                                                                                                                                          |
+| An order changes                        | Orchestra's event stream of the order ([Calls](#calls))                                                                                                      | Applies the status. For `unfulfilled` it reads the order, because only that answer names a successor, and then the history.                                                                                               |
+
+- **What to follow** comes from the store. A transaction that stores an
+  offer, a proof, or an order raises the payment's signal
+  ([v2 status](#v2-status)), in this container and in the other one. At the
+  start, and when the connection for the notifications was away, the api goes
+  through all payments that are still followed.
+- **One socket per chain** carries all its subscriptions. It is open only
+  while something is followed. Its URL is the chain's `SHOP_EVM_RPC` URL with
+  `wss`, or the one in `SHOP_EVM_WS`.
+- **Breaks.** A socket that closes, refuses a subscription, does not open
+  within 10 s, or sends nothing for two checks of 15 s (`eth_chainId` asks for
+  a sign of life) is opened again after 1 s, then after growing pauses of up
+  to 60 s (`shop.evm.stream_failed` with the chain and the reason). An order's
+  stream is opened again in the same way.
+- **Nothing is missed in a break.** No source repeats an event. Each time a
+  subscription is confirmed, the api therefore reads once what may have come
+  before: the hashes the payers named, the receipts, and Orchestra's orders of
+  the payment. Only a subscription confirmed within 2 s of its details needs
+  no such read, because nobody can have paid yet. Each opened stream of an
+  order reads the order's status.
+- **Failed work** (`shop.evm.event_failed`) is tried again after 1 s, 2 s, and
+  so on, up to six times.
+- **A successor without a status change.** Orchestra's stream names a status
+  only. When an `unfulfilled` order gets its successor later and its status
+  stays the same, the stream says nothing. The successor's transfer goes to
+  Orchestra's own address, so the chain does not tell either. The status read
+  of duty 8 finds it.
 
 ## Watcher
 
-This section describes the code of today. Every duty below that finds a
-proof or an order status by its cadence is a defect against the
-[hard rule](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
+The duties below are the safety net behind the events: the LNURL server's
+notice, [EVM events](#evm-events), and [Spark](#spark). What a duty finds
+first although an event should have brought it is logged as a defect:
+`shop.defect.notice_missed`, `shop.defect.evm_transfer_missed` for a deposit,
+and `shop.defect.order_event_missed` for an order's status.
 
 A settled BOLT11 reaches a shop payment as an event. The LNURL server's
 signed notice (`POST /webhooks/lnurl`) carries the payment hash, and the
@@ -1595,19 +1646,19 @@ runs outside the request ([Spark](#spark)); the answer never waits for it. The d
 statements are a few reads by key, and the endpoint keeps the bound of its
 v1 case in `docs/response-times.csv`; the text asks for 100 ms.
 
-| Field or case                              | Rule here                                                                                                                                                                                                                                                                                                                                         |
-| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `quote`                                    | `<payment id>.<scan id>.<code>`. Every answer makes up its own random scan id, so each has its own `id` and nothing is written. The code is the first half of an HMAC-SHA-256 over both ids under `shop_payment.v2_quote_key`, a secret of the payment, so the callback refuses a quote this api did not issue. `expiration` is `window_ends_at`. |
-| `metadata`                                 | The string of the wallet's pay request at the mint, stored on the payment. The BOLT11 commits to it.                                                                                                                                                                                                                                              |
-| `requestedAmount`                          | BTC, as in v1.                                                                                                                                                                                                                                                                                                                                    |
-| Lightning                                  | Available with its amount, `minSendable`, and `maxSendable`.                                                                                                                                                                                                                                                                                      |
-| Spark                                      | Available with its amount when a read of the shop's current wallet returned data in the last 10 minutes ([Spark](#spark)).                                                                                                                                                                                                                        |
-| EVM methods                                | Listed without amounts. Available when stablecoins are configured, the username may have them, and `SHOP_EVM_RPC` has an endpoint for the chain.                                                                                                                                                                                                  |
-| Not available                              | The method is listed with `available` false and no assets.                                                                                                                                                                                                                                                                                        |
-| Unknown username, or no verified wallet    | `UNKNOWN_LINK`.                                                                                                                                                                                                                                                                                                                                   |
-| Nothing open                               | `NO_PENDING_PAYMENT` with the fields of the link. A pending till charge without a payment starts or joins its creation in the background first.                                                                                                                                                                                                   |
-| Usernames `invoice`, `cb`, and a final `.` | `NO_PENDING_PAYMENT`. They keep LUD-06.                                                                                                                                                                                                                                                                                                           |
-| `timeout`                                  | Held up to 10 s, within the 50 waiting requests v1 has. A payment that opens wakes the request.                                                                                                                                                                                                                                                   |
+| Field or case                              | Rule here                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `quote`                                    | `<payment id>.<scan id>.<code>`. Every answer makes up its own random scan id, so each has its own `id` and nothing is written. The code is the first half of an HMAC-SHA-256 over both ids under `shop_payment.v2_quote_key`, a secret of the payment, so the callback refuses a quote this api did not issue. `expiration` is `window_ends_at`.                                                                                                                                                                                  |
+| `metadata`                                 | The string of the wallet's pay request at the mint, stored on the payment. The BOLT11 commits to it.                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `requestedAmount`                          | For a till charge typed in fiat its currency and figure, for example `{ "asset": "PHP", "amount": "12", "typedAmount": "12.00" }`: `amount` without trailing zeros, as the text asks, and `typedAmount` with the stored string unchanged ([fiat-amounts.md](fiat-amounts.md)), which a client that does not know the field ignores. `minSendable`, `maxSendable`, and every amount per method are then absent (section 7.3). Otherwise BTC. The transaction details repeat it, because a payer of the simplified flow saw no scan. |
+| Lightning                                  | Available with its amount, `minSendable`, and `maxSendable`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| Spark                                      | Available with its amount when a read of the shop's current wallet returned data in the last 10 minutes ([Spark](#spark)).                                                                                                                                                                                                                                                                                                                                                                                                         |
+| EVM methods                                | Listed without amounts. Available when stablecoins are configured, the username may have them, and `SHOP_EVM_RPC` has an endpoint for the chain.                                                                                                                                                                                                                                                                                                                                                                                   |
+| Not available                              | The method is listed with `available` false and no assets.                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| Unknown username, or no verified wallet    | `UNKNOWN_LINK`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| Nothing open                               | `NO_PENDING_PAYMENT` with the fields of the link. A pending till charge without a payment starts or joins its creation in the background first.                                                                                                                                                                                                                                                                                                                                                                                    |
+| Usernames `invoice`, `cb`, and a final `.` | `NO_PENDING_PAYMENT`. They keep LUD-06.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `timeout`                                  | Held up to 10 s, within the 50 waiting requests v1 has. A payment that opens wakes the request.                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 
 A payment that an earlier version of the api opened has no stored metadata,
 wallet, or quote key. The first v2 scan gives it a key under its row lock.
@@ -1717,7 +1768,10 @@ user-operation hash sent as `tx`. The answers differ:
   recorded result is answered over the rate limit too; afterwards every proof
   is `QUOTE_EXPIRED`, and the watcher still ends an undecided one.
 - A `hex` transaction first received at or after `expiryDate` is
-  `QUOTE_EXPIRED` and is never broadcast. One received while the payment is
+  `QUOTE_EXPIRED` and is never broadcast. Received means its signed bytes: a
+  hash sent as `tx` before does not count. When the bytes came in time but
+  could not be stored yet, `shop_proof_lookup.hex_received_at` keeps that
+  moment for the repeat. One received while the payment is
   no longer open, or while another payment is being confirmed, is
   `PROOF_REJECTED` and is never broadcast. When another payment is being
   confirmed or has completed, that holds after `expiryDate` too. Both are
@@ -1825,21 +1879,13 @@ the rules above.
 
 - One stream serves all payments of a wallet. It ends when none of them has
   an undecided transfer any more, or when their time has passed.
-- Each container follows at most 50 wallets at once. The streams share one
-  HTTP/2 connection to the operator, whose source sets no limit of its own;
-  RFC 9113 (6.5.2) recommends that a server allows at least 100 at once, and
-  the other half stays free for reads. In use a wallet takes a place only from
-  the report of a transfer until the transfer is decided, so 50 shops would
-  have to wait for one in the same moment. How long that lasts at the live
-  operator is not measured yet.
-- A transfer the api has seen always comes first: when no place is free, it
-  takes the one of the oldest report that nobody has seen. Such unseen reports
-  of one client (`clientRateLimitKey`, kept in memory only) get places for at
-  most 5 wallets; reports without a key, and those read from the store after a
-  start, count as one client together. A report without a place logs
-  `shop.spark.watch_refused`; the payer's repeated request still reads the
-  transfer at once. Only when 50 wallets wait for a seen transfer does a
-  further one get no stream (`shop.defect.spark_watch_full`).
+- Every wallet with an undecided transfer gets its stream; there is no upper
+  limit. One HTTP/2 connection to the operator carries at most 50 streams, and
+  the api opens a further connection when all are full. RFC 9113 (6.5.2)
+  recommends that a server allows at least 100 streams per connection, so half
+  of them stays free. Invented reports cannot multiply the streams: there is
+  one per wallet, only verified wallets have one, and a client may leave at
+  most 20 unseen reports on a payment.
 - The operator repeats no missed event. Each time a stream opens, all
   undecided transfers of its payments are therefore read once.
 - A broken stream opens again after 1 s, then after growing pauses of up to
@@ -1927,8 +1973,8 @@ while a transfer settles gets `TEMPORARILY_UNAVAILABLE` with `retryAfter` 5:
 - One EVM quote has four places for hashes that no chain node knows yet
   (`shop_proof_lookup`). All payers of the simplified flow share a quote, so a
   stranger can fill the four places with invented hashes. The payer's own
-  repeats are still verified and accepted; only the api's own later search for
-  the payer's hash is lost, and Orchestra still detects the deposit.
+  repeats are still verified and accepted, and the chain's event finds the
+  deposit without its hash ([EVM events](#evm-events)).
 - Clients behind one IP address share their places for details and reports.
 
 ### v2 status
@@ -2382,6 +2428,10 @@ ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS client_ref text;
 
 -- The expiry a settling Spark transfer names; the api reads the transfer then.
 ALTER TABLE shop_spark_proof ADD COLUMN IF NOT EXISTS transfer_expires_at timestamptz;
+
+-- When the signed bytes of a transaction arrived in time; a reported hash
+-- alone leaves it null.
+ALTER TABLE shop_proof_lookup ADD COLUMN IF NOT EXISTS hex_received_at timestamptz;
 ```
 
 A `detected` proof stores the order's `sourceTxHash` with `log_index`
@@ -2453,6 +2503,7 @@ page.
   replacement keeps one. From then on, until a call returns a payment,
   it handles every answer of `POST /pay/:username/payment`, the repeat
   and every "Try again" press included, for any amount as follows:
+
   - A payment ends this state and is shown.
   - A **409** `payment_open` reloads and shows the till charge, as on
     the first call.
@@ -2651,14 +2702,17 @@ api never logs a key, an RPC URL, raw `hex`, or a BOLT11.
 - `shop.details.issued`, `shop.spark.accepted`, `shop.spark.rejected`
   (with its `reason`), `shop.spark.unseen`, `shop.spark.read_failed`,
   `shop.spark.watch_failed` (the event stream of a wallet broke; `denied`
-  when the operator refused the viewer), `shop.spark.watch_refused` (a report
-  nobody has seen got no event stream), `shop.spark.debt_query_failed` (the
+  when the operator refused the viewer), `shop.spark.debt_query_failed` (the
   coordinator did not answer which transfer paid an invoice; the proof waits)
+- `shop.evm.stream_failed` (the event socket of a chain broke; with `chainId`
+  and `reason`) and `shop.evm.event_failed` (the work after an event failed
+  and is tried again)
 - `shop.defect.notice_missed` (a settlement read paid a payment whose notice
   did not come), `shop.defect.spark_proof_missed` (a periodic read decided
-  a Spark transfer that an event should have decided), and
-  `shop.defect.spark_watch_full` (a wallet with a seen transfer is not
-  followed, because 50 others with one are)
+  a Spark transfer that an event should have decided),
+  `shop.defect.evm_transfer_missed` (a duty stored a deposit the chain's event
+  should have brought), and `shop.defect.order_event_missed` (a duty read an
+  order status the order's stream should have brought)
 - `shop.alert.orchestra_request`, `shop.alert.order_failed`,
   `shop.alert.order_stuck`, `shop.alert.late_deposit`,
   `shop.alert.proof_stuck`, `shop.alert.detected_mismatch`,
@@ -2741,7 +2795,9 @@ OpenCryptoPay v2 adds:
   error body), `src/lib/shop-proof-v2.ts` (proof), `src/lib/shop-spark.ts`
   (the Spark transfer read), `src/lib/shop-signal.ts` (the signal of
   changes), `src/lib/spark-transfer-claim.ts` (the claim on a Spark transfer),
-  and `src/lib/shop-spark-debts.ts` (the coordinator check);
+  `src/lib/shop-spark-debts.ts` (the coordinator check), and
+  `src/lib/shop-evm-events.ts` with `src/lib/evm-stream.ts` (the
+  [EVM events](#evm-events));
 - the route `GET /lnurlp/status/:payment`, and the v2 cases of
   `GET /.well-known/lnurlp/:username`, `GET /lnurlp/cb/:username`, and
   `GET /lnurlp/tx/:username`;
@@ -2798,12 +2854,16 @@ limits, `resolveLnurlServerConfig`, `startPosPaidWorker`, the LUD-21
   `BinanceSmartChain`, and a preloaded module replaces the Spark transfer
   reads. The run proves that a scan adds no LNURL-server request and that
   the callback asks Orchestra for the chosen pair only.
+- `events.spec.ts` in the same project lets the stand-ins tell of a deposit
+  and of an order over their event streams and proves that the payment moves
+  without a proof of the payer. The older cases that prove the watcher's safety
+  net keep those streams silent.
 - A Vitest test replaces `fetch` and the Spark reads and proves that the v2
   scan makes no outside call at all.
 - `src/__tests__/conformance/` holds the pinned conformance set unchanged,
   with its source commit, and runs its cases of the profiles `v2`, `v1`, and
   `parallel` against the routes with stand-ins and a clock the test moves. A
-  case that needs something this shop does not have (a fiat price, a native
+  case that needs something this shop does not have (a native
   coin, Bitcoin on chain, Binance Pay, payer data) is excluded there by name
   with its reason, and the test fails when a case is neither run nor
   excluded. `V2-STATUS-005` reads the status after the final settlement
@@ -2883,7 +2943,8 @@ amount it held before the payment.
     opens, and a transfer reported before it was final completes the payment
     in under one second after it became final, without another request of
     the payer. No `shop.spark.watch_failed` with `denied` and no
-    `shop.defect.spark_proof_missed` is logged.
+    `shop.defect.spark_proof_missed` is logged. With more than 50 wallets
+    followed at once, a second connection opens and carries events too.
 19. The viewer returns a transfer that paid a Spark invoice of the shop's
     wallet with that invoice, from the first read on. Reported as the proof
     of a purchase of the same sats, it is `PROOF_REJECTED` with `used`, and
@@ -2892,6 +2953,14 @@ amount it held before the payment.
 20. The coordinator names the transfer that paid a Spark invoice, and it is
     the ID the viewer returns. An invoice nobody paid is answered as not
     found, so that a purchase over the same sats is not held back.
+21. For every offered chain the WebSocket endpoint confirms the `logs` and
+    `newHeads` subscriptions, and a deposit whose payer sends no proof is
+    stored in under one second after the node saw its block. No
+    `shop.evm.stream_failed` with `refused` and no
+    `shop.defect.evm_transfer_missed` is logged.
+22. Orchestra's event stream of a live order opens with the server key and
+    names every status up to the final one. No
+    `shop.defect.order_event_missed` is logged.
 
 ## Unchanged
 

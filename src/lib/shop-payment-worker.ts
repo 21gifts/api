@@ -5,6 +5,10 @@
  * call times out after {@link SHOP_WORKER_CALL_TIMEOUT_MS}, and each duty
  * takes its rows oldest next-try first. Duty 3 (orders) reads on odd ticks,
  * duty 8 (order status) on even ticks.
+ *
+ * Deposits and order changes arrive by event (`shop-evm-events.ts`). Duties
+ * 3, 4, 5, and 8 are the safety net behind it: what they find first is logged
+ * as a defect of that path.
  */
 
 import type { FetchFn } from '@/lib/lnurlp';
@@ -44,6 +48,7 @@ import {
   storeProof,
   submitProofAttempt,
   verifyTxProof,
+  type StoredShopProof,
 } from '@/lib/shop-proof';
 import { SPARK_WORKER_INTERVAL_MS } from '@/lib/spark-worker';
 
@@ -203,6 +208,42 @@ async function proofAlertFields(tx: ShopTx, proof: ShopProof): Promise<LogFields
 }
 
 /**
+ * Who reads: a `duty` is the periodic safety net, and what it finds first is
+ * a defect of the event path (`shop-evm-events.ts`); an `event` made the
+ * other reads necessary.
+ */
+export type ShopReadOrigin = 'duty' | 'event';
+
+/**
+ * Log `shop.defect.evm_transfer_missed` when a duty stored a deposit that no
+ * event brought: the proof is new, and its offer holds no other proof of the
+ * transaction (a further order of a known deposit is no missed transfer).
+ *
+ * @param shop - Service.
+ * @param stored - What the duty stored.
+ * @param origin - Who read.
+ */
+async function reportMissedTransfer(
+  shop: ShopPayments,
+  stored: StoredShopProof,
+  origin: ShopReadOrigin,
+): Promise<void> {
+  if (origin === 'event' || !stored.created) {
+    return;
+  }
+  const { proof } = stored;
+  const fields = await shop.store.transaction(async (tx) => {
+    const rows = await tx.findProofs({ chainId: proof.chainId, txHash: proof.txHash });
+    return rows.some((row) => row.id !== proof.id && row.offerId === proof.offerId)
+      ? null
+      : proofAlertFields(tx, proof);
+  });
+  if (fields !== null) {
+    logEvent('shop.defect.evm_transfer_missed', fields);
+  }
+}
+
+/**
  * Duty 1: end every `open` payment whose window has passed.
  *
  * @param shop - Service.
@@ -324,12 +365,14 @@ function normalizeTxHash(value: string): string | null {
  * @param payment - The payment read.
  * @param offers - Every offer of the payment.
  * @param order - The order.
+ * @param origin - Who reads.
  */
 async function handleHistoryOrder(
   shop: ShopPayments,
   payment: ShopPayment,
   offers: readonly ShopOffer[],
   order: OrchestraOrder,
+  origin: ShopReadOrigin,
 ): Promise<void> {
   const offer = offers.find((row) => row.providerRef === order.quoteId);
   if (offer === undefined || order.sourceTxHash === null) {
@@ -339,7 +382,7 @@ async function handleHistoryOrder(
   if (txHash === null) {
     return;
   }
-  await storeProof(shop, {
+  const stored = await storeProof(shop, {
     offer,
     paymentId: payment.id,
     source: 'detected',
@@ -350,6 +393,7 @@ async function handleHistoryOrder(
     transferAmount: null,
     order: { orderId: order.id, status: order.status },
   });
+  await reportMissedTransfer(shop, stored, origin);
 }
 
 /** A proof whose replaced order waits for its successor. */
@@ -384,8 +428,24 @@ function waitingForSuccessor(proofs: readonly ShopProof[]): SuccessorWait | null
 }
 
 /**
- * Duty 3 (odd ticks): one history page of the payment whose
- * `next_history_at` is due. A failed read keeps the offset; a budget refusal
+ * Duty 3 (odd ticks): {@link readPaymentOrders} of the payment whose
+ * `next_history_at` is due.
+ *
+ * @param shop - Service.
+ * @param nowMs - Clock.
+ */
+async function readOrders(shop: ShopPayments, nowMs: number): Promise<void> {
+  if (shop.deps.orchestra === null) {
+    return;
+  }
+  const [payment] = await shop.store.transaction((tx) => tx.duePayments('history', nowMs, 1));
+  if (payment !== undefined) {
+    await readPaymentOrders(shop, payment.id, 'duty');
+  }
+}
+
+/**
+ * Read one history page of a payment. A failed read keeps the offset; a budget refusal
  * waits for the next odd tick. Whether the order watch of the payment's last
  * offer with an issued detail has ended is decided from the offers alone;
  * while it runs, or while a full page is read on, the next read is
@@ -401,16 +461,20 @@ function waitingForSuccessor(proofs: readonly ShopProof[]): SuccessorWait | null
  * Paid and closed payments are read the same way.
  *
  * @param shop - Service.
- * @param nowMs - Clock.
+ * @param paymentId - The payment.
+ * @param origin - Who reads.
+ * @returns `false` when the page could not be read and has to be read again.
  */
-async function readOrders(shop: ShopPayments, nowMs: number): Promise<void> {
+export async function readPaymentOrders(
+  shop: ShopPayments,
+  paymentId: string,
+  origin: ShopReadOrigin,
+): Promise<boolean> {
   const { orchestra } = shop.deps;
-  if (orchestra === null) {
-    return;
-  }
   const loaded = await shop.store.transaction(async (tx) => {
-    const [payment] = await tx.duePayments('history', nowMs, 1);
-    if (payment === undefined) {
+    const payment = await tx.getPayment(paymentId);
+    /* v8 ignore next 3 -- no path deletes a payment */
+    if (payment === null) {
       return null;
     }
     const offers: ShopOffer[] = [];
@@ -422,8 +486,9 @@ async function readOrders(shop: ShopPayments, nowMs: number): Promise<void> {
     }
     return { payment, offers };
   });
-  if (loaded === null) {
-    return;
+  /* v8 ignore next 3 -- both callers run only with an Orchestra client */
+  if (loaded === null || orchestra === null) {
+    return true;
   }
   const { payment, offers } = loaded;
   const page = await orchestra.history(
@@ -433,11 +498,11 @@ async function readOrders(shop: ShopPayments, nowMs: number): Promise<void> {
     { paymentId: payment.id },
   );
   if (!page.ok && page.reason === 'budget') {
-    return;
+    return false;
   }
   if (page.ok) {
     for (const order of page.orders) {
-      await handleHistoryOrder(shop, payment, offers, order);
+      await handleHistoryOrder(shop, payment, offers, order, origin);
     }
   }
   const afterMs = shop.deps.now();
@@ -490,6 +555,7 @@ async function readOrders(shop: ShopPayments, nowMs: number): Promise<void> {
       successorOrderId: waiting.successorId,
     });
   });
+  return page.ok;
 }
 
 /**
@@ -511,12 +577,14 @@ function nextLookupAt(tries: number, nowMs: number): Date {
  * @param row - Lookup row.
  * @param nowMs - Clock.
  * @param fetchImpl - Fetch that counts the duty's calls.
+ * @param origin - Who reads.
  */
-async function lookUp(
+export async function lookUp(
   shop: ShopPayments,
   row: ShopProofLookup,
   nowMs: number,
   fetchImpl: FetchFn,
+  origin: ShopReadOrigin,
 ): Promise<void> {
   const context = await shopProofContext(shop, row.quoteId);
   const done = (): Promise<unknown> =>
@@ -560,7 +628,7 @@ async function lookUp(
     return;
   }
   if (verified.kind === 'found') {
-    await storeProof(shop, {
+    const stored = await storeProof(shop, {
       offer: verified.offer,
       paymentId: context.payment.id,
       source: 'tx',
@@ -571,6 +639,7 @@ async function lookUp(
       transferAmount: verified.transferAmount,
       order: null,
     });
+    await reportMissedTransfer(shop, stored, origin);
   }
   await shop.store.transaction((tx) =>
     tx.updateLookup(row.id, { tries, doneAt: new Date(shop.deps.now()) }),
@@ -592,7 +661,7 @@ async function lookups(shop: ShopPayments, nowMs: number): Promise<void> {
     if (budget.left < LOOKUP_ROW_CALLS) {
       return;
     }
-    await lookUp(shop, row, nowMs, budget.fetchImpl);
+    await lookUp(shop, row, nowMs, budget.fetchImpl, 'duty');
   }
 }
 
@@ -646,6 +715,10 @@ async function readReceipt(
     return;
   }
   const outcome = await readProofReceipt(shop, proof, url, SHOP_WORKER_CALL_TIMEOUT_MS, fetchImpl);
+  if (outcome === 'filled' || outcome === 'failed') {
+    const fields = await shop.store.transaction((tx) => proofAlertFields(tx, proof));
+    logEvent('shop.defect.evm_transfer_missed', fields);
+  }
   if (outcome !== 'pending' && outcome !== 'error') {
     await schedule({ nextReceiptAt: null });
     return;
@@ -860,19 +933,50 @@ async function stopReplacedOrder(
  * @param shop - Service.
  * @param proof - Proof with an order that is not final.
  * @param orderId - Its order id.
+ * @param origin - Who reads.
+ * @returns `false` when the status could not be read and has to be read again.
  */
-async function readStatus(shop: ShopPayments, proof: ShopProof, orderId: string): Promise<void> {
+export async function readOrderStatus(
+  shop: ShopPayments,
+  proof: ShopProof,
+  orderId: string,
+  origin: ShopReadOrigin,
+): Promise<boolean> {
   const { orchestra } = shop.deps;
-  /* v8 ignore next 3 -- the duty runs only with an Orchestra client */
+  /* v8 ignore next 3 -- both callers run only with an Orchestra client */
   if (orchestra === null) {
-    return;
+    return true;
   }
   const fields = await shop.store.transaction((tx) => proofAlertFields(tx, proof));
   const read = await orchestra.status(orderId, SHOP_WORKER_CALL_TIMEOUT_MS, fields);
   if (!read.ok && read.reason === 'budget') {
-    return;
+    return false;
   }
-  await shop.store.transaction(async (tx) => {
+  const isNews = await applyOrderStatus(shop, proof, orderId, read.ok ? read.order : null);
+  if (isNews && origin === 'duty') {
+    logEvent('shop.defect.order_event_missed', fields);
+  }
+  return read.ok;
+}
+
+/**
+ * Apply one status of a proof's order (the conditions of
+ * {@link readOrderStatus}).
+ *
+ * @param shop - Service.
+ * @param proof - The proof as read before the status was.
+ * @param orderId - Its order id.
+ * @param order - The status, or `null` when the read brought none: only the
+ *   next read is scheduled.
+ * @returns `true` when the proof held another status before.
+ */
+export async function applyOrderStatus(
+  shop: ShopPayments,
+  proof: ShopProof,
+  orderId: string,
+  order: Pick<OrchestraOrder, 'status' | 'supersededByOperationId'> | null,
+): Promise<boolean> {
+  return shop.store.transaction(async (tx) => {
     const locked = await lockPaymentForProofs(tx, proof.paymentId);
     const nowMs = shop.deps.now();
     const current = await tx.getProof(proof.id);
@@ -886,28 +990,27 @@ async function readStatus(shop: ShopPayments, proof: ShopProof, orderId: string)
       current.providerOrder !== orderId ||
       !followsOrderStatus(current)
     ) {
-      return;
+      return false;
     }
     // A final status of this order is terminal, also on a row whose
     // `next_status_at` is still set: this read changes nothing.
     if (current.orderStatus !== null && ORCHESTRA_FINAL_STATUSES.has(current.orderStatus)) {
-      return;
+      return false;
     }
     // The next read is scheduled only while `next_status_at` is still the
     // one the selection read: a row another container's read rescheduled
     // meanwhile keeps that schedule, and this read's status is still applied.
     const armed = sameInstant(current.nextStatusAt, proof.nextStatusAt);
-    const order = read.ok ? read.order : null;
     if (order === null) {
       if (armed) {
         await tx.updateProof(current.id, {}, { nextStatusAt: nextStatusAt(current, nowMs) });
       }
-      return;
+      return false;
     }
     const successor = order.supersededByOperationId;
     if (order.status === 'unfulfilled' && successor !== null && successor !== orderId) {
       await stopReplacedOrder(tx, locked.payment, current, orderId, successor, nowMs);
-      return;
+      return true;
     }
     const after = await applyProofOrder(
       tx,
@@ -919,6 +1022,7 @@ async function readStatus(shop: ShopPayments, proof: ShopProof, orderId: string)
     if (armed && !ORCHESTRA_FINAL_STATUSES.has(order.status)) {
       await tx.updateProof(after.id, {}, { nextStatusAt: nextStatusAt(after, nowMs) });
     }
+    return current.orderStatus !== order.status;
   });
 }
 
@@ -976,7 +1080,7 @@ async function readStatuses(shop: ShopPayments, nowMs: number): Promise<void> {
       }
       continue;
     }
-    await readStatus(shop, row, orderId);
+    await readOrderStatus(shop, row, orderId, 'duty');
     return;
   }
 }

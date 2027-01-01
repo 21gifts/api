@@ -230,9 +230,11 @@
     ],
     "shop payments": [
       "src/lib/evm-rpc.ts",
+      "src/lib/evm-stream.ts",
       "src/lib/evm-transfer.ts",
       "src/lib/orchestra.ts",
       "src/lib/proof.ts",
+      "src/lib/shop-evm-events.ts",
       "src/lib/shop-payment-store.ts",
       "src/lib/shop-payment-v2.ts",
       "src/lib/shop-payment-worker.ts",

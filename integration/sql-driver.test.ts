@@ -9008,6 +9008,7 @@ describe('PostgresShopPaymentStore', () => {
           nextTryAt: new Date(now),
           tries: 0,
           doneAt: null,
+          hexReceivedAt: null,
           createdAt: new Date(now),
         };
         expect(await tx.insertLookup(lookup)).toBe(true);
@@ -9015,10 +9016,17 @@ describe('PostgresShopPaymentStore', () => {
         expect(await tx.countLookups(quoteId)).toBe(1);
         expect(await tx.findLookup(1, lookup.hash, quoteId)).toEqual(lookup);
         expect((await tx.dueLookups(now, 100_000)).some((row) => row.id === lookup.id)).toBe(true);
-        expect(await tx.updateLookup(lookup.id, { tries: 1, doneAt: new Date(now) })).toEqual({
+        expect(
+          await tx.updateLookup(lookup.id, {
+            tries: 1,
+            doneAt: new Date(now),
+            hexReceivedAt: new Date(now + 1),
+          }),
+        ).toEqual({
           ...lookup,
           tries: 1,
           doneAt: new Date(now),
+          hexReceivedAt: new Date(now + 1),
         });
         // A done row still counts against the cap of 4 rows per quote.
         expect(await tx.countLookups(quoteId)).toBe(1);
@@ -11692,9 +11700,9 @@ describe('mergeAccounts and the shop payment rows', () => {
         // While it waits it holds no payment row of the merged account.
         const probe = await mergeDb.begin((tx) =>
           tx
-            .query<{ id: string }>('SELECT id FROM shop_payment WHERE id = $1 FOR UPDATE NOWAIT', [
-              paid.id,
-            ])
+            .query<{
+              id: string;
+            }>('SELECT id FROM shop_payment WHERE id = $1 FOR UPDATE NOWAIT', [paid.id])
             .then(
               (rows) => rows.map((row) => row.id),
               (error: unknown) => sqlState(error),

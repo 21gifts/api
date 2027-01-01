@@ -4,7 +4,8 @@
  * Implementation › Tests): when the first proof attempt is accepted, when it
  * gets 503 and a later attempt's resubmit is accepted, when Orchestra
  * detected the deposit and paid before the proof, and when Orchestra
- * detected the deposit and its order is still running.
+ * detected the deposit and its order is still running. The first two run
+ * without the chain's events, so that the wallet's proof is what submits.
  */
 
 import { expect, test } from '@playwright/test';
@@ -35,7 +36,11 @@ for (const rail of RAILS) {
     test(`first attempt accepted reaches settled and the payment is paid`, async ({ request }) => {
       const control = new Control(request);
       const shop = await verifiedShop(request, `a-${rail.chainId}`);
-      await control.behave(shop.username, { submit: 'accept', completeAfterMs: 500 });
+      await control.behave(shop.username, {
+        submit: 'accept',
+        completeAfterMs: 500,
+        silent: true,
+      });
       const opened = await openPayerPayment(request, shop.username, 2_100);
       await waitForStablecoinOffers(request, shop.username, [rail.railId]);
       const seen: TransferResult[] = [];
@@ -68,7 +73,11 @@ for (const rail of RAILS) {
     }) => {
       const control = new Control(request);
       const shop = await verifiedShop(request, `b-${rail.chainId}`);
-      await control.behave(shop.username, { submit: 'fail-first', completeAfterMs: 500 });
+      await control.behave(shop.username, {
+        submit: 'fail-first',
+        completeAfterMs: 500,
+        silent: true,
+      });
       const opened = await openPayerPayment(request, shop.username, 3_300);
       await waitForStablecoinOffers(request, shop.username, [rail.railId]);
       const run = await tetherWallet(request, control).pay(sticker(shop.username), {

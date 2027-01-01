@@ -362,6 +362,11 @@ export interface ShopProofLookup {
   doneAt: Date | null;
   /** Creation instant. */
   createdAt: Date;
+  /**
+   * When the signed bytes of this transaction (`hex`) first arrived, in time
+   * for the details; `null` when only its hash was reported.
+   */
+  hexReceivedAt: Date | null;
 }
 
 /** Conditions of a conditional payment update; every set condition must hold. */
@@ -415,7 +420,9 @@ export type ShopProofPatch = Partial<
 >;
 
 /** Columns a lookup update may change. */
-export type ShopProofLookupPatch = Partial<Pick<ShopProofLookup, 'nextTryAt' | 'tries' | 'doneAt'>>;
+export type ShopProofLookupPatch = Partial<
+  Pick<ShopProofLookup, 'nextTryAt' | 'tries' | 'doneAt' | 'hexReceivedAt'>
+>;
 
 /** Selector for {@link ShopTx.findProofs}. */
 export type ShopProofSelector =
@@ -680,7 +687,8 @@ export interface ShopPaymentStore {
   /**
    * Raised after the commit of every transaction that opened or changed a
    * payment, with the payment's id and its account's id, or that decided a
-   * Spark proof, with the payment's id.
+   * Spark proof, issued an offer, or stored or moved on an EVM proof, with
+   * the payment's id.
    */
   readonly signal: ShopSignal;
   /**
@@ -878,6 +886,7 @@ export const SHOP_PAYMENT_SCHEMA_SQL: readonly string[] = [
   ON shop_spark_proof (transfer_id)`,
   `ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS client_ref text`,
   `ALTER TABLE shop_spark_proof ADD COLUMN IF NOT EXISTS transfer_expires_at timestamptz`,
+  `ALTER TABLE shop_proof_lookup ADD COLUMN IF NOT EXISTS hex_received_at timestamptz`,
 ];
 
 /**
@@ -1079,6 +1088,23 @@ function holdsTransfer(row: ShopSparkProof): boolean {
 function noteChange(changed: Set<string>, row: Pick<ShopPayment, 'id' | 'accountId'>): void {
   changed.add(row.id);
   changed.add(row.accountId);
+}
+
+/**
+ * Proof columns whose change raises the signal: what the event streams of
+ * `shop-evm-events.ts` follow next depends on them. The other columns are
+ * schedules of the watcher.
+ */
+const SIGNALLED_PROOF_KEYS: readonly (keyof ShopProofPatch)[] = [
+  'logIndex',
+  'result',
+  'providerOrder',
+  'sentAt',
+];
+
+/** Whether a proof update raises the signal of its payment. */
+function isSignalled(patch: ShopProofPatch): boolean {
+  return SIGNALLED_PROOF_KEYS.some((key) => patch[key] !== undefined);
 }
 
 /** {@link ShopTx} over the in-memory tables; charge calls go to a {@link PosStore}. */
@@ -1395,8 +1421,17 @@ class InMemoryShopTx implements ShopTx {
       }
       offers.push(structuredClone(row));
       inserted.push(structuredClone(row));
+      await this.#noteOffer(row);
     }
     return inserted;
+  }
+
+  /** Raise the signal of the payment an offer was issued for. */
+  async #noteOffer(offer: ShopOffer): Promise<void> {
+    const quote = await this.getQuote(offer.quoteId);
+    if (quote !== null) {
+      this.changed.add(quote.paymentId);
+    }
   }
 
   /** A copy of the offer, or `null`. */
@@ -1417,6 +1452,7 @@ class InMemoryShopTx implements ShopTx {
       return false;
     }
     row.detailIssuedAt = new Date(atMs);
+    await this.#noteOffer(row);
     return true;
   }
 
@@ -1426,6 +1462,7 @@ class InMemoryShopTx implements ShopTx {
       return false;
     }
     this.#t.proofs.push(structuredClone(row));
+    this.changed.add(row.paymentId);
     return true;
   }
 
@@ -1471,6 +1508,9 @@ class InMemoryShopTx implements ShopTx {
       return 'conflict';
     }
     applyPatch(row, patch);
+    if (isSignalled(patch)) {
+      this.changed.add(row.paymentId);
+    }
     return structuredClone(row);
   }
 
@@ -1914,6 +1954,7 @@ interface LookupSqlRow {
   tries: SqlInt;
   done_at: SqlTime | null;
   created_at: SqlTime;
+  hex_received_at: SqlTime | null;
 }
 
 /** Columns of `shop_payment`, in {@link PaymentSqlRow} order. */
@@ -1946,7 +1987,8 @@ const PROOF_COLUMNS =
   'next_submit_at, next_receipt_at, next_status_at, tries, resolved_at, created_at';
 /** Columns of `shop_proof_lookup`. */
 const LOOKUP_COLUMNS =
-  'id, quote_id, method, asset, chain_id, hash, next_try_at, tries, done_at, created_at';
+  'id, quote_id, method, asset, chain_id, hash, next_try_at, tries, done_at, created_at, ' +
+  'hex_received_at';
 
 /** Patch key to column of `shop_payment`; the only identifiers an update writes. */
 const PAYMENT_PATCH_COLUMNS: Readonly<Record<keyof ShopPaymentPatch, string>> = {
@@ -2004,6 +2046,7 @@ const LOOKUP_PATCH_COLUMNS: Readonly<Record<keyof ShopProofLookupPatch, string>>
   nextTryAt: 'next_try_at',
   tries: 'tries',
   doneAt: 'done_at',
+  hexReceivedAt: 'hex_received_at',
 };
 
 /**
@@ -2228,6 +2271,7 @@ function mapLookup(row: LookupSqlRow): ShopProofLookup {
     tries: Number(row.tries),
     doneAt: asMaybeDate(row.done_at),
     createdAt: asDate(row.created_at),
+    hexReceivedAt: asMaybeDate(row.hex_received_at),
   };
 }
 
@@ -2669,15 +2713,16 @@ ORDER BY created_at, id`,
         row.detailIssuedAt,
         row.createdAt,
       ];
-      const stored = await this.#tx.query<{ id: string }>(
+      const [stored] = await this.#tx.query<{ payment_id: string }>(
         `INSERT INTO shop_offer (${OFFER_COLUMNS})
 VALUES (${placeholders(values.length)})
 ON CONFLICT (deposit_address) DO NOTHING
-RETURNING id`,
+RETURNING (SELECT payment_id FROM shop_quote WHERE shop_quote.id = quote_id) AS payment_id`,
         values.map(bind),
       );
-      if (stored.length > 0) {
+      if (stored !== undefined) {
         inserted.push(structuredClone(row));
+        this.changed.add(stored.payment_id);
       }
     }
     return inserted;
@@ -2713,13 +2758,17 @@ RETURNING id`,
     if (!UUID_PATTERN.test(offerId)) {
       return false;
     }
-    const rows = await this.#tx.query<{ id: string }>(
+    const [row] = await this.#tx.query<{ payment_id: string }>(
       `UPDATE shop_offer SET detail_issued_at = $2
 WHERE id = $1 AND detail_issued_at IS NULL
-RETURNING id`,
+RETURNING (SELECT payment_id FROM shop_quote WHERE shop_quote.id = quote_id) AS payment_id`,
       [offerId, new Date(atMs).toISOString()],
     );
-    return rows.length > 0;
+    if (row === undefined) {
+      return false;
+    }
+    this.changed.add(row.payment_id);
+    return true;
   }
 
   /** `INSERT … ON CONFLICT DO NOTHING RETURNING id`. */
@@ -2760,6 +2809,9 @@ ON CONFLICT DO NOTHING
 RETURNING id`,
       values.map(bind),
     );
+    if (rows.length > 0) {
+      this.changed.add(row.paymentId);
+    }
     return rows.length > 0;
   }
 
@@ -2836,7 +2888,13 @@ RETURNING ${PROOF_COLUMNS}`,
       return 'conflict';
     }
     const row = rows[0];
-    return row === undefined ? null : mapProof(row);
+    if (row === undefined) {
+      return null;
+    }
+    if (isSignalled(patch)) {
+      this.changed.add(row.payment_id);
+    }
+    return mapProof(row);
   }
 
   /** `DELETE FROM shop_proof WHERE id = $1`. */
@@ -2882,6 +2940,7 @@ LIMIT $2`,
       row.tries,
       row.doneAt,
       row.createdAt,
+      row.hexReceivedAt,
     ];
     const rows = await this.#tx.query<{ id: string }>(
       `INSERT INTO shop_proof_lookup (${LOOKUP_COLUMNS})

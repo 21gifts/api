@@ -17,13 +17,21 @@ const sdk = vi.hoisted(() => {
     getTokenTransactions,
     getOwnedBalance,
     createSparkStreamClient,
-    createWithViewerKey: vi.fn(async () => ({
-      getTransfers,
-      getTokenTransactions,
-      getOwnedBalance,
-      config: { getCoordinatorAddress: () => 'https://operator.test' },
-      connectionManager: { createSparkStreamClient },
-    })),
+    createWithViewerKey: vi.fn(async () => {
+      // As in the SDK: a stream goes over the channel its key names.
+      const connectionManager = {
+        makeChannelKey: (address: string, stream?: boolean) => `${address}|${String(stream)}`,
+        createSparkStreamClient: (address: string): unknown =>
+          createSparkStreamClient(address, connectionManager.makeChannelKey(address, true)),
+      };
+      return {
+        getTransfers,
+        getTokenTransactions,
+        getOwnedBalance,
+        config: { getCoordinatorAddress: () => 'https://operator.test' },
+        connectionManager,
+      };
+    }),
     deriveViewerIdentityPublicKey: vi.fn<() => Promise<unknown>>(async () => publicBytes),
   };
 });
@@ -1078,7 +1086,10 @@ describe('ensureSparkViewer', () => {
     const { signal } = new AbortController();
     const onEvent = vi.fn();
     await viewer.watchTransfers!({ walletPubkey, signal, onEvent });
-    expect(createSparkStreamClient).toHaveBeenCalledWith('https://operator.test');
+    expect(createSparkStreamClient).toHaveBeenCalledWith(
+      'https://operator.test',
+      'https://operator.test|true',
+    );
     expect(subscribe).toHaveBeenCalledWith(
       { identityPublicKey: new Uint8Array([3, ...Array<number>(32).fill(8)]) },
       { signal },
@@ -1092,6 +1103,51 @@ describe('ensureSparkViewer', () => {
     await expect(viewer.watchTransfers!({ walletPubkey, signal, onEvent })).rejects.toThrow(
       'refused',
     );
+  });
+
+  it('opens one more connection for every fifty streams that are open at once', async () => {
+    createSparkStreamClient.mockReset();
+    const ends: (() => void)[] = [];
+    createSparkStreamClient.mockImplementation(async () => ({
+      // eslint-disable-next-line require-yield -- an open stream without an event
+      async *subscribe_to_events() {
+        await new Promise<void>((resolve) => {
+          ends.push(resolve);
+        });
+      },
+    }));
+    const { viewer } = await ensureSparkViewer(undefined, undefined);
+    const { signal } = new AbortController();
+    const watch = (): Promise<void> =>
+      viewer.watchTransfers!({
+        walletPubkey: `03${'08'.repeat(32)}`,
+        signal,
+        onEvent: () => undefined,
+      });
+    const channels = (): unknown[] => createSparkStreamClient.mock.calls.map((call) => call[1]);
+    const open = Array.from({ length: 50 }, watch);
+    await vi.waitFor(() => expect(ends).toHaveLength(50));
+    expect(new Set(channels())).toEqual(new Set(['https://operator.test|true']));
+
+    // A connection that cannot be made takes no stream with it but its own.
+    createWithViewerKey.mockRejectedValueOnce(new Error('no connection'));
+    await expect(watch()).rejects.toThrow('no connection');
+    open.push(...Array.from({ length: 51 }, watch));
+    await vi.waitFor(() => expect(ends).toHaveLength(101));
+    expect(channels().slice(50, 100)).toEqual(
+      Array<string>(50).fill('https://operator.test|true|2'),
+    );
+    expect(channels()[100]).toBe('https://operator.test|true|3');
+
+    // A place that is free again is used before another connection is opened.
+    ends[0]!();
+    await open[0];
+    open.push(watch());
+    await vi.waitFor(() => expect(ends).toHaveLength(102));
+    expect(channels()[101]).toBe('https://operator.test|true');
+    ends.forEach((end) => end());
+    await Promise.all(open);
+    createSparkStreamClient.mockReset();
   });
 
   it('rejects an invalid balance from the SDK', async () => {

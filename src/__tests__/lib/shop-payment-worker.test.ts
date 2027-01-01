@@ -79,6 +79,7 @@ function lookupRow(partial: Partial<ShopProofLookup> = {}): ShopProofLookup {
     nextTryAt: new Date(T0),
     tries: 0,
     doneAt: null,
+    hexReceivedAt: null,
     createdAt: new Date(T0 - 10_000),
     ...partial,
   };
@@ -473,6 +474,10 @@ describe('duty 3: orders', () => {
     });
     expect(await proofsOf(h)).toHaveLength(2);
     expect(events()).toContain('shop.proof.detected');
+    // The chain's event should have brought it first.
+    expect(events().filter((event) => event.startsWith('shop.defect.'))).toEqual([
+      'shop.defect.evm_transfer_missed',
+    ]);
     expect(await getPayment(h)).toMatchObject({
       historyOffset: 0,
       nextHistoryAt: new Date(T0 + 10_000),
@@ -530,6 +535,29 @@ describe('duty 3: orders', () => {
     });
   });
 
+  it('calls a further order of a deposit it knows no missed transfer', async () => {
+    const h = harness();
+    await seed(h, { nextHistoryAt: new Date(T0) });
+    await insertProofs(h, proofRow({ providerOrder: 'o-1', orderStatus: 'processing' }));
+    h.orchestra.history.mockResolvedValueOnce({
+      ok: true,
+      full: false,
+      orders: [
+        {
+          id: 'o-2',
+          quoteId: 'q-usdt-pol',
+          status: 'processing',
+          sourceTxHash: H1,
+          recoveredFromOperationId: null,
+          supersededByOperationId: null,
+        },
+      ],
+    });
+    await runShopPaymentTick(h.shop, 1);
+    expect((await proofsOf(h)).map((row) => row.providerOrder)).toEqual(['o-1', 'o-2']);
+    expect(events()).not.toContain('shop.defect.evm_transfer_missed');
+  });
+
   it('stores nothing more for an order a proof already holds, recovered or not', async () => {
     const h = harness();
     await seed(h, { nextHistoryAt: new Date(T0) });
@@ -573,6 +601,7 @@ describe('duty 3: orders', () => {
     // The history read changes no stored row; the order-status duty follows each order.
     expect(await proofsOf(h)).toEqual(held);
     expect(events()).not.toContain('shop.proof.detected');
+    expect(events()).not.toContain('shop.defect.evm_transfer_missed');
   });
 
   it('stops after the order watch of the last detailed offer, waits on budget, and retries an error', async () => {
@@ -756,6 +785,7 @@ describe('duty 4: lookups', () => {
     ]);
     expect((await lookupDone(h, H1))?.doneAt?.getTime()).toBe(T0);
     expect(h.orchestra.submit).not.toHaveBeenCalled();
+    expect(events()).toContain('shop.defect.evm_transfer_missed');
   });
 
   it('reads again after 10 s, 30 s, and 60 s, then every 2 min, and ends a refused lookup', async () => {
@@ -928,6 +958,9 @@ describe('duty 5: receipts', () => {
     expect((await getProof(h, uid(0x403)))?.nextReceiptAt).toBeNull();
     expect((await getProof(h, uid(0x404)))?.nextReceiptAt?.getTime()).toBe(T0 + 120_000);
     expect(h.rpcCalls).toHaveLength(1);
+    expect(
+      loggedEvents(warn).filter((line) => line['event'] === 'shop.defect.evm_transfer_missed'),
+    ).toEqual([expect.objectContaining({ paymentId: PAYMENT_ID, proofId: uid(0x401) })]);
   });
 
   it('sends a hex transaction that was never sent', async () => {
@@ -1449,9 +1482,14 @@ describe('duty 8: order status', () => {
       acceptedAt: new Date(T0),
       endReason: null,
     });
+    const missed = (): number =>
+      events().filter((event) => event === 'shop.defect.order_event_missed').length;
+    expect(missed()).toBe(1);
     h.clock.now = T0 + 600_000;
     await runShopPaymentTick(h.shop, 2);
     expect((await getProof(h, uid(0x401)))?.nextStatusAt?.getTime()).toBe(T0 + 660_000);
+    // The same status again is no news.
+    expect(missed()).toBe(1);
     h.clock.now = T0 + 660_000;
     h.orchestra.status.mockResolvedValue({
       ok: true,

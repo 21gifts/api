@@ -30,7 +30,6 @@ const MISSING_FIXTURES: Record<string, string> = {
 };
 /** Cases whose fixture or hook has no counterpart here. */
 const MISSING_HOOKS: Record<string, string> = {
-  'V2-SCAN-002': 'the shop asks for sats only, never for a fiat amount',
   'V2-ERR-009': 'the pay request lists no payer data',
   'V2-ERR-013':
     'the limit per payment counts new details; the case repeats a request, which returns the same details',
@@ -95,7 +94,11 @@ describe('OpenCryptoPay v2 conformance set', () => {
         const warnings = await runCase(
           set,
           row,
-          await openWorld(pair, row.id === FINAL_STATUS_CASE),
+          await openWorld(pair, {
+            cancelIsFinal: row.id === FINAL_STATUS_CASE,
+            // `payUrlBtc` names a price in Bitcoin; every other case runs with a fiat price.
+            isFiat: !JSON.stringify(row).includes('payUrlBtc'),
+          }),
         );
         const known = WARNINGS[row.id];
         expect(warnings).toEqual(known === undefined ? [] : [expect.stringMatching(known)]);

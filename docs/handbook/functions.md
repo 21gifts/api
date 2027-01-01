@@ -960,7 +960,7 @@
 
 - **Purpose:** Resolve the shop payment configuration from the environment, following `resolveLnurlServerConfig`: any missing or invalid value turns the stablecoin rows off and the process still boots. `ORCHESTRA_BASE_URL` must be an absolute `https` origin without path, query, fragment, or user info (one trailing `/` is trimmed); `ORCHESTRA_API_KEY` a server key starting `fn_` (a client key `fnp_…` is refused); `SHOP_EVM_RPC` a non-empty JSON object from a decimal chain id (no sign, no leading zero) to an absolute `https` URL without user info; `SHOP_REFUND_ADDRESS` `0x` and 40 hexadecimal characters. Values are trimmed. Never logs a value.
 - **Inputs:** `env` record.
-- **Returns / side effects:** `{ orchestraBaseUrl (origin), orchestraApiKey, evmRpc: Map<chainId, url>, refundAddress (lowercase) }` or `null`. No I/O.
+- **Returns / side effects:** `{ orchestraBaseUrl (origin), orchestraApiKey, evmRpc: Map<chainId, url>, refundAddress (lowercase) }`, with `evmWs: Map<chainId, url>` when the optional `SHOP_EVM_WS` (`wss` URLs) is set, or `null`; an invalid `SHOP_EVM_WS` is `null` too. No I/O.
 - **Used by:** `createApp` and `src/index.ts`.
 
 ## Function: IpRateLimiter
@@ -5737,7 +5737,7 @@ Only transactions that passed `verifyHexProof` are ever stored, so the api does 
   - `failed`: a reverted `hex` transaction, which is refused.
   - `mismatch`: a failed receipt, or a successful one without a transfer to the offer's deposit address. The proof stays held, its receipt reads stop, and `shop.alert.detected_mismatch` is logged.
   - `held`: every matching transfer log is held by another row of the same offer and transaction with a different order (a successor or recovered order paid by the same transaction). Two rows with different orders never merge, so the proof stays without a log index as its own proof and its receipt reads stop.
-- **Used by:** `handleShopProof` (one read after the first send of a new `hex` proof, and one on the repeat path) and the receipts duty of `runShopPaymentTick`.
+- **Used by:** `handleShopProof` (one read after the first send of a new `hex` proof, and one on the repeat path) , `startShopEvmEvents` (every new block of the chain), and the receipts duty of `runShopPaymentTick`.
 
 Its write runs under the payment row and its proof rows (`lockPaymentForProofs`). The mismatch alert carries `quoteId`, `providerRef`, and the `orderId` of a `detected` proof. Logs to the deposit address whose index another row of the same offer and transaction already holds are skipped, so a second order paid by the same transaction keeps its own row. Among the free logs, the one whose value equals the offer's `amountIn` is preferred, otherwise the first one. Only when no free log remains is a held log used (same preference), and the rows merge as one deposit.
 
@@ -5783,16 +5783,72 @@ The change is one conditional update on `result = 'stuck'` under the payment row
 ## Function: newEvmProof
 
 - **Purpose:** Verify, store, and submit an EVM proof that repeats no stored row, without writing an answer, so that v1 and v2 each write their own.
-- **Inputs:** `ShopPayments`, the quote's context, the method's table row, the requested asset or `null`, the parsed form, the RPC endpoint, the request deadline, and optionally `mayStore` for `storeProof`.
+- **Inputs:** `ShopPayments`, the quote's context, the method's table row, the requested asset or `null`, the parsed form, the RPC endpoint, the request deadline, and `mayStore` for `storeProof`.
 - **Returns / side effects:** `proof` with the stored row and whether this request may have broadcast its signed transaction; `not_found` (a lookup row is stored); `unavailable` (the gas price for a `hex` could not be read); `used` (another quote's proof holds the transfer); or `rejected` (a reverted transaction, no matching transfer, an invalid `hex`, or a `hex` that `mayStore` refused, which is then never broadcast).
 - **Used by:** `handleShopProof` and `handleShopProofV2`.
+
+## Function: closeLookup
+
+- **Purpose:** Close the lookup of a reported hash once its transfer was found or refused, so that nothing searches for it any more.
+- **Inputs:** `ShopPayments`, the chain id, the transaction hash, and the quote id.
+- **Returns / side effects:** Resolves when `done_at` is set. Without such an open row it changes nothing.
+- **Used by:** The proof routes and `startShopEvmEvents`.
+
+## Function: startShopEvmEvents
+
+- **Purpose:** The event path of the EVM payments (`docs/shop-stablecoin-payment.md`, EVM events): learn deposits, the end of broadcast transactions, and order statuses from their source instead of by reading at intervals.
+- **Inputs:** `ShopPayments` and optionally the WebSocket factory (default: the runtime's `WebSocket`).
+- **Returns / side effects:** `{ stop }`. Until then it follows every offer with an issued detail until its order watch ends: one `logs` subscription per deposit address, `newHeads` while a broadcast transaction of the chain has no receipt, and Orchestra's event stream per order. A transfer is stored with `storeProof`, its lookup is closed, and it is submitted; an order status is applied with `applyOrderStatus`. What to follow comes from `ShopSignal.listen`. Every confirmed subscription older than 2 s after its details reads once what may have been missed. Failed work logs `shop.evm.event_failed` and is tried again up to six times. Without stablecoins in the configuration it does nothing.
+- **Used by:** `src/index.ts`.
+
+## Function: EvmStream
+
+- **Purpose:** The `eth_subscribe` subscriptions of one chain over one WebSocket.
+- **Inputs:** Chain id, WebSocket URL (never logged), socket factory, clock, and the callbacks `onSubscribed(key)` and `onEvent(key, event)`. `subscribe(key, params)`, `unsubscribe(key)`, and `close()`.
+- **Returns / side effects:** The socket is open while something is subscribed. One that closes, refuses a subscription, does not open within 10 s, or stays silent for two checks of 15 s is opened again after 1 s, then after growing pauses of up to 60 s, and everything is subscribed again. Each break logs `shop.evm.stream_failed` with `chainId` and `reason`.
+- **Used by:** `startShopEvmEvents`.
+
+## Function: parseEvmLog
+
+- **Purpose:** Read one EVM log as a receipt or a `logs` event carries it.
+- **Inputs:** The JSON value.
+- **Returns / side effects:** The log with its address, topics, data, and index, or `null` when a field is missing or malformed. No I/O.
+- **Used by:** The receipt reads of `src/lib/evm-rpc.ts` and `startShopEvmEvents`.
+
+## Function: readPaymentOrders
+
+- **Purpose:** Read one page of Orchestra's history for a payment and store the orders no proof holds (orders duty, and the catch-up of the event path).
+- **Inputs:** `ShopPayments`, the payment id, and the origin (`duty` or `event`).
+- **Returns / side effects:** `false` when Orchestra did not answer, else `true`. New orders become `detected` proofs; the next read is scheduled. A deposit first found by a duty logs `shop.defect.evm_transfer_missed`.
+- **Used by:** `runShopPaymentTick` and `startShopEvmEvents`.
+
+## Function: lookUp
+
+- **Purpose:** Search once for the transaction of a reported hash (lookups duty, and the catch-up of the event path).
+- **Inputs:** `ShopPayments`, the lookup row, the clock, the fetch for the RPC calls, and the origin.
+- **Returns / side effects:** Resolves when the read was applied: a found transfer is stored, a found or refused hash closes the row, and otherwise the next try is scheduled. A transfer first found by a duty logs `shop.defect.evm_transfer_missed`.
+- **Used by:** `runShopPaymentTick` and `startShopEvmEvents`.
+
+## Function: readOrderStatus
+
+- **Purpose:** Read one order's status from Orchestra and apply it.
+- **Inputs:** `ShopPayments`, the proof, its order id, and the origin.
+- **Returns / side effects:** `false` when Orchestra did not answer, else `true`. Applies the status with `applyOrderStatus`. A changed status first found by a duty logs `shop.defect.order_event_missed`.
+- **Used by:** `runShopPaymentTick` and `startShopEvmEvents`.
+
+## Function: applyOrderStatus
+
+- **Purpose:** Apply an order status to its proof, whether it was read or came with an event.
+- **Inputs:** `ShopPayments`, the proof, its order id, and `{ status, supersededByOperationId }`.
+- **Returns / side effects:** `true` when the proof held another status before. Under the payment row and its proof rows it records the status (`recordProofOrder`) only while the proof still holds that order and is followed (`followsOrderStatus`); a replaced order stores its successor's id and ends its own reads.
+- **Used by:** `readOrderStatus` and `startShopEvmEvents`.
 
 ## Function: ShopSignal
 
 - **Purpose:** Signal of shop payment changes, so that a held request wakes at once and never re-reads the store at intervals.
-- **Inputs:** `subscribe(key)` takes a payment id or an account id; `raise(keys)` the ids of a committed change; `receive(payload)` the ids of a database notification; `raiseAll()` nothing.
-- **Returns / side effects:** A subscription with `wait(ms)`, which resolves `true` as soon as its key is raised, also when that happened between the subscription and the wait, or `false` when the time passed; and `close()`. `size` counts the keys with a subscriber.
-- **Used by:** Both shop payment stores raise it after a commit; the listener of `src/index.ts` hands it the notifications; `ShopPaymentsV2` waits on it.
+- **Inputs:** `subscribe(key)` takes a payment id or an account id; `raise(keys)` the ids of a committed change; `receive(payload)` the ids of a database notification; `raiseAll()` nothing; `listen(listener)` a function that takes the ids of every change, or `null` when any of them may have changed.
+- **Returns / side effects:** A subscription with `wait(ms)`, which resolves `true` as soon as its key is raised, also when that happened between the subscription and the wait, or `false` when the time passed; and `close()`. `listen` returns the function that ends it. `size` counts the keys with a subscriber.
+- **Used by:** Both shop payment stores raise it after a commit; the listener of `src/index.ts` hands it the notifications; `ShopPaymentsV2` waits on it; `startShopEvmEvents` listens to it.
 
 A change made by the other container of a deploy arrives as a Postgres notification on the channel `shop_payment_changed`. Each time the listening connection opens, `raiseAll()` makes every held request read again, because Postgres does not repeat a notification. The request's last read, at the end of its hold, is the safety net.
 
@@ -5802,7 +5858,7 @@ A change made by the other container of a deploy arrives as a Postgres notificat
 
 - **Purpose:** OpenCryptoPay v2 over the shop payment service (`docs/shop-stablecoin-payment.md`, OpenCryptoPay v2): the scan with the simplified flow, the callback, and the status. It shares the payment rows with v1 and no answer.
 - **Inputs:** `ShopPayments`, a `ShopSpark` (`viewerShopSpark`, or `NO_SHOP_SPARK` without a viewer), and the debt check of a Spark proof (`coordinatorSparkDebts`, or `claimedSparkDebts` on a memory boot).
-- **Scan:** `scan(account, username, query, arrivedMs, clientKey)` answers from the store only: no LNURL server, Orchestra, RPC, Spark, or price call. A settling Spark transfer is compared outside the request (`compareSettlingSpark`). It checks `method` and `asset` of the simplified flow before any wait. It answers the pay request with its own `quote.id` (`<payment id>.<random scan id>.<code>`, the code signed with the payment's `v2QuoteKey`; nothing is written) and the methods Lightning, Spark, and the six EVM methods, each with `available` and `proofKinds`; or `NO_PENDING_PAYMENT` with the link's fields, after a `timeout` hold of up to 10 s that an opened payment ends at once. A pending charge without a payment starts or joins its creation in the background.
+- **Scan:** `scan(account, username, query, arrivedMs, clientKey)` answers from the store only: no LNURL server, Orchestra, RPC, Spark, or price call. A settling Spark transfer is compared outside the request (`compareSettlingSpark`). It checks `method` and `asset` of the simplified flow before any wait. It answers the pay request with its own `quote.id` (`<payment id>.<random scan id>.<code>`, the code signed with the payment's `v2QuoteKey`; nothing is written) and the methods Lightning, Spark, and the six EVM methods, each with `available` and `proofKinds`; or `NO_PENDING_PAYMENT` with the link's fields, after a `timeout` hold of up to 10 s that an opened payment ends at once. A pending charge without a payment starts or joins its creation in the background. A charge typed in fiat is priced by its stored currency and figure (`requestedAmount` with `typedAmount`), and no method carries an amount then.
 - **Callback:** `callback(account, username, query, clientKey)` checks in the order of section 8.2, refuses a quote whose code is not the payment's with `QUOTE_EXPIRED`, and answers the details of one method and asset for one scan. New EVM details request exactly one Orchestra quote, within 8 s and outside every lock; a repeat returns the stored details until they expire. Two callbacks in one process share one run, and two containers decide under the payment row lock. `SHOP_V2_MAX_DETAILS` limits the details of a payment per client (6 EVM, 30 Lightning and Spark) and in total (30 and 300), checked before the Orchestra quote and again under the lock.
 - **Status:** `status(payment, query)` answers `Pending`, `Completed`, `Cancelled`, or `Expired`, held for up to `wait` seconds (a larger value counts as 25) while the payment is pending. A settling Spark transfer is compared once per request, before the answer without `wait`, else during the hold.
 - **Used by:** `createApp`, `wellKnownRoutes`, `lnurlServerRoutes`, `handleShopProofV2`, `runShopPaymentTick`, and `src/index.ts`.
@@ -5840,13 +5896,13 @@ A change made by the other container of a deploy arrives as a Postgres notificat
 - **Purpose:** Tell whether another way of paying a payment was already seen and can still complete, so that no further details are handed out and no signed transaction is broadcast.
 - **Inputs:** `ShopTx` and the payment id.
 - **Returns / side effects:** `true` for a Spark transfer that is still settling, a signed transaction the api took for broadcast, or an EVM proof with a verified transfer inside its offer's bounds and no final loss. A reported hash nobody verified and a transfer of another amount do not count. Read-only.
-- **Used by:** `ShopPaymentsV2` (`TEMPORARILY_UNAVAILABLE`) and `handleShopProofV2` for `hex`.
+- **Used by:** `ShopPaymentsV2` (`TEMPORARILY_UNAVAILABLE`), and `handleShopProofV2` and `handleShopProof` for `hex`.
 
 ## Function: handleShopProofV2
 
 - **Purpose:** Answer `GET /lnurlp/tx/:username` for a v2 quote within 15 s. An EVM proof goes through the same verification, storing, and submitting as v1; a Spark proof reads the shop wallet's transfers through the viewer.
 - **Inputs:** `ShopPaymentsV2`, the username's account, every query value, whether the rate limiter refused the request, and the client's rate limit key.
-- **Returns / side effects:** `null` for a v1 quote only (v1 answers it). 200 `{ version, txId }` when accepted; `PROOF_PENDING` while undecided; `PROOF_REJECTED` when refused, which also closes the details; `QUOTE_EXPIRED` for an unknown quote, for every proof after the 15 minute proof window, or for a `hex` first received after `expiryDate`; `INVALID_REQUEST` for a malformed request (`field` `quote`, `method`, `asset`, `proof` for none or several proof kinds, or the malformed kind); `RATE_LIMITED` over the limit without a recorded result. Inside the proof window a recorded result wins over the later rules. A `hex` is refused when another payment is being confirmed or completed, and that is checked again under the payment lock before it is stored and sent.
+- **Returns / side effects:** `null` for a v1 quote only (v1 answers it). 200 `{ version, txId }` when accepted; `PROOF_PENDING` while undecided; `PROOF_REJECTED` when refused, which also closes the details; `QUOTE_EXPIRED` for an unknown quote, for every proof after the 15 minute proof window, or for a `hex` whose signed bytes first arrived at or after `expiryDate`, also when its hash was reported as `tx` before; `INVALID_REQUEST` for a malformed request (`field` `quote`, `method`, `asset`, `proof` for none or several proof kinds, or the malformed kind); `RATE_LIMITED` over the limit without a recorded result. Inside the proof window a recorded result wins over the later rules. A `hex` is refused when another payment is being confirmed or completed, and that is checked again under the payment lock before it is stored and sent.
 - **Spark:** An accepted transfer (incoming, without a Spark invoice, exact sats, created while Spark details of this payment were valid, final for the sender, used by no other quote) pays the payment and its till charge in one transaction under `lockPaymentAndCharge`. When the payment was already paid it is a double payment: `PROOF_REJECTED`, and the sats are one second receipt. A transfer that paid a Spark invoice is `PROOF_REJECTED` (`used`), because the invoice settles what it was issued for; the invoice comes from the viewer or from `coordinatorSparkDebts`, and while that check cannot say, the proof is `PROOF_PENDING` and is read once more after 2 s (`SHOP_V2_DEBT_RETRY_MS`; once per proof, kept in memory only). An invoice the api did not issue is refused too and logs `shop.alert.spark_unassigned`, because the sats are in the shop's wallet. The transfer is claimed (`PostgresSparkTransferClaims`) in the transaction that credits; one another debt holds is `used`. An EVM transfer seen after Spark paid is `PROOF_REJECTED` too, unless its proof was accepted before. Each transfer is judged by its own ID: a rejection closes the details, but refuses no other transfer reported under them. One client may leave at most 20 unseen transfer IDs on a payment (`SHOP_V2_MAX_SPARK_REPORTS`); a seen transfer is always stored.
 - **Used by:** `lnurlServerRoutes`.
 
@@ -5875,7 +5931,7 @@ A change made by the other container of a deploy arrives as a Postgres notificat
 
 - **Purpose:** The Spark reads of the shop payment over the deployment viewer.
 - **Inputs:** The current viewer, optionally the reader that chooses a viewer per wallet while retired viewers exist, and a clock.
-- **Returns / side effects:** `readable(walletPubkey)`: whether a read of this wallet returned data in the last 10 minutes, without an outside call. `walletRead(accountId, walletPubkey, hasData)` takes the result of each read of the wallet transfer worker; the first empty read after one with data ends the evidence and logs `shop.alert.spark_unreadable`, because the viewer grant ended. `find(walletPubkey, transferId, createdAfter, deadlineMs)`: `found` with direction, the Spark invoice it paid (`null` for none), sats, creation time, the expiry it names (`null` for none), and `settling`, `final`, or `returned`; `not_found`; or `unavailable` on a failure or timeout. `findAll` does the same for several transfer IDs with one read. At most five pages of 100 transfers. `watch(watch)` follows the wallet of a payment on the operator's event stream, one stream per wallet, reopened after a break and renewed every five minutes, until `unwatch` or `untilMs`; it calls `onConnected` each time the stream opens and `onTransfer` for each incoming transfer that became final, and returns whether the stream was open already. A stream that has not opened within 15 s, or misses its heartbeats for 15 s although the operator sends them, is opened again. At most 50 wallets are followed, and at most 5 for the reports of one client that nobody has seen (`seen`, `clientKey`); a seen transfer takes the place of the oldest unseen report when none is free. Without a place an unseen report logs `shop.spark.watch_refused`, a seen transfer `shop.defect.spark_watch_full`. A refusal of the viewer ends the evidence of `readable`.
+- **Returns / side effects:** `readable(walletPubkey)`: whether a read of this wallet returned data in the last 10 minutes, without an outside call. `walletRead(accountId, walletPubkey, hasData)` takes the result of each read of the wallet transfer worker; the first empty read after one with data ends the evidence and logs `shop.alert.spark_unreadable`, because the viewer grant ended. `find(walletPubkey, transferId, createdAfter, deadlineMs)`: `found` with direction, the Spark invoice it paid (`null` for none), sats, creation time, the expiry it names (`null` for none), and `settling`, `final`, or `returned`; `not_found`; or `unavailable` on a failure or timeout. `findAll` does the same for several transfer IDs with one read. At most five pages of 100 transfers. `watch(watch)` follows the wallet of a payment on the operator's event stream, one stream per wallet, reopened after a break and renewed every five minutes, until `unwatch` or `untilMs`; it calls `onConnected` each time the stream opens and `onTransfer` for each incoming transfer that became final, and returns whether the stream was open already. A stream that has not opened within 15 s, or misses its heartbeats for 15 s although the operator sends them, is opened again. Every wallet gets its stream; the viewer opens a further connection for every 50 of them. A refusal of the viewer ends the evidence of `readable`.
 - **Used by:** `src/index.ts` when a Spark viewer is configured; otherwise `NO_SHOP_SPARK` never offers Spark.
 
 ## Function: claimedSparkDebts

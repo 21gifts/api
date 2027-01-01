@@ -364,7 +364,8 @@ test('Function: bringForward — a proof that is confirming is PROOF_PENDING, th
   request,
 }) => {
   const scene = await scanned(request, 'v2slow', 2_200);
-  await scene.control.behave(scene.shop.username, { submit: 'fail-first' });
+  // Without the chain's event: the proof request is the first to submit.
+  await scene.control.behave(scene.shop.username, { submit: 'fail-first', silent: true });
   const details = await detailsOf(scene, 'Polygon', 'USDC');
   const { txHash } = await payUri(scene, details);
   const first = await scene.wallet.prove(details, { tx: txHash });

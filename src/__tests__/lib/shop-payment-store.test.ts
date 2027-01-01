@@ -153,6 +153,7 @@ function lookup(partial: Partial<ShopProofLookup> = {}): ShopProofLookup {
     nextTryAt: new Date(T0 + 10_000),
     tries: 0,
     doneAt: null,
+    hexReceivedAt: null,
     createdAt: new Date(T0),
     ...partial,
   };
@@ -1356,6 +1357,7 @@ function lookupSqlRow(overrides: Record<string, unknown> = {}): Record<string, u
     tries: 0,
     done_at: null,
     created_at: ISO(0),
+    hex_received_at: null,
     ...overrides,
   };
 }
@@ -1800,9 +1802,9 @@ describe('PostgresShopPaymentStore', () => {
     tx.respond = (text) => {
       if (text.startsWith('INSERT')) {
         inserts += 1;
-        return inserts === 2 ? [] : [{ id: 'x' }];
+        return inserts === 2 ? [] : [{ payment_id: uid(1) }];
       }
-      if (text.startsWith('UPDATE')) return [{ id: uid(0x201) }];
+      if (text.startsWith('UPDATE')) return [{ payment_id: uid(2) }];
       return [
         offerSqlRow({
           required_amount_in: '1',
@@ -1830,8 +1832,13 @@ describe('PostgresShopPaymentStore', () => {
       expect(await t.getOffer(uid(0x201))).toBeNull();
     });
     expect(tx.calls[0]?.text).toMatch(
-      /VALUES \(\$1, [\s\S]*\$17\)\nON CONFLICT \(deposit_address\) DO NOTHING\nRETURNING id/,
+      /VALUES \(\$1, [\s\S]*\$17\)\nON CONFLICT \(deposit_address\) DO NOTHING\nRETURNING \(SELECT payment_id FROM shop_quote WHERE shop_quote\.id = quote_id\) AS payment_id$/,
     );
+    // The event streams learn of the new address and of the payer who got it.
+    expect(tx.calls.at(-1)).toEqual({
+      text: 'SELECT pg_notify($1, $2)',
+      params: ['shop_payment_changed', `${uid(1)} ${uid(2)}`],
+    });
     expect(tx.calls[0]?.params).toEqual([
       uid(0x201),
       uid(0x101),
@@ -1970,6 +1977,27 @@ describe('PostgresShopPaymentStore', () => {
     ]);
   });
 
+  it('tells of a proof change the event streams follow, not of a schedule', async () => {
+    const { tx, store } = postgresStore();
+    tx.respond = (text) => (text.startsWith('UPDATE') ? [proofSqlRow()] : []);
+    const told = vi.fn();
+    store.signal.listen(told);
+    await store.transaction((t) =>
+      t.updateProof(uid(0x301), {}, { tries: 1, nextStatusAt: new Date(T0) }),
+    );
+    expect(told).not.toHaveBeenCalled();
+    for (const patch of [
+      { logIndex: 3 },
+      { result: 'accepted' as const },
+      { providerOrder: 'o1' },
+      { sentAt: new Date(T0) },
+    ]) {
+      told.mockClear();
+      await store.transaction((t) => t.updateProof(uid(0x301), {}, patch));
+      expect(told).toHaveBeenCalledWith([uid(1)]);
+    }
+  });
+
   it('updateProof lets any other failure through', async () => {
     const { tx, store } = postgresStore();
     tx.respond = (text) => {
@@ -2015,16 +2043,24 @@ describe('PostgresShopPaymentStore', () => {
     tx.respond = (text) => {
       if (text.includes('count(*)')) return [{ total: '2' }];
       if (text.startsWith('INSERT')) return [{ id: uid(0x401) }];
-      return [lookupSqlRow({ tries: '1', done_at: ISO(1) })];
+      return [lookupSqlRow({ tries: '1', done_at: ISO(1), hex_received_at: ISO(2) })];
     };
-    const mapped = lookup({ tries: 1, doneAt: new Date(T0 + 1) });
+    const mapped = lookup({
+      tries: 1,
+      doneAt: new Date(T0 + 1),
+      hexReceivedAt: new Date(T0 + 2),
+    });
     await store.transaction(async (t) => {
       expect(await t.countLookups(uid(0x101))).toBe(2);
       expect(await t.insertLookup(lookup())).toBe(true);
       expect(await t.findLookup(1, '0xf', uid(0x101))).toEqual(mapped);
-      expect(await t.updateLookup(uid(0x401), { tries: 1, doneAt: new Date(T0 + 1) })).toEqual(
-        mapped,
-      );
+      expect(
+        await t.updateLookup(uid(0x401), {
+          tries: 1,
+          doneAt: new Date(T0 + 1),
+          hexReceivedAt: new Date(T0 + 2),
+        }),
+      ).toEqual(mapped);
       expect(await t.dueLookups(T0, 4)).toEqual([mapped]);
       tx.respond = () => [];
       expect(await t.countLookups(uid(0x101))).toBe(0);
@@ -2036,7 +2072,7 @@ describe('PostgresShopPaymentStore', () => {
       text: 'SELECT count(*) AS total FROM shop_proof_lookup WHERE quote_id = $1',
       params: [uid(0x101)],
     });
-    expect(tx.calls[1]?.text).toMatch(/\$10\)\nON CONFLICT DO NOTHING\nRETURNING id/);
+    expect(tx.calls[1]?.text).toMatch(/\$11\)\nON CONFLICT DO NOTHING\nRETURNING id/);
     expect(tx.calls[1]?.params).toEqual([
       uid(0x401),
       uid(0x101),
@@ -2048,10 +2084,11 @@ describe('PostgresShopPaymentStore', () => {
       0,
       null,
       ISO(0),
+      null,
     ]);
     expect(tx.calls[2]).toMatchObject({ params: [1, '0xf', uid(0x101)] });
     expect(tx.calls[3]?.text).toMatch(
-      /UPDATE shop_proof_lookup SET tries = \$2, done_at = \$3 WHERE id = \$1 RETURNING/,
+      /UPDATE shop_proof_lookup SET tries = \$2, done_at = \$3, hex_received_at = \$4 WHERE id = \$1 RETURNING/,
     );
     expect(tx.calls[4]?.text).toMatch(
       /WHERE done_at IS NULL AND next_try_at <= \$1\nORDER BY next_try_at, id\nLIMIT \$2/,

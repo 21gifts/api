@@ -35,6 +35,19 @@ export interface ShopSignalSubscription {
 /** Subscribers of this process to shop payment changes of every container. */
 export class ShopSignal {
   readonly #listeners = new Map<string, Set<() => void>>();
+  readonly #everyKey = new Set<(keys: readonly string[] | null) => void>();
+
+  /**
+   * Hear of every change of every payment.
+   *
+   * @param listener - Takes the raised ids, or `null` when changes may have
+   *   been missed and everything has to be read again.
+   * @returns Ends it.
+   */
+  listen(listener: (keys: readonly string[] | null) => void): () => void {
+    this.#everyKey.add(listener);
+    return () => void this.#everyKey.delete(listener);
+  }
 
   /**
    * Subscribe to one key (a payment id or an account id).
@@ -83,6 +96,15 @@ export class ShopSignal {
    * @param keys - Payment ids and account ids of the committed changes.
    */
   raise(keys: Iterable<string>): void {
+    const raised = [...keys];
+    this.#wake(raised);
+    if (raised.length > 0) {
+      this.#everyKey.forEach((listener) => listener(raised));
+    }
+  }
+
+  /** Wake the subscribers of the keys. */
+  #wake(keys: readonly string[]): void {
     for (const key of keys) {
       for (const listener of [...(this.#listeners.get(key) ?? [])]) {
         listener();
@@ -120,7 +142,8 @@ export class ShopSignal {
    * this runs each time it listens again.
    */
   raiseAll(): void {
-    this.raise([...this.#listeners.keys()]);
+    this.#wake([...this.#listeners.keys()]);
+    this.#everyKey.forEach((listener) => listener(null));
   }
 
   /**

@@ -1382,7 +1382,9 @@ also resolves all four of `ORCHESTRA_BASE_URL` (absolute `https` origin
 without path, query, or user info), `ORCHESTRA_API_KEY` (a server key
 `fn_…`; a client key `fnp_…` is refused), `SHOP_EVM_RPC` (a non-empty JSON
 object from decimal chain id to an absolute `https` URL), and
-`SHOP_REFUND_ADDRESS` (`0x` and 40 hexadecimal characters). An invalid
+`SHOP_REFUND_ADDRESS` (`0x` and 40 hexadecimal characters). `SHOP_EVM_WS` is
+optional (such an object with `wss` URLs); without an entry a chain's events
+come from its `SHOP_EVM_RPC` URL with `wss`. An invalid
 value turns the stablecoin rows off and the process still boots. Without
 them a till charge still opens a shop payment, which offers Lightning only
 (and Spark in v2), and `POST /pay/:username/payment` answers 503
@@ -1657,12 +1659,22 @@ data (a transfer, a token transaction, or a balance) in the last 10 minutes. An 
 stablecoins are configured and `SHOP_EVM_RPC` has an endpoint for its chain.
 An unavailable method has `available` false and no assets.
 
+`requestedAmount` names the price. For a till charge typed in fiat it is the
+typed figure, for example
+`{ "asset": "PHP", "amount": "12", "typedAmount": "12.00" }`: `amount` has no
+trailing zeros, as the v2 text asks, and `typedAmount` is the stored string
+unchanged, the figure to show to the payer
+([docs/fiat-amounts.md](docs/fiat-amounts.md)). `minSendable`, `maxSendable`,
+and every `amount` in `methods` are then absent, and the details of the chosen
+method name the sats. Every other payment is priced in `BTC`, without
+`typedAmount`.
+
 **Transaction details**
 `GET /lnurlp/cb/:username?version=2&quote=<scan quote>&method=&asset=`, or
 the scan with `method` and `asset`, which adds `displayName` and
 `metadata`. **Response** `200`: `version`, `quote` (the id of these
 details), `method`, `asset`, `expiryDate`, `statusUrl`, `amount`,
-`minFee`, and
+`minFee`, `requestedAmount` as in the scan, and
 
 - for Lightning `pr` with the BOLT11 and `proof` null;
 - for Spark `uri` `spark:<address>?amount=<BTC>`, `proof`
@@ -1692,7 +1704,9 @@ did not issue is refused too and logs `shop.alert.spark_unassigned`
 A second payment of a payment that is already paid is `PROOF_REJECTED`, and
 sats that reached the shop are recorded in `shop_second_receipt`. After the
 proof window (15 minutes after `expiryDate`) every proof is `QUOTE_EXPIRED`,
-also one with a recorded result. Only a v1 quote is answered by v1.
+also one with a recorded result. A `hex` transaction whose signed bytes first
+arrive at or after `expiryDate` is `QUOTE_EXPIRED` and is not sent, also when
+its hash was reported as `tx` before. Only a v1 quote is answered by v1.
 
 **Status** `GET /lnurlp/status/:payment?wait=0..25`. **Response** `200`
 `{ "version": 2, "status": "Pending" | "Completed" | "Cancelled" | "Expired" }`.
@@ -2211,6 +2225,16 @@ payment not read yet):
    proof, or restarts the reads, as the same-offer merge keeps a final
    status.
 
+Duties 3 to 8 are the safety net behind events
+([EVM events](docs/shop-stablecoin-payment.md#evm-events)). For every offer
+with an issued detail the api subscribes to the token transfers to its deposit
+address (`eth_subscribe` `logs`), for a broadcast `hex` transaction to the new
+blocks of its chain (`newHeads`), and for every order to Orchestra's event
+stream. An event stores, submits, or decides the proof at once. After every
+new subscription the api reads once what it may have missed. A deposit or an
+order status that a duty finds first logs `shop.defect.evm_transfer_missed` or
+`shop.defect.order_event_missed`.
+
 After these duties a tick logs the missing settlement notices and reads at
 undecided Spark proofs that are due, of at most 4 payments, each every 60 s
 until the end of its proof window (one seen settling for 24 h more). This is
@@ -2242,7 +2266,7 @@ A rejecting tick logs `shop.worker.tick.failed`.
 
 Orchestra calls also count against the in-process budgets per minute:
 quotes 240, submits 30 (proof requests at most 20), status and history
-reads 50 together, route-list fetches 25. An HTTP 429 pauses only the endpoint that answered it,
+reads 50 together, route-list fetches 25, order event streams 14. An HTTP 429 pauses only the endpoint that answered it,
 until its `Retry-After` (seconds) or else its `X-RateLimit-Reset` (epoch
 ms): status and history pause separately although they share one budget.
 A quote that got the 429 sends its one retry once that pause ends, when it

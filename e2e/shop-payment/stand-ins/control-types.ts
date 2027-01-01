@@ -29,6 +29,12 @@ export interface ShopBehaviour {
    * first broadcast; `null` mines it at once.
    */
   mineAfterMs: number | null;
+  /**
+   * The events of this shop's deposits and orders get lost: neither the chain
+   * nor the event stream of an order tells of them, so only requests and the
+   * watcher's reads find them.
+   */
+  silent: boolean;
 }
 
 /** Body of `POST /__control/transfer`: one ERC-20 transfer through the payer's bundler. */

@@ -569,6 +569,39 @@ describe('signed transaction', () => {
     expect(h.rpcCalls).toEqual([]);
   });
 
+  it('takes the hash alone for no receipt of the signed bytes', async () => {
+    const h = v2Harness();
+    await open(h);
+    const answer = await callback(h, 'Polygon', 'USDT');
+    const quote = String(answer.body['quote']);
+    const { hex, hash } = await signed(h, quote);
+    expect(await prove(h, evm(quote, { tx: hash }))).toMatchObject(PENDING);
+    h.rpcCalls.length = 0;
+    h.clock.now = Date.parse(String(answer.body['expiryDate']));
+    for (let n = 0; n < 2; n += 1) {
+      expect(await prove(h, evm(quote, { hex }))).toMatchObject(EXPIRED);
+    }
+    expect(h.rpcCalls).toEqual([]);
+    expect(await proofsOf(h)).toEqual([]);
+  });
+
+  it('remembers signed bytes received in time after the hash alone', async () => {
+    const h = v2Harness();
+    await open(h);
+    const answer = await callback(h, 'Polygon', 'USDT');
+    const quote = String(answer.body['quote']);
+    const { hex, hash } = await signed(h, quote);
+    expect(await prove(h, evm(quote, { tx: hash }))).toMatchObject(PENDING);
+    const gasPrice = h.rpc['eth_gasPrice']!;
+    h.rpc['eth_gasPrice'] = () => 'transport';
+    expect(await prove(h, evm(quote, { hex }))).toMatchObject(PENDING);
+    h.rpc['eth_gasPrice'] = gasPrice;
+    h.clock.now = Date.parse(String(answer.body['expiryDate'])) + 1_000;
+    await sendEvm(h, quote, hash);
+    orderOnSubmit(h, 'swapping');
+    expect(await prove(h, evm(quote, { hex }))).toEqual(accepted(hash));
+  });
+
   it('broadcasts a repeat after expiryDate when the first was received in time', async () => {
     const h = v2Harness();
     await open(h);
@@ -1821,7 +1854,7 @@ describe('Spark transfers that arrive without a request', () => {
     expect(await stored(h)).toMatchObject({ status: 'paid', paidBy: 'spark' });
   });
 
-  it('gives a seen transfer its event stream while one client reports invented ones at fifty shops', async () => {
+  it('gives a settling transfer its event stream after fifty other shops got theirs', async () => {
     fakeTimers();
     const h = v2Harness();
     const followed: string[] = [];
@@ -1857,10 +1890,7 @@ describe('Spark transfers that arrive without a request', () => {
     sendSpark(h, { state: 'settling' });
     await report(50, TRANSFER, OTHER_CLIENT);
     await vi.advanceTimersByTimeAsync(0);
-    expect(followed).toContain(wallet(50));
-    expect(events()).not.toContain('shop.defect.spark_watch_full');
-    // The invented reports of one client hold five places, not all of them.
-    expect(followed).toHaveLength(6);
+    expect(followed).toEqual(Array.from({ length: 51 }, (_, n) => wallet(n)));
   });
 
   it('reads the wallets of at most four payments in one run and the rest in the next', async () => {

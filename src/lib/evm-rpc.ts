@@ -131,7 +131,13 @@ function lowerString(value: unknown, pattern: RegExp): string | null {
   return pattern.test(lower) ? lower : null;
 }
 
-function parseLog(value: unknown): EvmLog | null {
+/**
+ * Parse one event log of a receipt or of a subscription.
+ *
+ * @param value - The log as the node sent it.
+ * @returns The log with lowercase hex, or `null` when a field is missing or malformed.
+ */
+export function parseEvmLog(value: unknown): EvmLog | null {
   if (!isRecord(value)) {
     return null;
   }
@@ -163,7 +169,7 @@ function parseLogs(value: unknown): EvmLog[] | null {
   }
   const logs: EvmLog[] = [];
   for (const raw of value) {
-    const log = parseLog(raw);
+    const log = parseEvmLog(raw);
     if (log === null) {
       return null;
     }

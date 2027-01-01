@@ -252,10 +252,14 @@ class FakeOrchestra {
  * Build the world of one case with a pending till charge at `payUrl`.
  *
  * @param pair - The EVM pair of the run.
- * @param cancelIsFinal - Whether a cancelled payment is final before the next step.
+ * @param options - `cancelIsFinal`: whether a cancelled payment is final before
+ *   the next step; `isFiat`: whether the till charges PHP 12.00 or sats.
  * @returns The world.
  */
-export async function openWorld(pair: EvmPair, cancelIsFinal = false): Promise<CaseWorld> {
+export async function openWorld(
+  pair: EvmPair,
+  { cancelIsFinal, isFiat }: { cancelIsFinal: boolean; isFiat: boolean },
+): Promise<CaseWorld> {
   vi.setSystemTime(T0);
   const now = (): number => Date.now();
   const method = SHOP_METHODS.find((row) => row.method === pair.method)!;
@@ -357,8 +361,8 @@ export async function openWorld(pair: EvmPair, cancelIsFinal = false): Promise<C
       expiresAt: new Date(now() + POS_CHARGE_TTL_MS),
       paidAt: null,
       sparkInvoice: null,
-      amountCurrency: null,
-      amountText: null,
+      amountCurrency: isFiat ? ('PHP' as const) : null,
+      amountText: isFiat ? '12.00' : null,
       fiatUsd: null,
       fiatChf: null,
       fiatEur: null,

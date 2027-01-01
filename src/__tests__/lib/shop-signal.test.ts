@@ -56,6 +56,22 @@ describe('ShopSignal', () => {
     expect(await Promise.all(waits)).toEqual([true, true]);
   });
 
+  it('tells a listener of every change, and that changes may be missing after a break', () => {
+    const signal = new ShopSignal();
+    const listener = vi.fn();
+    const end = signal.listen(listener);
+    signal.raise(new Set(['a', 'b']));
+    signal.raise([]);
+    signal.receive('c d');
+    signal.raiseAll();
+    expect(listener.mock.calls).toEqual([[['a', 'b']], [['c', 'd']], [null]]);
+    end();
+    signal.raise(['a']);
+    signal.raiseAll();
+    expect(listener).toHaveBeenCalledTimes(3);
+    expect(signal.size).toBe(0);
+  });
+
   it('ends a running wait on close and forgets the key with its last subscriber', async () => {
     const signal = new ShopSignal();
     const first = signal.subscribe('a');

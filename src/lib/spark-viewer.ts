@@ -321,8 +321,23 @@ type SdkViewer = {
         options: { signal: AbortSignal },
       ): AsyncIterable<{ event?: SdkEvent | undefined }>;
     }>;
+    /** Names the channel an address is reached over; the SDK shares channels by this name. */
+    makeChannelKey(address: string, stream?: boolean): string;
   };
 };
+
+/**
+ * Event streams one connection carries. A server should allow at least 100 on
+ * one HTTP/2 connection (RFC 9113, 6.5.2); the next ones get a connection of
+ * their own, so the number of wallets followed at once has no limit here.
+ */
+const STREAMS_PER_CONNECTION = 50;
+
+/** One connection to the coordinator and the event streams it carries. */
+interface StreamConnection {
+  sdk: Promise<SdkViewer>;
+  streams: number;
+}
 
 /** `SubscribeToEventsResponse.event` of the SDK, as far as it is read. */
 type SdkEvent = {
@@ -856,11 +871,42 @@ function balanceSats(value: unknown): number {
   return amount;
 }
 
+/**
+ * The SDK shares one channel per address in the whole process, so a further
+ * client alone would use the same connection. A client whose channels carry
+ * another name opens its own.
+ */
+async function clientOnOwnConnection(mnemonic: string, name: number): Promise<SdkViewer> {
+  const sdk = (await SparkReadonlyClient.createWithViewerKey(
+    SPARK_MAINNET,
+    mnemonic,
+  )) as unknown as SdkViewer;
+  const manager = sdk.connectionManager;
+  const channelKey = manager.makeChannelKey.bind(manager);
+  manager.makeChannelKey = (address, stream) => `${channelKey(address, stream)}|${String(name)}`;
+  return sdk;
+}
+
 async function viewerFromMnemonic(mnemonic: string): Promise<SparkViewer> {
   const sdk = (await SparkReadonlyClient.createWithViewerKey(
     SPARK_MAINNET,
     mnemonic,
   )) as unknown as SdkViewer;
+  const connections: StreamConnection[] = [{ sdk: Promise.resolve(sdk), streams: 0 }];
+  let named = 0;
+  /** A connection with room for one more stream. */
+  const connectionWithRoom = (): StreamConnection => {
+    const known = connections.find((connection) => connection.streams < STREAMS_PER_CONNECTION);
+    if (known !== undefined) {
+      return known;
+    }
+    named += 1;
+    const opened = { sdk: clientOnOwnConnection(mnemonic, named), streams: 0 };
+    connections.push(opened);
+    // A connection that could not be made takes no further stream.
+    opened.sdk.catch(() => connections.splice(connections.indexOf(opened), 1));
+    return opened;
+  };
   const ownerResolutions = new Map<string, CachedTokenOwnerResolution>();
   const waitingOwnerResolutions = new Set<string>();
   return {
@@ -983,17 +1029,27 @@ async function viewerFromMnemonic(mnemonic: string): Promise<SparkViewer> {
       return balanceSats(await sdk.getOwnedBalance(sparkAddress));
     },
     async watchTransfers({ walletPubkey, signal, onEvent }) {
-      const client = await sdk.connectionManager.createSparkStreamClient(
-        sdk.config.getCoordinatorAddress(),
-      );
-      const identityPublicKey = new Uint8Array(Buffer.from(walletPubkey, 'hex'));
-      for await (const { event } of client.subscribe_to_events({ identityPublicKey }, { signal })) {
-        const transferId = event?.receiverTransfer?.transfer?.id;
-        if (event?.$case === 'connected' || event?.$case === 'heartbeat') {
-          onEvent({ kind: event.$case });
-        } else if (event?.$case === 'receiverTransfer' && transferId !== undefined) {
-          onEvent({ kind: 'transfer', transferId });
+      const connection = connectionWithRoom();
+      connection.streams += 1;
+      try {
+        const { connectionManager, config } = await connection.sdk;
+        const client = await connectionManager.createSparkStreamClient(
+          config.getCoordinatorAddress(),
+        );
+        const identityPublicKey = new Uint8Array(Buffer.from(walletPubkey, 'hex'));
+        for await (const { event } of client.subscribe_to_events(
+          { identityPublicKey },
+          { signal },
+        )) {
+          const transferId = event?.receiverTransfer?.transfer?.id;
+          if (event?.$case === 'connected' || event?.$case === 'heartbeat') {
+            onEvent({ kind: event.$case });
+          } else if (event?.$case === 'receiverTransfer' && transferId !== undefined) {
+            onEvent({ kind: 'transfer', transferId });
+          }
         }
+      } finally {
+        connection.streams -= 1;
       }
     },
   };

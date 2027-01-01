@@ -7,13 +7,13 @@ import {
   SHOP_MAX_WAITING_REQUESTS,
   SHOP_METHODS,
   markPaymentPaid,
+  paymentSeen,
 } from '@/lib/shop-payment';
 import type { ShopSparkProof } from '@/lib/shop-payment-store';
 import {
   SHOP_V2_MAX_DETAILS,
   ShopPaymentsV2,
   isShopV2,
-  paymentSeen,
   repeatedShopV2Key,
   shopV2Error,
   type ShopV2Code,
@@ -83,6 +83,26 @@ async function v1Quote(h: V2Harness): Promise<void> {
     await tx.insertQuote(quoteRow());
     await tx.insertOffers([offerRow()]);
   });
+}
+
+/** `requestedAmount` of a payment without a figure in fiat. */
+const BTC_PRICE = { asset: 'BTC', amount: '0.000021' };
+
+/** Open the payment of a till charge that was typed in fiat. */
+async function openFiat(h: V2Harness, amountText: string): Promise<void> {
+  const charge = {
+    id: uid(0x702),
+    accountId: ACCOUNT_ID,
+    amountSats: 2100,
+    amountCurrency: 'PHP',
+    amountText,
+    status: 'pending',
+    createdAt: new Date(T0),
+    expiresAt: new Date(T0 + POS_CHARGE_TTL_MS),
+    paidAt: null,
+  } as PosCharge;
+  await h.shop.deps.posStore.create(charge);
+  await open(h, { posChargeId: charge.id });
 }
 
 /** A Spark proof row of the seeded payment. */
@@ -215,6 +235,59 @@ describe('scan', () => {
           evm('BinanceSmartChain', true),
         ],
       },
+    });
+  });
+
+  it('names the figure typed at the till, and no amount in sats, for a price in fiat', async () => {
+    const h = v2Harness();
+    await openFiat(h, '12.00');
+    const { status, body } = await scan(h);
+    expect(status).toBe(200);
+    expect(body['requestedAmount']).toEqual({ asset: 'PHP', amount: '12', typedAmount: '12.00' });
+    expect(body).not.toHaveProperty('minSendable');
+    expect(body).not.toHaveProperty('maxSendable');
+    const methods = body['methods'] as { available: boolean; assets: Record<string, string>[] }[];
+    expect(methods.slice(0, 2).map((row) => [row.available, row.assets])).toEqual([
+      [true, [{ asset: 'BTC' }]],
+      [true, [{ asset: 'BTC' }]],
+    ]);
+    expect(methods.flatMap((row) => row.assets).some((row) => 'amount' in row)).toBe(false);
+  });
+
+  it('keeps the typed figure next to the amount without trailing zeros', async () => {
+    for (const [typedAmount, amount] of [
+      ['10', '10'],
+      ['0.50', '0.5'],
+      ['100.00', '100'],
+      ['7.25', '7.25'],
+    ]) {
+      const h = v2Harness();
+      await openFiat(h, typedAmount!);
+      expect((await scan(h)).body['requestedAmount']).toEqual({
+        asset: 'PHP',
+        amount,
+        typedAmount,
+      });
+    }
+  });
+
+  it('names the typed figure in the details too, next to the binding amount', async () => {
+    const h = v2Harness();
+    await openFiat(h, '12.00');
+    const requestedAmount = { asset: 'PHP', amount: '12', typedAmount: '12.00' };
+    for (const answer of [
+      await scan(h, { method: 'Lightning', asset: 'BTC' }),
+      await callback(h, 'Lightning', 'BTC'),
+      await callback(h, 'Spark', 'BTC'),
+    ]) {
+      expect(answer).toMatchObject({
+        status: 200,
+        body: { amount: '0.000021', requestedAmount },
+      });
+    }
+    expect((await callback(h, 'Polygon', 'USDT')).body).toMatchObject({
+      amount: '2.1',
+      requestedAmount,
     });
   });
 
@@ -557,6 +630,7 @@ describe('callback', () => {
         pr: row.bolt11,
         proof: null,
         statusUrl: `${BASE}/lnurlp/status/${PAYMENT_ID}`,
+        requestedAmount: BTC_PRICE,
       },
     });
     const short = v2Harness();
@@ -583,6 +657,7 @@ describe('callback', () => {
         proof: { url: `${BASE}/lnurlp/tx/${USER}`, accepts: ['tx'] },
         statusUrl: `${BASE}/lnurlp/status/${PAYMENT_ID}`,
         hint: expect.any(String),
+        requestedAmount: BTC_PRICE,
       },
     });
     // The wallet changed since: the stored details are not handed out again.
@@ -649,6 +724,7 @@ describe('callback', () => {
           proof: { url: `${BASE}/lnurlp/tx/${USER}`, accepts: ['tx', 'hex', 'userOp'] },
           statusUrl: `${BASE}/lnurlp/status/${PAYMENT_ID}`,
           hint: expect.any(String),
+          requestedAmount: BTC_PRICE,
         });
       });
     }

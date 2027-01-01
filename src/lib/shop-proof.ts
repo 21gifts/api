@@ -47,6 +47,7 @@ import {
   evaluateProof,
   lockPaymentForProofs,
   lockPaymentsForProofs,
+  paymentSeen,
   recordProofOrder,
   refuseProof,
   shopError,
@@ -191,7 +192,8 @@ export type ShopHexVerification =
 export type ShopHexSendOutcome = 'sent' | 'rejected' | 'retry';
 
 /** Outcome of {@link readProofReceipt}. */
-export type ShopReceiptOutcome = 'filled' | 'pending' | 'failed' | 'mismatch' | 'held' | 'error';
+export type ShopReceiptOutcome =
+  'filled' | 'known' | 'pending' | 'failed' | 'mismatch' | 'held' | 'error';
 
 /** Result of {@link submitProofAttempt}. */
 export interface ShopSubmitAttempt {
@@ -1303,8 +1305,9 @@ export async function sendHexProof(
  * @param timeoutMs - Timeout of the call.
  * @param fetchImpl - Fetch of the RPC call (default the service's; the
  *   watcher passes one that counts its calls).
- * @returns `filled`, `pending` (no receipt yet), `failed`, `mismatch`, or
- *   `error` (the call failed).
+ * @returns `filled`, `known` (the log index was filled meanwhile), `pending`
+ *   (no receipt yet), `failed`, `mismatch`, `held` (only logs of other orders
+ *   are left), or `error` (the call failed).
  */
 export async function readProofReceipt(
   shop: ShopPayments,
@@ -1339,7 +1342,7 @@ export async function readProofReceipt(
       return 'error';
     }
     if (current.logIndex !== null) {
-      return 'filled';
+      return 'known';
     }
     const held = new Set<number>();
     const blocked = new Set<number>();
@@ -1421,6 +1424,7 @@ async function recordLookup(
       tries: 0,
       doneAt: null,
       createdAt: new Date(nowMs),
+      hexReceivedAt: null,
     });
   });
 }
@@ -1433,7 +1437,7 @@ async function recordLookup(
  * @param hash - Normalised hash.
  * @param quoteId - Quote id.
  */
-async function closeLookup(
+export async function closeLookup(
   shop: ShopPayments,
   chainId: number,
   hash: string,
@@ -1728,7 +1732,23 @@ export async function handleShopProof(
   if (url === undefined) {
     return shopError(503, BEING_CONFIRMED);
   }
-  const outcome = await newEvmProof(shop, context, method, query.asset, form, url, deadlineMs);
+  // Again under the payment's lock, and for a transfer that is still on its way.
+  const mayStore = async (tx: ShopTx): Promise<boolean> => {
+    const status = (await tx.getPayment(context.payment.id))?.status;
+    return (
+      status !== 'accepted' && status !== 'paid' && !(await paymentSeen(tx, context.payment.id))
+    );
+  };
+  const outcome = await newEvmProof(
+    shop,
+    context,
+    method,
+    query.asset,
+    form,
+    url,
+    deadlineMs,
+    mayStore,
+  );
   switch (outcome.kind) {
     case 'proof':
       return proofResponse(outcome.proof);
@@ -1780,7 +1800,7 @@ export function newEvmProof(
   form: ShopProofForm,
   url: string,
   deadlineMs: number,
-  mayStore?: (tx: ShopTx) => Promise<boolean>,
+  mayStore: (tx: ShopTx) => Promise<boolean>,
 ): Promise<ShopNewProofOutcome> {
   return form.kind === 'tx'
     ? newTxProof(shop, context, method, asset, form.hash, url, deadlineMs)
@@ -1874,7 +1894,7 @@ async function newHexProof(
   form: Extract<ShopProofForm, { kind: 'hex' }>,
   url: string,
   deadlineMs: number,
-  mayStore: ((tx: ShopTx) => Promise<boolean>) | undefined,
+  mayStore: (tx: ShopTx) => Promise<boolean>,
 ): Promise<ShopNewProofOutcome> {
   const verified = await verifyHexProof(shop, {
     quoteOffers: context.offers,
@@ -1900,7 +1920,7 @@ async function newHexProof(
     rawHex: form.rawHex,
     transferAmount: verified.offer.amountIn,
     order: null,
-    ...(mayStore === undefined ? {} : { mayStore }),
+    mayStore,
   }).catch((error: unknown) => {
     if (error instanceof ProofRefusedError) {
       return null;

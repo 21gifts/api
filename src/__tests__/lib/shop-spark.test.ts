@@ -109,8 +109,6 @@ function watched(over: Partial<ShopSparkWatch> = {}): ShopSparkWatch & {
     walletPubkey: WALLET_PUBKEY,
     paymentId: 'payment',
     untilMs: NOW + 3_600_000,
-    seen: false,
-    clientKey: 'ip:192.0.2.1',
     ...over,
     onConnected: vi.fn(),
     onTransfer: vi.fn(),
@@ -356,63 +354,22 @@ describe('viewerShopSpark.watch', () => {
   /** Wallet number `n`. */
   const wallet = (n: number): string => `02${n.toString(16).padStart(64, '0')}`;
 
-  it('follows at most fifty wallets with a seen transfer and logs a defect for one more', async () => {
+  it('gives every wallet its own stream, however many are followed', async () => {
     const { spark, opened } = streams();
-    for (let n = 0; n <= 50; n += 1) {
-      expect(spark.watch(watched({ walletPubkey: wallet(n), seen: true }))).toBe(false);
+    for (let n = 0; n < 120; n += 1) {
+      spark.watch(watched({ walletPubkey: wallet(n) }));
     }
-    await vi.advanceTimersByTimeAsync(0);
-    expect(opened).toHaveLength(50);
-    expect(events()).toMatchObject([
-      { event: 'shop.defect.spark_watch_full', paymentId: 'payment' },
-    ]);
-  });
-
-  it('follows five wallets for the unseen reports of one client, the seen ones not counted', async () => {
-    const { spark, opened } = streams();
-    const report = (n: number, over: Partial<ShopSparkWatch> = {}): boolean =>
-      spark.watch(watched({ walletPubkey: wallet(n), ...over }));
-    for (let n = 0; n <= 5; n += 1) report(n);
-    await vi.advanceTimersByTimeAsync(0);
-    expect(opened).toHaveLength(5);
-    expect(events()).toMatchObject([{ event: 'shop.spark.watch_refused', paymentId: 'payment' }]);
-    // Another client has places of its own, and so have reports without a client.
-    report(6, { clientKey: 'ip:198.51.100.7' });
-    report(7, { clientKey: null });
-    // A report that was seen holds its place as a seen one, also when it is reported again.
-    report(0, { seen: true });
-    report(0);
-    report(8);
-    report(9);
     await vi.advanceTimersByTimeAsync(0);
     expect(opened.map((stream) => stream.walletPubkey)).toEqual(
-      [0, 1, 2, 3, 4, 6, 7, 8].map(wallet),
+      Array.from({ length: 120 }, (_, n) => wallet(n)),
     );
-  });
-
-  it('gives a seen transfer the place of the oldest unseen report when none is free', async () => {
-    const { spark, opened } = streams();
-    for (let n = 0; n < 50; n += 1) {
-      const clientKey = `ip:198.51.100.${n}`;
-      spark.watch(watched({ walletPubkey: wallet(n), clientKey, seen: n === 0 }));
-    }
-    spark.watch(watched({ walletPubkey: wallet(50), clientKey: 'ip:203.0.113.1' }));
-    expect(events()).toMatchObject([{ event: 'shop.spark.watch_refused' }]);
-    spark.watch(watched({ walletPubkey: wallet(51), seen: true }));
-    // The wallet that lost its place gets a new stream once its transfer is seen, too.
-    spark.watch(watched({ walletPubkey: wallet(1), seen: true }));
-    await vi.advanceTimersByTimeAsync(0);
-    const open = opened.filter((stream) => !stream.signal.aborted);
-    expect(open).toHaveLength(50);
-    expect(open.map((stream) => stream.walletPubkey)).toEqual(
-      expect.arrayContaining([0, 1, 3, 51].map(wallet)),
-    );
-    expect(events()).toHaveLength(1);
-    // The new stream of that wallet is still the one an unwatch ends.
-    spark.unwatch(wallet(1), 'payment');
-    expect(open.filter((stream) => stream.signal.aborted)).toMatchObject([
-      { walletPubkey: wallet(1) },
-    ]);
+    const last = watched({ walletPubkey: wallet(119), paymentId: 'last' });
+    spark.watch(last);
+    opened[119]?.onEvent({ kind: 'transfer', transferId: TRANSFER });
+    expect(last.onTransfer.mock.calls).toEqual([]);
+    opened[119]?.onEvent({ kind: 'connected' });
+    expect(last.onConnected).toHaveBeenCalledTimes(1);
+    expect(events()).toEqual([]);
   });
 });
 

@@ -25,8 +25,8 @@ import {
   dfxPaymentStatus,
   isExcludedShopUsername,
   offerUri,
+  paymentSeen,
   proofUrl,
-  proofWithinBounds,
   quoteExpiration,
   shopName,
   shopResponse,
@@ -340,37 +340,13 @@ function detailsLimited(payment: ShopPayment, nowMs: number): DetailsResult {
 /** Thrown out of the insert when the deposit address belongs to another offer. */
 class SharedDepositError extends Error {}
 
-/**
- * Whether another way of paying this payment was already seen and can still
- * complete: a verified EVM transfer within its offer's bounds whose proof has
- * no final loss, a signed transaction the api took for broadcast, or a Spark
- * transfer that is still settling. A reported hash nobody verified and a
- * transfer of the wrong amount do not count.
- *
- * @param tx - Transaction.
- * @param paymentId - Payment id.
- * @returns `true` while no details may be handed out.
- */
-export async function paymentSeen(tx: ShopTx, paymentId: string): Promise<boolean> {
-  if ((await tx.sparkProofsOf(paymentId)).some((proof) => proof.status === 'settling')) {
-    return true;
-  }
-  for (const proof of await tx.proofsOf(paymentId)) {
-    if (
-      (proof.logIndex === null && proof.source !== 'hex') ||
-      proof.result === 'refunded' ||
-      proof.result === 'failed' ||
-      proof.result === 'refused' ||
-      proof.result === 'late'
-    ) {
-      continue;
-    }
-    const offer = await tx.getOffer(proof.offerId);
-    if (offer !== null && proofWithinBounds(proof, offer)) {
-      return true;
-    }
-  }
-  return false;
+/** The price as the v2 answers name it. */
+interface ShopPrice {
+  asset: string;
+  /** Without trailing zeros, as the v2 text asks. */
+  amount: string;
+  /** The figure typed at the till, unchanged (`12.00`); only for a price in fiat. */
+  typedAmount?: string;
 }
 
 /** OpenCryptoPay v2 over the shop payment service: one instance per process. */
@@ -724,7 +700,33 @@ export class ShopPaymentsV2 {
   }
 
   /**
-   * The v2 pay request (section 7.2).
+   * The price of a payment: the currency and figure typed at the till, or the
+   * sats of a payment without one.
+   *
+   * @param payment - The payment.
+   * @returns `requestedAmount` of the scan and of the details.
+   */
+  async #price(payment: ShopPayment): Promise<ShopPrice> {
+    const { posChargeId } = payment;
+    const charge =
+      posChargeId === null
+        ? null
+        : await this.shop.store.transaction((tx) => tx.getCharge(posChargeId));
+    const currency = charge?.amountCurrency ?? null;
+    const typed = charge?.amountText ?? null;
+    return currency === null || typed === null
+      ? { asset: 'BTC', amount: btcAmount(payment.amountSats) }
+      : {
+          asset: currency,
+          amount: typed.includes('.') ? typed.replace(/\.?0+$/, '') : typed,
+          typedAmount: typed,
+        };
+  }
+
+  /**
+   * The v2 pay request (section 7.2). A price in fiat is named as it was typed
+   * at the till; no method carries an amount then, and the sats come with the
+   * details (section 7.3).
    *
    * @param account - Shop account.
    * @param username - Its username.
@@ -737,7 +739,8 @@ export class ShopPaymentsV2 {
     payment: ShopPayment,
   ): Promise<Record<string, unknown>> {
     const name = shopName(account, username);
-    const amount = btcAmount(payment.amountSats);
+    const price = await this.#price(payment);
+    const isBtcPrice = price.typedAmount === undefined;
     const methods: {
       method: string;
       available: boolean;
@@ -758,7 +761,12 @@ export class ShopPaymentsV2 {
         available,
         proofKinds: SHOP_V2_PROOF_KINDS[choice.kind],
         assets: available
-          ? [{ asset: choice.asset, ...(choice.kind === 'evm' ? {} : { amount }) }]
+          ? [
+              {
+                asset: choice.asset,
+                ...(choice.kind !== 'evm' && isBtcPrice ? { amount: price.amount } : {}),
+              },
+            ]
           : [],
       });
     }
@@ -769,7 +777,9 @@ export class ShopPaymentsV2 {
       id: username,
       tag: 'payRequest',
       callback: `${this.shop.deps.lnurlServer.publicBaseUrl}/lnurlp/cb/${username}`,
-      ...(payment.metadata === null ? {} : { minSendable: millisats, maxSendable: millisats }),
+      ...(payment.metadata !== null && isBtcPrice
+        ? { minSendable: millisats, maxSendable: millisats }
+        : {}),
       metadata: this.#metadata(payment, name),
       displayName: name,
       standard: 'OpenCryptoPay',
@@ -780,7 +790,7 @@ export class ShopPaymentsV2 {
         expiration: payment.windowEndsAt.toISOString(),
         payment: payment.id,
       },
-      requestedAmount: { asset: 'BTC', amount },
+      requestedAmount: price,
       methods,
     };
   }
@@ -838,6 +848,8 @@ export class ShopPaymentsV2 {
     return shopResponse(
       {
         ...this.#detailsBody(username, result),
+        // Beyond section 8.3: a payer of the simplified flow saw no scan.
+        requestedAmount: await this.#price(result.payment),
         ...(simplified
           ? { displayName: name, metadata: this.#metadata(result.payment, name) }
           : {}),
