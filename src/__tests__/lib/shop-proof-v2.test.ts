@@ -26,6 +26,7 @@ import {
 } from '@/lib/shop-proof-v2';
 import { viewerShopSpark } from '@/lib/shop-spark';
 import { encodeSparkInvoice, uuidV7 } from '@/lib/spark-invoice';
+import type { SparkClaimResult, SparkDebt } from '@/lib/spark-transfer-claim';
 import type { SparkViewer } from '@/lib/spark-viewer';
 import {
   ACCOUNT_ID,
@@ -1101,6 +1102,152 @@ describe('a Spark transfer that paid a Spark invoice', () => {
   );
 });
 
+describe('a Spark transfer whose invoice the viewer does not return', () => {
+  const OTHER_DEBTS = ['zap', 'member_invoice', 'pos_charge', 'fond_payout'] as const;
+
+  /** What another crediting place does with a transfer. */
+  function claim(
+    h: V2Harness,
+    debt: SparkDebt,
+    transferId: string | null = TRANSFER,
+  ): Promise<SparkClaimResult> {
+    return h.store.transaction((tx) =>
+      tx.sparkClaims.claim({
+        debt,
+        debtRef: 'another-debt',
+        // The coordinator answers the bare bytes.
+        transferId: transferId === null ? null : transferId.replaceAll('-', ''),
+        receiverPubkey: debt === 'fond_payout' ? null : WALLET_PUBKEY,
+        amountSats: 2100,
+        sinceMs: T0,
+        nowMs: h.clock.now,
+      }),
+    );
+  }
+
+  it.each(OTHER_DEBTS)('does not pay the purchase after it paid a %s', async (debt) => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    sendSpark(h);
+    expect(await claim(h, debt)).toEqual({ kind: 'new' });
+    expect(await prove(h, spark(quote))).toMatchObject(REJECTED);
+    expect(await sparkProofs(h)).toMatchObject([{ status: 'rejected', reason: 'used' }]);
+    expect(await stored(h)).toMatchObject({ status: 'open', paidBy: null });
+    expect(events()).not.toContain('shop.payment.paid');
+    expect(events()).toContain('shop.spark.rejected');
+  });
+
+  it.each(OTHER_DEBTS)('pays no %s after it paid the purchase', async (debt) => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    sendSpark(h);
+    expect(await prove(h, spark(quote))).toEqual(accepted(TRANSFER));
+    const taken = { kind: 'taken', debt: 'shop_payment', debtRef: PAYMENT_ID };
+    expect(await claim(h, debt)).toEqual(taken);
+    // A coordinator that names no transfer may mean this one.
+    expect(await claim(h, debt, null)).toEqual(taken);
+  });
+
+  it('does not pay beside a debt of the same sats whose transfer the coordinator did not name', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    sendSpark(h);
+    await claim(h, 'zap', null);
+    expect(await prove(h, spark(quote))).toMatchObject(REJECTED);
+    expect(await stored(h)).toMatchObject({ status: 'open' });
+  });
+
+  it('records no second receipt for a transfer another debt holds', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    sendSpark(h);
+    await claim(h, 'zap');
+    await patch(h, { status: 'paid', paidAt: new Date(h.clock.now), paidBy: 'lightning' });
+    expect(await prove(h, spark(quote))).toMatchObject(REJECTED);
+    expect(await sparkProofs(h)).toMatchObject([{ status: 'rejected', reason: 'used' }]);
+    expect(await receipts(h)).toEqual([]);
+  });
+
+  it('keeps a transfer that came second for its payment', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    sendSpark(h);
+    await patch(h, { status: 'paid', paidAt: new Date(h.clock.now), paidBy: 'lightning' });
+    expect(await prove(h, spark(quote))).toMatchObject(REJECTED);
+    expect(await receipts(h)).toMatchObject([{ kind: 'spark', ref: TRANSFER }]);
+    expect(await claim(h, 'zap')).toMatchObject({ kind: 'taken', debtRef: PAYMENT_ID });
+  });
+
+  it('gives the claim back when the credit rolls back', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    sendSpark(h);
+    hookTx(h, 'updatePayment', () => Promise.reject(new Error('db down')));
+    await expect(prove(h, spark(quote))).rejects.toThrow('db down');
+    expect(await claim(h, 'zap')).toEqual({ kind: 'new' });
+  });
+
+  it('is refused when the coordinator says it paid an invoice', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    sendSpark(h);
+    h.debts.mockResolvedValue('debt');
+    expect(await prove(h, spark(quote))).toMatchObject(REJECTED);
+    expect(await sparkProofs(h)).toMatchObject([{ status: 'rejected', reason: 'used' }]);
+    expect(h.debts).toHaveBeenCalledWith(
+      {
+        accountId: ACCOUNT_ID,
+        walletPubkey: WALLET_PUBKEY,
+        amountSats: 2100,
+        transfer: expect.objectContaining({ id: TRANSFER }),
+      },
+      expect.any(Number),
+    );
+    expect(events()).not.toContain('shop.alert.spark_unassigned');
+  });
+
+  it('waits while the coordinator cannot say, and is decided by the next read', async () => {
+    for (const [answer, status] of [
+      ['none', 'paid'],
+      ['debt', 'open'],
+    ] as const) {
+      const { h, quote } = await ready('Spark', 'BTC');
+      sendSpark(h, { expiresAt: new Date(T0 + 60_000) });
+      h.debts.mockResolvedValueOnce('undecided');
+      expect(await prove(h, spark(quote))).toMatchObject(PENDING);
+      expect(await sparkProofs(h)).toMatchObject([
+        { status: 'settling', resolvedAt: null, transferExpiresAt: null },
+      ]);
+      expect(await stored(h)).toMatchObject({ status: 'open' });
+      h.debts.mockResolvedValueOnce(answer);
+      h.clock.now += SHOP_V2_SPARK_REREAD_MS;
+      await rereadShopSparkProofs(h.v2);
+      expect(await stored(h)).toMatchObject({ status });
+    }
+  });
+
+  it('asks the coordinator only about an incoming, final transfer over the price', async () => {
+    for (const over of [
+      { amountSats: 2099 },
+      { incoming: false },
+      { state: 'settling' },
+      { state: 'returned' },
+      { createdAt: null },
+    ] as const) {
+      const { h, quote } = await ready('Spark', 'BTC');
+      sendSpark(h, over);
+      await prove(h, spark(quote));
+      expect(h.debts).not.toHaveBeenCalled();
+    }
+  });
+
+  it('refuses a transfer with an invoice the api did not issue and tells the operator of it', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    sendSpark(h, { sparkInvoice: 'spark1foreign' });
+    h.debts.mockResolvedValue('foreign');
+    expect(await prove(h, spark(quote))).toMatchObject(REJECTED);
+    const [proof] = await sparkProofs(h);
+    expect(proof).toMatchObject({ status: 'rejected', reason: 'used', transferId: TRANSFER });
+    expect(
+      loggedEvents(warn).filter((event) => event['event'] === 'shop.alert.spark_unassigned'),
+    ).toMatchObject([{ paymentId: PAYMENT_ID, sparkProofId: proof!.id }]);
+    expect(await stored(h)).toMatchObject({ status: 'open' });
+  });
+});
+
 describe('races between two ways to pay', () => {
   /** A payment with Spark and Polygon details, fifteen seconds later. */
   async function both(): Promise<{ h: V2Harness; sparkQuote: string; evmQuote: string }> {
@@ -1399,7 +1546,7 @@ describe('a settling transfer that another request meets', () => {
     ]);
     // The process ends and takes its timers along; the next one has the store only.
     vi.clearAllTimers();
-    await rereadShopSparkProofs(new ShopPaymentsV2(h.shop, h.v2.spark));
+    await rereadShopSparkProofs(new ShopPaymentsV2(h.shop, h.v2.spark, h.debts));
     expect(h.find).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(59_999);
     expect(h.find).toHaveBeenCalledTimes(1);
@@ -1593,7 +1740,7 @@ describe('Spark transfers that arrive without a request', () => {
       },
     } as unknown as SparkViewer;
     const { watch, unwatch } = viewerShopSpark({ viewer, now: () => h.clock.now });
-    const v2 = new ShopPaymentsV2(h.shop, { ...h.v2.spark, watch, unwatch });
+    const v2 = new ShopPaymentsV2(h.shop, { ...h.v2.spark, watch, unwatch }, h.debts);
     const wallet = (n: number): string => `02${n.toString(16).padStart(64, '0')}`;
     const report = async (n: number, transferId: string, client: string): Promise<void> => {
       const paymentId = uid(0x1000 + n);

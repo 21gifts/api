@@ -46,6 +46,7 @@ import type {
   SparkInvoiceStore,
 } from '@/lib/spark-invoice-store';
 import { SPARK_QUERY_LIMIT, querySparkInvoices } from '@/lib/spark-operator';
+import { holdSparkTransfer, type SparkTransferClaims } from '@/lib/spark-transfer-claim';
 
 /** Tick interval. */
 export const SPARK_WORKER_INTERVAL_MS = 2_000;
@@ -103,6 +104,8 @@ export interface SparkWorkerDeps {
   ingest: (event: NostrEventFrame, workerReceipt: WorkerReceipt) => Promise<boolean>;
   /** Payment hash claims written by the receipt ingest. */
   claims: Pick<MessageStore, 'zapPaymentReceiptId'>;
+  /** Claims on Spark transfers: a transfer that paid a shop payment credits nothing here. */
+  transferClaims: SparkTransferClaims;
   /** The receive push of one paid member invoice (`notifyPaymentReceived` with its stores). */
   notifyPayment: (payment: PaymentReceived) => Promise<PaymentReceivedOutcome>;
   /** Clock in epoch milliseconds. */
@@ -221,6 +224,13 @@ function endRecoveryPass(state: SparkWorkerState): void {
  * of issue, and after that by the recovery pass when the payer's transfer is
  * stored, until {@link SPARK_RECEIPT_MAX_REFUSALS} refusals.
  *
+ * Before the ingest the row claims its transfer (`holdSparkTransfer`). The
+ * claim is committed on its own, because the ingest is more than one
+ * transaction: it says which invoice the transfer paid, which stays true when
+ * the ingest refuses the receipt, and the repeated try owns it already. When
+ * another debt holds the transfer, the row is recorded, nothing is ingested,
+ * and this process does not try it again.
+ *
  * @param deps - Worker collaborators.
  * @param state - Worker state; a refusal is counted there and a settled row leaves it.
  * @param row - The open row.
@@ -240,6 +250,24 @@ async function settleRow(
   if (built === null) {
     logEvent('spark.receipt.invalid', { paymentHash: row.paymentHash });
     noteRefusal(deps, state, row.paymentHash);
+    return;
+  }
+  const held = await holdSparkTransfer(deps.transferClaims, {
+    debt: 'zap',
+    debtRef: row.paymentHash,
+    transferId,
+    receiverPubkey: row.receiverPubkey,
+    amountSats: row.amountSats,
+    // `createdAt` moves when the bill is handed out again, so the whole age counts.
+    sinceMs: deps.now() - SPARK_RECOVERY_MAX_AGE_MS,
+    nowMs: deps.now(),
+  });
+  if (!held) {
+    state.refusals.set(row.paymentHash, {
+      count: SPARK_RECEIPT_MAX_REFUSALS,
+      retryAt: Number.POSITIVE_INFINITY,
+      pass: state.recovery.pass,
+    });
     return;
   }
   const credited = await deps.ingest(built.event, {
@@ -276,6 +304,39 @@ async function settleRow(
   }
 }
 
+/** Payment key of a member invoice: the SHA-256 hex of its string. */
+function memberInvoiceKey(row: MemberSparkInvoiceRow): string {
+  return createHash('sha256').update(row.invoice, 'utf8').digest('hex');
+}
+
+/**
+ * A member invoice was reported finalized: claim its transfer, then push for
+ * it. A transfer another debt holds is recorded and pushed for nobody. A row
+ * due for a retry does not come here: it holds its transfer already.
+ *
+ * @param deps - Worker collaborators.
+ * @param row - The open member row.
+ * @param transferId - Paying transfer id, or `null`.
+ */
+async function settleMemberRow(
+  deps: SparkWorkerDeps,
+  row: MemberSparkInvoiceRow,
+  transferId: string | null,
+): Promise<void> {
+  const held = await holdSparkTransfer(deps.transferClaims, {
+    debt: 'member_invoice',
+    debtRef: memberInvoiceKey(row),
+    transferId,
+    receiverPubkey: row.receiverPubkey,
+    amountSats: row.amountSats,
+    sinceMs: row.createdAt.getTime(),
+    nowMs: deps.now(),
+  });
+  if (held) {
+    await notifyMemberRow(deps, row);
+  }
+}
+
 /**
  * Claim one member invoice whose payment is confirmed finalized, then push for it.
  *
@@ -307,7 +368,7 @@ async function notifyMemberRow(deps: SparkWorkerDeps, row: MemberSparkInvoiceRow
   let outcome: PaymentReceivedOutcome;
   try {
     outcome = await deps.notifyPayment({
-      paymentHash: createHash('sha256').update(row.invoice, 'utf8').digest('hex'),
+      paymentHash: memberInvoiceKey(row),
       userPubkey: row.receiverPubkey,
       amountSats: row.amountSats,
       zapRequest: null,
@@ -459,7 +520,7 @@ export async function runSparkInvoiceTick(
     await notifyMemberRow(deps, row);
   }
   const members = await deps.store.listOpenMember(new Date(now));
-  await pollFinalized(deps, members, (row) => notifyMemberRow(deps, row));
+  await pollFinalized(deps, members, (row, transferId) => settleMemberRow(deps, row, transferId));
   await recoverSentRows(deps, state, now);
 }
 

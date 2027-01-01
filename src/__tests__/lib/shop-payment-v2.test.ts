@@ -721,7 +721,7 @@ describe('callback', () => {
   it('stores one set of details for two callbacks in two containers', async () => {
     const h = v2Harness();
     await open(h);
-    const other = { ...h, v2: new ShopPaymentsV2(h.shop, h.v2.spark) };
+    const other = { ...h, v2: new ShopPaymentsV2(h.shop, h.v2.spark, h.debts) };
     const [a, b] = await Promise.all([
       callback(h, 'Polygon', 'USDT'),
       callback(other, 'Polygon', 'USDT'),
@@ -899,7 +899,7 @@ describe('callback', () => {
   it('checks the limit again under the lock for a callback in another container', async () => {
     const h = v2Harness();
     await open(h);
-    const other = { ...h, v2: new ShopPaymentsV2(h.shop, h.v2.spark) };
+    const other = { ...h, v2: new ShopPaymentsV2(h.shop, h.v2.spark, h.debts) };
     for (let n = 1; n < SHOP_V2_MAX_DETAILS.evm.client; n += 1) {
       expect((await callback(h, 'Polygon', 'USDT', quoteOf(n))).status).toBe(200);
     }

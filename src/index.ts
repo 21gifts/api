@@ -53,6 +53,7 @@ import { inboxUnreadCountFor } from './lib/conversation-push';
 import { notifyPaymentReceived } from './lib/payment-received';
 import { resolveMediaDir } from './lib/video';
 import {
+  DEFAULT_SPARK_OPERATOR_URL,
   resolveFreePaymentsConfig,
   resolveFondUsername,
   resolveLnurlServerConfig,
@@ -68,7 +69,9 @@ import { ShopPaymentsV2 } from './lib/shop-payment-v2';
 import { shopSparkTransferSeen } from './lib/shop-proof-v2';
 import { SHOP_CHANGE_CHANNEL, type ShopSignal } from './lib/shop-signal';
 import { NO_SHOP_SPARK, viewerShopSpark, type ShopSpark } from './lib/shop-spark';
+import { claimedSparkDebts, coordinatorSparkDebts } from './lib/shop-spark-debts';
 import { InMemorySparkInvoiceStore } from './lib/spark-invoice-store';
+import { InMemorySparkTransferClaims, PostgresSparkTransferClaims } from './lib/spark-transfer-claim';
 import { startMemberSparkInvoicePrune, startSparkInvoiceWorker } from './lib/spark-worker';
 import { startPosPaidWorker } from './lib/pos-paid-worker';
 import { startFondPaidWorker } from './lib/fond-paid-worker';
@@ -303,13 +306,17 @@ if (import.meta.main) {
   const appFundingStore = fundingStore ?? new InMemoryFundingStore();
   const appInvoiceStore = new InMemoryInvoiceStore();
   const shopConfig = resolveShopPaymentConfig(process.env);
+  // One instance for the shop payments and every worker that credits a Spark invoice.
+  const memorySparkClaims = new InMemorySparkTransferClaims();
+  const sparkTransferClaims =
+    bun === undefined ? memorySparkClaims : new PostgresSparkTransferClaims(bun.mergeDb);
   const shopPayments =
     lnurlServer === undefined
       ? undefined
       : new ShopPayments({
           store:
             bun === undefined
-              ? new InMemoryShopPaymentStore(posStore)
+              ? new InMemoryShopPaymentStore(posStore, undefined, memorySparkClaims)
               : new PostgresShopPaymentStore(bun.client, bun.mergeDb),
           posStore,
           auth: authStore,
@@ -341,7 +348,21 @@ if (import.meta.main) {
         });
   // One instance for the routes and the workers: they share its Spark reads and planned reads.
   const shopPaymentsV2 =
-    shopPayments === undefined ? undefined : new ShopPaymentsV2(shopPayments, shopSpark);
+    shopPayments === undefined
+      ? undefined
+      : new ShopPaymentsV2(
+          shopPayments,
+          shopSpark,
+          bun === undefined
+            ? claimedSparkDebts
+            : coordinatorSparkDebts({
+                sql: bun.client,
+                // Invoices of a time when free in-app payments were on still count.
+                operatorUrl: freePayments?.operatorUrl ?? DEFAULT_SPARK_OPERATOR_URL,
+                fetchImpl: globalThis.fetch,
+                now: Date.now,
+              }),
+        );
   const welcomeSweep: WelcomeSweepSwitch = { enabled: false };
   const fondPaymentFeed = new FondPaymentFeed();
   // Started before the app serves, so a signed payment notice can read the receiving wallet at once.
@@ -540,6 +561,7 @@ if (import.meta.main) {
       publisher: publisher ?? new WebsocketNostrPublisher(relayPool),
       ingest: zapReceiptIngest(ingestDeps),
       claims: forumMessages,
+      transferClaims: sparkTransferClaims,
       notifyPayment: (payment) =>
         notifyPaymentReceived(
           {
@@ -577,6 +599,7 @@ if (import.meta.main) {
         store: fondPayoutStore,
         lnurlServer,
         ...(freePayments === null ? {} : { operatorUrl: freePayments.operatorUrl }),
+        transferClaims: sparkTransferClaims,
         fetchImpl: globalThis.fetch,
         now: Date.now,
         fondUsername: resolveFondUsername(process.env),

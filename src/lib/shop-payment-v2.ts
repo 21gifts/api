@@ -36,6 +36,7 @@ import {
 import type { ShopDetails, ShopOffer, ShopPayment, ShopTx } from '@/lib/shop-payment-store';
 import { compareSettlingSpark } from '@/lib/shop-proof-v2';
 import type { ShopSpark } from '@/lib/shop-spark';
+import type { ShopSparkDebts } from '@/lib/shop-spark-debts';
 import { encodeSparkAddress } from '@/lib/spark-address';
 import { normalizeUuid } from '@/lib/uuid';
 
@@ -378,6 +379,8 @@ export class ShopPaymentsV2 {
   readonly shop: ShopPayments;
   /** Spark reads of the shop's wallet. */
   readonly spark: ShopSpark;
+  /** Says whether a transfer paid a Spark invoice, before a proof of it is accepted. */
+  readonly sparkDebts: ShopSparkDebts;
   /** Details being issued, by payment, scan, method, and asset; a second callback joins. */
   readonly #issuing = new Map<string, Promise<DetailsResult>>();
   /** Details on their way to the store, counted so that parallel callbacks keep the limits. */
@@ -388,10 +391,12 @@ export class ShopPaymentsV2 {
    *
    * @param shop - Shop payment service.
    * @param spark - Spark reads.
+   * @param sparkDebts - Check of a transfer against the api's Spark invoices.
    */
-  constructor(shop: ShopPayments, spark: ShopSpark) {
+  constructor(shop: ShopPayments, spark: ShopSpark, sparkDebts: ShopSparkDebts) {
     this.shop = shop;
     this.spark = spark;
+    this.sparkDebts = sparkDebts;
   }
 
   /**

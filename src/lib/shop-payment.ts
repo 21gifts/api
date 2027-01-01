@@ -43,6 +43,7 @@ import type {
   ShopTransferAmount,
   ShopTx,
 } from '@/lib/shop-payment-store';
+import { refuseSparkTransfer, type SparkTransferUse } from '@/lib/spark-transfer-claim';
 import { normalizeUuid } from '@/lib/uuid';
 
 // ─── Lifetimes ────────────────────────────────────────────────────────────
@@ -3440,9 +3441,18 @@ export class ShopPayments {
    * @param charge - The watched charge.
    * @param settled - The settled payment hash, or `null` for the Spark invoice.
    * @param nowMs - Clock.
-   * @returns The paid charge, or `null` when this call did not change it.
+   * @param transferId - The Spark transfer that paid the Spark invoice, or
+   *   `null` when the coordinator named none. The charge claims it in this
+   *   transaction; the transfer of another debt does not pay the charge.
+   * @returns The paid charge, or `null` when this call did not change it, also
+   *   because the transfer belongs to another debt.
    */
-  chargePaid(charge: PosCharge, settled: string | null, nowMs: number): Promise<PosCharge | null> {
+  chargePaid(
+    charge: PosCharge,
+    settled: string | null,
+    nowMs: number,
+    transferId: string | null = null,
+  ): Promise<PosCharge | null> {
     return this.#deps.store.transaction(async (tx) => {
       if (!(await lockAccountOfCharge(tx, charge.id, charge.accountId))) {
         return null;
@@ -3450,13 +3460,15 @@ export class ShopPayments {
       // The charge as it was before this call: markChargePaid leaves a paid
       // or cancelled charge unchanged and returns null for it.
       const before = await tx.lockCharge(charge.id);
-      const paid = await tx.markChargePaid(charge.id, nowMs);
       const found = await tx.paymentForCharge(charge.id);
-      if (found === null) {
-        return paid;
+      const payment = found === null ? null : await tx.lockPayment(found.id);
+      if (
+        settled === null &&
+        !(await holdChargeTransfer(tx, charge, payment, transferId, nowMs))
+      ) {
+        return null;
       }
-      const payment = await tx.lockPayment(found.id);
-      /* v8 ignore next 3 -- the row was just read, and no path deletes a payment */
+      const paid = await tx.markChargePaid(charge.id, nowMs);
       if (payment === null) {
         return paid;
       }
@@ -3750,6 +3762,45 @@ async function lockAccountOfCharge(
       return true;
     }
     accountId = current.accountId;
+  }
+  return false;
+}
+
+/**
+ * Claim the transfer that paid the Spark invoice of a till charge. A transfer
+ * that another debt holds is recorded and logged once; the charge stays open
+ * for its other invoices. A transfer a proof of this very sale already used is
+ * no loss, so nothing is recorded.
+ *
+ * @param tx - Transaction; the caller holds the account, charge, and payment rows.
+ * @param charge - The charge.
+ * @param payment - Its shop payment, or `null`.
+ * @param transferId - The transfer, or `null` when the coordinator named none.
+ * @param nowMs - Clock.
+ * @returns `true` when the charge holds the transfer and may be paid.
+ */
+async function holdChargeTransfer(
+  tx: ShopTx,
+  charge: PosCharge,
+  payment: ShopPayment | null,
+  transferId: string | null,
+  nowMs: number,
+): Promise<boolean> {
+  const use: SparkTransferUse = {
+    debt: 'pos_charge',
+    debtRef: charge.id,
+    transferId,
+    receiverPubkey: payment?.walletPubkey ?? null,
+    amountSats: charge.amountSats,
+    sinceMs: charge.createdAt.getTime(),
+    nowMs,
+  };
+  const claim = await tx.sparkClaims.claim(use);
+  if (claim.kind !== 'taken') {
+    return true;
+  }
+  if (claim.debt !== 'shop_payment' || claim.debtRef !== payment?.id) {
+    await refuseSparkTransfer(tx.sparkClaims, use, claim);
   }
   return false;
 }

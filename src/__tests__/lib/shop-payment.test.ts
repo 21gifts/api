@@ -5899,6 +5899,61 @@ describe('till hooks (By a till charge, Till)', () => {
     expect(eventsNamed('shop.alert.double_settled')).toHaveLength(0);
   });
 
+  it('charge watch: a transfer another debt claimed pays no charge, is recorded once, and leaves the BOLT11', async () => {
+    const h = await setup();
+    const charge = chargeRow();
+    await h.pos.create(charge);
+    const created = await h.svc.createForCharge(h.account, USER, charge, clock);
+    const payment = created.kind === 'payment' ? created.payment : paymentRow();
+    const transferId = '01'.repeat(16);
+    await h.store.transaction((tx) =>
+      tx.sparkClaims.claim({
+        debt: 'shop_payment',
+        debtRef: 'another-payment',
+        transferId,
+        receiverPubkey: null,
+        amountSats: charge.amountSats,
+        sinceMs: T0,
+        nowMs: clock,
+      }),
+    );
+    expect(await h.svc.chargePaid(charge, null, clock, transferId)).toBeNull();
+    expect(await h.svc.chargePaid(charge, null, clock, transferId)).toBeNull();
+    expect((await h.pos.findChargeForPayment({ chargeId: charge.id }))?.status).toBe('pending');
+    expect((await readPayment(h, payment.id)).status).toBe('open');
+    expect(eventsNamed('spark.alert.transfer_claimed').map((entry) => entry.fields)).toEqual([
+      {
+        debt: 'pos_charge',
+        debtRef: charge.id,
+        claimedBy: 'shop_payment',
+        claimedByRef: 'another-payment',
+      },
+    ]);
+    // The BOLT11 of the charge can still be paid.
+    expect((await h.svc.chargePaid(charge, payment.paymentHash, clock))?.status).toBe('paid');
+  });
+
+  it('charge watch: a transfer a proof of the same sale used raises no alert', async () => {
+    const h = await setup();
+    const charge = chargeRow();
+    await h.pos.create(charge);
+    const payment = paymentRow({ posChargeId: charge.id });
+    await h.store.transaction(async (tx) => {
+      await tx.insertPayment(payment);
+      await tx.sparkClaims.claim({
+        debt: 'shop_payment',
+        debtRef: payment.id,
+        transferId: '02'.repeat(16),
+        receiverPubkey: null,
+        amountSats: charge.amountSats,
+        sinceMs: T0,
+        nowMs: clock,
+      });
+    });
+    expect(await h.svc.chargePaid(charge, null, clock, '02'.repeat(16))).toBeNull();
+    expect(eventsNamed('spark.alert.transfer_claimed')).toEqual([]);
+  });
+
   it('charge watch: locks the account, then the charge, then the payment, and alerts on neither', async () => {
     const h = await setup();
     const charge = chargeRow();
@@ -5915,7 +5970,7 @@ describe('till hooks (By a till charge, Till)', () => {
     expect(await h.svc.chargePaid(charge, payment.paymentHash, clock)).toMatchObject({
       status: 'paid',
     });
-    expect(calls).toEqual(['lockAccount', 'lockCharge', 'markChargePaid', 'lockPayment']);
+    expect(calls).toEqual(['lockAccount', 'lockCharge', 'lockPayment', 'markChargePaid']);
     expect(eventsNamed('shop.alert.double_settled')).toHaveLength(0);
     expect(eventsNamed('shop.alert.cancelled_settled')).toHaveLength(0);
   });

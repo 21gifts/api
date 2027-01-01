@@ -77,6 +77,8 @@ const SPARK_SETTLING_LIMIT_MS = 24 * 60 * 60_000;
 const LOOKUP_LIFETIME_MS = 60 * 60_000;
 /** The transfer list is read from this long before the first Spark details. */
 const SPARK_LOOKBACK_MS = 60 * 60_000;
+/** Allowed difference between the clocks of the Spark operator and this server. */
+const SPARK_CLOCK_ALLOWANCE_MS = 10 * 60_000;
 /** `retryAfter` of an undecided proof, in seconds. */
 export const SHOP_V2_PROOF_RETRY_SECONDS = 5;
 
@@ -393,9 +395,10 @@ async function evmProof(
  * What the acceptance rules say about a transfer the api has seen. A transfer
  * that paid a Spark invoice is `used`: v2 details name the plain address, and
  * the invoice settles the debt it was issued for (a repayment, a gift, a
- * member invoice, a till charge). The invoice is part of the transfer from its
- * start, so the answer is the same whether that debt was credited before or
- * after.
+ * member invoice, a till charge, a Fond payout). The invoice comes from the
+ * viewer or from the check in {@link withSparkDebt}. An invoice the api did not
+ * issue is refused too: another debt of the shop, unknown to the api, may
+ * stand behind it.
  *
  * @param payment - The payment.
  * @param details - Every Spark details row issued for it.
@@ -413,7 +416,7 @@ function sparkRejection(
   if (!transfer.incoming) {
     return 'mismatch';
   }
-  if (transfer.sparkInvoice !== null) {
+  if (transfer.sparkInvoice !== null || transfer.debt !== undefined) {
     return 'used';
   }
   if (transfer.amountSats !== payment.amountSats) {
@@ -425,6 +428,59 @@ function sparkRejection(
   )
     ? null
     : 'time';
+}
+
+/**
+ * Look for the debt behind a transfer a proof is about to be decided on: the
+ * viewer may return no invoice, and a container of an earlier version claims
+ * no transfer. Only an incoming transfer that is final and has the price, or
+ * that names an invoice, is checked. While the check cannot say, the transfer
+ * counts as settling: nothing is accepted, and nothing is refused.
+ *
+ * @param v2 - Service.
+ * @param payment - The payment.
+ * @param lookup - What the viewer returned.
+ * @param deadlineMs - When the check has to end.
+ * @returns The lookup with the debt, if any.
+ */
+async function withSparkDebt(
+  v2: ShopPaymentsV2,
+  payment: ShopPayment,
+  lookup: ShopSparkLookup,
+  deadlineMs: number,
+): Promise<ShopSparkLookup> {
+  if (lookup.kind !== 'found') {
+    return lookup;
+  }
+  const { transfer } = lookup;
+  const { createdAt } = transfer;
+  if (
+    createdAt === null ||
+    !transfer.incoming ||
+    transfer.state !== 'final' ||
+    (transfer.sparkInvoice === null && transfer.amountSats !== payment.amountSats)
+  ) {
+    return lookup;
+  }
+  const answer = await v2.sparkDebts(
+    {
+      accountId: payment.accountId,
+      walletPubkey: payment.walletPubkey!,
+      amountSats: payment.amountSats,
+      transfer: { ...transfer, createdAt },
+    },
+    deadlineMs,
+  );
+  switch (answer) {
+    case 'none':
+      return lookup;
+    case 'debt':
+      return { kind: 'found', transfer: { ...transfer, debt: 'own' } };
+    case 'foreign':
+      return { kind: 'found', transfer: { ...transfer, debt: 'foreign' } };
+    case 'undecided':
+      return { kind: 'found', transfer: { ...transfer, state: 'settling', expiresAt: null } };
+  }
 }
 
 /**
@@ -499,7 +555,9 @@ function nextSparkRead(
  * payment and its till charge. When another payment already paid it, the
  * transfer is a double payment: rejected, and its sats are recorded as a
  * second receipt. Two payers can hold the same details, so what one transfer
- * did says nothing about another one of the same details.
+ * did says nothing about another one of the same details. Accepted or double,
+ * the payment claims the transfer in the same transaction, after all row
+ * locks; a transfer another debt claimed first is rejected as `used`.
  *
  * @param v2 - Service.
  * @param details - The details the wallet named.
@@ -603,7 +661,11 @@ function applySparkLookup(
           ? { ...decided, status: 'rejected', reason: 'double' }
           : { ...decided, status: 'accepted' },
       );
-      if (taken !== null && taken !== 'conflict') {
+      if (
+        taken !== null &&
+        taken !== 'conflict' &&
+        (await claimForPayment(tx, payment, transfer, nowMs))
+      ) {
         if (double) {
           await tx.closeDetails(details.id, nowMs);
           await recordSecondReceipt(
@@ -621,9 +683,40 @@ function applySparkLookup(
     const reason = rejection ?? 'used';
     await tx.closeDetails(details.id, nowMs);
     logEvent('shop.spark.rejected', { paymentId: payment.id, sparkProofId: row.id, reason });
+    if (transfer.debt === 'foreign') {
+      // The sats are in the shop's wallet, and no debt the api knows took them.
+      logEvent('shop.alert.spark_unassigned', { paymentId: payment.id, sparkProofId: row.id });
+    }
     const patch = { ...decided, status: 'rejected', reason } as const;
     return updated(await tx.updateSparkProof(row.id, patch), { ...row, ...patch });
   });
+}
+
+/**
+ * Bind a transfer to the payment it pays.
+ *
+ * @param tx - Transaction with every row lock of the proof.
+ * @param payment - The payment.
+ * @param transfer - The transfer.
+ * @param nowMs - Clock.
+ * @returns `false` when another debt holds the transfer.
+ */
+async function claimForPayment(
+  tx: ShopTx,
+  payment: ShopPayment,
+  transfer: ShopSparkTransfer & { createdAt: Date },
+  nowMs: number,
+): Promise<boolean> {
+  const claim = await tx.sparkClaims.claim({
+    debt: 'shop_payment',
+    debtRef: payment.id,
+    transferId: transfer.id,
+    receiverPubkey: payment.walletPubkey,
+    amountSats: transfer.amountSats,
+    sinceMs: transfer.createdAt.getTime() - SPARK_CLOCK_ALLOWANCE_MS,
+    nowMs,
+  });
+  return claim.kind !== 'taken';
 }
 
 /**
@@ -716,10 +809,10 @@ async function sparkProof(
     const rows = await v2.shop.store.transaction((tx) => tx.sparkProofsOf(payment.id));
     return answer(v2, details.id, sparkVerdict(rows.find((row) => row.id === known.id)!));
   }
-  const lookup = await v2.spark.find(
-    payment.walletPubkey!,
-    transferId,
-    sparkReadStart(issued),
+  const lookup = await withSparkDebt(
+    v2,
+    payment,
+    await v2.spark.find(payment.walletPubkey!, transferId, sparkReadStart(issued), deadlineMs),
     deadlineMs,
   );
   const clientRef = v2.clientRef(payment, clientKey);
@@ -968,9 +1061,14 @@ async function rereadSpark(
       sparkReadStart(issued),
       v2.shop.deps.now() + SPARK_READ_TIMEOUT_MS,
     );
+    const checked = new Map<string, ShopSparkLookup>();
+    for (const [transferId, lookup] of lookups) {
+      const deadlineMs = v2.shop.deps.now() + SPARK_READ_TIMEOUT_MS;
+      checked.set(transferId, await withSparkDebt(v2, payment!, lookup, deadlineMs));
+    }
     for (const row of ofPayment) {
       const details = issued.find((candidate) => candidate.id === row.quoteId)!;
-      const lookup = lookups.get(row.transferId)!;
+      const lookup = checked.get(row.transferId)!;
       const after = await applySparkLookup(v2, details, row.transferId, lookup, row.clientRef);
       if (after !== null && after.resolvedAt !== null) {
         decided.push(after);

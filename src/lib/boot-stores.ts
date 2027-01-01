@@ -103,6 +103,7 @@ import {
   PostgresSparkInvoiceStore,
   type SparkInvoiceStore,
 } from '@/lib/spark-invoice-store';
+import { migrateSparkTransferClaimSchema } from '@/lib/spark-transfer-claim';
 import {
   migrateWalletSchema,
   PostgresWalletStore,
@@ -466,7 +467,8 @@ export interface BootFxOptions {
  * does not run it.
  * `migrateApiLogSchema` runs after `openAuthStore` (account exists).
  * `migrateBannerSchema` runs next, then `migrateDiagnosticSchema`, then
- * `migrateSparkInvoiceSchema`, then `migrateWalletSchema`,
+ * `migrateSparkInvoiceSchema`, then `migrateSparkTransferClaimSchema`
+ * (`spark_transfer_claim` / `spark_transfer_refusal`), then `migrateWalletSchema`,
  * `migrateSparkViewerSchema`, `migrateMemberEventSchema`, then
  * `migrateLoginGateSchema`, then `migrateOperatorLoginSchema`, then
  * `migrateDbChangeSchema`, so
@@ -618,6 +620,7 @@ export async function openBootStores(
   await migrateBannerSchema(sqlClient);
   await migrateDiagnosticSchema(sqlClient);
   await migrateSparkInvoiceSchema(sqlClient);
+  await migrateSparkTransferClaimSchema(sqlClient);
   await migrateWalletSchema(sqlClient);
   await migrateSparkViewerSchema(sqlClient);
   await migrateMemberEventSchema(sqlClient);

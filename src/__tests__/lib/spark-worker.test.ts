@@ -18,6 +18,7 @@ import {
   type SparkInvoiceIssue,
   type SparkInvoiceStore,
 } from '@/lib/spark-invoice-store';
+import { InMemorySparkTransferClaims } from '@/lib/spark-transfer-claim';
 import {
   MEMBER_SPARK_INVOICE_PRUNE_INTERVAL_MS,
   SPARK_INVOICE_WINDOW_MS,
@@ -153,6 +154,7 @@ function deps(
       return claimed.get(hash) === event.id;
     },
     claims: { zapPaymentReceiptId: async (hash) => claimed.get(hash) },
+    transferClaims: new InMemorySparkTransferClaims(),
     notifyPayment: async () => 'queued',
     now: () => NOW,
     ingested,
@@ -232,6 +234,106 @@ describe('runSparkInvoiceTick', () => {
     const d = deps(store, operator(new Map([['spark1inv1', { status: 2 }]])));
     await runSparkInvoiceTick(d);
     expect(settle).toHaveBeenCalledWith(row(1).paymentHash, null, d.ingested[0]?.id);
+  });
+
+  it('credits nothing for a transfer that paid a shop payment, records it once, and tries it no more', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const store = new InMemorySparkInvoiceStore();
+    await store.issue(row(1));
+    await store.issueMember({
+      invoice: 'spark1pay1',
+      kind: 'pay',
+      accountId: '00000000-0000-4000-8000-00000000000a',
+      receiverPubkey: OWNER,
+      amountSats: 21,
+      createdAt: new Date(NOW - 1000),
+      expiresAt: new Date(NOW + SPARK_INVOICE_WINDOW_MS),
+    });
+    const transferClaims = new InMemorySparkTransferClaims();
+    const paid = new Uint8Array(16).fill(1);
+    const pushed = new Uint8Array(16).fill(2);
+    for (const [debtRef, id] of [
+      ['purchase-1', '01'.repeat(16)],
+      ['purchase-2', '02'.repeat(16)],
+    ] as const) {
+      await transferClaims.claim({
+        debt: 'shop_payment',
+        debtRef,
+        transferId: id,
+        receiverPubkey: OWNER,
+        amountSats: 21,
+        sinceMs: NOW,
+        nowMs: NOW,
+      });
+    }
+    const fetchImpl = operator(
+      new Map([
+        ['spark1inv1', { status: 2, transferId: paid }],
+        ['spark1pay1', { status: 2, transferId: pushed }],
+      ]),
+    );
+    const notifyPayment = vi.fn(async () => 'queued' as const);
+    const d = deps(store, fetchImpl, { transferClaims, notifyPayment });
+    const state: SparkWorkerState = {
+      refusals: new Map(),
+      recovery: { pass: 0, after: null, dueAt: 0 },
+    };
+    await runSparkInvoiceTick(d, state);
+    await runSparkInvoiceTick(d, state);
+    expect(d.ingested).toEqual([]);
+    expect(notifyPayment).not.toHaveBeenCalled();
+    expect(await store.listOpen(new Date(0))).toHaveLength(1);
+    // The bill is not asked about again; the member invoice is until it expires.
+    expect(fetchImpl.batches).toEqual([['spark1inv1'], ['spark1pay1'], ['spark1pay1']]);
+    const memberKey = createHash('sha256').update('spark1pay1').digest('hex');
+    expect(
+      events(warn)
+        .filter((event) => event['event'] === 'spark.alert.transfer_claimed')
+        .map(({ debt, debtRef, claimedBy, claimedByRef }) => [
+          debt,
+          debtRef,
+          claimedBy,
+          claimedByRef,
+        ]),
+    ).toEqual([
+      ['zap', row(1).paymentHash, 'shop_payment', 'purchase-1'],
+      ['member_invoice', memberKey, 'shop_payment', 'purchase-2'],
+    ]);
+    expect(transferClaims.refusals).toHaveLength(2);
+  });
+
+  it('claims the transfer before the ingest, and a repeated ingest owns it', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const store = new InMemorySparkInvoiceStore();
+    await store.issue(row(1));
+    const transferClaims = new InMemorySparkTransferClaims();
+    const purchase = {
+      debt: 'shop_payment',
+      debtRef: 'purchase-1',
+      transferId: '01'.repeat(16),
+      receiverPubkey: OWNER,
+      amountSats: 21,
+      sinceMs: NOW,
+      nowMs: NOW,
+    } as const;
+    const reply = { status: 2, transferId: new Uint8Array(16).fill(1) };
+    const seen: unknown[] = [];
+    const d = deps(store, operator(new Map([['spark1inv1', reply]])), { transferClaims });
+    const { ingest } = d;
+    let fails = true;
+    d.ingest = async (event, receipt) => {
+      seen.push(await transferClaims.claim(purchase));
+      if (fails) {
+        throw new Error('db down');
+      }
+      return ingest(event, receipt);
+    };
+    await expect(runSparkInvoiceTick(d)).rejects.toThrow('db down');
+    fails = false;
+    await runSparkInvoiceTick(d);
+    const taken = { kind: 'taken', debt: 'zap', debtRef: row(1).paymentHash };
+    expect(seen).toEqual([taken, taken]);
+    expect(await store.listOpen(new Date(0))).toEqual([]);
   });
 
   it('does nothing for not found, pending, returned, mismatched, and unknown statuses', async () => {

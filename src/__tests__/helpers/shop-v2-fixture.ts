@@ -8,6 +8,7 @@ import type { ShopPayment, ShopTx } from '@/lib/shop-payment-store';
 import { ShopPaymentsV2, type ShopV2Query } from '@/lib/shop-payment-v2';
 import { handleShopProofV2 } from '@/lib/shop-proof-v2';
 import type { ShopSpark, ShopSparkLookup, ShopSparkTransfer } from '@/lib/shop-spark';
+import { claimedSparkDebts, type ShopSparkDebts } from '@/lib/shop-spark-debts';
 import {
   ACCOUNT_ID,
   PAYMENT_ID,
@@ -78,6 +79,8 @@ export interface V2Harness extends Harness {
   /** The event stream of the wallet; it is not open unless a test says so. */
   watch: Mock<ShopSpark['watch']>;
   unwatch: Mock<ShopSpark['unwatch']>;
+  /** Which debt of this api a transfer paid; as on a memory boot unless a test says so. */
+  debts: Mock<ShopSparkDebts>;
 }
 
 /** Rate limit key of the client the requests come from. */
@@ -179,15 +182,10 @@ export function v2Harness(options: { config?: boolean; orchestra?: boolean } = {
   });
   const watch = vi.fn<ShopSpark['watch']>(() => false);
   const unwatch = vi.fn<ShopSpark['unwatch']>();
-  const v2 = new ShopPaymentsV2(h.shop, {
-    readable,
-    walletRead: () => undefined,
-    find,
-    findAll,
-    watch,
-    unwatch,
-  });
-  return { ...h, v2, routes, quote, transfers, readable, find, findAll, watch, unwatch };
+  const debts = vi.fn<ShopSparkDebts>(claimedSparkDebts);
+  const spark = { readable, walletRead: () => undefined, find, findAll, watch, unwatch };
+  const v2 = new ShopPaymentsV2(h.shop, spark, debts);
+  return { ...h, v2, routes, quote, transfers, readable, find, findAll, watch, unwatch, debts };
 }
 
 /**

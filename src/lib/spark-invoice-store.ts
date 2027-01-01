@@ -253,7 +253,16 @@ export interface SparkInvoiceStore {
   pruneMember(now: Date): Promise<number>;
 }
 
-/** Idempotent DDL for `spark_invoice` and `member_spark_invoice` (matches `docs/schema/spark_invoice.sql`). */
+/** Advisory lock of the trigger migration (the ASCII bytes `MSIK`), so concurrent boots take turns. */
+const MEMBER_SPARK_KEEP_MIGRATION_LOCK = 1_297_303_883;
+
+/**
+ * Idempotent DDL for `spark_invoice` and `member_spark_invoice` (matches
+ * `docs/schema/spark_invoice.sql`). The trigger keeps a paid member invoice
+ * for two days after its expiry, whichever version of the api prunes: a shop
+ * proof of the same transfer can come until a day after its window, and the
+ * row is what the coordinator is asked about (`shop-spark-debts.ts`).
+ */
 export const SPARK_INVOICE_SCHEMA_SQL: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS spark_invoice (
   payment_hash text PRIMARY KEY,
@@ -284,6 +293,32 @@ export const SPARK_INVOICE_SCHEMA_SQL: readonly string[] = [
   ON member_spark_invoice (account_id, created_at) WHERE status = 'open'`,
   `CREATE INDEX IF NOT EXISTS member_spark_invoice_expires_idx
   ON member_spark_invoice (expires_at)`,
+  `CREATE INDEX IF NOT EXISTS spark_invoice_receiver_amount_idx
+  ON spark_invoice (receiver_pubkey, amount_sats, created_at)`,
+  `CREATE INDEX IF NOT EXISTS member_spark_invoice_receiver_amount_idx
+  ON member_spark_invoice (receiver_pubkey, amount_sats)`,
+  `DO $member_spark_invoice$
+BEGIN
+  PERFORM pg_advisory_xact_lock(${String(MEMBER_SPARK_KEEP_MIGRATION_LOCK)});
+  CREATE OR REPLACE FUNCTION keep_paid_member_spark_invoice() RETURNS trigger AS $$
+  BEGIN
+    IF (OLD.status = 'notified' OR OLD.claimed_at IS NOT NULL)
+       AND OLD.expires_at > now() - interval '2 days' THEN
+      RETURN NULL;
+    END IF;
+    RETURN OLD;
+  END
+  $$ LANGUAGE plpgsql;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgrelid = 'member_spark_invoice'::regclass
+      AND tgname = 'trg_keep_paid_member_spark_invoice'
+  ) THEN
+    CREATE TRIGGER trg_keep_paid_member_spark_invoice BEFORE DELETE ON member_spark_invoice
+      FOR EACH ROW EXECUTE FUNCTION keep_paid_member_spark_invoice();
+  END IF;
+END;
+$member_spark_invoice$`,
 ];
 
 /**
@@ -1034,7 +1069,8 @@ RETURNING invoice`,
   /**
    * Delete member invoices with `expires_at` at or before `now`, except
    * claimed rows whose `expires_at` plus {@link MEMBER_SPARK_PUSH_RETRY_MS}
-   * is after `now`.
+   * is after `now`. The table's trigger keeps a paid row for two days after
+   * its expiry; a row it keeps is not counted and is deleted by a later call.
    *
    * @param now - Current time.
    * @returns How many rows were deleted.

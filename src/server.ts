@@ -38,6 +38,7 @@ import { ShopPayments } from '@/lib/shop-payment';
 import { InMemoryShopPaymentStore } from '@/lib/shop-payment-store';
 import { ShopPaymentsV2, shopNotFound } from '@/lib/shop-payment-v2';
 import { NO_SHOP_SPARK } from '@/lib/shop-spark';
+import { claimedSparkDebts } from '@/lib/shop-spark-debts';
 import { grantContinuationRoutes } from '@/routes/grant-continuation';
 import { shopActivityRoutes } from '@/routes/shop-activity';
 import { conversationRoutes } from '@/routes/conversations';
@@ -702,7 +703,9 @@ export function createApp(deps: AppDeps = {}): Hono {
       ? {}
       : {
           shopPayments,
-          shopPaymentsV2: deps.shopPaymentsV2 ?? new ShopPaymentsV2(shopPayments, NO_SHOP_SPARK),
+          shopPaymentsV2:
+            deps.shopPaymentsV2 ??
+            new ShopPaymentsV2(shopPayments, NO_SHOP_SPARK, claimedSparkDebts),
         };
   const apiLogStore = deps.apiLogStore ?? new InMemoryApiLogStore();
   const diagnosticStore = deps.diagnosticStore ?? new InMemoryDiagnosticStore();

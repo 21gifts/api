@@ -62,6 +62,12 @@ export interface ShopSparkTransfer {
    * address. An invoice belongs to the debt it was issued for.
    */
   sparkInvoice: string | null;
+  /**
+   * What the check of the api's Spark invoices found (`shop-spark-debts.ts`):
+   * the transfer paid one of them, or an invoice the api did not issue. The
+   * viewer never sets it.
+   */
+  debt?: 'own' | 'foreign';
   /** Sats this wallet receives. */
   amountSats: number;
   /** Creation time the Spark network recorded, or `null`. */

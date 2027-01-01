@@ -46,6 +46,7 @@ import {
 import { handleShopProof } from '@/lib/shop-proof';
 import { SHOP_V2_PROOF_RETRY_SECONDS, handleShopProofV2 } from '@/lib/shop-proof-v2';
 import { NO_SHOP_SPARK } from '@/lib/shop-spark';
+import { claimedSparkDebts } from '@/lib/shop-spark-debts';
 import { normalizeSparkPubkey } from '@/lib/spark-pubkey';
 import { normalizeUsername } from '@/lib/username';
 import { normalizeUuid } from '@/lib/uuid';
@@ -699,7 +700,7 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
   if (shop === undefined) {
     return app;
   }
-  const v2 = deps.shopPaymentsV2 ?? new ShopPaymentsV2(shop, NO_SHOP_SPARK);
+  const v2 = deps.shopPaymentsV2 ?? new ShopPaymentsV2(shop, NO_SHOP_SPARK, claimedSparkDebts);
   // Registered after `/lnurlp/:username/invoice`, which keeps the literal
   // segment `invoice` (`/lnurlp/cb/invoice` stays the forward of user `cb`).
   return app

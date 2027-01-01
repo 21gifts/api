@@ -379,7 +379,7 @@ describe('runPosPaidTick with the shop payment service', () => {
   });
 
   function stubShop(): { shop: ShopPayments; chargePaid: ReturnType<typeof vi.fn> } {
-    const chargePaid = vi.fn(async () => null);
+    const chargePaid = vi.fn<(...args: unknown[]) => Promise<PosCharge | null>>(async () => null);
     return { shop: { chargePaid } as unknown as ShopPayments, chargePaid };
   }
 
@@ -398,7 +398,7 @@ describe('runPosPaidTick with the shop payment service', () => {
       shop,
     });
     expect(chargePaid).toHaveBeenCalledTimes(1);
-    expect(chargePaid).toHaveBeenCalledWith(expect.objectContaining({ id: 'c1' }), null, NOW);
+    expect(chargePaid).toHaveBeenCalledWith(expect.objectContaining({ id: 'c1' }), null, NOW, null);
     // The service owns the write: the store itself was not marked paid.
     expect((await store.listLatest(5)).find((r) => r.id === 'c1')?.status).toBe('pending');
   });
@@ -416,7 +416,49 @@ describe('runPosPaidTick with the shop payment service', () => {
       now: () => NOW,
       shop,
     });
-    expect(chargePaid).toHaveBeenCalledWith(expect.objectContaining({ id: 'c1' }), HASH_A, NOW);
+    expect(chargePaid).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'c1' }),
+      HASH_A,
+      NOW,
+      null,
+    );
+  });
+
+  it('still asks for the BOLT11 of a charge whose transfer pays another debt', async () => {
+    const store = new InMemoryPosStore();
+    await store.create(charge('c1', { sparkInvoice: 'spark1one' }));
+    await store.recordInvoice('c1', HASH_A, NOW);
+    const net = network(new Map([['spark1one', 2]]), new Map([[HASH_A, settled]]));
+    const { shop, chargePaid } = stubShop();
+    chargePaid.mockResolvedValueOnce(null).mockResolvedValueOnce(charge('c1'));
+    await runPosPaidTick({
+      store,
+      lnurlServer: LNURL,
+      operatorUrl: OPERATOR_URL,
+      fetchImpl: net.fetchImpl,
+      now: () => NOW,
+      shop,
+    });
+    expect(chargePaid.mock.calls.map((call) => call[1])).toEqual([null, HASH_A]);
+  });
+
+  it('asks nothing more for a charge its Spark invoice paid', async () => {
+    const store = new InMemoryPosStore();
+    await store.create(charge('c1', { sparkInvoice: 'spark1one' }));
+    await store.recordInvoice('c1', HASH_A, NOW);
+    const net = network(new Map([['spark1one', 2]]), new Map([[HASH_A, settled]]));
+    const { shop, chargePaid } = stubShop();
+    chargePaid.mockResolvedValue(charge('c1'));
+    await runPosPaidTick({
+      store,
+      lnurlServer: LNURL,
+      operatorUrl: OPERATOR_URL,
+      fetchImpl: net.fetchImpl,
+      now: () => NOW,
+      shop,
+    });
+    expect(chargePaid).toHaveBeenCalledTimes(1);
+    expect(net.verified).toEqual([]);
   });
 
   it('marks the charge paid through a real service over the same pos store', async () => {

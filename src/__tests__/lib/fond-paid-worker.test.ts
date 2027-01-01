@@ -5,13 +5,27 @@ import {
   InMemoryFondPayoutStore,
   type FondPayoutRow,
 } from '@/lib/fond-payout-store';
-import { runFondPaidTick, startFondPaidWorker } from '@/lib/fond-paid-worker';
+import * as worker from '@/lib/fond-paid-worker';
 import { setDiagnosticSink, type LogFields } from '@/lib/log';
 import { concatBytes, decodeProto, protoBytesField, protoVarintField } from '@/lib/protobuf';
 import { settleProvenGift, type GiftActionDeps } from '@/routes/invoices';
+import { InMemorySparkTransferClaims } from '@/lib/spark-transfer-claim';
 import { SPARK_WORKER_INTERVAL_MS } from '@/lib/spark-worker';
 
 vi.mock('@/routes/invoices', () => ({ settleProvenGift: vi.fn() }));
+
+/** The worker's collaborators; without claims of its own a test gets empty ones. */
+type WorkerDeps = Omit<worker.FondPaidWorkerDeps, 'transferClaims'> &
+  Partial<Pick<worker.FondPaidWorkerDeps, 'transferClaims'>>;
+
+const runFondPaidTick = (deps: WorkerDeps): Promise<void> =>
+  worker.runFondPaidTick({ transferClaims: new InMemorySparkTransferClaims(), ...deps });
+
+const startFondPaidWorker = (deps: WorkerDeps, intervalMs?: number): { stop: () => void } =>
+  worker.startFondPaidWorker(
+    { transferClaims: new InMemorySparkTransferClaims(), ...deps },
+    intervalMs,
+  );
 
 const NOW = Date.parse('2026-11-09T12:00:00.000Z');
 const TODAY = '2026-11-09';
@@ -199,6 +213,67 @@ describe('runFondPaidTick', () => {
     expect(mockedSettle.mock.calls[0]?.[1]).not.toHaveProperty('groupMessageId');
     expect(await store.get('row-a')).toMatchObject({ status: 'paid', claimedAt: null });
     expect(eventNames()).toContain('fond.payout.paid');
+  });
+
+  it('settles nothing for a transfer that paid a shop payment, records it once, and still takes the BOLT11', async () => {
+    const store = new InMemoryFondPayoutStore(() => NOW);
+    await invoiced(store, { sparkInvoice: SPARK });
+    const transferClaims = new InMemorySparkTransferClaims();
+    // The fake coordinator names no transfer, so the amount decides.
+    await transferClaims.claim({
+      debt: 'shop_payment',
+      debtRef: 'purchase',
+      transferId: '01'.repeat(16),
+      receiverPubkey: '02'.repeat(33),
+      amountSats: 1,
+      sinceMs: NOW,
+      nowMs: NOW,
+    });
+    const verify = new Map<string, () => Response>();
+    const deps: WorkerDeps = {
+      store,
+      lnurlServer: LNURL,
+      operatorUrl: OPERATOR_URL,
+      transferClaims,
+      fetchImpl: network(new Map([[SPARK, 2]]), verify).fetchImpl,
+      now: () => NOW,
+      fondUsername: FOND_USERNAME,
+      actions: actions(),
+    };
+    await runFondPaidTick(deps);
+    await runFondPaidTick(deps);
+    expect(mockedSettle).not.toHaveBeenCalled();
+    expect((await store.get('row-a'))?.status).toBe('invoiced');
+    expect(
+      logged.filter((entry) => entry.event === 'spark.alert.transfer_claimed'),
+    ).toMatchObject([
+      { fields: { debt: 'fond_payout', debtRef: 'row-a', claimedBy: 'shop_payment' } },
+    ]);
+    verify.set(HASH, settled);
+    await runFondPaidTick(deps);
+    expect((await store.get('row-a'))?.status).toBe('paid');
+  });
+
+  it('settles nothing while the claim cannot be stored, and settles on the next tick', async () => {
+    const store = new InMemoryFondPayoutStore(() => NOW);
+    await invoiced(store, { sparkInvoice: SPARK });
+    const transferClaims = new InMemorySparkTransferClaims();
+    vi.spyOn(transferClaims, 'claim').mockRejectedValueOnce(new Error('db down'));
+    const deps: WorkerDeps = {
+      store,
+      lnurlServer: LNURL,
+      operatorUrl: OPERATOR_URL,
+      transferClaims,
+      fetchImpl: network(new Map([[SPARK, 2]]), new Map()).fetchImpl,
+      now: () => NOW,
+      fondUsername: FOND_USERNAME,
+      actions: actions(),
+    };
+    await runFondPaidTick(deps);
+    expect(mockedSettle).not.toHaveBeenCalled();
+    expect(eventNames()).toContain('fond.proof.failed');
+    await runFondPaidTick(deps);
+    expect((await store.get('row-a'))?.status).toBe('paid');
   });
 
   it('settles when LUD-21 reports the BOLT11 payment hash settled', async () => {

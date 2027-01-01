@@ -24,6 +24,11 @@ import {
 import { InMemoryPosStore, PostgresPosStore, type PosStore } from '@/lib/pos-store';
 import { postgresTextArrayLiteral } from '@/lib/postgres-text-array';
 import { SHOP_CHANGE_CHANNEL, ShopSignal } from '@/lib/shop-signal';
+import {
+  InMemorySparkTransferClaims,
+  PostgresSparkTransferClaims,
+  type SparkTransferClaims,
+} from '@/lib/spark-transfer-claim';
 import { UUID_PATTERN } from '@/lib/uuid';
 
 /** `shop_payment.status`. */
@@ -662,6 +667,12 @@ export interface ShopTx {
   insertSecondReceipt(row: ShopSecondReceipt): Promise<boolean>;
   /** Second receipts of a payment, oldest first. */
   secondReceiptsOf(paymentId: string): Promise<ShopSecondReceipt[]>;
+
+  /**
+   * The claims on Spark transfers, in this transaction. Take a claim after
+   * every row lock, right before the sats are credited.
+   */
+  readonly sparkClaims: SparkTransferClaims;
 }
 
 /** Persistence port for shop payments. */
@@ -1079,19 +1090,36 @@ class InMemoryShopTx implements ShopTx {
   readonly claimed: string[] = [];
   /** Ids of the payments this transaction changed and of their accounts. */
   readonly changed = new Set<string>();
+  /** Takes the Spark transfer claims of this transaction back; run on rollback. */
+  readonly undoClaims: (() => void)[] = [];
+  readonly sparkClaims: SparkTransferClaims;
 
   /**
    * Bind the transaction view to the store's tables, the charge store, and
-   * the payment hash claim map.
+   * the claim maps.
    *
    * @param tables - The store's tables (shared, mutated in place).
    * @param pos - Charge store that charge calls delegate to.
    * @param claims - The in-process payment hash claim shared with `pos`.
+   * @param sparkClaims - The in-process claims on Spark transfers.
    */
-  constructor(tables: ShopTables, pos: PosStore, claims: PaymentHashClaims) {
+  constructor(
+    tables: ShopTables,
+    pos: PosStore,
+    claims: PaymentHashClaims,
+    sparkClaims: InMemorySparkTransferClaims,
+  ) {
     this.#t = tables;
     this.#pos = pos;
     this.#claims = claims;
+    this.sparkClaims = {
+      claim: async (use) => {
+        const { result, undo } = sparkClaims.claimWithUndo(use);
+        this.undoClaims.push(undo);
+        return result;
+      },
+      refuse: (use) => sparkClaims.refuse(use),
+    };
   }
 
   /** No-op: the shared in-process map is the claim, written by `insertPayment`. */
@@ -1649,7 +1677,7 @@ class InMemoryShopTx implements ShopTx {
  * Process-local {@link ShopPaymentStore} for tests and boots without a
  * database. Whole transactions run one at a time in call order; a rejected
  * callback restores every shop table to its state before the callback and
- * releases the payment hashes its inserts claimed (charge changes go to the
+ * releases the payment hashes and Spark transfers it claimed (charge changes go to the
  * given {@link PosStore} and are not undone). The payment hash claim is the
  * in-process {@link PaymentHashClaims} map it shares with an
  * `InMemoryPosStore`. Every row handed out is a caller-owned copy. Calling
@@ -1669,6 +1697,7 @@ export class InMemoryShopPaymentStore implements ShopPaymentStore {
   };
   readonly #pos: PosStore;
   readonly #claims: PaymentHashClaims;
+  readonly #sparkClaims: InMemorySparkTransferClaims;
   #tail: Promise<void> = Promise.resolve();
 
   /**
@@ -1678,9 +1707,16 @@ export class InMemoryShopPaymentStore implements ShopPaymentStore {
    * @param claims - The payment hash claim map; default the
    *   `paymentHashClaims` of `pos` when it is an `InMemoryPosStore`, else a
    *   new map.
+   * @param sparkClaims - The claims on Spark transfers, shared with the
+   *   workers that credit Spark invoices.
    */
-  constructor(pos: PosStore, claims?: PaymentHashClaims) {
+  constructor(
+    pos: PosStore,
+    claims?: PaymentHashClaims,
+    sparkClaims: InMemorySparkTransferClaims = new InMemorySparkTransferClaims(),
+  ) {
     this.#pos = pos;
+    this.#sparkClaims = sparkClaims;
     this.#claims =
       claims ?? (pos instanceof InMemoryPosStore ? pos.paymentHashClaims : new PaymentHashClaims());
   }
@@ -1710,7 +1746,7 @@ export class InMemoryShopPaymentStore implements ShopPaymentStore {
    */
   async #run<T>(run: (tx: ShopTx) => Promise<T>): Promise<T> {
     const snapshot = structuredClone(this.#tables);
-    const tx = new InMemoryShopTx(this.#tables, this.#pos, this.#claims);
+    const tx = new InMemoryShopTx(this.#tables, this.#pos, this.#claims, this.#sparkClaims);
     try {
       const result = await run(tx);
       this.signal.raise(tx.changed);
@@ -1727,6 +1763,7 @@ export class InMemoryShopPaymentStore implements ShopPaymentStore {
       for (const paymentHash of tx.claimed) {
         this.#claims.release(paymentHash, 'shop');
       }
+      tx.undoClaims.forEach((undo) => undo());
       throw error;
     }
   }
@@ -2220,6 +2257,7 @@ class PostgresShopTx implements ShopTx {
   readonly #pos: PostgresPosStore;
   /** Ids of the payments this transaction changed and of their accounts. */
   readonly changed = new Set<string>();
+  readonly sparkClaims: SparkTransferClaims;
 
   /**
    * Bind the statements to one reserved transaction connection, with a
@@ -2229,6 +2267,7 @@ class PostgresShopTx implements ShopTx {
    */
   constructor(tx: MergeTx) {
     this.#tx = tx;
+    this.sparkClaims = PostgresSparkTransferClaims.within(tx);
     this.#pos = new PostgresPosStore({
       query: (text, params) => tx.query(text, params),
       execute: async (text, params) => {

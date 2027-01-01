@@ -25,6 +25,7 @@ import { RecordingPublisher } from '@/lib/nostr/publish';
 import { RecordingQuerier } from '@/lib/nostr/query';
 import { ingestZapReceipt, settleInvoiceManually } from '@/lib/nostr/zap-index';
 import { concatBytes, decodeProto, protoBytesField, protoVarintField } from '@/lib/protobuf';
+import { InMemorySparkTransferClaims } from '@/lib/spark-transfer-claim';
 import { runSparkInvoiceTick } from '@/lib/spark-worker';
 import { createApp } from '@/server';
 import { PINNED, replacePinnedWallet } from '@/__tests__/helpers/recovery';
@@ -5706,6 +5707,7 @@ describe('repayment from the in-app wallet', () => {
             workerReceipt,
           ),
         claims: messages,
+        transferClaims: new InMemorySparkTransferClaims(),
         notifyPayment: async () => 'queued',
         now: () => clock.now,
       });
