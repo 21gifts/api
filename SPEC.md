@@ -1389,8 +1389,10 @@ them a till charge still opens a shop payment, which offers Lightning only
 `stablecoin_unavailable`.
 Rows live in `shop_payment`, `shop_quote`, `shop_offer`, `shop_proof`,
 `shop_proof_lookup`, `shop_spark_proof`, and `shop_second_receipt`
-(`docs/schema/shop_payment.sql`) when `DATABASE_URL` is set, and in memory
-otherwise.
+(`docs/schema/shop_payment.sql`), and the claim on a Spark transfer in
+`spark_transfer_claim` and `spark_transfer_refusal`
+(`docs/schema/spark_transfer_claim.sql`), when `DATABASE_URL` is set, and in
+memory otherwise.
 
 **Methods.** `Ethereum` (1), `Arbitrum` (42161), `Optimism` (10),
 `Polygon` (137), `Base` (8453), and `BinanceSmartChain` (56), each with
@@ -1678,6 +1680,14 @@ exactly one of `tx`, `hex`, and `userOp`. **Response** `200`
 the transfers of the shop's wallet, and an accepted one pays the payment.
 A transfer that paid a Spark invoice is `PROOF_REJECTED`, because that
 invoice settles what it was issued for; the details name the plain address.
+Before a final transfer is accepted, the Spark coordinator is asked which
+transfer paid the api's own Spark invoices over the same sats to that wallet
+(only when there are any), and the transfer is claimed in
+`spark_transfer_claim`, which every crediting of a Spark transfer shares: a
+transfer that paid another debt is `PROOF_REJECTED`, and one the coordinator
+cannot place yet is `PROOF_PENDING`. A transfer with a Spark invoice the api
+did not issue is refused too and logs `shop.alert.spark_unassigned`
+([One transfer, one debt](docs/shop-stablecoin-payment.md#one-transfer-one-debt)).
 A second payment of a payment that is already paid is `PROOF_REJECTED`, and
 sats that reached the shop are recorded in `shop_second_receipt`. After the
 proof window (15 minutes after `expiryDate`) every proof is `QUOTE_EXPIRED`,
@@ -2066,7 +2076,9 @@ timer and are defects against the
 - **Spark:** with free in-app payments on, the Spark invoice stored for a
   charge (`POST /pay/:username/invoice`) is queried through
   `query_spark_invoices` on the Spark coordinator. `FINALIZED` marks the
-  charge paid.
+  charge paid, unless its transfer already paid another debt: then
+  `spark.alert.transfer_claimed` is logged once and the charge stays open for
+  its BOLT11.
 - **Lightning:** every BOLT11 the api hands out for the shop at exactly the
   charge amount while the charge is pending (the forwarded
   `GET /lnurlp/:username/invoice` and `POST /pay/:username/invoice`) is
@@ -7745,7 +7757,9 @@ failure or an amount mismatch → **502**
 the Spark coordinator for Spark invoices and the LNURL server's LUD-21
 `/verify` otherwise, then settles each row once and marks it `paid`
 (`fond.payout.paid`); a failure returns it to `invoiced`
-(`fond.proof.failed`). The worker finds the payment by timer, every 2 s,
+(`fond.proof.failed`). A row whose Spark transfer already paid another debt
+is not settled by it (`spark.alert.transfer_claimed`, once) and stays open for
+its BOLT11. The worker finds the payment by timer, every 2 s,
 which is a defect against the
 [hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
 Settlement inserts one outbound `gift` row (amount
@@ -10698,7 +10712,12 @@ coordinator in batches of up to 100
 (`POST <SPARK_OPERATOR_URL>/spark.SparkService/query_spark_invoices`, gRPC-web,
 no authentication). Only `FINALIZED` settles; not found, pending, returned,
 mismatched, and unknown-status invoices stay open. For a
-finalized invoice it builds a kind 9735 receipt for the zap invoice: tags
+finalized invoice it first claims the paying transfer in
+`spark_transfer_claim`, committed before anything is credited. A transfer that
+already paid another debt (a purchase) credits nothing: the row stays open,
+`spark_transfer_refusal` keeps the refusal, `spark.alert.transfer_claimed` is
+logged once, and the process does not try the row again. Else it builds a kind
+9735 receipt for the zap invoice: tags
 `p`, `P` (zap request pubkey), `e`, `bolt11` (`pr`), `description` (the exact
 zap request string sent to the LNURL server), no `preimage`, empty content,
 and `created_at` taken from the zap request so a retry yields the same receipt
@@ -10800,7 +10819,12 @@ call logs `payment_received.failed` and moves the row back to `open` with its
 `claimed_at` kept, so the next tick retries it; a failed move back logs
 `payment_received.release_failed`, and the row is retried once its claim is
 60 seconds old. A row whose push never succeeded within 60 minutes after
-`expires_at` is deleted without a push. An unpaid invoice is never pushed for.
+`expires_at` is not pushed for any more. An unpaid invoice is never pushed for.
+On Postgres the trigger `trg_keep_paid_member_spark_invoice` keeps a paid row
+(`notified`, or with a `claimed_at`) until 2 days after `expires_at`, so a
+Spark proof of a purchase still finds the debt its transfer paid. Before the
+push the worker claims the transfer like for a zap invoice; a transfer that
+already paid a purchase gets no push (`spark.alert.transfer_claimed`, once).
 A boot with `DATABASE_URL` whose Spark invoice worker is off (free in-app
 payments or the LNURL server not configured) still deletes the member
 invoices the worker would delete: once at boot and then every hour,

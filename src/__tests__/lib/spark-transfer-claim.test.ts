@@ -214,9 +214,9 @@ describe('PostgresSparkTransferClaims', () => {
 
   it('reads again when another container stored the transfer first', async () => {
     const { db, calls } = database([], [], [], [held]);
-    expect(await PostgresSparkTransferClaims.within({ query: txOf(db) }).claim(use())).toMatchObject(
-      { kind: 'taken', debtRef: 'purchase-1' },
-    );
+    expect(
+      await PostgresSparkTransferClaims.within({ query: txOf(db) }).claim(use()),
+    ).toMatchObject({ kind: 'taken', debtRef: 'purchase-1' });
     expect(calls).toHaveLength(4);
   });
 

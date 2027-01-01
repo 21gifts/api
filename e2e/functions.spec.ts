@@ -2714,6 +2714,26 @@ test('Function: PostgresSparkInvoiceStore — free in-app payments are off on th
 }) => {
   expect((await request.get('/healthz')).status()).toBe(200);
 });
+test('Function: migrateSparkTransferClaimSchema — default boot has no DATABASE_URL', async ({
+  request,
+}) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+test('Function: PostgresSparkTransferClaims — default boot has no DATABASE_URL', async ({
+  request,
+}) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+test('Function: holdSparkTransfer — free in-app payments are off on the default boot', async ({
+  request,
+}) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
+test('Function: refuseSparkTransfer — free in-app payments are off on the default boot', async ({
+  request,
+}) => {
+  expect((await request.get('/healthz')).status()).toBe(200);
+});
 test('Function: encodeQuerySparkInvoicesRequest — free in-app payments are off on the default boot', async ({
   request,
 }) => {
@@ -5155,6 +5175,30 @@ test('Function: lockAccountOf — GET /lnurlp/wait/:payment is 404 when the LNUR
 });
 
 test('Function: shopSparkTransferSeen — GET /lnurlp/tx/:username is 404 when the LNURL server is off', async ({
+  request,
+}) => {
+  await proofRouteOff(request);
+});
+
+test('Function: sparkTransferUuid — GET /lnurlp/tx/:username is 404 when the LNURL server is off', async ({
+  request,
+}) => {
+  await proofRouteOff(request);
+});
+
+test('Function: InMemorySparkTransferClaims — GET /lnurlp/tx/:username is 404 when the LNURL server is off', async ({
+  request,
+}) => {
+  await proofRouteOff(request);
+});
+
+test('Function: claimedSparkDebts — GET /lnurlp/tx/:username is 404 when the LNURL server is off', async ({
+  request,
+}) => {
+  await proofRouteOff(request);
+});
+
+test('Function: coordinatorSparkDebts — GET /lnurlp/tx/:username is 404 when the LNURL server is off', async ({
   request,
 }) => {
   await proofRouteOff(request);

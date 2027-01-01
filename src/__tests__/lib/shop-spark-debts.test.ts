@@ -157,7 +157,11 @@ describe('coordinatorSparkDebts', () => {
     ['being paid by the transfer', { a: { status: 1, transferId: TRANSFER } }, 'debt'],
     ['paid by a transfer without a name', { a: { status: 2 } }, 'debt'],
     ['paid by another transfer', { a: { status: 2, transferId: OTHER } }, 'none'],
-    ['not paid, returned, or mismatched', { a: { status: 0 }, b: { status: 4 }, c: { status: 5 } }, 'none'],
+    [
+      'not paid, returned, or mismatched',
+      { a: { status: 0 }, b: { status: 4 }, c: { status: 5 } },
+      'none',
+    ],
     ['being paid by a transfer without a name', { a: { status: 1 } }, 'undecided'],
     ['in a state this version does not know', { a: { status: 9 } }, 'undecided'],
     ['left out of the answer', { a: { status: 0 }, b: 'missing' }, 'undecided'],

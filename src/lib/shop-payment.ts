@@ -3462,10 +3462,7 @@ export class ShopPayments {
       const before = await tx.lockCharge(charge.id);
       const found = await tx.paymentForCharge(charge.id);
       const payment = found === null ? null : await tx.lockPayment(found.id);
-      if (
-        settled === null &&
-        !(await holdChargeTransfer(tx, charge, payment, transferId, nowMs))
-      ) {
+      if (settled === null && !(await holdChargeTransfer(tx, charge, payment, transferId, nowMs))) {
         return null;
       }
       const paid = await tx.markChargePaid(charge.id, nowMs);

@@ -244,14 +244,31 @@ describe('runFondPaidTick', () => {
     await runFondPaidTick(deps);
     expect(mockedSettle).not.toHaveBeenCalled();
     expect((await store.get('row-a'))?.status).toBe('invoiced');
-    expect(
-      logged.filter((entry) => entry.event === 'spark.alert.transfer_claimed'),
-    ).toMatchObject([
+    expect(logged.filter((entry) => entry.event === 'spark.alert.transfer_claimed')).toMatchObject([
       { fields: { debt: 'fond_payout', debtRef: 'row-a', claimedBy: 'shop_payment' } },
     ]);
     verify.set(HASH, settled);
     await runFondPaidTick(deps);
     expect((await store.get('row-a'))?.status).toBe('paid');
+  });
+
+  it('settles nothing for a paid Spark invoice whose row stores no amount', async () => {
+    const store = new InMemoryFondPayoutStore(() => NOW);
+    const row = await invoiced(store, { sparkInvoice: SPARK });
+    const broken = { ...row, amountMsat: null };
+    vi.spyOn(store, 'listOpen').mockResolvedValueOnce([broken]).mockResolvedValueOnce([]);
+    vi.spyOn(store, 'claimSettlement').mockResolvedValueOnce(broken);
+    await runFondPaidTick({
+      store,
+      lnurlServer: LNURL,
+      operatorUrl: OPERATOR_URL,
+      fetchImpl: network(new Map([[SPARK, 2]]), new Map()).fetchImpl,
+      now: () => NOW,
+      fondUsername: FOND_USERNAME,
+      actions: actions(),
+    });
+    expect(mockedSettle).not.toHaveBeenCalled();
+    expect(eventNames()).toContain('fond.proof.failed');
   });
 
   it('settles nothing while the claim cannot be stored, and settles on the next tick', async () => {

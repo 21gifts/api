@@ -1777,8 +1777,9 @@ an unknown one included, is still settling.
 to this wallet that paid no Spark invoice, its sats equal the payment's
 exactly, it was created while any Spark details of this payment were valid
 (from their issue to before their `expiryDate`, without a tolerance), and no
-other quote or payment holds its ID. A transfer with a Spark invoice belongs
-to what that invoice was issued for ([One transfer, one
+other quote, payment, or debt holds its ID. A transfer with a Spark invoice
+belongs to what that invoice was issued for, whether the viewer or the
+coordinator names the invoice ([One transfer, one
 debt](#one-transfer-one-debt)); it is refused with `used`.
 
 | What the read found                                         | Answer                                          | `shop_spark_proof.status`                               |
@@ -1786,6 +1787,7 @@ debt](#one-transfer-one-debt)); it is refused with `used`.
 | No transfer with that ID, or the viewer failed              | `PROOF_PENDING`                                 | `reported`                                              |
 | Settling, and it obeys the rules                            | `PROOF_PENDING`; other details are held back    | `settling`                                              |
 | Settling, and it breaks a rule                              | `PROOF_PENDING`                                 | `reported`                                              |
+| Final, and the coordinator cannot say what it paid          | `PROOF_PENDING`; other details are held back    | `settling`                                              |
 | Final, and it obeys the rules                               | **200** with the transfer ID                    | `accepted`                                              |
 | Final, and it breaks a rule                                 | `PROOF_REJECTED`                                | `rejected` with `amount`, `time`, `mismatch`, or `used` |
 | Expired or returned                                         | `PROOF_REJECTED`                                | `rejected` with `returned`                              |
@@ -1977,6 +1979,8 @@ records each one once in `shop_second_receipt`, logs
 | A signed `hex` transaction for a payment paid another way   | v2 `PROOF_REJECTED`, v1 **400** `Payment was not accepted`; it is never broadcast.                                                        |
 | One Spark transfer reported for two quotes or payments      | The first accepted one holds it; the other is `PROOF_REJECTED` (`used`).                                                                  |
 | A Spark transfer that paid a Spark invoice                  | `PROOF_REJECTED` (`used`), whether the invoice's own debt was credited before or after.                                                   |
+| A Spark transfer two debts reach for at the same time       | One claim wins ([One transfer, one debt](#one-transfer-one-debt)). The other debt is not credited and is recorded.                        |
+| A Spark transfer with an invoice the api did not issue      | `PROOF_REJECTED` (`used`), and `shop.alert.spark_unassigned` is logged. The sats stay in the shop's wallet.                               |
 | A payment on a replaced, cancelled, or superseded payment   | It becomes `paid`, as in v1. A cancelled charge stays cancelled and logs `shop.alert.cancelled_settled`.                                  |
 | A Spark transfer for a closed payment                       | **200**; the payment stays closed, the accepted proof is the record, and `shop.alert.late_deposit` is logged.                             |
 | Orchestra refunds to `SHOP_REFUND_ADDRESS`                  | `PROOF_REJECTED`; an accepted payment ends with `orchestra_refunded`.                                                                     |
@@ -1990,33 +1994,115 @@ or as a second receipt.
 
 The shop's wallet also receives repayments, gifts, and member payments. A
 transfer that settled one of them must not pay a purchase of the same sats
-too. The Spark proof therefore looks only at facts of the transfer itself:
-its type and the Spark invoice it paid, which the payer's wallet sends with
-the start of the transfer (`start_transfer_v2`). The api asks no other table whether
-the other debt was credited, so the answer is the same in either order, in
-two transactions at once, in two containers, and after a restart. No shared
-claim in the database is needed for it.
+too. Three checks stand before a Spark proof is accepted. Each one alone
+refuses the transfer with `used`.
 
-An honest payer is never refused by this rule. The details name the plain
+1. **The invoice the viewer returns.** A transfer that names a Spark invoice
+   belongs to that invoice. This check rests on the operator returning the
+   field, which no test can prove, and a missing field reads like a plain
+   transfer. So it is never the only one.
+2. **The coordinator.** Before a final transfer over the price is accepted,
+   the api asks the coordinator which transfer paid the api's own Spark
+   invoices over the same sats to the same wallet (`shop-spark-debts.ts`).
+   The coordinator's answer is also the only evidence on which such an
+   invoice is ever credited. Without such an invoice nobody is asked. While
+   an answer is missing, or names an invoice as paid or being paid without
+   saying by which transfer, nothing is accepted: in the first case and for
+   one being paid the proof stays `PROOF_PENDING`, for one paid it is
+   refused. Only a proof request or a read it caused asks; no scan does, and
+   nothing polls.
+3. **The claim.** `spark_transfer_claim` holds every transfer ID once, for
+   the one debt it paid (`spark-transfer-claim.ts`). Every place that credits
+   a Spark transfer claims it first and credits nothing when another debt
+   holds it. The unique index decides between two containers, and rows are
+   never deleted, so the decision outlives a restart. The debt that holds a
+   transfer may claim it again, so an interrupted credit is completed.
+
+**When the claim is taken.** The Spark proof and the till charge claim in the
+transaction that credits them. Lock order: account, charge, payment, then the
+claim, which locks its amount (`pg_advisory_xact_lock`) and inserts. A rolled
+back credit takes its claim along. A gift, a repayment, and a Fond payout are
+credited in several transactions, and a member invoice only sends a push; their
+claim is committed immediately before. That is safe in both directions: a
+purchase cannot take the transfer between claim and credit, and when the
+credit fails, the same debt finds its own claim and goes on. It also stays
+true if the credit never comes, because the coordinator said that the
+transfer paid this invoice.
+
+**A transfer without a name.** The coordinator can report an invoice as paid
+and leave the transfer ID out. Such a debt claims without an ID. A purchase
+over the same sats to the same wallet is then refused when its transfer was
+created, less 10 minutes for clock differences, before that claim, and the
+other way round the debt is refused when a purchase claimed since its invoice
+was issued. This can refuse an honest payment; its sats are in the shop's
+wallet and its rejected proof is the record. A Fond payout, and a till charge
+without a v2 payment, store no wallet key, so for them any wallet counts.
+
+**The debt that loses** is not credited and not lost silently. Its row in
+`spark_transfer_refusal` is written once, and `spark.alert.transfer_claimed`
+names both debts. Then:
+
+- a gift or repayment gets no receipt, and its bill stays open and can still
+  be paid over Lightning;
+- a till charge and a Fond payout stay open for their BOLT11; a charge whose
+  own purchase used the transfer is paid by that purchase and nothing is
+  logged;
+- a member invoice gets no push;
+- a purchase answers `PROOF_REJECTED`, and its `shop_spark_proof` row is the
+  record.
+
+**Earlier rows and containers.** A container of the earlier version claims
+nothing. Two things keep the gap closed while it runs, and for what it
+credited:
+
+- The coordinator check needs no claim: it finds a debt whether it was
+  credited already, is about to be, or never will be. The invoices of bills,
+  charges, and payouts are never deleted. A paid member invoice was deleted
+  at its expiry; the trigger `trg_keep_paid_member_spark_invoice` now keeps it
+  two days longer, also against the earlier container. That is longer than a
+  proof can take: 15 minutes after the details, and 24 hours more while the
+  transfer settles.
+- A transfer credited before this version is older than every v2 detail,
+  because v2 details come with the same version; it is refused with `time`.
+
+What is left: when a v2 proof was accepted, the earlier container does not see
+its claim. It would still credit an invoice that the coordinator reports as
+paid by that transfer only after it told the new container the opposite a
+moment before. Nothing in the coordinator's source moves a transfer to an
+invoice afterwards, and the two containers overlap for seconds.
+
+**An invoice the api did not issue.** A wallet may attach a Spark invoice of
+its own to a transfer, for example for a note. Such a transfer is refused
+too. The text demands a refusal for a transfer "assigned to another quote",
+and an unknown invoice to the shop's wallet may be a debt the api knows
+nothing of. The sats are in the shop's wallet, so the refusal leaves three
+traces: the rejected proof, the transfer in the till's list of receipts
+(`GET /pos`), which leaves out only what paid a charge, and
+`shop.alert.spark_unassigned`. The shop returns the sats or serves the
+customer.
+
+What is proved for a payer who follows the details: they name the plain
 address (`spark:<address>?amount=<BTC>`), and `transfer` of
 `@buildonspark/spark-sdk` 0.15.0 sends no invoice with a transfer to such an
 address; it refuses an address that carries one and names
-`fulfillSparkInvoice` for it.
+`fulfillSparkInvoice` for it. What other wallets attach is not proved.
 
-| What is credited                                                    | By which evidence                                             | Why the same transfer pays no purchase                                                 | Why it is credited once itself                                                                    |
-| ------------------------------------------------------------------- | ------------------------------------------------------------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| Gift, zap, and loan repayment over Spark (`spark-worker.ts`)        | The coordinator reports the issued Spark invoice as finalized | It carries that invoice                                                                | One `nostr_zap_payment` claim per payment hash                                                    |
-| Member invoice of `POST /pay/:username/invoice` (`spark-worker.ts`) | As above; the api sends a push and stores no debt             | It carries that invoice                                                                | One claim per invoice (`claimMemberNotified`)                                                     |
-| Till charge over its Spark invoice (`pos-paid-worker.ts`)           | As above                                                      | It carries that invoice                                                                | `markChargePaid` changes a pending or expired charge only                                         |
-| Fond payout over Spark (`fond-paid-worker.ts`)                      | As above                                                      | It carries that invoice                                                                | `claimSettlement` moves an invoiced row once                                                      |
-| Till charge or Fond payout over Lightning                           | The LNURL server reports the payment hash as settled (LUD-21) | Lightning arrives as `preimage_swap`, not as a plain transfer: `mismatch`              | As above                                                                                          |
-| The shop payment's own BOLT11 (`settleNotice`, `applySettlement`)   | The LNURL server's signed notice or its settlement read       | As above                                                                               | The locks of `lockPaymentAndCharge`; a second receipt is one row per payment, kind, and reference |
-| Gift or repayment by a kind 9735 receipt (`zap-index.ts`)           | A receipt for the payment hash of an issued BOLT11            | As above, or it carries the invoice when the api wrote the receipt for a Spark payment | One `nostr_zap_payment` claim per payment hash                                                    |
-| Another purchase by a Spark proof                                   | The transfer ID                                               | `shop_spark_proof_transfer_idx` holds an ID once over all quotes and payments: `used`  | The same index                                                                                    |
+| What is credited                                                    | By which evidence                                             | Claim (`spark_transfer_claim.debt`)                                           | Why it is credited once itself                                                                    |
+| ------------------------------------------------------------------- | ------------------------------------------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| Purchase by a Spark proof (`shop-proof-v2.ts`)                      | The transfer ID, read from the shop's wallet                  | `shop_payment`, in the same transaction                                       | `shop_spark_proof_transfer_idx` holds an ID once over all quotes and payments: `used`             |
+| Till charge over its Spark invoice (`pos-paid-worker.ts`)           | The coordinator reports the issued Spark invoice as finalized | `pos_charge`, in the same transaction                                         | `markChargePaid` changes a pending or expired charge only                                         |
+| Gift, zap, and loan repayment over Spark (`spark-worker.ts`)        | As above                                                      | `zap`, committed before the receipt is ingested                               | One `nostr_zap_payment` claim per payment hash                                                    |
+| Member invoice of `POST /pay/:username/invoice` (`spark-worker.ts`) | As above; the api sends a push and stores no debt             | `member_invoice`, committed before the push                                   | One claim per invoice (`claimMemberNotified`)                                                     |
+| Fond payout over Spark (`fond-paid-worker.ts`)                      | As above                                                      | `fond_payout`, committed before the settlement                                | `claimSettlement` moves an invoiced row once                                                      |
+| Till charge or Fond payout over Lightning                           | The LNURL server reports the payment hash as settled (LUD-21) | None: Lightning arrives as `preimage_swap`, which a proof refuses             | As above                                                                                          |
+| The shop payment's own BOLT11 (`settleNotice`, `applySettlement`)   | The LNURL server's signed notice or its settlement read       | None, as above                                                                | The locks of `lockPaymentAndCharge`; a second receipt is one row per payment, kind, and reference |
+| Gift or repayment by a kind 9735 receipt (`zap-index.ts`)           | A receipt for the payment hash of an issued BOLT11            | None for Lightning, as above; `zap` when the api wrote it for a Spark payment | One `nostr_zap_payment` claim per payment hash                                                    |
 
 An operator can also settle a forum invoice by hand
 (`POST /debug/invoices/settle`). That credits what a person decided and names
-no transfer, so the api cannot compare it with a Spark proof.
+no transfer, so it takes no claim. When a Spark transfer paid that bill, its
+invoice is still stored, and the coordinator check refuses the transfer for a
+purchase.
 
 The wallet history, the till's list of receipts, and the daily shop minimum
 read the same transfers, but they settle no debt.
@@ -2056,7 +2142,8 @@ The draft leaves these points open. The api reads them as follows.
 - A transfer that paid a Spark invoice counts as one assigned to another
   payment, also before that payment was credited. The refusal is final: the
   text lets the wallet report the transfer once more under new details, and
-  the same rule refuses it there.
+  the same rule refuses it there. This holds for an invoice the api did not
+  issue, too: the api cannot tell which debt stands behind it.
 - A Spark transfer to another address is invisible to the viewer. It stays
   `PROOF_PENDING` and then becomes `QUOTE_EXPIRED`; it is never called a
   wrong address.
@@ -2075,7 +2162,11 @@ every write except an UPDATE that changes only `next_settle_at` or
 `v2_quote_key` is a secret: `db_change_redact` stores only its hash, and
 `GET /debug/db` shows `redacted`.
 
-OpenCryptoPay v2 only adds columns, indexes, and two tables. During a
+OpenCryptoPay v2 only adds columns, indexes, two tables of its own, and the
+two tables of the [claim on a Spark transfer](#one-transfer-one-debt) in
+`docs/schema/spark_transfer_claim.sql` (`migrateSparkTransferClaimSchema`),
+with the trigger that keeps a paid `member_spark_invoice` row for two days
+(`docs/schema/spark_invoice.sql`). During a
 deploy the earlier container goes on working on the new schema: it inserts
 payments and quotes without the new columns, which are nullable or have a
 default. For the seconds of the overlap it can read a row of issued v2
@@ -2551,7 +2642,8 @@ api never logs a key, an RPC URL, raw `hex`, or a BOLT11.
   (with its `reason`), `shop.spark.unseen`, `shop.spark.read_failed`,
   `shop.spark.watch_failed` (the event stream of a wallet broke; `denied`
   when the operator refused the viewer), `shop.spark.watch_refused` (a report
-  nobody has seen got no event stream)
+  nobody has seen got no event stream), `shop.spark.debt_query_failed` (the
+  coordinator did not answer which transfer paid an invoice; the proof waits)
 - `shop.defect.notice_missed` (a settlement read paid a payment whose notice
   did not come), `shop.defect.spark_proof_missed` (a periodic read decided
   a Spark transfer that an event should have decided), and
@@ -2567,11 +2659,16 @@ api never logs a key, an RPC URL, raw `hex`, or a BOLT11.
   `shop.alert.description_hash` (an invoice does not commit to the served
   metadata), `shop.alert.second_payment` (one row of `shop_second_receipt`
   was written), `shop.alert.spark_unresolved` (a seen Spark transfer still
-  settles 24 h after its proof window), `shop.alert.spark_unreadable` (a
+  settles 24 h after its proof window), `shop.alert.spark_unassigned` (a
+  refused transfer names a Spark invoice the api did not issue, so its sats
+  are in the shop's wallet for no known debt), `shop.alert.spark_unreadable` (a
   wallet that had data reads empty, so its viewer grant ended),
   `shop.alert.closed_settled`, and
   `shop.alert.accepted_long` (a payment `accepted` for more than one
   hour)
+- `spark.alert.transfer_claimed` (a debt was not credited because another one
+  holds its transfer; with `debt`, `debtRef`, `claimedBy`, and `claimedByRef`
+  instead of `paymentId`)
 
 The operator alerts on `shop.alert.*` and reads the seven tables through
 `GET /debug/db`, as for other tables. `POST /debug/shop-proofs/:id/retry`
@@ -2632,12 +2729,14 @@ OpenCryptoPay v2 adds:
 
 - `src/lib/shop-payment-v2.ts` (scan, callback, simplified flow, status, and
   error body), `src/lib/shop-proof-v2.ts` (proof), `src/lib/shop-spark.ts`
-  (the Spark transfer read), and `src/lib/shop-signal.ts` (the signal of
-  changes);
+  (the Spark transfer read), `src/lib/shop-signal.ts` (the signal of
+  changes), `src/lib/spark-transfer-claim.ts` (the claim on a Spark transfer),
+  and `src/lib/shop-spark-debts.ts` (the coordinator check);
 - the route `GET /lnurlp/status/:payment`, and the v2 cases of
   `GET /.well-known/lnurlp/:username`, `GET /lnurlp/cb/:username`, and
   `GET /lnurlp/tx/:username`;
-- the tables `shop_spark_proof` and `shop_second_receipt`, and the v2
+- the tables `shop_spark_proof`, `shop_second_receipt`,
+  `spark_transfer_claim`, and `spark_transfer_refusal`, and the v2
   columns of `shop_payment` and `shop_quote`;
 - the settlement in `POST /webhooks/lnurl`, and the transfer event of the
   wallet transfer worker.
@@ -2780,6 +2879,9 @@ amount it held before the payment.
     of a purchase of the same sats, it is `PROOF_REJECTED` with `used`, and
     the purchase stays open. A Lightning payment to the wallet comes back as
     `preimage_swap`.
+20. The coordinator names the transfer that paid a Spark invoice, and it is
+    the ID the viewer returns. An invoice nobody paid is answered as not
+    found, so that a purchase over the same sats is not held back.
 
 ## Unchanged
 

@@ -71,7 +71,10 @@ import { SHOP_CHANGE_CHANNEL, type ShopSignal } from './lib/shop-signal';
 import { NO_SHOP_SPARK, viewerShopSpark, type ShopSpark } from './lib/shop-spark';
 import { claimedSparkDebts, coordinatorSparkDebts } from './lib/shop-spark-debts';
 import { InMemorySparkInvoiceStore } from './lib/spark-invoice-store';
-import { InMemorySparkTransferClaims, PostgresSparkTransferClaims } from './lib/spark-transfer-claim';
+import {
+  InMemorySparkTransferClaims,
+  PostgresSparkTransferClaims,
+} from './lib/spark-transfer-claim';
 import { startMemberSparkInvoicePrune, startSparkInvoiceWorker } from './lib/spark-worker';
 import { startPosPaidWorker } from './lib/pos-paid-worker';
 import { startFondPaidWorker } from './lib/fond-paid-worker';

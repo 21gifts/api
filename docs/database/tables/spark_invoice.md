@@ -21,11 +21,12 @@ Source: [src/lib/spark-invoice-store.ts](../../../src/lib/spark-invoice-store.ts
 
 ## Indexes
 
-| Columns        | Unique | Where                     | Definition                                                                                                                   |
-| -------------- | ------ | ------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| `created_at`   | No     | `(status = 'open'::text)` | `CREATE INDEX spark_invoice_open_created_idx ON public.spark_invoice USING btree (created_at) WHERE (status = 'open'::text)` |
-| `invoice`      | Yes    | –                         | `CREATE UNIQUE INDEX spark_invoice_invoice_key ON public.spark_invoice USING btree (invoice)`                                |
-| `payment_hash` | Yes    | –                         | `CREATE UNIQUE INDEX spark_invoice_pkey ON public.spark_invoice USING btree (payment_hash)`                                  |
+| Columns                                        | Unique | Where                     | Definition                                                                                                                      |
+| ---------------------------------------------- | ------ | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `created_at`                                   | No     | `(status = 'open'::text)` | `CREATE INDEX spark_invoice_open_created_idx ON public.spark_invoice USING btree (created_at) WHERE (status = 'open'::text)`    |
+| `invoice`                                      | Yes    | –                         | `CREATE UNIQUE INDEX spark_invoice_invoice_key ON public.spark_invoice USING btree (invoice)`                                   |
+| `payment_hash`                                 | Yes    | –                         | `CREATE UNIQUE INDEX spark_invoice_pkey ON public.spark_invoice USING btree (payment_hash)`                                     |
+| `receiver_pubkey`, `amount_sats`, `created_at` | No     | –                         | `CREATE INDEX spark_invoice_receiver_amount_idx ON public.spark_invoice USING btree (receiver_pubkey, amount_sats, created_at)` |
 
 ## Referenced by
 
