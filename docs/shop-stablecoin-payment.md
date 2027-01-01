@@ -1815,7 +1815,9 @@ the transfer. When the shop grants the viewer again before the proof window
 ends, the next read decides the reported transfer. Otherwise the payment
 ends, `shop.spark.unseen` is logged, and the sats are in the shop's wallet,
 whose own app shows them. A read that fails is no evidence either way: the
-last data counts until it is 10 minutes old.
+last data counts until it is 10 minutes old. When the last read of a reported
+transfer failed, `shop.alert.spark_unread` is logged instead: nobody knows
+whether the sats arrived, so a person compares the named proof with the wallet.
 
 **Which status is final.** `@buildonspark/spark-sdk` 0.15.0 lists in
 `src/services/transfer.ts`, as `SENDER_PENDING_STATUSES`, the statuses in
@@ -1971,6 +1973,25 @@ while a transfer settles gets `TEMPORARILY_UNAVAILABLE` with `retryAfter` 5:
 - While the Spark operator does not answer. The read runs on for up to 5 s, and
   every later request starts the next one.
 
+**What such a hold costs the sender.** Nobody can hold the other details back
+for free, so the hold needs no shorter limit; letting another payer pay beside a
+transfer that still arrives would be the worse fault.
+
+- Only a transfer over the exact price, to this shop, and created while the
+  details were valid holds them back. An invented ID, another amount, and an
+  older transfer do not.
+- The operator takes the sender's sats for it at once: it accepts only leaves
+  that are available and sets them to `TRANSFER_LOCKED` in the same step
+  (`leafAvailableStatus` and `lockLeaves` in
+  `spark/so/handler/base_transfer_handler.go`). They come free only when the
+  transfer is returned, and then the next request finds that and hands out
+  details again. The sender cannot cancel it earlier.
+- One transfer holds one payment (`shop_spark_proof_transfer_idx`), and a later
+  payment refuses it with `time`. Every further hold therefore locks the full
+  price again.
+- The hold ends with the payment's window at the latest. The till can open a new
+  charge before that, and the new payment has no hold.
+
 ### v2 known limits
 
 - One EVM quote has four places for hashes that no chain node knows yet
@@ -2026,6 +2047,7 @@ records each one once in `shop_second_receipt`, logs
 | A Spark transfer after Lightning paid                       | `PROOF_REJECTED` (`double`), and one second receipt of kind `spark`, for the shop to return.                                              |
 | Two Spark transfers under two sets of details               | The first pays; the second is `PROOF_REJECTED` (`double`) and a second receipt.                                                           |
 | A signed `hex` transaction for a payment paid another way   | v2 `PROOF_REJECTED`, v1 **400** `Payment was not accepted`; it is never broadcast.                                                        |
+| The till charge's Spark invoice paid after a proof paid it  | One second receipt of kind `spark`. The charge watch reads that invoice on ([Till](#till)).                                               |
 | One Spark transfer reported for two quotes or payments      | The first accepted one holds it; the other is `PROOF_REJECTED` (`used`).                                                                  |
 | A Spark transfer that paid a Spark invoice                  | `PROOF_REJECTED` (`used`), whether the invoice's own debt was credited before or after.                                                   |
 | A Spark transfer two debts reach for at the same time       | One claim wins ([One transfer, one debt](#one-transfer-one-debt)). The other debt is not credited and is recorded.                        |
@@ -2475,6 +2497,15 @@ it.
   [By a till charge](#by-a-till-charge) states. When the BOLT11 settles
   after the charge watch ended, the shop payment's `paid` step runs
   `markPaid`.
+- When a Spark proof paid the charge, its Spark invoice can still be paid by
+  another customer. The charge watch asks about it on, with the invoices it
+  reads anyway, until 10 minutes after the charge expires and while the
+  payment's BOLT11 is read. A payment of it is a second receipt
+  ([Races](#races)). This read carries no news to the till or the payer: the
+  charge stays paid, and the transfer reaches the shop's wallet view on its own
+  way. It only records for the operator that sats have to be returned. When the
+  coordinator names no transfer, it can be the proven one, so
+  `spark.alert.transfer_claimed` is logged instead of a receipt.
 
 A cashier hands over goods only when the till shows the charge paid,
 never because a payer shows a success screen. The wallet reports success
@@ -2706,7 +2737,9 @@ api never logs a key, an RPC URL, raw `hex`, or a BOLT11.
   `shop.alert.description_hash` (an invoice does not commit to the served
   metadata), `shop.alert.second_payment` (one row of `shop_second_receipt`
   was written), `shop.alert.spark_unresolved` (a seen Spark transfer still
-  settles 24 h after its proof window), `shop.alert.spark_unassigned` (a
+  settles 24 h after its proof window), `shop.alert.spark_unread` (the last read
+  of a reported Spark transfer failed, so its sats can be in the shop's wallet
+  without a paid payment), `shop.alert.spark_unassigned` (a
   refused transfer names a Spark invoice the api did not issue, so its sats
   are in the shop's wallet for no known debt), `shop.alert.spark_unreadable` (a
   wallet that had data reads empty, so its viewer grant ended),

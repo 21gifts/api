@@ -166,7 +166,9 @@ async function pollSpark(
 /**
  * Check every watched charge once.
  *
- * Spark invoices are polled first (only when `operatorUrl` is set), then the
+ * Spark invoices are polled first (only when `operatorUrl` is set), with those
+ * of the charges a shop proof paid, because one that is paid too is a second
+ * receipt the shop has to return. Then the
  * recorded payment hashes of the charges still unpaid, one `/verify` call
  * each, stopping at a charge's first settled hash. Failed verify calls are
  * counted and logged once per tick as `pos.verify.failed`.
@@ -179,7 +181,12 @@ export async function runPosPaidTick(deps: PosPaidWorkerDeps): Promise<void> {
   const watched = await deps.store.listWatched(deps.now() - POS_PAID_WATCH_MS);
   const open = new Set(watched.map((entry) => entry.charge.id));
   if (deps.operatorUrl !== undefined) {
-    await pollSpark(deps, deps.operatorUrl, watched, open);
+    const proven = (await deps.shop?.chargesPaidBySpark(deps.now() - POS_PAID_WATCH_MS)) ?? [];
+    for (const charge of proven) {
+      open.add(charge.id);
+    }
+    const entries = [...watched, ...proven.map((charge) => ({ charge, paymentHashes: [] }))];
+    await pollSpark(deps, deps.operatorUrl, entries, open);
   }
   let failures = 0;
   for (const entry of watched) {

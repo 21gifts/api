@@ -378,10 +378,42 @@ describe('runPosPaidTick with the shop payment service', () => {
     vi.restoreAllMocks();
   });
 
-  function stubShop(): { shop: ShopPayments; chargePaid: ReturnType<typeof vi.fn> } {
+  function stubShop(proven: PosCharge[] = []): {
+    shop: ShopPayments;
+    chargePaid: ReturnType<typeof vi.fn>;
+    chargesPaidBySpark: ReturnType<typeof vi.fn>;
+  } {
     const chargePaid = vi.fn<(...args: unknown[]) => Promise<PosCharge | null>>(async () => null);
-    return { shop: { chargePaid } as unknown as ShopPayments, chargePaid };
+    const chargesPaidBySpark = vi.fn(async () => proven);
+    return {
+      shop: { chargePaid, chargesPaidBySpark } as unknown as ShopPayments,
+      chargePaid,
+      chargesPaidBySpark,
+    };
   }
+
+  it('reads the Spark invoice of a charge a shop proof paid on, and none of its BOLT11', async () => {
+    const store = new InMemoryPosStore();
+    const row = charge('c1', { sparkInvoice: 'spark1one' });
+    await store.create(row);
+    await store.recordInvoice('c1', HASH_A, NOW);
+    const paid = (await store.markPaid('c1', NOW))!;
+    await store.create(charge('c2', { sparkInvoice: 'spark1two' }));
+    const net = network(new Map([['spark1one', 2]]), new Map());
+    const { shop, chargePaid, chargesPaidBySpark } = stubShop([paid]);
+    await runPosPaidTick({
+      store,
+      lnurlServer: LNURL,
+      operatorUrl: OPERATOR_URL,
+      fetchImpl: net.fetchImpl,
+      now: () => NOW,
+      shop,
+    });
+    expect(chargesPaidBySpark).toHaveBeenCalledWith(NOW - POS_PAID_WATCH_MS);
+    expect(net.sparkBatches).toEqual([['spark1two', 'spark1one']]);
+    expect(chargePaid.mock.calls).toEqual([[paid, null, NOW, null]]);
+    expect(net.verified).toEqual([]);
+  });
 
   it('settles through chargePaid with null for the Spark invoice', async () => {
     const store = new InMemoryPosStore();

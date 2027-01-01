@@ -1521,6 +1521,28 @@ describe('PostgresShopPaymentStore', () => {
     expect(tx.calls[0]?.params).toEqual([uid(0x501)]);
   });
 
+  it('chargesPaidBySpark finds the charges by their payments and reads each one', async () => {
+    const { tx, store } = postgresStore();
+    const row = {
+      id: uid(0x501),
+      account_id: ACC,
+      amount_sats: 2100,
+      status: 'pending',
+      created_at: ISO(0),
+      expires_at: ISO(POS_CHARGE_TTL_MS),
+      paid_at: null,
+      spark_invoice: null,
+    };
+    tx.respond = (text) => (text.includes('FROM shop_payment p') ? [{ id: row.id }] : [row]);
+    await store.transaction(async (t) => {
+      expect(await t.chargesPaidBySpark(T0)).toEqual([charge()]);
+    });
+    expect(tx.calls.map((call) => call.params)).toEqual([[ISO(0)], [uid(0x501)]]);
+    expect(tx.calls[0]?.text).toContain(
+      `WHERE p.paid_by = 'spark' AND p.next_settle_at IS NOT NULL AND p.closed_at IS NULL`,
+    );
+  });
+
   it('lockCharge answers null when the row is missing or vanished', async () => {
     const { tx, store } = postgresStore();
     await store.transaction(async (t) => {

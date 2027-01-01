@@ -11026,6 +11026,41 @@ describe('PostgresShopPaymentStore', () => {
     }
   });
 
+  test('the Spark invoice of a till charge is read on after a proof paid it, and its payment is one second receipt', async () => {
+    const { client, mergeDb, sql, store, pos, newAccount } = await setup();
+    const warn = spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const accountId = await newAccount();
+      const amountSats = freshSats();
+      const charge = tillCharge(accountId, amountSats, `spark1${crypto.randomUUID()}`);
+      await pos.create(charge);
+      const { payment, details, account } = await sparkPayable(client, store, accountId, {
+        amountSats,
+        posChargeId: charge.id,
+      });
+      const transfer = plainTransfer(amountSats);
+      const container = v2Container(client, mergeDb, pos, transfer);
+      const isWatched = async (sinceMs = Date.now()): Promise<boolean> =>
+        (await container.shop.chargesPaidBySpark(sinceMs)).some((row) => row.id === charge.id);
+      expect(await isWatched()).toBe(false);
+      const query = sparkProofQuery(details, transfer.id);
+      expect((await handleShopProofV2(container, account, query, false, null))?.status).toBe(200);
+      expect(await isWatched()).toBe(true);
+      expect(await isWatched(charge.expiresAt.getTime())).toBe(false);
+      const second = crypto.randomUUID();
+      const watch = (): Promise<PosCharge | null> =>
+        container.shop.chargePaid(charge, null, Date.now(), second.replaceAll('-', ''));
+      expect(await Promise.all([watch(), watch()])).toEqual([null, null]);
+      const receipts = await store.transaction((tx) => tx.secondReceiptsOf(payment.id));
+      expect(receipts).toMatchObject([{ kind: 'spark', ref: second, amountSats }]);
+      await store.transaction((tx) => tx.updatePayment(payment.id, {}, { nextSettleAt: null }));
+      expect(await isWatched()).toBe(false);
+    } finally {
+      warn.mockRestore();
+      await closeIfPossible(sql);
+    }
+  });
+
   test('a Spark transfer whose invoice the viewer does not return pays one debt, in every order and in two containers', async () => {
     const { client, mergeDb, sql, store, pos, newAccount } = await setup();
     const other = createBunSqlClient(databaseUrl);

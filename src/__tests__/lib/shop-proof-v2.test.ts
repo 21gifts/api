@@ -202,7 +202,7 @@ async function moreDetails(h: V2Harness, over: Partial<ShopDetails> = {}): Promi
 }
 
 /** A till charge of the shop. */
-async function charge(h: V2Harness): Promise<PosCharge> {
+async function charge(h: V2Harness, over: Partial<PosCharge> = {}): Promise<PosCharge> {
   const row: PosCharge = {
     id: uid(0x801),
     accountId: ACCOUNT_ID,
@@ -218,6 +218,7 @@ async function charge(h: V2Harness): Promise<PosCharge> {
     fiatChf: null,
     fiatEur: null,
     fiatPhp: null,
+    ...over,
   };
   await h.shop.deps.posStore.create(row);
   return row;
@@ -1457,6 +1458,54 @@ describe('races between two ways to pay', () => {
     expect(events()).toContain('shop.alert.second_payment');
   });
 
+  it('records the Spark invoice of the till charge that is paid after a proof paid the sale, once', async () => {
+    const h = v2Harness();
+    const row = await charge(h, { sparkInvoice: 'spark1till' });
+    await open(h, { posChargeId: row.id });
+    const quote = await details(h, 'Spark', 'BTC');
+    h.clock.now = T0 + 15_000;
+    sendSpark(h);
+    // Nothing is read on before a proof paid the sale.
+    expect(await h.shop.chargesPaidBySpark(T0)).toEqual([]);
+    expect(await prove(h, spark(quote))).toEqual(accepted(TRANSFER));
+    const [watched] = await h.shop.chargesPaidBySpark(T0);
+    expect(watched).toMatchObject({ id: row.id, status: 'paid' });
+    // The coordinator answers the bare bytes, on every tick.
+    const second = TRANSFER_2.replaceAll('-', '');
+    expect(await h.shop.chargePaid(watched!, null, h.clock.now, second)).toBeNull();
+    expect(await h.shop.chargePaid(watched!, null, h.clock.now, second)).toBeNull();
+    expect(await receipts(h)).toMatchObject([{ kind: 'spark', ref: TRANSFER_2, amountSats: 2100 }]);
+    expect(events().filter((event) => event === 'shop.alert.second_payment')).toHaveLength(1);
+    expect(await stored(h)).toMatchObject({ status: 'paid', paidBy: 'spark' });
+    // Not any more after the watch time of the charge.
+    expect(await h.shop.chargesPaidBySpark(row.expiresAt.getTime())).toEqual([]);
+  });
+
+  it('alerts once when the coordinator names no transfer for the till invoice of a proven sale', async () => {
+    const h = v2Harness();
+    const row = await charge(h, { sparkInvoice: 'spark1till' });
+    await open(h, { posChargeId: row.id });
+    const quote = await details(h, 'Spark', 'BTC');
+    h.clock.now = T0 + 15_000;
+    sendSpark(h);
+    expect(await prove(h, spark(quote))).toEqual(accepted(TRANSFER));
+    expect(await h.shop.chargePaid(row, null, h.clock.now)).toBeNull();
+    expect(await h.shop.chargePaid(row, null, h.clock.now)).toBeNull();
+    // It can be the proven transfer itself, so it is no certain second receipt.
+    expect(await receipts(h)).toEqual([]);
+    expect(events().filter((event) => event === 'spark.alert.transfer_claimed')).toHaveLength(1);
+  });
+
+  it('records the till invoice beside a payment the BOLT11 paid, also without a named transfer', async () => {
+    const h = v2Harness();
+    const row = await charge(h, { sparkInvoice: 'spark1till' });
+    await open(h, { posChargeId: row.id });
+    expect(await h.shop.settleNotice(PAYMENT_HASH)).toBe(true);
+    expect(await h.shop.chargesPaidBySpark(T0)).toEqual([]);
+    expect(await h.shop.chargePaid(row, null, h.clock.now)).toBeNull();
+    expect(await receipts(h)).toMatchObject([{ kind: 'spark', ref: row.id }]);
+  });
+
   it('records the second of two Spark transfers', async () => {
     const { h, sparkQuote } = await both();
     const second = await moreDetails(h);
@@ -1942,7 +1991,19 @@ describe('Spark transfers that arrive without a request', () => {
     await rereadShopSparkProofs(h.v2);
     expect(await sparkProofs(h)).toMatchObject([{ status: 'reported', nextTryAt: null }]);
     expect(events()).toContain('shop.spark.unseen');
+    expect(events()).not.toContain('shop.alert.spark_unread');
     expect(events()).not.toContain('shop.defect.spark_proof_missed');
+  });
+
+  it('alerts when the last read of a reported transfer failed, because the sats can be at the shop', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    await prove(h, spark(quote));
+    h.clock.now = T0 + 300_000 + SHOP_V2_PROOF_WINDOW_MS;
+    h.findAll.mockResolvedValueOnce(new Map([[TRANSFER, { kind: 'unavailable' }]]));
+    await rereadShopSparkProofs(h.v2);
+    expect(await sparkProofs(h)).toMatchObject([{ status: 'reported', nextTryAt: null }]);
+    expect(events()).toContain('shop.alert.spark_unread');
+    expect(events()).not.toContain('shop.spark.unseen');
   });
 
   it('alerts when a seen transfer still settles a day after the window', async () => {

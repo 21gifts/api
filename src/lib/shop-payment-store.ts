@@ -461,6 +461,13 @@ export interface ShopTx {
    * `null` when it does not exist.
    */
   getCharge(chargeId: string): Promise<PosCharge | null>;
+  /**
+   * Charges with a Spark invoice that expire after `sinceMs` and whose payment
+   * a Spark proof paid, while its settlement reads still run.
+   *
+   * @returns The charges, oldest first.
+   */
+  chargesPaidBySpark(sinceMs: number): Promise<PosCharge[]>;
   /** Lock and read one payment, or `null`. */
   lockPayment(paymentId: string): Promise<ShopPayment | null>;
   /**
@@ -1162,6 +1169,22 @@ class InMemoryShopTx implements ShopTx {
   /** The charge, or `null` (`findChargeForPayment({ chargeId })`). */
   async getCharge(chargeId: string): Promise<PosCharge | null> {
     return (await this.#pos.findChargeForPayment({ chargeId })) ?? null;
+  }
+
+  /** The charges of the payments a Spark proof paid, oldest first. */
+  async chargesPaidBySpark(sinceMs: number): Promise<PosCharge[]> {
+    const paid = this.#t.payments.filter(
+      (row) =>
+        row.posChargeId !== null &&
+        row.paidBy === 'spark' &&
+        row.nextSettleAt !== null &&
+        row.closedAt === null,
+    );
+    const charges = await Promise.all(paid.map((row) => this.getCharge(row.posChargeId!)));
+    return charges
+      .filter((row) => row !== null)
+      .filter((row) => row.sparkInvoice !== null && row.expiresAt.getTime() > sinceMs)
+      .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
   }
 
   /** Same as {@link InMemoryShopTx.getPayment}. */
@@ -2374,6 +2397,27 @@ class PostgresShopTx implements ShopTx {
   /** The charge without a lock (`PosStore.findChargeForPayment`); a malformed id reads nothing. */
   async getCharge(chargeId: string): Promise<PosCharge | null> {
     return (await this.#pos.findChargeForPayment({ chargeId })) ?? null;
+  }
+
+  /** The ids from the payments still read (`shop_payment_settle_due_idx`), then each charge. */
+  async chargesPaidBySpark(sinceMs: number): Promise<PosCharge[]> {
+    const rows = await this.#tx.query<{ id: string }>(
+      `SELECT c.id FROM shop_payment p
+JOIN pos_charge c ON c.id = p.pos_charge_id
+WHERE p.paid_by = 'spark' AND p.next_settle_at IS NOT NULL AND p.closed_at IS NULL
+AND c.spark_invoice IS NOT NULL AND c.expires_at > $1
+ORDER BY c.created_at, c.id`,
+      [new Date(sinceMs).toISOString()],
+    );
+    const charges: PosCharge[] = [];
+    for (const { id } of rows) {
+      const charge = await this.#pos.findChargeForPayment({ chargeId: id });
+      /* v8 ignore next -- the row was just read, and no path deletes a charge */
+      if (charge !== undefined) {
+        charges.push(charge);
+      }
+    }
+    return charges;
   }
 
   /** One payment with `FOR UPDATE`, or `null`. */

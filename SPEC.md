@@ -1568,8 +1568,10 @@ final settlement read, 10 minutes after the BOLT11 expiry, sets
 `closed_at` on a payment that is not paid; a paid or closed payment never
 changes again. The BOLT11 of a payment paid by Spark is read until the same
 final read, and one that settles is recorded once in `shop_second_receipt`
-with `shop.alert.second_payment`. A settlement read before the final one that finds the
-BOLT11 unpaid, and any failed read, writes nothing: the watcher keeps the
+with `shop.alert.second_payment`. The charge watch reads the Spark invoice of
+such a payment's charge on too, until 10 minutes after the charge expires and
+while the BOLT11 is read, and records one that is paid in the same way. A
+settlement read before the final one that finds the BOLT11 unpaid, and any failed read, writes nothing: the watcher keeps the
 time of the next read in process
 memory, and `next_settle_at` holds only the first read until the payment is
 paid or closed (a restart reads every open payment once, then follows the
@@ -2239,7 +2241,10 @@ After these duties a tick logs the missing settlement notices and reads at
 undecided Spark proofs that are due, of at most 4 payments, each every 60 s
 until the end of its proof window (one seen settling for 24 h more). This is
 a safety net: one decided this way logs `shop.defect.spark_proof_missed`,
-because an event, a request, or a planned read should have decided it.
+because an event, a request, or a planned read should have decided it. When
+the time of a transfer nobody has seen ends, `shop.spark.unseen` is logged, or
+`shop.alert.spark_unread` when the last read failed, because its sats can then
+be in the shop's wallet.
 
 A settling Spark transfer is read without that net as follows. The event
 stream of the shop's wallet tells when it became final. That it was returned

@@ -656,7 +656,10 @@ function applySparkLookup(
       const transferExpiresAt = settling ? (transfer?.expiresAt ?? row.transferExpiresAt) : null;
       const nextTryAt = nextSparkRead(row.giveUpAt, settling, transferExpiresAt, nowMs);
       if (nextTryAt === null) {
-        logEvent(settling ? 'shop.alert.spark_unresolved' : 'shop.spark.unseen', {
+        // A last read that failed says nothing about the transfer: its sats can
+        // be in the shop's wallet, so a person has to look.
+        const unread = lookup.kind === 'unavailable' ? 'shop.alert.spark_unread' : null;
+        logEvent(settling ? 'shop.alert.spark_unresolved' : (unread ?? 'shop.spark.unseen'), {
           paymentId: payment.id,
           sparkProofId: row.id,
         });
