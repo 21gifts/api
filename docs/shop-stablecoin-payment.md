@@ -1774,10 +1774,12 @@ offline. Expired (6) and returned (7) are returned. Every other status,
 an unknown one included, is still settling.
 
 **Rules.** A transfer pays the payment when it is a plain incoming transfer
-to this wallet, its sats equal the payment's exactly, it was created while
-any Spark details of this payment were valid (from their issue to before
-their `expiryDate`, without a tolerance), and no other quote or payment
-holds its ID.
+to this wallet that paid no Spark invoice, its sats equal the payment's
+exactly, it was created while any Spark details of this payment were valid
+(from their issue to before their `expiryDate`, without a tolerance), and no
+other quote or payment holds its ID. A transfer with a Spark invoice belongs
+to what that invoice was issued for ([One transfer, one
+debt](#one-transfer-one-debt)); it is refused with `used`.
 
 | What the read found                                         | Answer                                          | `shop_spark_proof.status`                               |
 | ----------------------------------------------------------- | ----------------------------------------------- | ------------------------------------------------------- |
@@ -1974,6 +1976,7 @@ records each one once in `shop_second_receipt`, logs
 | Two Spark transfers under two sets of details               | The first pays; the second is `PROOF_REJECTED` (`double`) and a second receipt.                                                           |
 | A signed `hex` transaction for a payment paid another way   | v2 `PROOF_REJECTED`, v1 **400** `Payment was not accepted`; it is never broadcast.                                                        |
 | One Spark transfer reported for two quotes or payments      | The first accepted one holds it; the other is `PROOF_REJECTED` (`used`).                                                                  |
+| A Spark transfer that paid a Spark invoice                  | `PROOF_REJECTED` (`used`), whether the invoice's own debt was credited before or after.                                                   |
 | A payment on a replaced, cancelled, or superseded payment   | It becomes `paid`, as in v1. A cancelled charge stays cancelled and logs `shop.alert.cancelled_settled`.                                  |
 | A Spark transfer for a closed payment                       | **200**; the payment stays closed, the accepted proof is the record, and `shop.alert.late_deposit` is logged.                             |
 | Orchestra refunds to `SHOP_REFUND_ADDRESS`                  | `PROOF_REJECTED`; an accepted payment ends with `orchestra_refunded`.                                                                     |
@@ -1982,6 +1985,41 @@ A signed `hex` transaction that was stored but whose send the node did not
 confirm is sent again by the watcher until its 24 h limit, also when the
 payment was paid another way meanwhile. That deposit then ends as a refund
 or as a second receipt.
+
+### One transfer, one debt
+
+The shop's wallet also receives repayments, gifts, and member payments. A
+transfer that settled one of them must not pay a purchase of the same sats
+too. The Spark proof therefore looks only at facts of the transfer itself:
+its type and the Spark invoice it paid, which the payer's wallet sends with
+the start of the transfer (`start_transfer_v2`). The api asks no other table whether
+the other debt was credited, so the answer is the same in either order, in
+two transactions at once, in two containers, and after a restart. No shared
+claim in the database is needed for it.
+
+An honest payer is never refused by this rule. The details name the plain
+address (`spark:<address>?amount=<BTC>`), and `transfer` of
+`@buildonspark/spark-sdk` 0.15.0 sends no invoice with a transfer to such an
+address; it refuses an address that carries one and names
+`fulfillSparkInvoice` for it.
+
+| What is credited                                                    | By which evidence                                             | Why the same transfer pays no purchase                                                 | Why it is credited once itself                                                                    |
+| ------------------------------------------------------------------- | ------------------------------------------------------------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| Gift, zap, and loan repayment over Spark (`spark-worker.ts`)        | The coordinator reports the issued Spark invoice as finalized | It carries that invoice                                                                | One `nostr_zap_payment` claim per payment hash                                                    |
+| Member invoice of `POST /pay/:username/invoice` (`spark-worker.ts`) | As above; the api sends a push and stores no debt             | It carries that invoice                                                                | One claim per invoice (`claimMemberNotified`)                                                     |
+| Till charge over its Spark invoice (`pos-paid-worker.ts`)           | As above                                                      | It carries that invoice                                                                | `markChargePaid` changes a pending or expired charge only                                         |
+| Fond payout over Spark (`fond-paid-worker.ts`)                      | As above                                                      | It carries that invoice                                                                | `claimSettlement` moves an invoiced row once                                                      |
+| Till charge or Fond payout over Lightning                           | The LNURL server reports the payment hash as settled (LUD-21) | Lightning arrives as `preimage_swap`, not as a plain transfer: `mismatch`              | As above                                                                                          |
+| The shop payment's own BOLT11 (`settleNotice`, `applySettlement`)   | The LNURL server's signed notice or its settlement read       | As above                                                                               | The locks of `lockPaymentAndCharge`; a second receipt is one row per payment, kind, and reference |
+| Gift or repayment by a kind 9735 receipt (`zap-index.ts`)           | A receipt for the payment hash of an issued BOLT11            | As above, or it carries the invoice when the api wrote the receipt for a Spark payment | One `nostr_zap_payment` claim per payment hash                                                    |
+| Another purchase by a Spark proof                                   | The transfer ID                                               | `shop_spark_proof_transfer_idx` holds an ID once over all quotes and payments: `used`  | The same index                                                                                    |
+
+An operator can also settle a forum invoice by hand
+(`POST /debug/invoices/settle`). That credits what a person decided and names
+no transfer, so the api cannot compare it with a Spark proof.
+
+The wallet history, the till's list of receipts, and the daily shop minimum
+read the same transfers, but they settle no debt.
 
 ### Readings of the text
 
@@ -2015,6 +2053,10 @@ The draft leaves these points open. The api reads them as follows.
   payment still says that it is paid.
 - The text keeps v1 available for a notice period after v2. 21.gifts removes
   v1 once its own page reads v2; it is the only provider of its pay links.
+- A transfer that paid a Spark invoice counts as one assigned to another
+  payment, also before that payment was credited. The refusal is final: the
+  text lets the wallet report the transfer once more under new details, and
+  the same rule refuses it there.
 - A Spark transfer to another address is invisible to the viewer. It stays
   `PROOF_PENDING` and then becomes `QUOTE_EXPIRED`; it is never called a
   wrong address.

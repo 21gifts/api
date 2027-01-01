@@ -390,7 +390,12 @@ async function evmProof(
 // ─── Spark ────────────────────────────────────────────────────────────────
 
 /**
- * What the acceptance rules say about a transfer the api has seen.
+ * What the acceptance rules say about a transfer the api has seen. A transfer
+ * that paid a Spark invoice is `used`: v2 details name the plain address, and
+ * the invoice settles the debt it was issued for (a repayment, a gift, a
+ * member invoice, a till charge). The invoice is part of the transfer from its
+ * start, so the answer is the same whether that debt was credited before or
+ * after.
  *
  * @param payment - The payment.
  * @param details - Every Spark details row issued for it.
@@ -407,6 +412,9 @@ function sparkRejection(
   }
   if (!transfer.incoming) {
     return 'mismatch';
+  }
+  if (transfer.sparkInvoice !== null) {
+    return 'used';
   }
   if (transfer.amountSats !== payment.amountSats) {
     return 'amount';

@@ -10574,6 +10574,7 @@ describe('PostgresShopPaymentStore', () => {
       const transfer: ShopSparkTransfer = {
         id: transferId,
         incoming: true,
+        sparkInvoice: null,
         amountSats: 2100,
         createdAt: new Date(),
         state: 'final',
@@ -10598,6 +10599,92 @@ describe('PostgresShopPaymentStore', () => {
       const proofs = await store.transaction((tx) => tx.sparkProofsFor(transferId));
       expect(proofs.map((row) => row.status).sort()).toEqual(['accepted', 'rejected']);
       expect(proofs.find((row) => row.status === 'rejected')?.reason).toBe('used');
+    } finally {
+      warn.mockRestore();
+      await closeIfPossible(sql);
+    }
+  });
+
+  test('a transfer that paid the Spark invoice of the till charge pays the charge once beside its proof', async () => {
+    const { client, mergeDb, sql, store, pos, newAccount } = await setup();
+    const warn = spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      for (const order of ['watch first', 'proof first', 'both at once'] as const) {
+        const accountId = await newAccount();
+        const now = Date.now();
+        const charge: PosCharge = {
+          id: crypto.randomUUID(),
+          accountId,
+          amountSats: 2100,
+          status: 'pending',
+          createdAt: new Date(now),
+          expiresAt: new Date(now + POS_CHARGE_TTL_MS),
+          paidAt: null,
+          sparkInvoice: null,
+          amountCurrency: null,
+          amountText: null,
+          fiatUsd: null,
+          fiatChf: null,
+          fiatEur: null,
+          fiatPhp: null,
+        };
+        await pos.create(charge);
+        const { payment, details, account } = await sparkPayable(client, store, accountId, {
+          posChargeId: charge.id,
+        });
+        const transferId = crypto.randomUUID();
+        // Two containers: one watches the invoice, the other gets the proof.
+        const proving = v2Container(client, mergeDb, pos, {
+          id: transferId,
+          incoming: true,
+          sparkInvoice: `spark1${charge.id}`,
+          amountSats: 2100,
+          createdAt: new Date(),
+          state: 'final',
+          expiresAt: null,
+        });
+        const watching = v2Container(client, mergeDb, pos);
+        const watch = async (): Promise<string | undefined> =>
+          (await watching.shop.chargePaid(charge, null, Date.now()))?.status;
+        const proof = async (): Promise<number | undefined> =>
+          (
+            await handleShopProofV2(
+              proving,
+              account,
+              sparkProofQuery(details, transferId),
+              false,
+              null,
+            )
+          )?.status;
+        let paid: string | undefined;
+        let answered: number | undefined;
+        if (order === 'watch first') {
+          paid = await watch();
+          answered = await proof();
+        } else if (order === 'proof first') {
+          answered = await proof();
+          paid = await watch();
+        } else {
+          [paid, answered] = await Promise.all([watch(), proof()]);
+        }
+        expect([order, paid, answered]).toEqual([order, 'paid', 400]);
+        const after = await store.transaction(async (tx) => ({
+          payment: await tx.getPayment(payment.id),
+          proofs: await tx.sparkProofsFor(transferId),
+          receipts: await tx.secondReceiptsOf(payment.id),
+        }));
+        expect(after.payment).toMatchObject({
+          status: 'ended',
+          endReason: 'charge_paid',
+          paidBy: null,
+        });
+        expect(after.proofs).toMatchObject([{ status: 'rejected', reason: 'used' }]);
+        expect(after.receipts).toEqual([]);
+        const alerts = warn.mock.calls
+          .map((call) => String(call[0]))
+          .filter((text) => text.includes(payment.id) && text.includes('shop.alert.'));
+        expect(alerts).toEqual([]);
+      }
     } finally {
       warn.mockRestore();
       await closeIfPossible(sql);
@@ -10634,6 +10721,7 @@ describe('PostgresShopPaymentStore', () => {
       const container = v2Container(client, mergeDb, pos, {
         id: transferId,
         incoming: true,
+        sparkInvoice: null,
         amountSats: 2100,
         createdAt: new Date(),
         state: 'final',

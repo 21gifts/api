@@ -458,6 +458,7 @@ describe('viewerShopSpark', () => {
       transfer: {
         id: TRANSFER,
         incoming: true,
+        sparkInvoice: null,
         amountSats: 2100,
         createdAt: new Date(NOW - 1_000),
         state: 'final',
@@ -498,6 +499,12 @@ describe('viewerShopSpark', () => {
     for (const row of [outgoing, transfer({ type: 30 })]) {
       expect(await find(page(row))).toMatchObject({ transfer: { incoming: false } });
     }
+  });
+
+  it('passes on the Spark invoice a transfer paid', async () => {
+    expect(await find(page(transfer({ sparkInvoice: 'spark1invoice' })))).toMatchObject({
+      transfer: { incoming: true, sparkInvoice: 'spark1invoice' },
+    });
   });
 
   it('keeps a missing creation time as null', async () => {

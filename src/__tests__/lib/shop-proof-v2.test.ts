@@ -25,6 +25,7 @@ import {
   shopSparkTransferSeen,
 } from '@/lib/shop-proof-v2';
 import { viewerShopSpark } from '@/lib/shop-spark';
+import { encodeSparkInvoice, uuidV7 } from '@/lib/spark-invoice';
 import type { SparkViewer } from '@/lib/spark-viewer';
 import {
   ACCOUNT_ID,
@@ -1002,6 +1003,102 @@ describe('Spark proof', () => {
     });
     await expect(prove(h, spark(quote))).rejects.toThrow('Shop payment moved');
   });
+});
+
+describe('a Spark transfer that paid a Spark invoice', () => {
+  /** An invoice of the shop's wallet over the price, with the memo its issuer writes. */
+  function invoice(memo?: string): string {
+    return encodeSparkInvoice({
+      identityPublicKey: WALLET_PUBKEY,
+      id: uuidV7(T0, new Uint8Array(10)),
+      ...(memo === undefined ? {} : { memo }),
+      amountSats: 2100,
+    });
+  }
+
+  it.each([
+    ['a repayment or gift', invoice(`zap:${'ab'.repeat(32)}`)],
+    ['a member invoice without a memo', invoice()],
+    ['a member invoice with a comment', invoice('Thanks')],
+    ['a till charge', invoice(`pos:${uid(0x801)}`)],
+    ['a Fond payout', invoice(`fond:${'cd'.repeat(32)}`)],
+  ])('does not pay the purchase too: %s', async (_name, sparkInvoice) => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    sendSpark(h, { sparkInvoice });
+    expect(await prove(h, spark(quote))).toMatchObject(REJECTED);
+    expect(await sparkProofs(h)).toMatchObject([{ status: 'rejected', reason: 'used' }]);
+    expect(await stored(h)).toMatchObject({ status: 'open', paidBy: null });
+    expect(await receipts(h)).toEqual([]);
+    expect(events()).not.toContain('shop.payment.paid');
+    // The refusal is recorded, and new details judge the transfer by the same rule.
+    expect(await prove(h, spark(quote))).toMatchObject(REJECTED);
+    expect(h.find).toHaveBeenCalledTimes(1);
+    const next = await details(h, 'Spark', 'BTC');
+    expect(await prove(h, spark(next))).toMatchObject(REJECTED);
+    // A transfer to the plain address still pays.
+    sendSpark(h, { id: TRANSFER_2 });
+    const last = await details(h, 'Spark', 'BTC');
+    expect(await prove(h, spark(last, TRANSFER_2))).toEqual(accepted(TRANSFER_2));
+  });
+
+  it('holds back no other details while it settles', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    sendSpark(h, { state: 'settling', sparkInvoice: invoice() });
+    expect(await prove(h, spark(quote))).toMatchObject(PENDING);
+    expect(await sparkProofs(h)).toMatchObject([{ status: 'reported' }]);
+    expect((await callback(h, 'Polygon', 'USDT')).status).toBe(200);
+  });
+
+  it('is refused by the safety net and by the wallet watch too', async () => {
+    for (const decide of [
+      (h: V2Harness) => rereadShopSparkProofs(h.v2),
+      (h: V2Harness) => shopSparkTransferSeen(h.v2, TRANSFER),
+    ]) {
+      const { h, quote } = await ready('Spark', 'BTC');
+      // Reported before the viewer shows it; nobody asks again.
+      expect(await prove(h, spark(quote))).toMatchObject(PENDING);
+      sendSpark(h, { sparkInvoice: invoice() });
+      h.clock.now += SHOP_V2_SPARK_REREAD_MS;
+      await decide(h);
+      expect(await sparkProofs(h)).toMatchObject([{ status: 'rejected', reason: 'used' }]);
+      expect(await stored(h)).toMatchObject({ status: 'open' });
+    }
+  });
+
+  it('is refused by two requests at the same time', async () => {
+    const { h, quote } = await ready('Spark', 'BTC');
+    sendSpark(h, { sparkInvoice: invoice() });
+    const answers = await Promise.all([prove(h, spark(quote)), prove(h, spark(quote))]);
+    expect(answers).toMatchObject([REJECTED, REJECTED]);
+    expect(await stored(h)).toMatchObject({ status: 'open' });
+  });
+
+  it.each(['the charge watch first', 'the proof first'])(
+    'pays its own till charge once and raises no alert: %s',
+    async (order) => {
+      const h = v2Harness();
+      const row = await charge(h);
+      await open(h, { posChargeId: row.id });
+      const quote = await details(h, 'Spark', 'BTC');
+      h.clock.now = T0 + 15_000;
+      sendSpark(h, { sparkInvoice: invoice(`pos:${row.id}`) });
+      const watch = async (): Promise<void> => {
+        expect(await h.shop.chargePaid(row, null, h.clock.now)).toMatchObject({ status: 'paid' });
+      };
+      if (order === 'the charge watch first') {
+        await watch();
+      }
+      expect(await prove(h, spark(quote))).toMatchObject(REJECTED);
+      if (order === 'the proof first') {
+        expect(await storedCharge(h)).toMatchObject({ status: 'pending' });
+        await watch();
+      }
+      expect(await storedCharge(h)).toMatchObject({ status: 'paid' });
+      expect(await stored(h)).toMatchObject({ status: 'ended', endReason: 'charge_paid' });
+      expect(await receipts(h)).toEqual([]);
+      expect(events().filter((event) => String(event).startsWith('shop.alert.'))).toEqual([]);
+    },
+  );
 });
 
 describe('races between two ways to pay', () => {

@@ -319,6 +319,7 @@ export function sendSpark(h: V2Harness, over: Partial<ShopSparkTransfer> = {}): 
   const transfer: ShopSparkTransfer = {
     id: TRANSFER,
     incoming: true,
+    sparkInvoice: null,
     amountSats: 2100,
     createdAt: new Date(T0 + 10_000),
     state: 'final',

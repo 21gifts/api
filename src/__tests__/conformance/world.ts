@@ -413,6 +413,7 @@ export async function openWorld(pair: EvmPair, cancelIsFinal = false): Promise<C
     transfers.set(id, {
       id,
       incoming: true,
+      sparkInvoice: null,
       amountSats,
       createdAt: new Date(now()),
       state,

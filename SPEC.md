@@ -1650,8 +1650,8 @@ and the six EVM methods, shortened here:
 ```
 
 Every answer has its own `quote.id`, `<payment id>.<scan id>.<code>`, and each
-gets its own transaction details; the code proves that this api issued it. Spark is available only when a stored transfer of the shop's current wallet
-proves that the viewer reads it. An EVM method is available when
+gets its own transaction details; the code proves that this api issued it. Spark is available only when a read of the shop's current wallet returned
+data (a transfer, a token transaction, or a balance) in the last 10 minutes. An EVM method is available when
 stablecoins are configured and `SHOP_EVM_RPC` has an endpoint for its chain.
 An unavailable method has `available` false and no assets.
 
@@ -1676,6 +1676,8 @@ A repeat returns the same details until `expiryDate`, or new ones after
 exactly one of `tx`, `hex`, and `userOp`. **Response** `200`
 `{ "version": 2, "txId": "<id>" }`. A Spark transfer ID is checked against
 the transfers of the shop's wallet, and an accepted one pays the payment.
+A transfer that paid a Spark invoice is `PROOF_REJECTED`, because that
+invoice settles what it was issued for; the details name the plain address.
 A second payment of a payment that is already paid is `PROOF_REJECTED`, and
 sats that reached the shop are recorded in `shop_second_receipt`. After the
 proof window (15 minutes after `expiryDate`) every proof is `QUOTE_EXPIRED`,

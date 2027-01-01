@@ -57,6 +57,11 @@ export interface ShopSparkTransfer {
   id: string;
   /** `true` for a plain transfer to this wallet; `false` for an outgoing one or another type. */
   incoming: boolean;
+  /**
+   * The Spark invoice the transfer paid, or `null` for a transfer to the plain
+   * address. An invoice belongs to the debt it was issued for.
+   */
+  sparkInvoice: string | null;
   /** Sats this wallet receives. */
   amountSats: number;
   /** Creation time the Spark network recorded, or `null`. */
@@ -446,6 +451,7 @@ export function viewerShopSpark(deps: ViewerShopSparkDeps): ShopSpark {
                 transfer: {
                   id: transferId,
                   incoming: row.direction === 'in' && row.type === 'transfer',
+                  sparkInvoice: row.sparkInvoice,
                   amountSats: row.amountSats,
                   createdAt: row.transferCreatedAt,
                   state: sparkTransferState(raw),
