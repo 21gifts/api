@@ -165,6 +165,14 @@ export interface SparkInvoiceStore {
    */
   sentAt(paymentHash: string): Promise<Date | null>;
   /**
+   * The ID of the payer's stored outgoing Spark transfer for one row, as the
+   * operators reported it (`completed` or `pending`).
+   *
+   * @param paymentHash - Payment hash of the zap invoice.
+   * @returns The transfer ID, or `null` when none or more than one is stored.
+   */
+  sentTransferId(paymentHash: string): Promise<string | null>;
+  /**
    * Mark an open row settled with its transfer id and receipt id.
    *
    * @param paymentHash - Payment hash of the zap invoice.
@@ -403,14 +411,20 @@ export class InMemorySparkInvoiceStore implements SparkInvoiceStore {
   readonly #rows = new Map<string, SparkInvoiceRow>();
   readonly #members = new Map<string, MemberSparkInvoiceRow>();
   readonly #sent: ReadonlyMap<string, Date | null>;
+  readonly #sentIds: ReadonlyMap<string, string>;
 
   /**
    * @param sent - Creation time (or `null` when unknown) of the payer's
    *   outgoing Spark transfer by `spark1…` invoice string. Postgres reads it
    *   from `wallet_transfer`; the process-local store has none by default.
+   * @param sentIds - ID of that transfer by the same invoice string.
    */
-  constructor(sent: ReadonlyMap<string, Date | null> = new Map()) {
+  constructor(
+    sent: ReadonlyMap<string, Date | null> = new Map(),
+    sentIds: ReadonlyMap<string, string> = new Map(),
+  ) {
     this.#sent = new Map([...sent].map(([invoice, at]) => [normalizedInvoice(invoice), at]));
+    this.#sentIds = new Map([...sentIds].map(([invoice, id]) => [normalizedInvoice(invoice), id]));
   }
 
   /**
@@ -500,6 +514,16 @@ export class InMemorySparkInvoiceStore implements SparkInvoiceStore {
    */
   async sentAt(paymentHash: string): Promise<Date | null> {
     return this.#sent.get(normalizedInvoice(this.#rows.get(paymentHash)?.invoice ?? '')) ?? null;
+  }
+
+  /**
+   * ID of the sent transfer of one row.
+   *
+   * @param paymentHash - Payment hash of the zap invoice.
+   * @returns The transfer ID, or `null` when none is known.
+   */
+  async sentTransferId(paymentHash: string): Promise<string | null> {
+    return this.#sentIds.get(normalizedInvoice(this.#rows.get(paymentHash)?.invoice ?? '')) ?? null;
   }
 
   /**
@@ -897,6 +921,30 @@ AND lower(btrim(wallet_transfer.spark_invoice)) = lower(btrim(spark_invoice.invo
     );
     const sentAt = rows[0]?.sent_at ?? null;
     return sentAt === null ? null : toDate(sentAt);
+  }
+
+  /**
+   * The distinct transfer IDs over the same join as {@link sentAt}. Two of
+   * them cannot both have paid the invoice, so then none is named.
+   *
+   * @param paymentHash - Payment hash of the zap invoice.
+   * @returns The transfer ID, or `null` when none or more than one is stored.
+   * @throws Propagates SQL failures.
+   */
+  async sentTransferId(paymentHash: string): Promise<string | null> {
+    const rows = await this.#sql.query<{ transfer_id: string }>(
+      `SELECT DISTINCT wallet_transfer.transfer_id
+FROM spark_invoice
+JOIN message_invoice ON message_invoice.payment_hash = spark_invoice.payment_hash
+JOIN wallet_transfer ON wallet_transfer.account_id = message_invoice.payer_account_id
+WHERE spark_invoice.payment_hash = $1 AND message_invoice.result = 'ok'
+AND wallet_transfer.direction = 'out' AND wallet_transfer.status IN ('pending', 'completed')
+AND lower(btrim(wallet_transfer.spark_invoice)) = lower(btrim(spark_invoice.invoice))
+LIMIT 2`,
+      [paymentHash],
+    );
+    const [only, second] = rows;
+    return only === undefined || second !== undefined ? null : only.transfer_id;
   }
 
   /**

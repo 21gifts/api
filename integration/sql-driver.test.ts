@@ -2618,6 +2618,10 @@ describe('PostgresSparkInvoiceStore sent invoices', () => {
       expect(await store.sentAt(hashes.completed)).toEqual(sentAt);
       expect(await store.sentAt(hashes.returned)).toBeNull();
       expect(await store.sentAt(hashes.foreign)).toBeNull();
+      expect(await store.sentTransferId(hashes.pending)).toBe(`sent-${hashes.pending}`);
+      expect(await store.sentTransferId(hashes.completed)).toBe(`sent-${hashes.completed}`);
+      expect(await store.sentTransferId(hashes.returned)).toBeNull();
+      expect(await store.sentTransferId(hashes.foreign)).toBeNull();
       expect(
         (await store.listByPaymentHashes([hashes.pending, hashes.foreign, hex64()]))
           .map((row) => row.paymentHash)

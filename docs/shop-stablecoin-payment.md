@@ -1904,7 +1904,10 @@ the rules above.
 **A returned transfer.** The operator tells only the sender that a transfer
 was returned, and nobody that it expired (`processTransferNotification` in
 `spark/so/stream/event_handler.go` of `buildonspark/spark`, read at
-`b06c4056`, as every file of it named here). Two other triggers take the place
+`b06c4056`, as every file of it named here). The webhooks of Flashnet do not
+either: they report Orchestra's own orders, quotes, and deposits
+(<https://docs.flashnet.xyz/api/webhook-events>), and a transfer a payer sends
+to the shop's Spark address is none of these. Two other triggers take the place
 of that event for the shop:
 
 - _A request._ A request that meets a payment with a settling transfer has
@@ -2084,13 +2087,20 @@ true if the credit never comes, because the coordinator said that the
 transfer paid this invoice.
 
 **A transfer without a name.** The coordinator can report an invoice as paid
-and leave the transfer ID out. Such a debt claims without an ID. A purchase
-over the same sats to the same wallet is then refused when its transfer was
-created, less 10 minutes for clock differences, before that claim, and the
-other way round the debt is refused when a purchase claimed since its invoice
-was issued. This can refuse an honest payment; its sats are in the shop's
-wallet and its rejected proof is the record. A Fond payout, and a till charge
-without a v2 payment, store no wallet key, so for them any wallet counts.
+and leave the transfer ID out. A gift or a repayment then takes the ID from
+the payer's own stored transfer that names the invoice (`wallet_transfer`, read
+from the operators), and the claim is exact. A debt without that claims without
+an ID. A purchase over the same sats to the same wallet is then refused when
+its transfer was created, less 10 minutes for clock differences, before that
+claim, and the other way round the debt is refused when a purchase claimed
+since its invoice was first issued. For a gift or a repayment that is the time
+in the invoice's own ID, because `created_at` moves when a bill is handed out
+again. A purchase from before the invoice refuses nothing. This can still
+refuse an honest payment. For a purchase the sats are in the shop's wallet and
+the rejected proof is the record. A gift or a repayment is tried again like a
+refused receipt, so it is credited once the payer's transfer is stored; its
+refusal row stays as a record. A Fond payout, and a till charge without a v2
+payment, store no wallet key, so for them any wallet counts.
 
 **The debt that loses** is not credited and not lost silently. Its row in
 `spark_transfer_refusal` is written once, and `spark.alert.transfer_claimed`
@@ -2477,72 +2487,45 @@ page.
 
 - It keeps today's flow: a charge's amount is locked, and otherwise the
   payer enters sats or fiat with the page's existing conversion rule.
-- With a charge, it fetches the pay link. When the response is an
-  OpenCryptoPay pay request, with or without stablecoin entries, the page
-  uses its `quote.payment` as the payment id and shows that payment's
-  BOLT11 from the callback's Lightning detail. It never mints a second
-  invoice then. Only when the response is `NO_PENDING_PAYMENT` or the plain
-  Lightning request does the page keep today's flow and mint with
-  `POST /pay/:username/invoice`.
+- It reads the pay link on its own origin in version 2 only. It never
+  repeats a request without `version`.
+- With a charge, it fetches the pay link with `timeout=10`, uses its
+  `quote.payment` as the payment id, and shows that payment's BOLT11 from
+  the callback with `method=Lightning`. The price must be that of the
+  charge: its sats, or the currency and figure typed at the till. It never
+  mints an invoice for a charge. When the pay link names no payment, the
+  page follows the payment this browser tab already showed for the charge,
+  for example an accepted one; without one it shows an error and
+  "Try again".
 - With an entered amount it calls `POST /pay/:username/payment` instead
   of `POST /pay/:username/invoice`. On **409** `payment_open` it reloads
   and shows the till charge. When the first call answers
-  **503** `stablecoin_unavailable` or another 4xx, it falls back to
-  `POST /pay/:username/invoice`, which is today's Lightning-only path.
+  **503** `stablecoin_unavailable` or another 4xx, it mints with
+  `POST /pay/:username/invoice`, and shows that invoice only when no till
+  charge is pending right after.
   When the first call ends in a timeout, a transport error, or another
-  5xx, the page does not know whether a payment was opened, because an
-  open payment it cannot see could be paid next to a second invoice.
-  It repeats the same call once. A new payer
-  amount replaces any payment the lost answer opened, so at most one
-  stays open. Replacing
-  it is safe: the page never received that payment's invoice or quote,
-  so this payer cannot pay it, and like any replaced payer amount it
-  can only be paid by a wallet that fetched it before, which
-  [States](#states) handles; a page-side retry identifier is not
-  added, because the pay link already shows which payment is open and
-  replacement keeps one. From then on, until a call returns a payment,
-  it handles every answer of `POST /pay/:username/payment`, the repeat
-  and every "Try again" press included, for any amount as follows:
+  5xx, the page does not know whether a payment was opened. It repeats the
+  same call once. A new payer amount replaces any payment the lost answer
+  opened, so at most one stays open. Until a call returns a payment, no
+  refusal leads to minting: the page shows "This payment could not be
+  started. Try again.", because an open payment it cannot see could be paid
+  next to a second invoice.
 
-  - A payment ends this state and is shown.
-  - A **409** `payment_open` reloads and shows the till charge, as on
-    the first call.
-  - A **503** `stablecoin_unavailable` or another 4xx makes the page
-    fetch the pay link, once at least 20 s have passed since the most
-    recent call that ended in a timeout, a transport error, or another
-    5xx: a creation inserts no payment more than 16 s after its request
-    arrived ([Creation procedure](#creation-procedure)), so by then every
-    creation the page started has inserted its payment or written
-    nothing. When it shows no open payer amount, the page
-    falls back to `POST /pay/:username/invoice`. When it shows one, or
-    the fetch fails, the page shows "This payment could not be started.
-    Try again." with a button that repeats the call.
-  - A timeout, a transport error, or another 5xx shows the same text
-    and button.
-
-  After a success it fetches the pay link and checks that
+  After a success it fetches the pay link with `timeout=0` and checks that
   `quote.payment` is the payment it opened. When it is not, another
   payer replaced the amount, and the page shows "Another payer entered
   an amount first. Enter yours again." and the amount field.
 
-- It fetches the pay link on its own origin with `version=2&timeout=0`. It
-  shows one line per available method with its assets and no amount, and
-  fetches again when the quote expires. It takes the BOLT11 from the v2
-  callback with `method=Lightning`, checks that it is for the payment's
-  sats, and reads the pay link once more after `QUOTE_EXPIRED` or
-  `PAYMENT_NOT_PENDING`. When Lightning is not available for the payment, it
-  says so in place of the invoice. `NO_PENDING_PAYMENT` means that no amount
-  is open.
-- It falls back to v1 only when the answer carries no v2, that is, has no
-  `version`: then it reads the quote, the Lightning detail, and one line with
-  its amount per method and asset of `transferAmounts` as v1 defines them. A
-  v2 error is never followed by a v1 request.
+- It shows one line per available method with its assets and no amount. It
+  checks that the BOLT11 is for the payment's sats and hides it at its
+  `expiryDate`. An expired quote is replaced once while the invoice is being
+  read; nothing else is fetched by a timer. When Lightning is not available
+  for the payment, it says so in place of the invoice, and "Try again" reads
+  the pay link once.
 - The Wallet of Satoshi button and the desktop invoice QR stay as they
   are today and use the BOLT11 the page shows.
-- It tells the payer to scan the sticker with Tether Wallet or another
-  OpenCryptoPay wallet. Tether
-  1.11.0 opens only `https://…?lightning=` links, so the page shows no
-  `lightning:` stablecoin deeplink.
+- It tells the payer to scan the sticker with a wallet that supports
+  OpenCryptoPay version 2. It shows no `lightning:` stablecoin deeplink.
 - It polls `GET /lnurlp/wait/:payment` with its payment id, the first
   time without `since` and then with the last `paymentStatus` it saw, and follows
   `paymentStatus`: "waiting" (`open`), "on its way" (`accepted`),

@@ -9,6 +9,8 @@ import type { NostrEventFrame } from '@/lib/nostr/query';
 import { zapReceiptSecretKey } from '@/lib/nostr/zap-receipt';
 import { notifyPaymentReceived, type PaymentReceived } from '@/lib/payment-received';
 import { InMemoryPushStore } from '@/lib/push-store';
+import { encodeSparkAddress } from '@/lib/spark-address';
+import { encodeSparkInvoice, uuidV7 } from '@/lib/spark-invoice';
 import {
   InMemorySparkInvoiceStore,
   MEMBER_SPARK_CLAIM_LEASE_MS,
@@ -334,6 +336,104 @@ describe('runSparkInvoiceTick', () => {
     const taken = { kind: 'taken', debt: 'zap', debtRef: row(1).paymentHash };
     expect(seen).toEqual([taken, taken]);
     expect(await store.listOpen(new Date(0))).toEqual([]);
+  });
+
+  describe('a payment the coordinator names no transfer for, and a purchase over the same sats', () => {
+    const DAY = 24 * 60 * 60_000;
+    const PURCHASE_ID = '01'.repeat(16);
+    const issued = (atMs: number): string =>
+      encodeSparkInvoice({
+        identityPublicKey: OWNER,
+        id: uuidV7(atMs, new Uint8Array(10)),
+        amountSats: 21,
+      });
+
+    /** Tick over one finalized, unnamed bill after a purchase claimed at `purchaseMs`. */
+    async function tickAfterPurchase(
+      invoice: string,
+      purchaseMs: number,
+      sentIds?: Map<string, string>,
+    ): Promise<{
+      d: ReturnType<typeof deps>;
+      store: InMemorySparkInvoiceStore;
+      transferClaims: InMemorySparkTransferClaims;
+      state: SparkWorkerState;
+    }> {
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const store = new InMemorySparkInvoiceStore(new Map(), sentIds);
+      await store.issue(row(1, { invoice }));
+      const transferClaims = new InMemorySparkTransferClaims();
+      await transferClaims.claim({
+        debt: 'shop_payment',
+        debtRef: 'purchase-1',
+        transferId: PURCHASE_ID,
+        receiverPubkey: OWNER,
+        amountSats: 21,
+        sinceMs: purchaseMs,
+        nowMs: purchaseMs,
+      });
+      const d = deps(store, operator(new Map([[invoice, { status: 2 }]])), { transferClaims });
+      const state: SparkWorkerState = {
+        refusals: new Map(),
+        recovery: { pass: 0, after: null, dueAt: 0 },
+      };
+      await runSparkInvoiceTick(d, state);
+      return { d, store, transferClaims, state };
+    }
+
+    it('credits a bill that was issued after the purchase claimed its transfer', async () => {
+      const { d, transferClaims } = await tickAfterPurchase(issued(NOW - 1000), NOW - 1001);
+      expect(d.ingested).toHaveLength(1);
+      expect(transferClaims.refusals).toEqual([]);
+    });
+
+    it('counts from the first issue, not from the last hand-out', async () => {
+      // The row was handed out again a second ago; the purchase lies between both.
+      const { d, transferClaims } = await tickAfterPurchase(issued(NOW - 2 * DAY), NOW - DAY);
+      expect(d.ingested).toEqual([]);
+      expect(transferClaims.refusals).toHaveLength(1);
+    });
+
+    it.each([
+      ['no Spark invoice', 'spark1inv1'],
+      ['an address without invoice fields', encodeSparkAddress(OWNER)],
+    ])('counts the whole recovery age for %s', async (_name, invoice) => {
+      const inside = await tickAfterPurchase(invoice, NOW - SPARK_RECOVERY_MAX_AGE_MS);
+      expect(inside.d.ingested).toEqual([]);
+      const outside = await tickAfterPurchase(invoice, NOW - SPARK_RECOVERY_MAX_AGE_MS - 1);
+      expect(outside.d.ingested).toHaveLength(1);
+    });
+
+    it("credits by the payer's stored transfer, and refuses the purchase's own one", async () => {
+      const invoice = issued(NOW - 1000);
+      const other = '02020202-0202-0202-0202-020202020202';
+      const credited = await tickAfterPurchase(invoice, NOW, new Map([[invoice, other]]));
+      expect(credited.d.ingested).toHaveLength(1);
+      expect(await credited.store.listByPaymentHashes([row(1).paymentHash])).toMatchObject([
+        { status: 'settled', transferId: '02'.repeat(16) },
+      ]);
+
+      const refused = await tickAfterPurchase(invoice, NOW, new Map([[invoice, PURCHASE_ID]]));
+      expect(refused.d.ingested).toEqual([]);
+      expect(refused.state.refusals.get(row(1).paymentHash)?.retryAt).toBe(
+        Number.POSITIVE_INFINITY,
+      );
+    });
+
+    it("tries again, and credits once the payer's transfer is stored", async () => {
+      const invoice = issued(NOW - 1000);
+      const { d, store, transferClaims, state } = await tickAfterPurchase(invoice, NOW);
+      expect(d.ingested).toEqual([]);
+      expect(state.refusals.get(row(1).paymentHash)).toMatchObject({
+        count: 1,
+        retryAt: NOW + SPARK_WORKER_INTERVAL_MS,
+      });
+      vi.spyOn(store, 'sentTransferId').mockResolvedValue('03'.repeat(16));
+      d.now = () => NOW + SPARK_WORKER_INTERVAL_MS;
+      await runSparkInvoiceTick(d, state);
+      expect(d.ingested).toHaveLength(1);
+      expect(transferClaims.refusals).toHaveLength(1);
+    });
   });
 
   it('does nothing for not found, pending, returned, mismatched, and unknown statuses', async () => {
@@ -1178,6 +1278,7 @@ describe('startSparkInvoiceWorker', () => {
       listByPaymentHashes: vi.fn(),
       listSentBefore: vi.fn(async () => ({ rows: [], next: null })),
       sentAt: vi.fn(),
+      sentTransferId: vi.fn(),
       markSettled: vi.fn(),
       issueMember: vi.fn(),
       listOpenMember: vi.fn(async () => []),
@@ -1210,6 +1311,7 @@ describe('startSparkInvoiceWorker', () => {
       listByPaymentHashes: vi.fn(),
       listSentBefore: vi.fn(async () => ({ rows: [], next: null })),
       sentAt: vi.fn(),
+      sentTransferId: vi.fn(),
       markSettled: vi.fn(),
       issueMember: vi.fn(),
       listOpenMember: vi.fn(),

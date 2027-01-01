@@ -40,7 +40,7 @@ export interface SparkTransferUse {
   /**
    * From when on (epoch ms) the other side of a claim without an ID can be
    * about the same transfer: for a shop payment the creation of its transfer,
-   * for every other debt the issue of its Spark invoice.
+   * for every other debt the first issue of its Spark invoice.
    */
   sinceMs: number;
   /** Clock in epoch milliseconds. */

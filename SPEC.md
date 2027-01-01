@@ -10765,7 +10765,12 @@ finalized invoice it first claims the paying transfer in
 `spark_transfer_claim`, committed before anything is credited. A transfer that
 already paid another debt (a purchase) credits nothing: the row stays open,
 `spark_transfer_refusal` keeps the refusal, `spark.alert.transfer_claimed` is
-logged once, and the process does not try the row again. Else it builds a kind
+logged once, and the process does not try the row again. When the coordinator
+names no transfer, the ID comes from the payer's stored outgoing
+`wallet_transfer` that names the invoice. Without one the row is refused only
+when a purchase over the same sats to the same wallet claimed its transfer
+since the Spark invoice was first issued (the time in its UUIDv7 ID), and it is
+tried again as under **Refused receipts**. Else it builds a kind
 9735 receipt for the zap invoice: tags
 `p`, `P` (zap request pubkey), `e`, `bolt11` (`pr`), `description` (the exact
 zap request string sent to the LNURL server), no `preimage`, empty content,

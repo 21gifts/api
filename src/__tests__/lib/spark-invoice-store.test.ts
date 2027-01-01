@@ -158,6 +158,13 @@ describe('InMemorySparkInvoiceStore', () => {
     expect(await store.sentAt('a')).toBeNull();
     expect(await store.sentAt('missing')).toBeNull();
   });
+
+  it('names the sent transfer of a row', async () => {
+    const store = new InMemorySparkInvoiceStore(new Map(), new Map([[' IB ', 'id-b']]));
+    await store.issue(issue({ paymentHash: 'b', invoice: 'ib' }));
+    expect(await store.sentTransferId('b')).toBe('id-b');
+    expect(await store.sentTransferId('missing')).toBeNull();
+  });
 });
 
 describe('InMemorySparkInvoiceStore member invoices', () => {
@@ -505,6 +512,21 @@ describe('PostgresSparkInvoiceStore', () => {
     expect(await store.sentAt('h1')).toBeNull();
     sql.rows = [{ sent_at: new Date(T0).toISOString() }];
     expect(await store.sentAt('h1')).toEqual(new Date(T0));
+  });
+
+  it('names the stored transfer only when there is exactly one', async () => {
+    const sql = new MockSql();
+    const store = new PostgresSparkInvoiceStore(sql);
+    expect(await store.sentTransferId('h1')).toBeNull();
+    expect(sql.queries[0]?.text).toContain('SELECT DISTINCT wallet_transfer.transfer_id');
+    expect(sql.queries[0]?.text).toContain(
+      "wallet_transfer.direction = 'out' AND wallet_transfer.status IN ('pending', 'completed')",
+    );
+    expect(sql.queries[0]?.params).toEqual(['h1']);
+    sql.rows = [{ transfer_id: 't1' }];
+    expect(await store.sentTransferId('h1')).toBe('t1');
+    sql.rows = [{ transfer_id: 't1' }, { transfer_id: 't2' }];
+    expect(await store.sentTransferId('h1')).toBeNull();
   });
 
   it('stores a member invoice and trims the account to the cap in one statement', async () => {
