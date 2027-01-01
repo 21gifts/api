@@ -2775,6 +2775,11 @@ amount it held before the payment.
     in under one second after it became final, without another request of
     the payer. No `shop.spark.watch_failed` with `denied` and no
     `shop.defect.spark_proof_missed` is logged.
+19. The viewer returns a transfer that paid a Spark invoice of the shop's
+    wallet with that invoice, from the first read on. Reported as the proof
+    of a purchase of the same sats, it is `PROOF_REJECTED` with `used`, and
+    the purchase stays open. A Lightning payment to the wallet comes back as
+    `preimage_swap`.
 
 ## Unchanged
 
