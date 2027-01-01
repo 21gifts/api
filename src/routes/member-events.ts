@@ -11,7 +11,7 @@ import type { Account, AuthStore } from '@/lib/auth/store';
 import { readCappedText } from '@/lib/capped-body';
 import { IpRateLimiter } from '@/lib/ip-rate-limit';
 import { logEvent } from '@/lib/log';
-import { parseMemberEventBatch } from '@/lib/member-event';
+import { memberEventId, parseMemberEventBatch } from '@/lib/member-event';
 import type { MemberEvent, MemberEventStore } from '@/lib/member-event-store';
 import { bearerToken } from '@/routes/me';
 
@@ -81,7 +81,7 @@ export function memberEventRoutes(deps: MemberEventRouteDeps): Hono {
     }
     const receivedAt = new Date(now);
     const rows: MemberEvent[] = parsed.events.map((event) => ({
-      id: crypto.randomUUID(),
+      id: memberEventId(account.id, event),
       accountId: account.id,
       name: event.name,
       at: event.at,
@@ -95,6 +95,7 @@ export function memberEventRoutes(deps: MemberEventRouteDeps): Hono {
       logEvent('member_event.write.failed', { accountId: account.id });
       return c.json({ error: 'Log is unavailable' }, 503);
     }
+    // Valid events, also those already stored: a resend that validates alike gets the same counts.
     return c.json({ accepted: rows.length, dropped: parsed.dropped }, 200);
   });
 }

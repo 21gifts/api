@@ -9,17 +9,17 @@ import {
   vi,
   type MockInstance,
 } from 'vitest';
-import { clientRateLimitKey, resolveTrustedProxies } from '@/lib/client-address';
+import { InMemoryApiLogStore } from '@/lib/api-log';
+import {
+  clientRateLimitKey,
+  readCheckedRequestMeta,
+  resolveTrustedProxies,
+} from '@/lib/client-address';
+import { InMemoryDiagnosticStore } from '@/lib/diagnostic-log';
 import { DEBUG_AUTH_LOGINS_PER_MINUTE } from '@/routes/debug-auth';
 import { createApp } from '@/server';
+import { serverWithPeer } from '@/__tests__/helpers/server-with-peer';
 import { TestKeyring, signerLine } from '@/__tests__/helpers/ssh-operator-keys';
-
-/** The server object Bun passes to the app, answering with one fixed transport peer. */
-function serverWithPeer(address: string): object {
-  return {
-    requestIP: () => ({ address, family: address.includes(':') ? 'IPv6' : 'IPv4', port: 1 }),
-  };
-}
 
 /** The limiter key of a request from `peer` that carries `header` as `cf-connecting-ip`. */
 async function keyOf(
@@ -96,6 +96,77 @@ describe('clientRateLimitKey', () => {
     for (const server of [{ requestIP: () => null }, {}]) {
       expect(await (await app.request('/', {}, server)).json()).toBeNull();
     }
+  });
+});
+
+describe('readCheckedRequestMeta', () => {
+  /** The logged address of a request from `peer` that carries `header`. */
+  async function loggedIp(peer: string | null, header?: string): Promise<string | null> {
+    const app = new Hono().get('/', (c) =>
+      c.json(readCheckedRequestMeta(c, resolveTrustedProxies({})).clientIp),
+    );
+    const init = header === undefined ? {} : { headers: { 'cf-connecting-ip': header } };
+    const res = await app.request('/', init, peer === null ? undefined : serverWithPeer(peer));
+    return (await res.json()) as string | null;
+  }
+
+  it('records the whole address a trusted proxy names', async () => {
+    expect(await loggedIp('172.18.0.5', '203.0.113.9')).toBe('203.0.113.9');
+    expect(await loggedIp('::1', '2001:db8:1:2::9')).toBe('2001:db8:1:2::9');
+    expect(await loggedIp('172.18.0.5', '::ffff:203.0.113.9')).toBe('203.0.113.9');
+  });
+
+  it('records the peer when it is no trusted proxy, whatever the header says', async () => {
+    expect(await loggedIp('198.51.100.4', '203.0.113.9')).toBe('198.51.100.4');
+    expect(await loggedIp('198.51.100.4')).toBe('198.51.100.4');
+    expect(await loggedIp('2001:db8:1:2::9', '203.0.113.9')).toBe('2001:db8:1:2::9');
+    expect(await loggedIp('fe80::1%eth0')).toBe('fe80::1');
+  });
+
+  it('records nothing when no client is known', async () => {
+    expect(await loggedIp('172.18.0.5')).toBeNull();
+    expect(await loggedIp('172.18.0.5', 'not-an-ip')).toBeNull();
+    expect(await loggedIp(null, '203.0.113.9')).toBeNull();
+  });
+
+  it('keeps the other validated fields', async () => {
+    const app = new Hono().get('/', (c) =>
+      c.json(readCheckedRequestMeta(c, resolveTrustedProxies({}))),
+    );
+    const init = { headers: { 'cf-ipcountry': 'ch', 'user-agent': 'Test Agent' } };
+    expect(await (await app.request('/', init, serverWithPeer('172.18.0.5'))).json()).toEqual({
+      clientIp: null,
+      clientCountry: 'CH',
+      cfRay: null,
+      userAgent: 'Test Agent',
+      acceptLanguage: null,
+      origin: null,
+    });
+  });
+
+  it('is what the app writes to the request log and the diagnostics', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const init = {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.9' },
+      body: JSON.stringify({ event: 'client.probe' }),
+    };
+    for (const [peer, logged] of [
+      ['172.18.0.5', '203.0.113.9'],
+      ['198.51.100.4', '198.51.100.4'],
+    ] as const) {
+      const apiLogStore = new InMemoryApiLogStore();
+      const diagnosticStore = new InMemoryDiagnosticStore();
+      const app = createApp({ env: {}, apiLogStore, diagnosticStore });
+      expect((await app.request('/diagnostics', init, serverWithPeer(peer))).status).toBe(204);
+      await vi.waitFor(async () => {
+        expect((await apiLogStore.listLatest(1))[0]?.clientIp).toBe(logged);
+      });
+      const rows = await diagnosticStore.listLatest(10);
+      expect(rows.map((row) => row.fields['clientIp'])).toEqual(rows.map(() => logged));
+      expect(rows.some((row) => row.source === 'client')).toBe(true);
+    }
+    warn.mockRestore();
   });
 });
 

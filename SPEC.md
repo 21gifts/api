@@ -5314,7 +5314,9 @@ record of the value-movement facts those two sources observe or report.
   per account. Account merge refuses without writes while both sides have a live
   lease; otherwise it keeps the later expiry when both sides have a row. Issue
   failure or an expired proof deletes the matching lease.
-- `member_event`: one row per accepted event. `id`, `account_id`, `name` (one
+- `member_event`: one row per distinct event; a resent event adds none, unless
+  its first row was stored before ids were derived from the event
+  (`POST /me/events`). `id` (derived from the event), `account_id`, `name` (one
   of `MEMBER_EVENT_NAMES`), `at` (client time), `path` (no query or fragment),
   `props` (flat JSON object of scalars), `received_at` (server time of the
   batch).
@@ -6010,8 +6012,11 @@ session account when `authKind` is `session`; otherwise JSON `null`.
 operator login with SSH keys (`authKind` `debug`); every other request has JSON `null`.
 `clientIp`, `clientCountry`, `cfRay`, `userAgent`, `acceptLanguage`, and
 `origin` are always present and are JSON `null` when that header is missing
-or fails validation. `clientIp` is `CF-Connecting-IP` only when it is an
-IPv4 or IPv6 address. `clientCountry` is `CF-IPCountry`, uppercased, when it
+or fails validation. `clientIp` is the checked client address:
+`CF-Connecting-IP` when it is an IPv4 or IPv6 address and the transport peer is
+a trusted proxy (`TRUSTED_PROXY_CIDRS`), otherwise the address of a peer that is
+no trusted proxy, whatever the header says. It is JSON `null` when a trusted
+proxy names no valid client or the peer is unknown. `clientCountry` is `CF-IPCountry`, uppercased, when it
 is two letters or digits. `cfRay` is `CF-Ray` when it is 16 hex digits, a
 hyphen, and three letters. `userAgent` and `acceptLanguage` are those
 headers with controls removed and at most 200 characters. `origin` is an
@@ -7087,9 +7092,28 @@ at most 50 events.
 An event that fails a rule is dropped and counted; the rest are stored in
 `member_event` with the account and the server receive time.
 
+The same event is stored once. The app sends a batch again when it got no
+answer, although the first request may have been stored. The row id is a UUID
+derived from the account id and the validated event (`name`, `at` in
+milliseconds, `path`, and `props` in any key order), and a row whose id is
+already stored is skipped, also when the event is twice in one batch. The
+first stored row stays as it is, with its receive time. Events that differ in
+any of these fields are all stored. Rows stored before this rule have random
+ids; duplicates among them stay, and such an event gets one more row when it
+is sent again.
+
+Decision (2026-12-30): events of one account that agree in all of these fields,
+down to the millisecond, count as one event, even when they come from two
+separate actions, for example in two open tabs. The app sends no event id, so
+the api cannot tell them from a resend.
+
 **Storage.** `member_event` (`docs/schema/member_event.sql`), migrated at boot when `DATABASE_URL` is set and covered by `db_change`; in memory otherwise.
 
-**Response** `200` `{ "accepted": 3, "dropped": 1 }`.
+**Response** `200` `{ "accepted": 3, "dropped": 1 }`. `accepted` counts the
+valid events of the request, also those that were already stored, so it is not
+the number of new rows. A resent batch gets the same counts when validation
+gives the same result; an `at` just beyond the future limit can be dropped
+first and accepted later.
 
 Errors: `401` `{ "error": "Unauthorized" }`; `429` `{ "error": "Too many requests" }`
 after 30 batches from one account in 60 seconds; `413`

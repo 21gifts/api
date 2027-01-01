@@ -977,6 +977,13 @@
 - **Returns / side effects:** `ip:<address>` for the client a trusted proxy names; `peer:<address>` for the peer itself when it is not trusted or names no valid address; `null` when the server cannot name the peer, and then the header is not read. An IPv4 address is kept whole, an IPv4-mapped IPv6 address counts as its IPv4 address, and any other IPv6 address counts as its /64 network. No I/O.
 - **Used by:** `lnurlServerRoutes`, `wellKnownRoutes`, `authRoutes` (social recovery), and `debugAuthRoutes`.
 
+## Function: readCheckedRequestMeta
+
+- **Purpose:** The client metadata the request log and the diagnostics record. Like `readClientRequestMeta`, but `clientIp` is the address checked the way the per-address limits check it, so a client cannot choose what is logged.
+- **Inputs:** The Hono context and the `TrustedProxies` of `resolveTrustedProxies`.
+- **Returns / side effects:** `ClientRequestMeta`. `clientIp` is the client a trusted proxy names in `cf-connecting-ip`; the transport peer itself when it is no trusted proxy; `null` when a trusted proxy names no valid client or the peer is unknown. The whole address is kept, not its /64; an IPv4-mapped IPv6 address becomes its IPv4 address. The other fields stay what the sender claims. No I/O.
+- **Used by:** `requestLog` and `diagnosticsRoutes`.
+
 ## Function: resolveTrustedProxies
 
 - **Purpose:** Reads `TRUSTED_PROXY_CIDRS`, the address ranges whose peers may name the client in `cf-connecting-ip`.
@@ -1706,7 +1713,7 @@
 
 ## Function: logEvent
 
-- **Purpose:** One JSON line on `console.warn` (`ts` + `event` + fields). During a request, validated client fields from `readClientRequestMeta` are merged underneath the explicit fields, and explicit fields win. Absent client fields are omitted. Outside a request, only the explicit fields are written. Never log secrets. The console line never carries a Lightning Address: an explicit string field named `address` is printed as `addressRef` (the reference `setAddressRefKey` describes) and the `address` key is left out; with no key installed it is printed as `address: "[address]"`. In every other explicit string field, each email-shaped part (`local@domain.tld`, the `@` literal or written `%40`) is printed as `[address]`. Numbers, booleans, and the request client fields are printed unchanged.
+- **Purpose:** One JSON line on `console.warn` (`ts` + `event` + fields). During a request, validated client fields from `readCheckedRequestMeta` are merged underneath the explicit fields, and explicit fields win. Absent client fields are omitted. Outside a request, only the explicit fields are written. Never log secrets. The console line never carries a Lightning Address: an explicit string field named `address` is printed as `addressRef` (the reference `setAddressRefKey` describes) and the `address` key is left out; with no key installed it is printed as `address: "[address]"`. In every other explicit string field, each email-shaped part (`local@domain.tld`, the `@` literal or written `%40`) is printed as `[address]`. Numbers, booleans, and the request client fields are printed unchanged.
 - **Inputs:** `event` string, optional `LogFields`. Call sites pass the recipient as `address` (`spend.ping.ok`, `spend.ping.skipped`, `spend.ping.failed`, the `invoice.*` events of `issueGiftInvoice`, `lightning_address.resolved`, `lightning_address.resolve_failed`).
 - **Returns / side effects:** void. The diagnostic sink runs after the console line and receives the fields exactly as passed, including `address`; only the console line differs.
 - **Used by:** every non-test `src/` file below (`.ts` omitted). routes: `auth`, `contact`, `conversations`, `debug`, `debug-api-log`, `debug-catalog`, `debug-contacts`, `debug-db`, `debug-diagnostics`, `debug-external`, `debug-messages`, `debug-passkey-renew`, `debug-payments`, `debug-trust`, `fond`, `funding`, `gifts`, `grant-continuation`, `invoices`, `lightning-address`, `me`, `members`, `messages`, `notifications`, `pay`, `repayment`, `shop-activity`, `shops`, `stats`, `trust`, `trust-chain`, `view`, `well-known`; lib: `account-activity`, `boot-stores`, `conversation-push`, `dev-shop-places`, `fond-paid-worker`, `log` (`requestLog`), `nip05`, `notification`, `ocp-activity`, `ocp-outbox`, `pos-store`, `push-worker`, `spend-ping`, `username`, `video`, `welcome-media`; lib/auth: `passkey`; lib/nostr: `external-profile`, `keys`, `retract`, `worker`, `zap-index`.
@@ -2502,10 +2509,10 @@ Reads the country of a map pin from its coordinates with the offline boundary da
 
 ## Function: readClientRequestMeta
 
-- **Purpose:** Reads `cf-connecting-ip`, `cf-ipcountry`, `cf-ray`, `user-agent`, `accept-language`, and `origin`. Keeps an IPv4 address with no leading zeros, or an IPv6 address including compressed and IPv4-mapped forms, unchanged. Keeps a country code of two letters or digits after trim and uppercase, so `T1` stays. Keeps a Cloudflare ray id of 16 hex digits, a hyphen, and three letters. Strips controls from the user agent and accept-language and cuts each at 200 characters. Keeps an `https` origin, or `http://localhost` or `http://127.0.0.1`, with an optional port. Drops a port or zone id on the IP, a hostname, `x-forwarded-for`, userinfo, a path, a query, or any other `http` host. Does not read the socket, so the address is what the sender claims; `clientRateLimitKey` believes it only from a trusted proxy.
+- **Purpose:** Reads `cf-connecting-ip`, `cf-ipcountry`, `cf-ray`, `user-agent`, `accept-language`, and `origin`. Keeps an IPv4 address with no leading zeros, or an IPv6 address including compressed and IPv4-mapped forms, unchanged. Keeps a country code of two letters or digits after trim and uppercase, so `T1` stays. Keeps a Cloudflare ray id of 16 hex digits, a hyphen, and three letters. Strips controls from the user agent and accept-language and cuts each at 200 characters. Keeps an `https` origin, or `http://localhost` or `http://127.0.0.1`, with an optional port. Drops a port or zone id on the IP, a hostname, `x-forwarded-for`, userinfo, a path, a query, or any other `http` host. Does not read the socket, so the address is what the sender claims; `clientRateLimitKey` and `readCheckedRequestMeta` believe it only from a trusted proxy.
 - **Inputs:** A headers object with `get(name)`.
 - **Returns / side effects:** `ClientRequestMeta`. Each field is the original text or `null`. No I/O.
-- **Used by:** `requestLog`, `diagnosticsRoutes`, and `clientRateLimitKey`.
+- **Used by:** `clientRateLimitKey` and `readCheckedRequestMeta`.
 
 ## Function: readPublicBrandFile
 
@@ -2523,8 +2530,8 @@ Reads the country of a map pin from its coordinates with the offline boundary da
 
 ## Function: requestLog
 
-- **Purpose:** Hono middleware: `http.request` JSON after the handler, then one `api_log` row. Skips `/healthz` and OPTIONS. Never logs the query string, body, or Authorization. Path is passed through `requestLogPath` so `/view/<segment>` and `/me/held-shares/<segment>` are redacted. `ms` is handler duration (captured once after `next`). Auth-classification failure still stores `authKind: 'none'` with `accountId` null. The row always includes `clientIp`, `clientCountry`, `cfRay`, `userAgent`, `acceptLanguage`, and `origin`, each null when that header is missing or invalid. `logEvent` during the request merges the present values underneath the explicit fields, and explicit fields win. The audit write starts after `http.request` and does not delay the response unless `awaitWrite` is true, so a stuck insert cannot hold the client open. Store write failure logs `api_log.write.failed` and does not replace the response.
-- **Inputs:** `{ apiLogStore, authStore, operatorLogin?, now?, awaitWrite? }`. With `operatorLogin`, a request made with a key token is stored with `authKind: 'debug'` and the operator name in `operator`. When the request arrives (before the handler), the grant of a key token is resolved once (`OperatorLogin.resolveBearer` at the arrival instant; a bearer that is no key token costs no lookup) and carried as `keyGrant` to the audit write, so the row keeps its operator even when the token expires or a concurrent login deletes its row during the handler. A failed early lookup logs `api_log.key_lookup.failed` and is not repeated; that row is classified without a key token.
+- **Purpose:** Hono middleware: `http.request` JSON after the handler, then one `api_log` row. Skips `/healthz` and OPTIONS. Never logs the query string, body, or Authorization. Path is passed through `requestLogPath` so `/view/<segment>` and `/me/held-shares/<segment>` are redacted. `ms` is handler duration (captured once after `next`). Auth-classification failure still stores `authKind: 'none'` with `accountId` null. The row always includes `clientIp`, `clientCountry`, `cfRay`, `userAgent`, `acceptLanguage`, and `origin`, each null when that header is missing or invalid. `clientIp` is the checked address of `readCheckedRequestMeta`, not the bare header. `logEvent` during the request merges the present values underneath the explicit fields, and explicit fields win. The audit write starts after `http.request` and does not delay the response unless `awaitWrite` is true, so a stuck insert cannot hold the client open. Store write failure logs `api_log.write.failed` and does not replace the response.
+- **Inputs:** `{ apiLogStore, authStore, trustedProxies, operatorLogin?, now?, awaitWrite? }`. With `operatorLogin`, a request made with a key token is stored with `authKind: 'debug'` and the operator name in `operator`. When the request arrives (before the handler), the grant of a key token is resolved once (`OperatorLogin.resolveBearer` at the arrival instant; a bearer that is no key token costs no lookup) and carried as `keyGrant` to the audit write, so the row keeps its operator even when the token expires or a concurrent login deletes its row during the handler. A failed early lookup logs `api_log.key_lookup.failed` and is not repeated; that row is classified without a key token.
 - **Returns / side effects:** `MiddlewareHandler`.
 - **Used by:** `createApp`.
 
@@ -2637,7 +2644,7 @@ Reads the country of a map pin from its coordinates with the offline boundary da
 ## Function: diagnosticsRoutes
 
 - **Purpose:** Public `POST /` ingest mounted at `/diagnostics`. No auth. Only allowlisted scalar keys are stored on a `client` row, then the response is 204 with an empty body. The global cap (600) per 60_000 ms is reserved before the insert await, so two overlapping requests cannot share one slot, and released if that insert throws. There is no per-IP cap: reports arrive through the app's same-origin proxy, so every member would share the proxy's address. Rows are kept forever (no TTL, no DELETE). Secrets and raw bodies are not stored.
-- **Inputs:** `{ store: DiagnosticStore, now?: () => number }`. Validated `clientIp`, `clientCountry`, `cfRay`, `userAgent`, `acceptLanguage`, and `origin` from `readClientRequestMeta` are stored when present. `User-Agent` and `Accept-Language` have controls stripped, are truncated to 200, and are omitted when nothing remains. A body key named `clientIp` is rejected.
+- **Inputs:** `{ store: DiagnosticStore, trustedProxies: TrustedProxies, now?: () => number }`. Validated `clientIp` (the checked address), `clientCountry`, `cfRay`, `userAgent`, `acceptLanguage`, and `origin` from `readCheckedRequestMeta` are stored when present. `User-Agent` and `Accept-Language` have controls stripped, are truncated to 200, and are omitted when nothing remains. A body key named `clientIp` is rejected.
 - **Returns / side effects:** 204 empty on accept; 400 `{ error: 'Invalid diagnostics' }` when JSON or a field fails the allowlist; 429 `{ error: 'Too many diagnostics' }` over the cap, without recording an accept timestamp (at most one `diagnostics.rate_limited` server row per window, and only after that append resolves); 500 `{ error: 'Log is unavailable' }` when the client-row insert throws. No PRF bytes, mnemonic, session token, view key, nsec, Authorization, Cookie, WebAuthn challenge, attestation, signatures, or raw body are stored.
 
 ## Function: debugDiagnosticsRoutes
@@ -4935,6 +4942,13 @@ A missing pin and an empty label tell the caller the same thing. The create and 
 - **Returns / side effects:** `{ ok: false }` for a refused batch, otherwise `{ ok: true, events, dropped }` where `dropped` counts entries that failed a rule. Unknown keys are ignored and never copied. Pure.
 - **Used by:** `memberEventRoutes`.
 
+## Function: memberEventId
+
+- **Purpose:** Row id of a member event (`src/lib/member-event.ts`): `deterministicUuidFromHex` of the SHA-256 of the account id and the validated event (`name`, `at` in milliseconds, `path`, `props` with sorted keys). The same event of the same account always gets the same id, so the stores can skip an event that is already stored. Rows stored before ids were derived have random ids, so such an event gets one more row when it is sent again.
+- **Inputs:** The account id and one event from `parseMemberEventBatch`; the order of its props does not matter.
+- **Returns / side effects:** The lowercase UUID. No I/O.
+- **Used by:** `memberEventRoutes` (`member_event.id`).
+
 ## Function: migrateMemberEventSchema
 
 - **Purpose:** Apply `MEMBER_EVENT_SCHEMA_SQL` in order: `member_event (id, account_id → account, name, at, path, props jsonb, received_at)` and the index `member_event_account_at_idx (account_id, at DESC, id DESC)`. Idempotent; the same text is in `docs/schema/member_event.sql`.
@@ -4944,23 +4958,23 @@ A missing pin and an empty label tell the caller the same thing. The create and 
 
 ## Function: InMemoryMemberEventStore
 
-- **Purpose:** Process-local `MemberEventStore` for boots without `DATABASE_URL` and for tests. `appendMany` keeps defensive copies of each row; `listForAccount` returns one account's rows newest `at` first (ties by `id` descending), capped at `limit`, as copies.
+- **Purpose:** Process-local `MemberEventStore` for boots without `DATABASE_URL` and for tests. `appendMany` keeps defensive copies of each row and skips a row whose id is already stored, also inside one call; `listForAccount` returns one account's rows newest `at` first (ties by `id` descending), capped at `limit`, as copies.
 - **Inputs:** No constructor arguments. `appendMany` takes `MemberEvent` rows; `listForAccount` takes an account id and a limit.
 - **Returns / side effects:** Promises of void and of row copies. Rows live for the process lifetime. Only allow-listed fields are stored; no secret material.
 - **Used by:** `createApp` default; route and store tests.
 
 ## Function: PostgresMemberEventStore
 
-- **Purpose:** Postgres `member_event` store. `appendMany` writes all rows in one multi-row `INSERT` (props as `jsonb`); an empty array runs nothing. `listForAccount` reads one account newest-first with `LIMIT`, maps `Date` or string timestamps, and keeps only scalar or `null` prop values (unparseable props become `{}`).
+- **Purpose:** Postgres `member_event` store. `appendMany` writes all rows in one multi-row `INSERT … ON CONFLICT (id) DO NOTHING` (props as `jsonb`), so a row whose id is already stored is skipped, also inside one call; the rows go in by id, so two overlapping batches cannot deadlock; an empty array runs nothing. `listForAccount` reads one account newest-first with `LIMIT`, maps `Date` or string timestamps, and keeps only scalar or `null` prop values (unparseable props become `{}`).
 - **Inputs:** Constructor takes a migrated `SqlClient`.
-- **Returns / side effects:** Query failures propagate (the route answers 503). Every insert is logged by `trg_db_change`. Needs `DATABASE_URL`; not reached on the default boot.
+- **Returns / side effects:** Query failures propagate (the route answers 503). Every inserted row is logged by `trg_db_change`; a skipped row writes nothing. Needs `DATABASE_URL`; not reached on the default boot.
 - **Used by:** `openBootStores` → `createApp` → `memberEventRoutes`.
 
 ## Function: memberEventRoutes
 
-- **Purpose:** Hono group mounted at `/` that serves `POST /me/events`. Order: bearer session (401), per-account rate limit with `IpRateLimiter` keyed by the account id, `MEMBER_EVENTS_PER_MINUTE` (30) per 60 seconds (429), body cap `MEMBER_EVENTS_BODY_LIMIT_BYTES` (64 KiB) via `readCappedText` (413), JSON and `parseMemberEventBatch` (400), then one `appendMany` with a fresh id, the account id, and the receive time per event.
+- **Purpose:** Hono group mounted at `/` that serves `POST /me/events`. Order: bearer session (401), per-account rate limit with `IpRateLimiter` keyed by the account id, `MEMBER_EVENTS_PER_MINUTE` (30) per 60 seconds (429), body cap `MEMBER_EVENTS_BODY_LIMIT_BYTES` (64 KiB) via `readCappedText` (413), JSON and `parseMemberEventBatch` (400), then one `appendMany` with a derived id, the account id, and the receive time per event. The id comes from `memberEventId`, so an event the app sends again after a lost answer is stored once.
 - **Inputs:** `authStore`, `store` (`MemberEventStore`), `now`, optional `limiter`.
-- **Returns / side effects:** 200 `{ accepted, dropped }`. A store failure logs `member_event.write.failed` with `accountId` only and answers 503 `{ error: 'Log is unavailable' }`. Never logs the body, props, or path.
+- **Returns / side effects:** 200 `{ accepted, dropped }`, where `accepted` counts the valid events of the request, also those already stored. A store failure logs `member_event.write.failed` with `accountId` only and answers 503 `{ error: 'Log is unavailable' }`. Never logs the body, props, or path.
 - **Used by:** `createApp`.
 
 ## Function: decodeSparkAddress
@@ -5209,6 +5223,13 @@ Extra fields in a request entry are ignored. Duplicate ids are compared after tr
 - **Inputs:** A candidate id, for example a path or query parameter.
 - **Returns / side effects:** The lowercase id when it has the UUID shape, otherwise `null`. No I/O.
 - **Used by:** `GET /lnurlp/wait/:payment`, `POST /debug/shop-proofs/:id/retry`, `handleShopProof` (the `quote` value), `retryStuckProof`, and `fondRoutes` `POST /payouts/:id/invoice`; `UUID_PATTERN` by `PostgresPosStore` and `PostgresShopPaymentStore`.
+
+## Function: deterministicUuidFromHex
+
+- **Purpose:** Format a SHA-256 hex digest as a version-5-style UUID (`src/lib/uuid.ts`), so a row that is written again for the same source gets the same id. The first 32 digits are used, with the version digit set to `5` and the variant bits to the RFC 4122 variant.
+- **Inputs:** A 64-character lowercase SHA-256 hex digest. The caller hashes its own source with a prefix that names the kind of row.
+- **Returns / side effects:** The lowercase UUID, the same one for the same digest. No I/O.
+- **Used by:** `memberEventId` (`member_event.id`) and the gift settlement of `src/routes/invoices.ts` (gift-reply and Moderators-group message ids).
 
 ## Function: shopPairOrder
 

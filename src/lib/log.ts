@@ -5,7 +5,8 @@ import type { ApiLogStore } from '@/lib/api-log';
 import type { AuthStore } from '@/lib/auth/store';
 import { resolveRequestAuth } from '@/lib/request-auth';
 import type { OperatorKeyGrant, OperatorLogin } from '@/lib/operator-login';
-import { presentClientFields, readClientRequestMeta } from '@/lib/request-meta';
+import { readCheckedRequestMeta, type TrustedProxies } from '@/lib/client-address';
+import { presentClientFields, type ClientRequestMeta } from '@/lib/request-meta';
 
 /** JSON-serialisable event fields. No nested objects. */
 export type LogFields = { readonly [key: string]: string | number | boolean };
@@ -181,6 +182,8 @@ export interface RequestLogDeps {
   apiLogStore: ApiLogStore;
   /** Auth persistence for session classification. */
   authStore: AuthStore;
+  /** Peers that may name the client whose address is logged. */
+  trustedProxies: TrustedProxies;
   /** SSH key login whose key tokens are logged with their operator name. */
   operatorLogin?: OperatorLogin | undefined;
   /** Clock returning epoch milliseconds (default: `Date.now`). */
@@ -212,8 +215,8 @@ interface RequestLogCapture {
    * or that lookup failed), or `undefined` when there is no key login.
    */
   keyGrant: OperatorKeyGrant | null | undefined;
-  /** Validated client metadata. */
-  meta: ReturnType<typeof readClientRequestMeta>;
+  /** Validated client metadata with the checked client address. */
+  meta: ClientRequestMeta;
 }
 
 /**
@@ -282,13 +285,14 @@ async function writeRequestLog(deps: RequestLogDeps, captured: RequestLogCapture
  * handler and carried to the audit write; a bearer that is no key token
  * costs no lookup there. A failed lookup logs `api_log.key_lookup.failed`
  * and is not repeated: the row is then classified without a key token.
+ * `clientIp` is the checked address of {@link readCheckedRequestMeta}.
  *
- * @param deps - Audit store, auth store, optional key login, and optional clock.
+ * @param deps - Audit store, auth store, trusted proxies, optional key login, and optional clock.
  * @returns Middleware that emits `http.request` with method, path, status, and ms.
  */
 export function requestLog(deps: RequestLogDeps): MiddlewareHandler {
   return async (c, next) => {
-    const meta = readClientRequestMeta(c.req.raw.headers);
+    const meta = readCheckedRequestMeta(c, deps.trustedProxies);
     return requestClientFields.run(presentClientFields(meta), async () => {
       const started = Date.now();
       const requestAt = (deps.now ?? Date.now)();

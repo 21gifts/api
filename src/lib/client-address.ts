@@ -1,5 +1,6 @@
 /**
- * The address the abuse limits count a client by.
+ * The address of a client as the api checked it: what the abuse limits count
+ * by and what the request log and the diagnostics record.
  *
  * The transport peer is the only address a client cannot choose. Behind a
  * reverse proxy every request has the proxy's address as its peer, so the
@@ -9,7 +10,7 @@
 
 import type { Context } from 'hono';
 import { isIPv4, isIPv6 } from 'node:net';
-import { readClientRequestMeta } from '@/lib/request-meta';
+import { readClientRequestMeta, type ClientRequestMeta } from '@/lib/request-meta';
 
 /**
  * Peers trusted when `TRUSTED_PROXY_CIDRS` is not set: loopback and the
@@ -30,6 +31,18 @@ interface ParsedAddress {
   bits: string;
   /** The IPv4 address, or the IPv6 /64 network. */
   bucket: string;
+  /** The whole address; an IPv4-mapped IPv6 address as its IPv4 address. */
+  text: string;
+}
+
+/** Where a request came from, as far as the api can check it. */
+interface CheckedOrigin {
+  /** The transport peer. */
+  peer: ParsedAddress;
+  /** Whether the peer is a trusted proxy. */
+  trusted: boolean;
+  /** The client a trusted proxy named, or `null` without a valid one. */
+  named: ParsedAddress | null;
 }
 
 /**
@@ -44,7 +57,7 @@ function parseAddress(value: string): ParsedAddress | null {
       .split('.')
       .map((octet) => Number(octet).toString(2).padStart(8, '0'))
       .join('');
-    return { bits, bucket: value };
+    return { bits, bucket: value, text: value };
   }
   if (!isIPv6(value)) {
     return null;
@@ -59,10 +72,11 @@ function parseAddress(value: string): ParsedAddress | null {
   if (bits.startsWith(`${'0'.repeat(80)}${'1'.repeat(16)}`)) {
     const mapped = bits.slice(96);
     const octets = [0, 8, 16, 24].map((at) => parseInt(mapped.slice(at, at + 8), 2));
-    return { bits: mapped, bucket: octets.join('.') };
+    const ipv4 = octets.join('.');
+    return { bits: mapped, bucket: ipv4, text: ipv4 };
   }
   // One subscriber usually holds a whole /64 and can use any address in it.
-  return { bits, bucket: `${groups.slice(0, 4).join(':')}::/64` };
+  return { bits, bucket: `${groups.slice(0, 4).join(':')}::/64`, text: value };
 }
 
 /**
@@ -116,6 +130,25 @@ function readPeer(c: Context): ParsedAddress | null {
 }
 
 /**
+ * Check where a request came from. Only a trusted proxy names a client.
+ *
+ * @param c - Request context.
+ * @param trustedProxies - Peers whose header is believed.
+ * @returns The checked origin, or `null` when the peer is unknown.
+ */
+function checkOrigin(c: Context, trustedProxies: TrustedProxies): CheckedOrigin | null {
+  const peer = readPeer(c);
+  if (peer === null) {
+    return null;
+  }
+  const trusted = trustedProxies.ranges.some(
+    (range) => range.bits === peer.bits.length && peer.bits.startsWith(range.prefix),
+  );
+  const claimed = trusted ? readClientRequestMeta(c.req.raw.headers).clientIp : null;
+  return { peer, trusted, named: claimed === null ? null : parseAddress(claimed) };
+}
+
+/**
  * The key an abuse limit counts this request under.
  *
  * `ip:<address>` is the client a trusted proxy named in `cf-connecting-ip`;
@@ -128,19 +161,31 @@ function readPeer(c: Context): ParsedAddress | null {
  *   a key shares one bucket of the limiter, and its header is not read.
  */
 export function clientRateLimitKey(c: Context, trustedProxies: TrustedProxies): string | null {
-  const peer = readPeer(c);
-  if (peer === null) {
+  const origin = checkOrigin(c, trustedProxies);
+  if (origin === null) {
     return null;
   }
-  const trusted = trustedProxies.ranges.some(
-    (range) => range.bits === peer.bits.length && peer.bits.startsWith(range.prefix),
-  );
-  if (trusted) {
-    const named = readClientRequestMeta(c.req.raw.headers).clientIp;
-    const client = named === null ? null : parseAddress(named);
-    if (client !== null) {
-      return `ip:${client.bucket}`;
-    }
-  }
-  return `peer:${peer.bucket}`;
+  return origin.named === null ? `peer:${origin.peer.bucket}` : `ip:${origin.named.bucket}`;
+}
+
+/**
+ * The client metadata the request log and the diagnostics record.
+ *
+ * Like `readClientRequestMeta`, but `clientIp` is the checked address: the
+ * client a trusted proxy names, or the transport peer itself when that is no
+ * trusted proxy. It is `null` when a trusted proxy names no valid client,
+ * because the proxy's own address says nothing about the client, and when the
+ * peer is unknown. The other fields stay what the sender claims.
+ *
+ * @param c - Request context.
+ * @param trustedProxies - Peers whose header is believed.
+ * @returns The metadata with the whole address, not its /64.
+ */
+export function readCheckedRequestMeta(
+  c: Context,
+  trustedProxies: TrustedProxies,
+): ClientRequestMeta {
+  const origin = checkOrigin(c, trustedProxies);
+  const client = origin?.trusted === false ? origin.peer : origin?.named;
+  return { ...readClientRequestMeta(c.req.raw.headers), clientIp: client?.text ?? null };
 }
