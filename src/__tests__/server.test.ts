@@ -1361,6 +1361,35 @@ describe('LNURL server wiring', () => {
     expect(told.mock.calls).toEqual([[null]]);
   });
 
+  it('tells the open payment stream of the Fond about a first name and the username made from it', async () => {
+    const told = vi.fn();
+    const fondPaymentFeed = new FondPaymentFeed();
+    fondPaymentFeed.subscribe(told);
+    const auth = new InMemoryAuthStore();
+    await auth.createAccount({
+      id: 'ada',
+      linkingKey: null,
+      role: 'basis',
+      name: null,
+      forumLawsDismissed: false,
+      location: null,
+      viewKey: 'd'.repeat(64),
+      createdAt: 1,
+      rulesAgreedAt: 1,
+      username: null,
+    });
+    await auth.createSession({ token: 'ada-token', accountId: 'ada', createdAt: Date.now() });
+    const app = createApp({ authStore: auth, fondPaymentFeed, env: { PAYOUT_SIGNER: 'fond' } });
+    const answer = await app.request('/me/name', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ada-token', 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'Ada' }),
+    });
+    expect(answer.status).toBe(200);
+    expect((await auth.getAccount('ada'))?.username).toBe('ada');
+    expect(told.mock.calls).toEqual([[null], [null]]);
+  });
+
   it('pushes a wallet report of the Fond to the open payment stream', async () => {
     const wallet = `02${'1'.repeat(64)}`;
     const now = Date.parse('2026-12-01T12:00:00.000Z');
