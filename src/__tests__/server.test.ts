@@ -1313,42 +1313,49 @@ describe('LNURL server wiring', () => {
   it.each([
     ['a changed name', 'POST', '/me/name', { name: 'Ada L' }],
     ['a changed username', 'POST', '/me/username', { username: 'ada2' }],
-    ['a provisioned name', 'POST', '/debug/accounts', { accounts: [{ name: 'A', username: 'ada' }] }],
+    [
+      'a provisioned name',
+      'POST',
+      '/debug/accounts',
+      { accounts: [{ name: 'A', username: 'ada' }] },
+    ],
     ['a username an operator changed', 'PATCH', '/debug/accounts/ada', { username: 'ada3' }],
     ['a platform flag', 'PATCH', '/debug/accounts/ada', { platform: true }],
   ])('tells the open payment stream of the Fond about %s', async (_name, method, path, body) => {
-    const auth = new InMemoryAuthStore();
-    await auth.createAccount({
-      id: 'ada',
-      linkingKey: null,
-      role: 'basis',
-      name: 'Ada',
-      forumLawsDismissed: false,
-      location: null,
-      viewKey: 'd'.repeat(64),
-      createdAt: 1,
-      rulesAgreedAt: 1,
-      username: 'ada',
-    });
-    await auth.createSession({ token: 'ada-token', accountId: 'ada', createdAt: Date.now() });
     const told = vi.fn();
     const fondPaymentFeed = new FondPaymentFeed();
     fondPaymentFeed.subscribe(told);
     const bearer = path.startsWith('/me') ? 'ada-token' : OP_KEYS.tokens.admin;
-    const send = async (signer: string): Promise<number> =>
-      (
-        await createApp({
-          authStore: auth,
-          fondPaymentFeed,
-          operatorLogin: OP_KEYS.operatorLogin,
-          env: { PAYOUT_SIGNER: signer },
-        }).request(path, {
-          method,
-          headers: { authorization: `Bearer ${bearer}`, 'content-type': 'application/json' },
-          body: JSON.stringify(body),
-        })
-      ).status;
-    expect(await send('none')).toBe(200);
+    const send = async (signer: string): Promise<number> => {
+      const auth = new InMemoryAuthStore();
+      await auth.createAccount({
+        id: 'ada',
+        linkingKey: null,
+        role: 'basis',
+        name: 'Ada',
+        forumLawsDismissed: false,
+        location: null,
+        viewKey: 'd'.repeat(64),
+        createdAt: 1,
+        rulesAgreedAt: 1,
+        username: 'ada',
+      });
+      await auth.createSession({ token: 'ada-token', accountId: 'ada', createdAt: Date.now() });
+      const app = createApp({
+        authStore: auth,
+        fondPaymentFeed,
+        operatorSigners: OP_KEYS.operatorSigners,
+        operatorLoginStore: OP_KEYS.operatorLoginStore,
+        env: { PAYOUT_SIGNER: signer },
+      });
+      const answer = await app.request(path, {
+        method,
+        headers: { authorization: `Bearer ${bearer}`, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      return answer.status;
+    };
+    expect(await send('')).toBe(200);
     expect(told).not.toHaveBeenCalled();
     expect(await send('fond')).toBe(200);
     expect(told.mock.calls).toEqual([[null]]);
