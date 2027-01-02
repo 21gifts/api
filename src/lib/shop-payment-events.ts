@@ -12,6 +12,9 @@ import type { ShopPayment, ShopPaymentStore } from '@/lib/shop-payment-store';
 /** Payment event connections one process serves at the same time. */
 export const SHOP_EVENTS_MAX_CONNECTIONS = 1_000;
 
+/** How many of them one client address holds; a page needs one, and the pages of a shared network count together. */
+export const SHOP_EVENTS_MAX_CONNECTIONS_PER_CLIENT = 50;
+
 /** What a page follows: the payment of a till charge, or a payment by its id. */
 export type ShopEventSubject = { kind: 'charge' | 'payment'; id: string };
 

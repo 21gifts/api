@@ -13,7 +13,10 @@ import { decodeBolt11 } from '@/lib/bolt11';
 import type { PosCharge } from '@/lib/pos-charge';
 import { InMemoryPosStore, type PosStore } from '@/lib/pos-store';
 import { shopError, shopErrorBody, waitBody, type ShopPayments } from '@/lib/shop-payment';
-import { SHOP_EVENTS_MAX_CONNECTIONS } from '@/lib/shop-payment-events';
+import {
+  SHOP_EVENTS_MAX_CONNECTIONS,
+  SHOP_EVENTS_MAX_CONNECTIONS_PER_CLIENT,
+} from '@/lib/shop-payment-events';
 import * as shopProof from '@/lib/shop-proof';
 import { lnurlServerRoutes } from '@/routes/lnurl-server';
 import { WAIT_SATS_TIMEOUT_MS } from '@/lib/message';
@@ -2320,6 +2323,29 @@ describe('shop payment routes', () => {
         expect((await app.request('/lnurlp/events/missing', { headers })).status).toBe(404);
       }
       expect((await app.request('/lnurlp/events/missing', { headers })).status).toBe(429);
+    });
+
+    it('answers 429 to a client that holds its share of connections, and to no other', async () => {
+      const { app } = await shopApp(harness().shop);
+      const ask = (client: string): Promise<Response> =>
+        Promise.resolve(
+          app.request(PATH, { headers: { 'cf-connecting-ip': client } }, BEHIND_PROXY),
+        );
+      const taken: Response[] = [];
+      for (let i = 0; i < SHOP_EVENTS_MAX_CONNECTIONS_PER_CLIENT; i += 1) {
+        taken.push(await ask('203.0.113.97'));
+      }
+      expect(taken.map((res) => res.status)).toEqual(taken.map(() => 200));
+      const refused = await ask('203.0.113.97');
+      expect(refused.status).toBe(429);
+      expect(await refused.json()).toEqual(shopErrorBody(429, 'Too many requests'));
+      const other = await ask('203.0.113.98');
+      expect(other.status).toBe(200);
+      await other.body!.cancel();
+      await taken[0]!.body!.cancel();
+      const again = await ask('203.0.113.97');
+      expect(again.status).toBe(200);
+      expect((await ask('203.0.113.97')).status).toBe(429);
     });
 
     it('answers 503 while every connection is taken, and serves again once one ended', async () => {

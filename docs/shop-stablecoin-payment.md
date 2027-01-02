@@ -1304,7 +1304,7 @@ shows "on its way" reads `paymentStatus`.
 `GET /lnurlp/events/:username` tells the payment page the state of one shop
 payment over a connection that stays open (server-sent events). No session,
 `Cache-Control: no-store`, 120 requests per minute per client address, and at
-most 1000 open connections per container.
+most 1000 open connections per container, 50 of them per client address.
 
 - **What it follows:** `?charge=<id>`, the payment of a till charge, or
   `?payment=<id>`, a payment the payer opened. Exactly one of them, once.

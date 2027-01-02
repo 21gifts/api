@@ -2087,7 +2087,8 @@ a charge runs out.
 
 A `HEAD` request is answered 404. Errors have the shop payment error body:
 `400` `Name one charge or one payment`, `404` `Not found` for a username without
-a verified wallet, `429` `Too many requests` over 120 per minute and client, and
+a verified wallet, `429` `Too many requests` over 120 per minute and client or
+while the client holds 50 open connections, and
 `503` `Lightning address service is unavailable` while 1000 connections are open
 (logs `shop.events.unavailable`) or when a store throws (logs
 `lnurl_server.failed` with `route` `events`). A store that fails later ends the

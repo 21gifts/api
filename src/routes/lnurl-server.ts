@@ -40,6 +40,7 @@ import {
 import { shopError, shopResponse, type ShopPayments } from '@/lib/shop-payment';
 import {
   SHOP_EVENTS_MAX_CONNECTIONS,
+  SHOP_EVENTS_MAX_CONNECTIONS_PER_CLIENT,
   shopPaymentEventStream,
   type ShopEventSubject,
 } from '@/lib/shop-payment-events';
@@ -437,6 +438,8 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
   const waitLimiter = new IpRateLimiter(120);
   const eventsLimiter = new IpRateLimiter(120);
   let openEvents = 0;
+  /** The open event connections of each client that has one. */
+  const eventClients = new Map<string | null, { open: number }>();
 
   const app = new Hono()
     .post('/lnurlpay/:pubkey', async (c) => {
@@ -861,11 +864,17 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
         if (subject === null) {
           return shopError(400, 'Name one charge or one payment');
         }
+        const client = eventClients.get(clientKey) ?? { open: 0 };
+        if (client.open >= SHOP_EVENTS_MAX_CONNECTIONS_PER_CLIENT) {
+          return shopError(429, 'Too many requests');
+        }
         if (openEvents >= SHOP_EVENTS_MAX_CONNECTIONS) {
           logEvent('shop.events.unavailable');
           return shopError(503, UNAVAILABLE.error);
         }
         openEvents += 1;
+        client.open += 1;
+        eventClients.set(clientKey, client);
         const stream = shopPaymentEventStream(
           {
             store: shop.store,
@@ -876,6 +885,10 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
           subject,
           () => {
             openEvents -= 1;
+            client.open -= 1;
+            if (client.open === 0) {
+              eventClients.delete(clientKey);
+            }
           },
         );
         return c.body(stream, 200, EVENT_STREAM_HEADERS);
