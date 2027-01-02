@@ -5154,7 +5154,7 @@ describe('GET /pos received without a till charge in Postgres', () => {
       ]);
       expect(await read(2)).toEqual(['future-edge', 'ln']);
 
-      // Completed payments of one wallet that no completed report of the same direction brought.
+      // Completed payments of one wallet that no completed report brought, whatever its direction.
       const second = (date: Date): Date => new Date(Math.floor(date.getTime() / 1000) * 1000);
       const observed = async (
         limit: number,
@@ -5171,8 +5171,9 @@ describe('GET /pos received without a till charge in Postgres', () => {
         }),
       ).toEqual(['self', 'from-previous']);
       expect(await observed(9, { paidAt: second(at(13)) })).toEqual([]);
-      expect(await observed(9, { paidAt: second(at(15)) })).toEqual(['ln-out-report']);
-      expect(await observed(1, { paymentId: id('ln-out-report') })).toEqual(['ln-out-report']);
+      expect(await observed(9, { paidAt: second(at(15)) })).toEqual([]);
+      expect(await observed(1, { paymentId: id('ln-out-report') })).toEqual([]);
+      expect(await observed(1, { paymentId: id('before') })).toEqual(['before']);
       expect(await observed(1, { paymentId: id('ln-pending') })).toEqual([]);
       expect(
         await transfers.listObservedPayments(shopId, shopKey, 1, { paidAt: second(at(10)) }),
@@ -6297,6 +6298,12 @@ describe('PostgresWalletStore pairing by payment id', () => {
       // The stored row, its repetition (only `last_observed_at`), and the pairing.
       expect(changes.map((change) => change.op)).toEqual(['INSERT', 'UPDATE', 'UPDATE']);
       expect(changes[2]?.before['category']).toBe('unknown');
+      // An unchanged report at the very time of the pairing changes nothing; a changed one does.
+      await store.upsertPayments([bare(s2, p2, { updatedAt: at(5) })], hear);
+      expect(heard).toEqual([s2, r2, s2]);
+      expect(await row(s2)).toMatchObject({ category: 'gift', counterparty_account_id: r2 });
+      await store.upsertPayments([bare(s2, p2, { amountSats: 501, updatedAt: at(5) })], hear);
+      expect(heard).toEqual([s2, r2, s2, s2]);
 
       // Reverse direction: a bare in-row from a shop's resolved out-row is a shop payment.
       const [shop, buyer] = [await newAccount(), await newAccount()];

@@ -145,7 +145,7 @@ function mergeDbForStore(
 
 function mountDebug(
   store: InMemoryAuthStore,
-  options: { operatorLogin?: OperatorLogin; mergeDb?: MergeDb } = {},
+  options: { operatorLogin?: OperatorLogin; mergeDb?: MergeDb; onNameChange?: () => void } = {},
 ): Hono {
   return new Hono().route(
     '/debug/accounts',
@@ -153,6 +153,7 @@ function mountDebug(
       store,
       ...(options.operatorLogin === undefined ? {} : { operatorLogin: options.operatorLogin }),
       ...(options.mergeDb === undefined ? {} : { mergeDb: options.mergeDb }),
+      ...(options.onNameChange === undefined ? {} : { onNameChange: options.onNameChange }),
     }),
   );
 }
@@ -1730,6 +1731,22 @@ describe('debugRoutes', () => {
     const res = await postMerge(app, { from: MERGE_FROM, into: MERGE_INTO });
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ into: MERGE_INTO, deleted: MERGE_FROM, messages: 1 });
+  });
+
+  it('POST /debug/accounts/merge tells of the names once it is stored, and not when refused', async () => {
+    const store = new InMemoryAuthStore();
+    await createMergeAccount(store, MERGE_FROM, 'a'.repeat(64));
+    await createMergeAccount(store, MERGE_INTO, 'b'.repeat(64));
+    const onNameChange = vi.fn();
+    const app = mountDebug(store, {
+      operatorLogin: OP_KEYS.operatorLogin,
+      mergeDb: mergeDbForStore(store),
+      onNameChange,
+    });
+    expect((await postMerge(app, { from: MERGE_FROM, into: MERGE_MISSING })).status).toBe(404);
+    expect(onNameChange).not.toHaveBeenCalled();
+    expect((await postMerge(app, { from: MERGE_FROM, into: MERGE_INTO })).status).toBe(200);
+    expect(onNameChange).toHaveBeenCalledTimes(1);
   });
 
   it('POST /debug/accounts/merge returns 503 when begin reports a sqlState', async () => {

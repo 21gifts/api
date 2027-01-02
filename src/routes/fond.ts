@@ -279,7 +279,8 @@ function cursorPayment(
 
 /**
  * Completed payments of the Fond, newest first: what its wallet reported, and
- * what the server saw at the source before the report arrived. An observed row
+ * what the server saw at the source before the report arrived. A report replaces
+ * the observed row of its id whatever its direction. An observed row
  * names nobody, because only a report tells a direct transfer from a payment
  * out of a conversation.
  *

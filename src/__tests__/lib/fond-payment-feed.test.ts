@@ -135,10 +135,10 @@ describe('publishWalletReport', () => {
     expect(heard).not.toHaveBeenCalled();
   });
 
-  it('logs a failed account lookup and does not throw', async () => {
+  it('publishes the stored row when the account lookup fails, logs it, and does not throw', async () => {
     const { deps, heard } = setup(new Error('down'));
     await publishWalletReport(deps, 'fond-account');
-    expect(heard).not.toHaveBeenCalled();
+    expect(heard).toHaveBeenCalledTimes(1);
     expect(events).toEqual(['fond.payments.event_failed']);
   });
 });
@@ -186,9 +186,18 @@ describe('publishWalletRead', () => {
     expect(heard).not.toHaveBeenCalled();
   });
 
-  it('logs a failed lookup and does not throw', async () => {
-    const { deps } = setup(new Error('down'));
+  it('publishes the stored transfer when the account lookup fails, logs it, and does not throw', async () => {
+    const { deps, heard } = setup(new Error('down'));
     await publishWalletRead(deps, 'fond-account', 't1', true);
+    expect(heard).toHaveBeenCalledTimes(1);
+    expect(events).toEqual(['fond.payments.event_failed']);
+  });
+
+  it('publishes once when only the search for a missed event fails', async () => {
+    const { deps, heard, listObservedPayments } = setup();
+    listObservedPayments.mockRejectedValueOnce(new Error('down'));
+    await publishWalletRead(deps, 'fond-account', 't1', true);
+    expect(heard).toHaveBeenCalledTimes(1);
     expect(events).toEqual(['fond.payments.event_failed']);
   });
 });
@@ -230,6 +239,30 @@ describe('fondPaymentEventStream', () => {
     expect(await chunks(reader, 2)).toEqual(['retry: 1000\n\n', PRICE_EVENT]);
     feed.publishPrice({ ...QUOTE, rates: { USD: '63000' } });
     expect(await chunks(reader, 1)).toEqual([PRICE_EVENT.replace('62345.12', '63000')]);
+    await reader.cancel();
+  });
+
+  it.each([
+    ['older than', '2026-10-07T11:59:00.000Z', 0],
+    ['the same as', QUOTE.asOf, 0],
+    ['newer than', '2026-10-07T12:01:00.000Z', 1],
+  ])('sends a stored price %s the one a change brought only when it is newer', async (_name, asOf, times) => {
+    const feed = new FondPaymentFeed();
+    let found: (quote: typeof QUOTE) => void = () => undefined;
+    const reader = fondPaymentEventStream(
+      feed,
+      () => new Promise(() => undefined),
+      () => new Promise((resolve) => (found = resolve)),
+    ).getReader();
+    feed.publishPrice(QUOTE);
+    found({ ...QUOTE, asOf });
+    await Promise.resolve();
+    await Promise.resolve();
+    feed.publish();
+    const sent = await chunks(reader, 3 + times);
+    expect(sent.slice(0, 2)).toEqual(['retry: 1000\n\n', PRICE_EVENT]);
+    expect(sent.slice(2, -1)).toEqual(Array(times).fill(PRICE_EVENT.replace(QUOTE.asOf, asOf)));
+    expect(sent.at(-1)).toBe('event: payments\ndata: {}\n\n');
     await reader.cancel();
   });
 

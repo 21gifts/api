@@ -213,8 +213,9 @@ export interface ObservedPaymentWindow {
 export interface ObservedPaymentStore {
   /**
    * List completed payments of one wallet without a completed report of the
-   * account for the same id and direction, by creation time then id, newest
-   * first. Plain Spark transfers count in both directions, Lightning only
+   * account for the same id, by creation time then id, newest first. One id is
+   * one payment: a report counts also when its direction differs from the one
+   * the source shows, so no list holds the payment twice. Plain Spark transfers count in both directions, Lightning only
    * incoming: the leaves of an outgoing Lightning payment include its fee, and
    * only the wallet that sent it knows the paid amount. Other operator types
    * are no payments.
@@ -802,7 +803,13 @@ export class InMemoryWalletTransferStore
         sparkInvoice: row.sparkInvoice,
       });
     }
-    const reported = await this.#completedReports(accountId, payments);
+    const reported = await this.#completedReports(
+      accountId,
+      payments.flatMap(({ id }) => [
+        { id, direction: 'in' as const },
+        { id, direction: 'out' as const },
+      ]),
+    );
     return payments
       .filter((payment) => !reported.has(payment.id))
       .sort(newestFirst)
@@ -1360,7 +1367,7 @@ export class PostgresWalletTransferStore
          AND NOT EXISTS (
            SELECT 1 FROM wallet_payment AS p
            WHERE p.account_id = t.account_id AND p.payment_id = t.transfer_id
-             AND p.direction = t.direction AND p.status = 'completed'
+             AND p.status = 'completed'
          )
        ORDER BY paid_at DESC, t.transfer_id COLLATE "C" DESC
        LIMIT $3`,
