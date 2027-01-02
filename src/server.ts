@@ -45,6 +45,7 @@ import { debugDiagnosticsRoutes } from '@/routes/debug-diagnostics';
 import { diagnosticsRoutes } from '@/routes/diagnostics';
 import { debugDbRoutes } from '@/routes/debug-db';
 import { debugWalletRoutes } from '@/routes/debug-wallet';
+import { resolveTrustedProxies } from '@/lib/client-address';
 import type { DebugDbStore } from '@/lib/debug-db';
 import { debugAuthRoutes } from '@/routes/debug-auth';
 import { OperatorLogin } from '@/lib/operator-login';
@@ -91,6 +92,7 @@ import { InMemoryWalletStore, type WalletStore } from '@/lib/wallet-store';
 import {
   InMemoryWalletTransferStore,
   type ObservedCounterpartyStore,
+  type ObservedPaymentStore,
   type TillReceiptStore,
   type WalletTransferStore,
 } from '@/lib/wallet-transfer-store';
@@ -147,6 +149,7 @@ import type { NostrPublisher } from '@/lib/nostr/publish';
 import type { NostrRetiredKeyStore } from '@/lib/nostr/retired-key';
 import type { NostrQuerier } from '@/lib/nostr/query';
 import { InMemoryDailyRosterStore, type DailyRosterStore } from '@/lib/daily-roster-store';
+import { FondPaymentFeed, publishWalletReport } from '@/lib/fond-payment-feed';
 import { InMemoryFondPayoutStore, type FondPayoutStore } from '@/lib/fond-payout-store';
 import { resolveSpendPing, type SpendPing } from '@/lib/spend-ping';
 import { lnurlServerRoutes } from '@/routes/lnurl-server';
@@ -238,6 +241,22 @@ export interface AppDeps {
    * nothing and the wallet is read on the worker's next pass.
    */
   walletReadNow?: (walletPubkey: string) => void;
+  /**
+   * Compare one wallet with the source now. `GET /fond/payments/events` calls it for the Fond's
+   * wallet when a connection opens. Omitted → the stream says that nothing could be compared.
+   */
+  walletCompareNow?: (walletPubkey: string) => Promise<boolean>;
+  /**
+   * Completed payments seen at the source and not reported yet, shown by `GET /fond/payments`
+   * (default: the in-memory transfer store created when `walletTransferStore` is omitted; SQL
+   * boot passes the same `PostgresWalletTransferStore`).
+   */
+  observedPayments?: ObservedPaymentStore;
+  /**
+   * Feed of the open `GET /fond/payments/events` connections (default: a fresh one). Boot shares
+   * it with the workers that write the Fond's payments.
+   */
+  fondPaymentFeed?: FondPaymentFeed;
   /** Spark viewer identity key returned in owner JSON, or null when unavailable. */
   walletViewerPublicKey?: string | null;
   /**
@@ -272,9 +291,10 @@ export interface AppDeps {
    */
   passkeyCeremony?: PasskeyCeremony;
   /**
-   * Key that turns `address` into `addressRef` on log lines (default:
-   * `process.env.SPEND_API_TOKEN`); unset or blank prints the address marker.
-   * It authenticates no request.
+   * Key that turns `address` into `addressRef` on log lines and derives the
+   * public payment ids of `GET /fond/payments` (default:
+   * `process.env.SPEND_API_TOKEN`); unset or blank prints the address marker
+   * and makes that list answer 503. It authenticates no request.
    */
   spendApiToken?: string;
   /**
@@ -566,6 +586,7 @@ function debugList(store: object, limit: number): Promise<unknown[]> {
  * @throws {@link Error}
  * When `LOGINS_OPEN_DEFAULT` is set to a value other than `open` or `closed`,
  * `RECOVERY_SHARE_REQUIRED_FROM` to anything but an ISO date,
+ * `TRUSTED_PROXY_CIDRS` to anything but `none` or a list of CIDR ranges,
  * `PAYOUT_SIGNER` to anything but `fond` (unset or blank is allowed;
  * `spend` throws too) unless both `payoutSigner` and `spendPing` are
  * injected, or, on a local test boot
@@ -600,6 +621,7 @@ export function createApp(deps: AppDeps = {}): Hono {
   });
   const requiredAppBuild = resolveRequiredAppBuild(env);
   const recoveryShareRequiredFrom = resolveRecoveryShareRequiredFrom(env);
+  const trustedProxies = resolveTrustedProxies(env);
   const invoiceRateCaps =
     deps.invoiceRateCaps === undefined ? resolveTestInvoiceRateCaps(env) : deps.invoiceRateCaps;
   if (invoiceRateCaps !== null) {
@@ -675,10 +697,14 @@ export function createApp(deps: AppDeps = {}): Hono {
     new InMemoryWalletStore((accountId) =>
       walletAccountKind({ authStore: store, messages: messageStore }, accountId),
     );
-  const memoryTransfers = new InMemoryWalletTransferStore();
+  const memoryTransfers = new InMemoryWalletTransferStore({
+    completedReports: (accountId, keys) => walletStore.findCompletedPayments(accountId, keys),
+  });
   const walletTransferStore = deps.walletTransferStore ?? memoryTransfers;
   const walletCounterparties = deps.walletCounterparties ?? memoryTransfers;
   const tillReceipts = deps.tillReceipts ?? memoryTransfers;
+  const observedPayments = deps.observedPayments ?? memoryTransfers;
+  const fondPaymentFeed = deps.fondPaymentFeed ?? new FondPaymentFeed();
   const usageStore = deps.usageStore ?? new InMemoryWalletUsageStore();
   const memberEventStore = deps.memberEventStore ?? new InMemoryMemberEventStore();
   setDiagnosticSink((event, fields) => {
@@ -710,7 +736,8 @@ export function createApp(deps: AppDeps = {}): Hono {
   const webAuthnRpId = deps.webAuthnRpId ?? process.env['WEBAUTHN_RP_ID'];
   const webAuthnRpName = deps.webAuthnRpName ?? process.env['WEBAUTHN_RP_NAME'];
   const passkeyCeremony = deps.passkeyCeremony ?? new SimpleWebAuthnPasskeyCeremony();
-  setAddressRefKey(deps.spendApiToken ?? process.env['SPEND_API_TOKEN']);
+  const spendApiToken = deps.spendApiToken ?? process.env['SPEND_API_TOKEN'];
+  setAddressRefKey(spendApiToken);
   const rosterStore = deps.rosterStore ?? new InMemoryDailyRosterStore();
   const fondPayoutStore = deps.fondPayoutStore ?? new InMemoryFondPayoutStore();
   const payoutSigner = deps.payoutSigner ?? resolvePayoutSigner(env);
@@ -733,7 +760,7 @@ export function createApp(deps: AppDeps = {}): Hono {
 
   const app = new Hono();
 
-  app.use('*', requestLog({ apiLogStore, authStore: store, operatorLogin, now }));
+  app.use('*', requestLog({ apiLogStore, authStore: store, trustedProxies, operatorLogin, now }));
   // NIP-05 must stay CORS `*` for any Origin (Damus / browsers). Register this
   // before the restrictive allowlist cors so `*` is applied last on the way out
   // (Hono middleware registered first wraps later middleware).
@@ -819,6 +846,15 @@ export function createApp(deps: AppDeps = {}): Hono {
       messages: messageStore,
       posStore,
       now,
+      ...(payoutSigner === 'fond'
+        ? {
+            onPaymentChange: (accountId) =>
+              void publishWalletReport(
+                { feed: fondPaymentFeed, authStore: store, fondUsername },
+                accountId,
+              ),
+          }
+        : {}),
       ...receivingDeps,
     }),
   );
@@ -851,6 +887,7 @@ export function createApp(deps: AppDeps = {}): Hono {
     '/.well-known',
     wellKnownRoutes({
       auth: store,
+      trustedProxies,
       env,
       fetchImpl,
       posStore,
@@ -868,6 +905,7 @@ export function createApp(deps: AppDeps = {}): Hono {
         config: lnurlServer,
         fetchImpl,
         now,
+        trustedProxies,
         posStore,
         ...shopDeps,
       }),
@@ -891,6 +929,7 @@ export function createApp(deps: AppDeps = {}): Hono {
     authRoutes({
       store,
       now,
+      trustedProxies,
       allowedOrigins,
       webAuthnRpId,
       webAuthnRpName,
@@ -991,7 +1030,7 @@ export function createApp(deps: AppDeps = {}): Hono {
       ...(deps.mergeDb === undefined ? {} : { mergeDb: deps.mergeDb }),
     }),
   );
-  app.route('/debug/auth', debugAuthRoutes({ operatorLogin, now }));
+  app.route('/debug/auth', debugAuthRoutes({ operatorLogin, now, trustedProxies }));
   app.route('/debug', debugLoginsRoutes({ authStore: store, loginGate, now, operatorLogin }));
   app.route('/debug/contacts', debugContactsRoutes({ store: contactStore, operatorLogin }));
   app.route('/debug/api-log', debugApiLogRoutes({ store: apiLogStore, operatorLogin }));
@@ -999,7 +1038,7 @@ export function createApp(deps: AppDeps = {}): Hono {
     '/debug/diagnostics',
     debugDiagnosticsRoutes({ store: diagnosticStore, operatorLogin }),
   );
-  app.route('/diagnostics', diagnosticsRoutes({ store: diagnosticStore, now }));
+  app.route('/diagnostics', diagnosticsRoutes({ store: diagnosticStore, trustedProxies, now }));
   app.route(
     '/debug/db',
     debugDbRoutes({
@@ -1303,8 +1342,13 @@ export function createApp(deps: AppDeps = {}): Hono {
       authStore: store,
       fondPayoutStore,
       walletStore,
+      observedPayments,
+      paymentFeed: fondPaymentFeed,
+      fxSpotStore,
+      ...(deps.walletCompareNow === undefined ? {} : { compareWallet: deps.walletCompareNow }),
       payoutSigner,
       fondUsername,
+      spendApiToken,
       now,
       fetchImpl,
       ...receivingDeps,

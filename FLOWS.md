@@ -335,7 +335,8 @@ not create a blank living-room post. Extra gifts on someone else’s note still
 pay that author. Do not invent `/events` or `/comments` paths. The event stream to
 the app that the
 [hard rule](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)
-requires is not meant by this: its path is named here once `SPEC.md` has it.
+requires is not meant by this: its path is named here once `SPEC.md` has it
+(so far only `GET /fond/payments/events`, for the public page of the Fond: its payment list and the price).
 
 **External zap → gift reply.** A kind:9735 first credits the addressed member
 note under the existing receipt and payment-hash checks. If its embedded

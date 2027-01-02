@@ -1,12 +1,15 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { Hono } from 'hono';
+import { resolveTrustedProxies } from '@/lib/client-address';
 import {
   InMemoryDiagnosticStore,
   type DiagnosticEvent,
   type DiagnosticStore,
 } from '@/lib/diagnostic-log';
 import { diagnosticsRoutes } from '@/routes/diagnostics';
+import { serverWithPeer } from '@/__tests__/helpers/server-with-peer';
 
+const trustedProxies = resolveTrustedProxies({});
 const EVENT = 'client.passkey.register.begin';
 const CHALLENGE_ID = 'ab'.repeat(32);
 const ACCOUNT_ID = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
@@ -40,7 +43,7 @@ class RecordingStore implements DiagnosticStore {
 function mount(store: DiagnosticStore, now?: () => number): Hono {
   return new Hono().route(
     '/diagnostics',
-    now === undefined ? diagnosticsRoutes({ store }) : diagnosticsRoutes({ store, now }),
+    diagnosticsRoutes({ store, trustedProxies, ...(now === undefined ? {} : { now }) }),
   );
 }
 
@@ -49,12 +52,14 @@ async function post(
   headers: Record<string, string> = {},
   body: unknown = { event: EVENT },
   raw?: string,
+  peer = '172.18.0.5',
 ): Promise<Response> {
-  return app.request('/diagnostics', {
+  const init = {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...headers },
     body: raw ?? JSON.stringify(body),
-  });
+  };
+  return app.request('/diagnostics', init, serverWithPeer(peer));
 }
 
 describe('diagnosticsRoutes', () => {
@@ -174,6 +179,14 @@ describe('diagnosticsRoutes', () => {
       acceptLanguage: 'de-CH',
       origin: 'https://21.gifts',
     });
+  });
+
+  it('stores the peer, not the header, when the peer is no trusted proxy', async () => {
+    const store = new InMemoryDiagnosticStore();
+    const headers = { 'cf-connecting-ip': '192.0.2.1' };
+    const res = await post(mount(store, now), headers, undefined, undefined, '198.51.100.4');
+    expect(res.status).toBe(204);
+    expect((await store.listLatest(1))[0]?.fields['clientIp']).toBe('198.51.100.4');
   });
 
   it('strips controls, truncates, and omits empty user agents', async () => {

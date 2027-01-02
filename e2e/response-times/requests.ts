@@ -788,6 +788,8 @@ async function funding(
   });
   await send('GET /fond/health');
   await send('GET /fond/summary');
+  await send('GET /fond/payments');
+  await send('GET /fond/payments/events', { stream: true });
   const payouts = await send('GET /fond/payouts', { as: fond.token });
   // The first payout whose receiver may still have it.
   for (const payout of list(payouts.json, 'payouts')) {

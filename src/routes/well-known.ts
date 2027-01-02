@@ -15,6 +15,7 @@
 
 import { Hono } from 'hono';
 import type { AuthStore } from '@/lib/auth/store';
+import { clientRateLimitKey, type TrustedProxies } from '@/lib/client-address';
 import type { LnurlServerConfig } from '@/lib/config';
 import { IpRateLimiter } from '@/lib/ip-rate-limit';
 import type { FetchFn } from '@/lib/lnurlp';
@@ -26,7 +27,6 @@ import {
 import { InMemoryPosStore, type PosStore } from '@/lib/pos-store';
 import { buildNostrJson } from '@/lib/nip05';
 import { logEvent } from '@/lib/log';
-import { readClientRequestMeta } from '@/lib/request-meta';
 import { shopErrorBody, type ShopPayments } from '@/lib/shop-payment';
 import { normalizeUsername } from '@/lib/username';
 import type { MessageStore } from '@/lib/message-store';
@@ -36,6 +36,8 @@ import type { ShopIdentityStore } from '@/lib/shop-identity';
 export interface WellKnownRouteDeps {
   /** Auth store (names, pubkeys, and wallet verification). */
   auth: AuthStore;
+  /** Peers whose client address header the wallet pay limiter believes. */
+  trustedProxies: TrustedProxies;
   /** Process env for write-set relays. */
   env?: Record<string, string | undefined>;
   /** Injected `fetch` for the LNURL server. Default `globalThis.fetch`. */
@@ -87,7 +89,7 @@ function pinned(doc: Record<string, unknown>, pinSats: number | null): Record<st
 /**
  * Build the `/.well-known` route group.
  *
- * @param deps - Auth store, env, optional fetch, optional pos store, optional clock,
+ * @param deps - Auth store, trusted proxies, env, optional fetch, optional pos store, optional clock,
  *   optional LNURL server config for the wallet-backed payRequest branch, and optional shops.
  * @returns Hono app with `GET /nostr.json` and `GET /lnurlp/:username`.
  */
@@ -123,8 +125,7 @@ export function wellKnownRoutes(deps: WellKnownRouteDeps): Hono {
           account !== undefined &&
           typeof account.sparkPubkeyVerifiedAt === 'number'
         ) {
-          const clientIp = readClientRequestMeta(c.req.raw.headers).clientIp;
-          if (!walletPayLimiter.allow(clientIp, now())) {
+          if (!walletPayLimiter.allow(clientRateLimitKey(c, deps.trustedProxies), now())) {
             return c.json(shopErrorBody(429, 'Too many requests'), 429, LNURLP_HEADERS);
           }
           const config = deps.lnurlServer;

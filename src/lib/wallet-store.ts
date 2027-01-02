@@ -58,6 +58,14 @@ export interface WalletPaymentCursor {
   paymentId: string;
 }
 
+/** Optional filters for {@link WalletStore.listPayments}. */
+export interface WalletPaymentFilter {
+  /** Restricts to one stored status. */
+  status?: WalletPaymentStatus;
+  /** Keeps only rows paid at exactly that instant. */
+  paidAt?: Date;
+}
+
 /** Persistence contract for wallet report data. */
 export interface WalletStore {
   /**
@@ -91,8 +99,13 @@ export interface WalletStore {
    * other, resolved row and that row's account as counterparty.
    *
    * @param rows - Classified payment observations.
+   * @param onChange - Hears the account of every inserted or effectively changed row, the paired
+   *   row of another account included, as soon as it is stored; a later failure takes nothing back.
    */
-  upsertPayments(rows: readonly WalletPaymentRecord[]): Promise<void>;
+  upsertPayments(
+    rows: readonly WalletPaymentRecord[],
+    onChange?: (accountId: string) => void,
+  ): Promise<void>;
 
   /**
    * Return the newest snapshot for the current wallet, with legacy null-key fallback.
@@ -127,12 +140,14 @@ export interface WalletStore {
    * @param accountId - Reporting account id.
    * @param limit - Maximum rows.
    * @param after - Optional keyset position; only rows strictly after it are returned.
+   * @param filter - Optional stored-status and exact-paid-instant filters.
    * @returns Caller-owned payment rows.
    */
   listPayments(
     accountId: string,
     limit: number,
     after?: WalletPaymentCursor,
+    filter?: WalletPaymentFilter,
   ): Promise<WalletPaymentRecord[]>;
 }
 
@@ -347,7 +362,8 @@ function pairedCategory(
   return kind;
 }
 
-function updatePayment(existing: WalletPaymentRecord, row: WalletPaymentRecord): void {
+/** Apply a later observation to a stored row; `true` when it changed a value. */
+function updatePayment(existing: WalletPaymentRecord, row: WalletPaymentRecord): boolean {
   let changed = existing.paidAt.getTime() !== row.paidAt.getTime();
   existing.paidAt = new Date(row.paidAt.getTime());
   for (const field of REQUIRED_PAYMENT_FIELDS) {
@@ -378,6 +394,7 @@ function updatePayment(existing: WalletPaymentRecord, row: WalletPaymentRecord):
   if (changed) {
     existing.updatedAt = new Date(row.updatedAt.getTime());
   }
+  return changed;
 }
 
 /** UTF-8 byte order, the same order as Postgres `COLLATE "C"`. */
@@ -439,33 +456,44 @@ export class InMemoryWalletStore implements WalletStore {
    * payment's two sides after its row.
    *
    * @param rows - Classified payment observations.
+   * @param onChange - See {@link WalletStore.upsertPayments}.
    */
-  async upsertPayments(rows: readonly WalletPaymentRecord[]): Promise<void> {
+  async upsertPayments(
+    rows: readonly WalletPaymentRecord[],
+    onChange?: (accountId: string) => void,
+  ): Promise<void> {
     for (const row of rows) {
       const key = `${row.accountId}\u0000${row.paymentId}`;
       const stored = this.#payments.get(key);
       const observedMs = row.updatedAt.getTime();
       if (stored === undefined) {
         this.#payments.set(key, { row: copyPayment(row), observedMs });
+        onChange?.(row.accountId);
       } else if (observedMs >= stored.observedMs) {
         // A report observed before the latest accepted one (a slower concurrent request) never overwrites it.
         stored.observedMs = observedMs;
-        updatePayment(stored.row, row);
+        if (updatePayment(stored.row, row)) {
+          onChange?.(row.accountId);
+        }
       }
-      await this.#pair(row.paymentId, row.updatedAt);
+      const paired = await this.#pair(row.paymentId, row.updatedAt);
+      if (paired !== null) {
+        onChange?.(paired);
+      }
     }
   }
 
   /**
    * Fill the unresolved side of a payment id held by exactly two rows of opposite direction
-   * (distinct accounts by key) from its resolved side, like `pairFillSql`.
+   * (distinct accounts by key) from its resolved side, like `pairFillSql`. Answers the account of
+   * the filled row, or `null`.
    */
-  async #pair(paymentId: string, at: Date): Promise<void> {
+  async #pair(paymentId: string, at: Date): Promise<string | null> {
     const rows = [...this.#payments.values()]
       .map((entry) => entry.row)
       .filter((row) => row.paymentId === paymentId);
     if (rows.length !== 2) {
-      return;
+      return null;
     }
     const [first, second] = rows as [WalletPaymentRecord, WalletPaymentRecord];
     const [target, source] = unresolved(first) ? [first, second] : [second, first];
@@ -474,16 +502,17 @@ export class InMemoryWalletStore implements WalletStore {
       !unresolved(target) ||
       source.category === 'unknown'
     ) {
-      return;
+      return null;
     }
     const kind = await this.#accountKind(source.accountId);
     // Another write may have resolved the row while the account kind was looked up.
     if (!unresolved(target)) {
-      return;
+      return null;
     }
     target.category = pairedCategory(source, kind);
     target.counterpartyAccountId = source.accountId;
     target.updatedAt = new Date(Math.max(target.updatedAt.getTime(), at.getTime()));
+    return target.accountId;
   }
 
   /**
@@ -578,17 +607,23 @@ export class InMemoryWalletStore implements WalletStore {
    * @param accountId - Reporting account id.
    * @param limit - Maximum rows.
    * @param after - Optional keyset position after the last row of the previous page.
+   * @param filter - Optional stored-status and exact-paid-instant filters.
    * @returns Sorted payment copies.
    */
   listPayments(
     accountId: string,
     limit: number,
     after?: WalletPaymentCursor,
+    filter?: WalletPaymentFilter,
   ): Promise<WalletPaymentRecord[]> {
     return Promise.resolve(
       [...this.#payments.values()]
         .map((entry) => entry.row)
         .filter((row) => row.accountId === accountId)
+        .filter((row) => filter?.status === undefined || row.status === filter.status)
+        .filter(
+          (row) => filter?.paidAt === undefined || row.paidAt.getTime() === filter.paidAt.getTime(),
+        )
         .filter(
           (row) =>
             after === undefined ||
@@ -683,8 +718,8 @@ function mapPayment(row: WalletPaymentSqlRow): WalletPaymentRecord {
   };
 }
 
-const PAYMENT_COLUMNS = `account_id, payment_id, direction, status, amount_sats, fee_sats,
-paid_at, method, payment_hash, invoice, destination, description, lnurl_comment, category,
+const PAYMENT_COLUMNS = `account_id, payment_id, direction, status, amount_sats, fee_sats, paid_at,
+method, payment_hash, invoice, destination, description, lnurl_comment, category,
 counterparty_account_id, first_seen_at, updated_at`;
 
 /** Payments written at the same time by one `upsertPayments` call. */
@@ -693,7 +728,7 @@ const UPSERT_CONCURRENCY = 8;
 /** A later row with only a fallback category keeps the stored resolved category and counterparty. */
 const KEEP_RESOLVED_CATEGORY = `(EXCLUDED.category IN ('outside_lightning', 'onchain', 'unknown') AND wallet_payment.category NOT IN ('outside_lightning', 'onchain', 'unknown'))`;
 
-/** Whether the incoming row changes any stored value (after coalescing details and keeping resolved categories). */
+/** Whether the incoming row changes a mutable value after detail and category preservation. */
 const PAYMENT_VALUES_CHANGE = `(wallet_payment.direction, wallet_payment.status, wallet_payment.amount_sats,
        wallet_payment.fee_sats, wallet_payment.paid_at, wallet_payment.method,
        wallet_payment.payment_hash, wallet_payment.invoice, wallet_payment.destination,
@@ -844,8 +879,12 @@ VALUES ($1,$2,$3,$4,$5,$6)`,
    * two sides of its payment id (see {@link WalletStore.upsertPayments}).
    *
    * @param rows - Classified payment observations.
+   * @param onChange - See {@link WalletStore.upsertPayments}.
    */
-  async upsertPayments(rows: readonly WalletPaymentRecord[]): Promise<void> {
+  async upsertPayments(
+    rows: readonly WalletPaymentRecord[],
+    onChange?: (accountId: string) => void,
+  ): Promise<void> {
     // Distinct payments are written UPSERT_CONCURRENCY at a time; a key repeated in one call keeps its order.
     const byKey = new Map<string, WalletPaymentRecord[]>();
     for (const row of rows) {
@@ -857,19 +896,30 @@ VALUES ($1,$2,$3,$4,$5,$6)`,
       await Promise.all(
         groups.slice(start, start + UPSERT_CONCURRENCY).map(async (group) => {
           for (const row of group) {
-            await this.upsertPayment(row);
+            if (await this.upsertPayment(row)) {
+              onChange?.(row.accountId);
+            }
             // Runs after the row's own statement committed, so of two concurrent reports of the
             // same transfer at least the later one sees both rows.
-            await this.sql.execute(PAIR_FILL_ONE_SQL, [row.updatedAt, row.paymentId]);
+            const paired = await this.sql.query<{ account_id: string }>(PAIR_FILL_ONE_SQL, [
+              row.updatedAt,
+              row.paymentId,
+            ]);
+            for (const { account_id } of paired) {
+              onChange?.(account_id);
+            }
           }
         }),
       );
     }
   }
 
-  /** Upsert one payment row with the guarded conflict update. */
-  private async upsertPayment(row: WalletPaymentRecord): Promise<void> {
-    await this.sql.execute(
+  /**
+   * Upsert one payment row with the guarded conflict update; `true` when a value changed. An
+   * older observation returns no row, a repeated one keeps its older `updated_at`.
+   */
+  private async upsertPayment(row: WalletPaymentRecord): Promise<boolean> {
+    const stored = await this.sql.query<{ changed: boolean }>(
       `INSERT INTO wallet_payment (${PAYMENT_COLUMNS}, last_observed_at)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$17)
 ON CONFLICT (account_id, payment_id) DO UPDATE SET
@@ -889,7 +939,8 @@ counterparty_account_id = CASE WHEN ${KEEP_RESOLVED_CATEGORY} THEN wallet_paymen
 updated_at = CASE WHEN ${PAYMENT_VALUES_CHANGE} THEN EXCLUDED.updated_at ELSE wallet_payment.updated_at END,
 last_observed_at = EXCLUDED.last_observed_at
 WHERE EXCLUDED.last_observed_at >= ${OBSERVED_WATERMARK}
-  AND (${PAYMENT_VALUES_CHANGE} OR EXCLUDED.last_observed_at > ${OBSERVED_WATERMARK})`,
+  AND (${PAYMENT_VALUES_CHANGE} OR EXCLUDED.last_observed_at > ${OBSERVED_WATERMARK})
+RETURNING updated_at = $17 AS changed`,
       [
         row.accountId,
         row.paymentId,
@@ -910,6 +961,7 @@ WHERE EXCLUDED.last_observed_at >= ${OBSERVED_WATERMARK}
         row.updatedAt,
       ],
     );
+    return stored.some((entry) => entry.changed);
   }
 
   /**
@@ -988,12 +1040,14 @@ GROUP BY direction`,
    * @param accountId - Reporting account id (`$1`).
    * @param limit - Maximum rows (`$2`).
    * @param after - Optional keyset position after the last row of the previous page.
+   * @param filter - Optional stored-status and exact-paid-instant filters.
    * @returns Mapped payment rows.
    */
   async listPayments(
     accountId: string,
     limit: number,
     after?: WalletPaymentCursor,
+    filter?: WalletPaymentFilter,
   ): Promise<WalletPaymentRecord[]> {
     const keyset =
       after === undefined
@@ -1003,10 +1057,19 @@ GROUP BY direction`,
     if (after !== undefined) {
       params.push(after.paidAt, after.paymentId);
     }
+    let filters = '';
+    if (filter?.status !== undefined) {
+      params.push(filter.status);
+      filters += ` AND status = $${params.length}`;
+    }
+    if (filter?.paidAt !== undefined) {
+      params.push(filter.paidAt);
+      filters += ` AND paid_at = $${params.length}`;
+    }
     const rows = await this.sql.query<WalletPaymentSqlRow>(
       `SELECT ${PAYMENT_COLUMNS}
 FROM wallet_payment
-WHERE account_id = $1${keyset}
+WHERE account_id = $1${keyset}${filters}
 ORDER BY paid_at DESC, payment_id COLLATE "C" DESC
 LIMIT $2`,
       params,

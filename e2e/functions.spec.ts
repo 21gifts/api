@@ -1354,6 +1354,27 @@ test('Function: readClientRequestMeta — GET /info stores validated client head
   });
 });
 
+test('Function: readCheckedRequestMeta — the audit row holds the whole address the loopback proxy names, and none without one', async ({
+  request,
+}) => {
+  const named = 'e2e-checked-meta-named';
+  const unnamed = 'e2e-checked-meta-unnamed';
+  const client = { 'user-agent': named, 'cf-connecting-ip': '2001:db8:21:1::9' };
+  expect((await request.get('/info', { headers: client })).status()).toBe(200);
+  expect((await request.get('/info', { headers: { 'user-agent': unnamed } })).status()).toBe(200);
+  const listed = await request.get('/debug/api-log', {
+    headers: await operatorHeaders(request, 'read'),
+  });
+  expect(listed.status()).toBe(200);
+  const body = (await listed.json()) as {
+    logs: Array<{ userAgent: string | null; clientIp: string | null }>;
+  };
+  const loggedFor = (agent: string): string | null | undefined =>
+    body.logs.find((log) => log.userAgent === agent)?.clientIp;
+  expect(loggedFor(named)).toBe('2001:db8:21:1::9');
+  expect(loggedFor(unnamed)).toBeNull();
+});
+
 test('Function: presentClientFields — POST /diagnostics stores present client headers', async ({
   request,
 }) => {
@@ -4450,6 +4471,19 @@ test('Function: parseMemberEventBatch — 51 events is 400 Invalid events', asyn
   expect(await res.json()).toEqual({ error: 'Invalid events' });
 });
 
+test('Function: memberEventId — the same event twice in one batch is 200 accepted 2', async ({
+  request,
+}) => {
+  const auth = await memberSession(request);
+  const event = { name: 'login', at: new Date().toISOString() };
+  const res = await request.post('/me/events', {
+    headers: auth,
+    data: { events: [event, event] },
+  });
+  expect(res.status()).toBe(200);
+  expect(await res.json()).toEqual({ accepted: 2, dropped: 0 });
+});
+
 test('Function: memberEventRoutes — no bearer is 401', async ({ request }) => {
   const res = await request.post('/me/events');
   expect(res.status()).toBe(401);
@@ -4463,6 +4497,18 @@ test('Function: InMemoryMemberEventStore — valid event is 200 accepted 1', asy
   });
   expect(res.status()).toBe(200);
   expect(await res.json()).toEqual({ accepted: 1, dropped: 0 });
+});
+
+test('Function: deterministicUuidFromHex — a resent event gets the same 200 answer', async ({
+  request,
+}) => {
+  const auth = await memberSession(request);
+  const data = { events: [{ name: 'login', at: new Date().toISOString() }] };
+  for (let i = 0; i < 2; i += 1) {
+    const res = await request.post('/me/events', { headers: auth, data });
+    expect(res.status()).toBe(200);
+    expect(await res.json()).toEqual({ accepted: 1, dropped: 0 });
+  }
 });
 
 test('Function: PostgresMemberEventStore — needs DATABASE_URL; default boot stores in memory (200)', async ({
@@ -5233,6 +5279,66 @@ test('Function: payRoutes — GET /pay/:username/charges/:id is 404 when missing
   request,
 }) => {
   expect((await request.get('/pay/:username/charges/:id')).status()).toBe(404);
+});
+
+test('Function: FondPaymentFeed — no connection opens when PAYOUT_SIGNER is unset', async ({
+  request,
+}) => {
+  const res = await request.get('/fond/payments/events');
+  expect(res.status()).toBe(404);
+  expect(await res.json()).toEqual({ error: 'Not found' });
+});
+
+test('Function: fondPaymentEventStream — no stream starts when PAYOUT_SIGNER is unset', async ({
+  request,
+}) => {
+  const res = await request.get('/fond/payments/events');
+  expect(res.status()).toBe(404);
+  expect(await res.json()).toEqual({ error: 'Not found' });
+});
+
+test('Function: comparableWallet — no wallet is compared when PAYOUT_SIGNER is unset', async ({
+  request,
+}) => {
+  const res = await request.get('/fond/payments/events');
+  expect(res.status()).toBe(404);
+  expect(await res.json()).toEqual({ error: 'Not found' });
+});
+
+test('Function: newestFirst — GET /fond/payments is 404 when PAYOUT_SIGNER is unset', async ({
+  request,
+}) => {
+  const res = await request.get('/fond/payments');
+  expect(res.status()).toBe(404);
+  expect(await res.json()).toEqual({ error: 'Not found' });
+});
+
+test('Function: publishWalletReport — a wallet report is stored with PAYOUT_SIGNER unset', async ({
+  request,
+}) => {
+  const auth = await memberSession(request);
+  const report = await request.post('/me/wallet/report', {
+    headers: auth,
+    data: walletReport([
+      walletPayment({ id: 'publishWalletReport', method: 'spark', status: 'completed' }),
+    ]),
+  });
+  expect(report.status()).toBe(200);
+  expect((await request.get('/fond/payments/events')).status()).toBe(404);
+});
+
+test('Function: publishWalletRead — a wallet report is stored with PAYOUT_SIGNER unset', async ({
+  request,
+}) => {
+  const auth = await memberSession(request);
+  const report = await request.post('/me/wallet/report', {
+    headers: auth,
+    data: walletReport([
+      walletPayment({ id: 'publishWalletRead', method: 'spark', status: 'completed' }),
+    ]),
+  });
+  expect(report.status()).toBe(200);
+  expect((await request.get('/fond/payments/events')).status()).toBe(404);
 });
 
 test('Function: fondRoutes — GET /fond/payouts is 404 when PAYOUT_SIGNER is unset', async ({

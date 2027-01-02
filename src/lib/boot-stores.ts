@@ -139,6 +139,7 @@ import {
 import {
   PostgresWalletTransferStore,
   type ObservedCounterpartyStore,
+  type ObservedPaymentStore,
   type TillReceiptStore,
   type WalletTransferStore,
 } from '@/lib/wallet-transfer-store';
@@ -275,7 +276,8 @@ export interface BootStores {
   walletStore: WalletStore | undefined;
   /** Durable server-verified Spark transfer store, or undefined on memory boots. */
   walletTransferStore:
-    (WalletTransferStore & ObservedCounterpartyStore & TillReceiptStore) | undefined;
+    | (WalletTransferStore & ObservedCounterpartyStore & ObservedPaymentStore & TillReceiptStore)
+    | undefined;
   /** Durable atomic welcome-invoice entitlement reservations, or undefined on memory boots. */
   welcomeInvoiceReservationStore: WelcomeInvoiceReservationStore | undefined;
   /** Read-only Spark viewer, ephemeral on memory boots. */

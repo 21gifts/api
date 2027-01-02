@@ -130,6 +130,8 @@ export async function startStack(databaseUrl: string, sql: SQL): Promise<() => v
       VAPID_PRIVATE_KEY: vapid.privateKey,
       PAYOUT_SIGNER: 'fond',
       FOND_USERNAME,
+      // Key of the public payment ids; without it `GET /fond/payments` answers 503.
+      SPEND_API_TOKEN: key(),
       LNURL_SERVER_URL: `http://${HOST}:${LNURL_PORT}`,
       LNURL_WEBHOOK_SECRET: WEBHOOK_SECRET,
       ORCHESTRA_BASE_URL: `https://${HOST}:${ORCHESTRA_PORT}`,

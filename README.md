@@ -104,6 +104,7 @@ The Postgres and Playwright tests run by topic: see
 | `CORS_ALLOWED_ORIGINS`         | no                | Comma-separated browser origins. Passkey finish allows those whose hostname is the RP ID or `app.<rpId>` only.                                                                                  |
 | `LOGINS_OPEN_DEFAULT`          | no                | Login switch until an operator sets it: `open` (default) or `closed`. Any other value stops the boot. Not a secret.                                                                             |
 | `RECOVERY_SHARE_REQUIRED_FROM` | no                | First UTC day (`YYYY-MM-DD`) a grant or moderator payout needs the 21.gifts recovery share. Unset or blank → not required yet. A value that is not a calendar day stops the boot. Not a secret. |
+| `TRUSTED_PROXY_CIDRS`          | no                | CIDR ranges of proxies whose `cf-connecting-ip` names the client for the per-address limits and the logs. Unset or blank → loopback and private ranges; `none` → no proxy. See CONTRIBUTING.md. |
 | `APP_BUILD_REQUIRED`           | no                | App build id that session-creating requests must send in `X-App-Build`. Unset or blank → no check. Not a secret.                                                                                |
 
 ## Documentation

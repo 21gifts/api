@@ -1,3 +1,4 @@
+import { createHash, createHmac } from 'node:crypto';
 import { bech32 } from '@scure/base';
 import { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -9,8 +10,10 @@ import {
   type FondPayoutEnqueue,
   type FondPayoutRow,
 } from '@/lib/fond-payout-store';
+import { FOND_EVENTS_MAX_CONNECTIONS, FondPaymentFeed } from '@/lib/fond-payment-feed';
 import { InMemoryFundingStore } from '@/lib/funding-store';
 import { InMemoryDailyRosterStore } from '@/lib/daily-roster-store';
+import type { FxSpotQuote } from '@/lib/fx-spot';
 import { InMemoryFxSpotStore } from '@/lib/fx-spot-store';
 import { InMemoryInvoiceStore, type GiftInvoice } from '@/lib/invoice-store';
 import type { FetchFn } from '@/lib/lnurlp';
@@ -23,7 +26,11 @@ import {
   type WalletPaymentRecord,
   type WalletStore,
 } from '@/lib/wallet-store';
-import type { WalletTransferStore } from '@/lib/wallet-transfer-store';
+import {
+  InMemoryWalletTransferStore,
+  type WalletTransferRecord,
+  type WalletTransferStore,
+} from '@/lib/wallet-transfer-store';
 import { fondRoutes } from '@/routes/fond';
 import { issueGiftInvoice } from '@/routes/invoices';
 
@@ -46,6 +53,7 @@ const NOW = Date.parse('2026-11-09T12:00:00.000Z');
 const TODAY = '2026-11-09';
 const YESTERDAY = '2026-11-08';
 const TOKEN = 'fond-session';
+const SPEND_API_TOKEN = 'fond-public-payment-key';
 const FOND = 'tondo-fond';
 const INVOICE_ID = 'inv-1';
 const HASH = 'aa'.repeat(32);
@@ -199,6 +207,10 @@ interface AppOptions {
   now?: () => number;
   freePayments?: boolean;
   randomBytes?: (length: number) => Uint8Array;
+  spendApiToken?: string | null;
+  paymentFeed?: FondPaymentFeed;
+  spot?: FxSpotQuote;
+  compareWallet?: (walletPubkey: string) => Promise<boolean>;
 }
 
 async function makeApp(options: AppOptions = {}): Promise<{
@@ -206,13 +218,14 @@ async function makeApp(options: AppOptions = {}): Promise<{
   auth: InMemoryAuthStore;
   payouts: InMemoryFondPayoutStore;
   walletStore: WalletStore;
+  transfers: InMemoryWalletTransferStore;
   invoices: InMemoryInvoiceStore;
   messages: InMemoryMessageStore;
 }> {
   const auth = new InMemoryAuthStore();
   const now = options.now ?? (() => NOW);
   if (options.seedFond !== false) {
-    await fondAccount(auth);
+    await fondAccount(auth, { walletRequired: true });
   }
   if (options.seedRecipient === true) {
     await verifiedRecipient(auth);
@@ -233,17 +246,27 @@ async function makeApp(options: AppOptions = {}): Promise<{
   }
   const payouts = options.payoutStore ?? new InMemoryFondPayoutStore(now);
   const walletStore: WalletStore = options.walletStore ?? new InMemoryWalletStore();
+  const transfers = new InMemoryWalletTransferStore({
+    completedReports: (accountId, keys) => walletStore.findCompletedPayments(accountId, keys),
+  });
   const invoices = options.actionsStore ?? new InMemoryInvoiceStore();
   const messages = options.messageStore ?? new InMemoryMessageStore();
   const fetchImpl = options.fetchImpl ?? (async () => new Response(null, { status: 500 }));
+  const spendApiToken =
+    options.spendApiToken === undefined ? SPEND_API_TOKEN : (options.spendApiToken ?? undefined);
   const app = new Hono().route(
     '/fond',
     fondRoutes({
       authStore: auth,
       fondPayoutStore: payouts,
       walletStore,
+      observedPayments: transfers,
+      paymentFeed: options.paymentFeed ?? new FondPaymentFeed(),
+      fxSpotStore: new InMemoryFxSpotStore(options.spot),
+      ...(options.compareWallet === undefined ? {} : { compareWallet: options.compareWallet }),
       payoutSigner: options.signer ?? 'fond',
       fondUsername: FOND,
+      spendApiToken,
       now,
       fetchImpl,
       lnurlServer: LNURL,
@@ -274,6 +297,7 @@ async function makeApp(options: AppOptions = {}): Promise<{
     auth,
     payouts,
     walletStore,
+    transfers,
     invoices,
     messages,
   };
@@ -467,8 +491,12 @@ describe('fondRoutes switch and auth', () => {
         authStore: platformAuth,
         fondPayoutStore: new InMemoryFondPayoutStore(),
         walletStore: new InMemoryWalletStore(),
+        observedPayments: new InMemoryWalletTransferStore(),
+        paymentFeed: new FondPaymentFeed(),
+        fxSpotStore: new InMemoryFxSpotStore(),
         payoutSigner: 'fond',
         fondUsername: FOND,
+        spendApiToken: SPEND_API_TOKEN,
         now: () => NOW,
         fetchImpl: async () => new Response(null, { status: 500 }),
         actions: {
@@ -1091,6 +1119,823 @@ describe('GET /fond/summary', () => {
     expect(res.status).toBe(503);
     expect(await res.json()).toEqual({ error: 'Fond summary is unavailable' });
     expect(events).toEqual(['fond.summary.failed']);
+  });
+});
+
+describe('GET /fond/payments', () => {
+  const ALICE = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const PLATFORM = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+  const MISSING = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+  const NO_USERNAME = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+  const PAID_A = new Date('2026-11-11T13:31:01.000Z');
+  const PAID_B = new Date('2026-11-11T13:30:01.000Z');
+  const PAID_C = new Date('2026-11-11T13:29:01.000Z');
+  const PAID_D = new Date('2026-11-11T13:28:01.000Z');
+  const PAID_E = new Date('2026-11-11T13:27:01.000Z');
+
+  async function counterparty(
+    auth: InMemoryAuthStore,
+    id: string,
+    username: string | null,
+    name: string | null,
+    isPlatform = false,
+  ): Promise<void> {
+    await auth.createAccount({
+      id,
+      linkingKey: null,
+      role: 'verified',
+      name,
+      forumLawsDismissed: false,
+      location: null,
+      viewKey: id.replaceAll('-', '').slice(0, 64).padEnd(64, '0'),
+      createdAt: 1,
+      rulesAgreedAt: null,
+      username,
+      ...(isPlatform ? { isPlatform: true } : {}),
+    });
+  }
+
+  async function seedFondPayments(
+    auth: InMemoryAuthStore,
+    walletStore: WalletStore,
+  ): Promise<void> {
+    await counterparty(auth, ALICE, 'alice', 'Alice');
+    await counterparty(auth, PLATFORM, 'platform', '21.gifts', true);
+    await walletStore.upsertPayments([
+      walletPayment({
+        accountId: 'fond-account',
+        paymentId: 'newest',
+        direction: 'in',
+        status: 'completed',
+        amountSats: 1_000,
+        feeSats: 0,
+        paidAt: PAID_A,
+        category: 'member',
+        counterpartyAccountId: ALICE,
+      }),
+      walletPayment({
+        accountId: 'fond-account',
+        paymentId: 'older',
+        direction: 'out',
+        status: 'completed',
+        amountSats: 21,
+        feeSats: 2,
+        paidAt: PAID_B,
+        category: 'platform',
+        counterpartyAccountId: PLATFORM,
+      }),
+      walletPayment({
+        accountId: 'fond-account',
+        paymentId: 'pending',
+        direction: 'in',
+        status: 'pending',
+        amountSats: 9_999,
+        paidAt: new Date('2026-11-11T14:00:00.000Z'),
+      }),
+    ]);
+  }
+
+  it('returns 404 with no-store unless PAYOUT_SIGNER is fond', async () => {
+    const { app } = await makeApp({ signer: 'none' });
+    const res = await app.request('/fond/payments');
+    expect(res.status).toBe(404);
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+    expect(await res.json()).toEqual({ error: 'Not found' });
+  });
+
+  it.each([null, ''])('returns 503 and logs when the public-id key is unavailable', async (key) => {
+    const events = captureEvents();
+    const { app } = await makeApp({ spendApiToken: key });
+    const res = await app.request('/fond/payments');
+    expect(res.status).toBe(503);
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+    expect(await res.json()).toEqual({ error: 'Fond payments are unavailable' });
+    expect(events).toEqual(['fond.payments.failed']);
+  });
+
+  it('returns an empty page for a missing Fond account without reading payments', async () => {
+    const { app, walletStore } = await makeApp({ seedFond: false });
+    const list = vi.spyOn(walletStore, 'listPayments');
+    const res = await app.request('/fond/payments');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+    expect(await res.json()).toEqual({ payments: [], next: null });
+    expect(list).not.toHaveBeenCalled();
+  });
+
+  it('returns an empty page when the Fond username account cannot sign payouts', async () => {
+    const { app, auth, walletStore } = await makeApp({ seedFond: false });
+    await fondAccount(auth, { role: 'basis' });
+    const list = vi.spyOn(walletStore, 'listPayments');
+    const res = await app.request('/fond/payments');
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ payments: [], next: null });
+    expect(list).not.toHaveBeenCalled();
+  });
+
+  it('lists completed payments newest first with known, null, platform, and missing counterparties', async () => {
+    const { app, auth, walletStore } = await makeApp();
+    await seedFondPayments(auth, walletStore);
+    await walletStore.upsertPayments([
+      walletPayment({
+        accountId: 'fond-account',
+        paymentId: 'missing',
+        status: 'completed',
+        amountSats: 3,
+        paidAt: PAID_C,
+        category: 'member',
+        counterpartyAccountId: MISSING,
+      }),
+      walletPayment({
+        accountId: 'fond-account',
+        paymentId: 'private',
+        status: 'completed',
+        amountSats: 4,
+        paidAt: PAID_D,
+        counterpartyAccountId: null,
+      }),
+    ]);
+    const res = await app.request('/fond/payments');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+    expect(await res.json()).toEqual({
+      payments: [
+        {
+          id: expect.stringMatching(/^[0-9a-f]{16}$/),
+          direction: 'in',
+          amountSats: 1_000,
+          paidAt: PAID_A.toISOString(),
+          counterparty: { accountId: ALICE, username: 'alice', name: 'Alice' },
+          storedFiat: null,
+        },
+        {
+          id: expect.stringMatching(/^[0-9a-f]{16}$/),
+          direction: 'out',
+          amountSats: 21,
+          paidAt: PAID_B.toISOString(),
+          counterparty: null,
+          storedFiat: null,
+        },
+        {
+          id: expect.stringMatching(/^[0-9a-f]{16}$/),
+          direction: 'in',
+          amountSats: 3,
+          paidAt: PAID_C.toISOString(),
+          counterparty: null,
+          storedFiat: null,
+        },
+        {
+          id: expect.stringMatching(/^[0-9a-f]{16}$/),
+          direction: 'in',
+          amountSats: 4,
+          paidAt: PAID_D.toISOString(),
+          counterparty: null,
+          storedFiat: null,
+        },
+      ],
+      next: null,
+    });
+  });
+
+  it('returns a null counterparty username when the account has no username', async () => {
+    const { app, auth, walletStore } = await makeApp();
+    await counterparty(auth, NO_USERNAME, null, 'No Username');
+    await walletStore.upsertPayments([
+      walletPayment({
+        accountId: 'fond-account',
+        paymentId: 'no-username',
+        status: 'completed',
+        amountSats: 5,
+        paidAt: PAID_A,
+        category: 'member',
+        counterpartyAccountId: NO_USERNAME,
+      }),
+    ]);
+    const res = await app.request('/fond/payments');
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      payments: [
+        {
+          id: expect.stringMatching(/^[0-9a-f]{16}$/),
+          direction: 'in',
+          amountSats: 5,
+          paidAt: PAID_A.toISOString(),
+          counterparty: { accountId: NO_USERNAME, username: null, name: 'No Username' },
+          storedFiat: null,
+        },
+      ],
+      next: null,
+    });
+  });
+
+  async function paidPayout(
+    payouts: InMemoryFondPayoutStore,
+    id: string,
+    paymentHash: string,
+    amountUsd: string,
+    invoice: { bolt11?: string; sparkInvoice?: string | null } = {},
+  ): Promise<void> {
+    await payouts.enqueue(rowInput({ id, address: `${id}@example.com`, amountUsd }));
+    await payouts.claimForInvoice(id, TODAY);
+    await payouts.setInvoiced(id, {
+      invoiceId: `inv-${id}`,
+      paymentHash,
+      bolt11: invoice.bolt11 ?? 'lnbc1',
+      sparkInvoice: invoice.sparkInvoice ?? null,
+      amountMsat: 1_000_000,
+    });
+    await payouts.claimSettlement(id);
+    await payouts.markPaid(id);
+  }
+
+  it('adds the stored USD of the matching paid payout to an outgoing row', async () => {
+    const { app, payouts, walletStore } = await makeApp();
+    const hash = 'aa'.repeat(32);
+    await paidPayout(payouts, 'paid-out', hash, '1.25');
+    await walletStore.upsertPayments([
+      walletPayment({
+        accountId: 'fond-account',
+        paymentId: 'outgoing',
+        direction: 'out',
+        status: 'completed',
+        amountSats: 21,
+        feeSats: 2,
+        paidAt: PAID_A,
+        paymentHash: hash,
+      }),
+    ]);
+    const lookup = vi.spyOn(payouts, 'paidUsdByPaymentHashOrInvoice');
+    const res = await app.request('/fond/payments');
+    expect(res.status).toBe(200);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(lookup).toHaveBeenCalledWith([hash], []);
+    const body = (await res.json()) as { payments: Array<Record<string, unknown>> };
+    expect(body.payments[0]).toEqual({
+      id: expect.stringMatching(/^[0-9a-f]{16}$/),
+      direction: 'out',
+      amountSats: 21,
+      paidAt: PAID_A.toISOString(),
+      counterparty: null,
+      storedFiat: { currency: 'USD', amount: '1.25' },
+    });
+    expect(Object.keys(body.payments[0] ?? {})).toEqual([
+      'id',
+      'direction',
+      'amountSats',
+      'paidAt',
+      'counterparty',
+      'storedFiat',
+    ]);
+    expect(body.payments[0]).not.toHaveProperty('paymentHash');
+  });
+
+  it('adds stored USD for Spark-invoice and BOLT11 matches without a wallet hash', async () => {
+    const { app, payouts, walletStore } = await makeApp();
+    const sparkInvoice = 'spark1fond-paid';
+    const bolt11 = 'lnbc1fond-bolt11';
+    const unmatchedHash = 'cc'.repeat(32);
+    await paidPayout(payouts, 'spark-paid', 'aa'.repeat(32), '1', { sparkInvoice });
+    await paidPayout(payouts, 'bolt11-paid', 'bb'.repeat(32), '2.5', { bolt11 });
+    await walletStore.upsertPayments([
+      walletPayment({
+        accountId: 'fond-account',
+        paymentId: 'spark-outgoing',
+        direction: 'out',
+        status: 'completed',
+        paidAt: PAID_A,
+        paymentHash: null,
+        invoice: sparkInvoice,
+      }),
+      walletPayment({
+        accountId: 'fond-account',
+        paymentId: 'bolt11-outgoing',
+        direction: 'out',
+        status: 'completed',
+        paidAt: PAID_B,
+        paymentHash: unmatchedHash,
+        invoice: bolt11,
+      }),
+    ]);
+    const lookup = vi.spyOn(payouts, 'paidUsdByPaymentHashOrInvoice');
+    const res = await app.request('/fond/payments');
+    expect(res.status).toBe(200);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(lookup).toHaveBeenCalledWith([unmatchedHash], [sparkInvoice, bolt11]);
+    const body = (await res.json()) as {
+      payments: Array<{ id: string; storedFiat: unknown }>;
+    };
+    expect(body.payments.map((row) => row.storedFiat)).toEqual([
+      { currency: 'USD', amount: '1' },
+      { currency: 'USD', amount: '2.5' },
+    ]);
+    expect(body.payments[0]).not.toHaveProperty('invoice');
+  });
+
+  it('leaves storedFiat null for unmatched, incoming, hashless, unpaid, and invalid rows', async () => {
+    const events = captureEvents();
+    const { app, payouts, walletStore } = await makeApp();
+    const matchedHash = 'bb'.repeat(32);
+    const unmatchedHash = 'cc'.repeat(32);
+    const invoicedHash = 'dd'.repeat(32);
+    const invalidHash = 'ee'.repeat(32);
+    await paidPayout(payouts, 'paid-out', matchedHash, '2.50');
+    await paidPayout(payouts, 'invalid-out', invalidHash, '1.000');
+    await payouts.enqueue(rowInput({ id: 'invoiced', address: 'invoiced@example.com' }));
+    await payouts.claimForInvoice('invoiced', TODAY);
+    await payouts.setInvoiced('invoiced', {
+      invoiceId: 'inv-invoiced',
+      paymentHash: invoicedHash,
+      bolt11: 'lnbc2',
+      sparkInvoice: null,
+      amountMsat: 1_000_000,
+    });
+    await walletStore.upsertPayments([
+      walletPayment({
+        accountId: 'fond-account',
+        paymentId: 'unmatched',
+        direction: 'out',
+        status: 'completed',
+        paidAt: PAID_A,
+        paymentHash: unmatchedHash,
+      }),
+      walletPayment({
+        accountId: 'fond-account',
+        paymentId: 'invoiced-payout',
+        direction: 'out',
+        status: 'completed',
+        paidAt: PAID_B,
+        paymentHash: invoicedHash,
+      }),
+      walletPayment({
+        accountId: 'fond-account',
+        paymentId: 'incoming',
+        direction: 'in',
+        status: 'completed',
+        paidAt: PAID_C,
+        paymentHash: matchedHash,
+      }),
+      walletPayment({
+        accountId: 'fond-account',
+        paymentId: 'hashless',
+        direction: 'out',
+        status: 'completed',
+        paidAt: PAID_D,
+        paymentHash: null,
+      }),
+      walletPayment({
+        accountId: 'fond-account',
+        paymentId: 'invalid-payout',
+        direction: 'out',
+        status: 'completed',
+        paidAt: PAID_E,
+        paymentHash: invalidHash,
+      }),
+    ]);
+    const lookup = vi.spyOn(payouts, 'paidUsdByPaymentHashOrInvoice');
+    const res = await app.request('/fond/payments');
+    expect(res.status).toBe(200);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(lookup).toHaveBeenCalledWith([unmatchedHash, invoicedHash, invalidHash], []);
+    const body = (await res.json()) as {
+      payments: Array<{ direction: string; storedFiat: unknown }>;
+    };
+    expect(body.payments).toHaveLength(5);
+    for (const row of body.payments) {
+      expect(row.storedFiat).toBeNull();
+    }
+    expect(events).toEqual([]);
+  });
+
+  it('skips the paid payout read when the page has no outgoing hash or invoice', async () => {
+    const { app, payouts, walletStore } = await makeApp();
+    await walletStore.upsertPayments([
+      walletPayment({
+        accountId: 'fond-account',
+        paymentId: 'incoming',
+        direction: 'in',
+        status: 'completed',
+        paidAt: PAID_A,
+        paymentHash: 'ee'.repeat(32),
+      }),
+      walletPayment({
+        accountId: 'fond-account',
+        paymentId: 'hashless',
+        direction: 'out',
+        status: 'completed',
+        paidAt: PAID_B,
+        paymentHash: null,
+      }),
+    ]);
+    const lookup = vi.spyOn(payouts, 'paidUsdByPaymentHashOrInvoice');
+    const res = await app.request('/fond/payments');
+    expect(res.status).toBe(200);
+    expect(lookup).not.toHaveBeenCalled();
+    const body = (await res.json()) as {
+      payments: Array<{ storedFiat: unknown }>;
+    };
+    expect(body.payments.map((row) => row.storedFiat)).toEqual([null, null]);
+  });
+
+  it('returns 503 and logs when the paid payout lookup throws', async () => {
+    const events = captureEvents();
+    const { app, payouts, walletStore } = await makeApp();
+    await walletStore.upsertPayments([
+      walletPayment({
+        accountId: 'fond-account',
+        paymentId: 'outgoing',
+        direction: 'out',
+        status: 'completed',
+        paidAt: PAID_A,
+        paymentHash: 'ff'.repeat(32),
+      }),
+    ]);
+    vi.spyOn(payouts, 'paidUsdByPaymentHashOrInvoice').mockRejectedValue(new Error('down'));
+    const res = await app.request('/fond/payments');
+    expect(res.status).toBe(503);
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+    expect(await res.json()).toEqual({ error: 'Fond payments are unavailable' });
+    expect(events).toEqual(['fond.payments.failed']);
+  });
+
+  it.each([
+    ['member', { accountId: ALICE, username: 'alice', name: 'Alice' }],
+    ['shop', null],
+    ['platform', null],
+    ['gift', null],
+    ['outside_lightning', null],
+    ['onchain', null],
+    ['unknown', null],
+  ] as const)('names a counterparty only for %s rows', async (category, expected) => {
+    const { app, auth, walletStore } = await makeApp();
+    await counterparty(auth, ALICE, 'alice', 'Alice');
+    await walletStore.upsertPayments([
+      walletPayment({
+        accountId: 'fond-account',
+        paymentId: `category-${category}`,
+        status: 'completed',
+        category,
+        counterpartyAccountId: ALICE,
+      }),
+    ]);
+    const res = await app.request('/fond/payments');
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      payments: Array<{ counterparty: unknown }>;
+    };
+    expect(body.payments[0]?.counterparty).toEqual(expected);
+  });
+
+  it('returns a null counterparty for a member row whose account is the platform', async () => {
+    const { app, auth, walletStore } = await makeApp();
+    await counterparty(auth, PLATFORM, 'platform', '21.gifts', true);
+    await walletStore.upsertPayments([
+      walletPayment({
+        accountId: 'fond-account',
+        category: 'member',
+        counterpartyAccountId: PLATFORM,
+      }),
+    ]);
+    const res = await app.request('/fond/payments');
+    const body = (await res.json()) as { payments: Array<{ counterparty: unknown }> };
+    expect(body.payments[0]?.counterparty).toBeNull();
+  });
+
+  it('returns a null counterparty for a member row without one', async () => {
+    const { app, walletStore } = await makeApp();
+    await walletStore.upsertPayments([
+      walletPayment({
+        accountId: 'fond-account',
+        category: 'member',
+        counterpartyAccountId: null,
+      }),
+    ]);
+    const res = await app.request('/fond/payments');
+    const body = (await res.json()) as { payments: Array<{ counterparty: unknown }> };
+    expect(body.payments[0]?.counterparty).toBeNull();
+  });
+
+  it('returns a null counterparty for a member row whose account no longer exists', async () => {
+    const { app, walletStore } = await makeApp();
+    await walletStore.upsertPayments([
+      walletPayment({
+        accountId: 'fond-account',
+        category: 'member',
+        counterpartyAccountId: MISSING,
+      }),
+    ]);
+    const res = await app.request('/fond/payments');
+    const body = (await res.json()) as { payments: Array<{ counterparty: unknown }> };
+    expect(body.payments[0]?.counterparty).toBeNull();
+  });
+
+  it('returns a keyed id that differs from plain SHA-256 and from another key', async () => {
+    const { app, walletStore } = await makeApp();
+    await walletStore.upsertPayments([walletPayment({ accountId: 'fond-account' })]);
+    const res = await app.request('/fond/payments');
+    const body = (await res.json()) as { payments: Array<{ id: string }> };
+    const id = body.payments[0]?.id;
+    expect(id).toBe(
+      createHmac('sha256', SPEND_API_TOKEN)
+        .update('fond-payment-id:p', 'utf8')
+        .digest('hex')
+        .slice(0, 16),
+    );
+    expect(id).not.toBe(createHash('sha256').update('p', 'utf8').digest('hex').slice(0, 16));
+
+    const other = await makeApp({ walletStore, spendApiToken: 'another-key' });
+    const otherBody = (await (await other.app.request('/fond/payments')).json()) as {
+      payments: Array<{ id: string }>;
+    };
+    expect(otherBody.payments[0]?.id).not.toBe(id);
+  });
+
+  it('returns a next cursor for a full page and follows it without duplicates', async () => {
+    const { app, walletStore } = await makeApp();
+    const rows = Array.from({ length: 51 }, (_, index) =>
+      walletPayment({
+        accountId: 'fond-account',
+        paymentId: `p-${String(index).padStart(2, '0')}`,
+        status: 'completed',
+        amountSats: index,
+        paidAt: new Date(NOW - index * 1_000),
+      }),
+    );
+    await walletStore.upsertPayments(rows);
+    const first = await app.request('/fond/payments');
+    const firstBody = (await first.json()) as {
+      payments: Array<{ id: string }>;
+      next: string | null;
+    };
+    expect(firstBody.payments).toHaveLength(50);
+    expect(firstBody.next).toEqual(expect.any(String));
+    const second = await app.request(`/fond/payments?before=${firstBody.next}`);
+    const secondBody = (await second.json()) as {
+      payments: Array<{ id: string }>;
+      next: string | null;
+    };
+    expect(second.status).toBe(200);
+    expect(secondBody.payments).toHaveLength(1);
+    expect(secondBody.next).toBeNull();
+    expect(secondBody.payments[0]?.id).not.toBe(firstBody.payments[0]?.id);
+  });
+
+  it('uses (paidAt, paymentId) as an exclusive keyset with UTF-8 tie order', async () => {
+    const { app, walletStore } = await makeApp();
+    const ids = ['B', 'a', '\u{10000}', ...Array.from({ length: 48 }, (_, i) => `p-${i}`)];
+    await walletStore.upsertPayments(
+      ids.map((paymentId) =>
+        walletPayment({ accountId: 'fond-account', paymentId, paidAt: PAID_A }),
+      ),
+    );
+    const first = await app.request('/fond/payments');
+    const firstBody = (await first.json()) as {
+      payments: Array<{ id: string }>;
+      next: string | null;
+    };
+    expect(firstBody.payments).toHaveLength(50);
+    expect(firstBody.next).not.toBeNull();
+    const second = await app.request(`/fond/payments?before=${firstBody.next}`);
+    const secondBody = (await second.json()) as { payments: Array<{ id: string }> };
+    expect(second.status).toBe(200);
+    expect(secondBody.payments).toHaveLength(1);
+    expect(new Set([...firstBody.payments, ...secondBody.payments].map((row) => row.id)).size).toBe(
+      51,
+    );
+  });
+
+  it('carries only the paid time and public id in the cursor', async () => {
+    const { app, walletStore } = await makeApp();
+    const rows = Array.from({ length: 51 }, (_, index) =>
+      walletPayment({
+        accountId: 'fond-account',
+        paymentId: `private-${index}`,
+        status: 'completed',
+        paidAt: new Date(NOW - index * 1_000),
+      }),
+    );
+    await walletStore.upsertPayments(rows);
+    const res = await app.request('/fond/payments');
+    const body = (await res.json()) as { next: string };
+    const decoded = JSON.parse(Buffer.from(body.next, 'base64url').toString('utf8')) as Record<
+      string,
+      unknown
+    >;
+    expect(Object.keys(decoded).sort()).toEqual(['id', 'paidAt']);
+    expect(decoded['id']).toMatch(/^[0-9a-f]{16}$/);
+    expect(decoded['paidAt']).toEqual(rows[49]?.paidAt.toISOString());
+    expect(Buffer.from(body.next, 'base64url').toString('utf8')).not.toContain('private-');
+
+    const list = vi.spyOn(walletStore, 'listPayments');
+    const second = await app.request(`/fond/payments?before=${body.next}`);
+    const secondBody = (await second.json()) as { payments: Array<{ id: string }> };
+    expect(second.status).toBe(200);
+    expect(secondBody.payments).toHaveLength(1);
+    expect(list).toHaveBeenNthCalledWith(1, 'fond-account', Number.MAX_SAFE_INTEGER, undefined, {
+      status: 'completed',
+      paidAt: rows[49]?.paidAt,
+    });
+    expect(list).toHaveBeenNthCalledWith(
+      2,
+      'fond-account',
+      51,
+      { paidAt: rows[49]?.paidAt, paymentId: rows[49]?.paymentId },
+      { status: 'completed' },
+    );
+  });
+
+  it('rejects a cursor issued under another spend token', async () => {
+    const walletStore = new InMemoryWalletStore();
+    const firstApp = await makeApp({ walletStore });
+    await walletStore.upsertPayments(
+      Array.from({ length: 51 }, (_, index) =>
+        walletPayment({
+          accountId: 'fond-account',
+          paymentId: `token-${index}`,
+          paidAt: new Date(NOW - index * 1_000),
+        }),
+      ),
+    );
+    const first = (await (await firstApp.app.request('/fond/payments')).json()) as {
+      next: string;
+    };
+    const changed = await makeApp({ walletStore, spendApiToken: 'rotated-token' });
+    const res = await changed.app.request(`/fond/payments?before=${first.next}`);
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: 'Invalid cursor' });
+  });
+
+  it('rejects a cursor whose public id is not a completed payment at that time', async () => {
+    const { app, walletStore } = await makeApp();
+    await walletStore.upsertPayments([
+      walletPayment({
+        accountId: 'fond-account',
+        paymentId: 'known',
+        status: 'completed',
+        paidAt: PAID_A,
+      }),
+    ]);
+    const unknown = Buffer.from(
+      JSON.stringify({ paidAt: PAID_A.toISOString(), id: '0'.repeat(16) }),
+      'utf8',
+    ).toString('base64url');
+    const res = await app.request(`/fond/payments?before=${unknown}`);
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: 'Invalid cursor' });
+  });
+
+  it('rejects a valid public id paired with a different paid time', async () => {
+    const { app, walletStore } = await makeApp();
+    await walletStore.upsertPayments([
+      walletPayment({
+        accountId: 'fond-account',
+        paymentId: 'known',
+        status: 'completed',
+        paidAt: PAID_A,
+      }),
+    ]);
+    const first = await app.request('/fond/payments');
+    const firstBody = (await first.json()) as { payments: Array<{ id: string }> };
+    const mismatched = Buffer.from(
+      JSON.stringify({ paidAt: PAID_B.toISOString(), id: firstBody.payments[0]?.id }),
+      'utf8',
+    ).toString('base64url');
+    const res = await app.request(`/fond/payments?before=${mismatched}`);
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: 'Invalid cursor' });
+  });
+
+  it.each([
+    ['not-base64', '%%%'],
+    ['non-canonical base64url', 'AB'],
+    ['canonical mismatch', Buffer.from('{}', 'utf8').toString('base64url') + '='],
+    ['not JSON', Buffer.from('{', 'utf8').toString('base64url')],
+    ['array', Buffer.from('[]', 'utf8').toString('base64url')],
+    ['null', Buffer.from('null', 'utf8').toString('base64url')],
+    ['scalar', Buffer.from('1', 'utf8').toString('base64url')],
+    ['wrong keys', Buffer.from('{"a":"b"}', 'utf8').toString('base64url')],
+    [
+      'extra key',
+      Buffer.from(
+        JSON.stringify({ paidAt: PAID_A.toISOString(), id: 'a'.repeat(16), extra: true }),
+        'utf8',
+      ).toString('base64url'),
+    ],
+    [
+      'missing paidAt key',
+      Buffer.from(JSON.stringify({ id: 'a'.repeat(16), extra: true }), 'utf8').toString(
+        'base64url',
+      ),
+    ],
+    [
+      'missing key',
+      Buffer.from(JSON.stringify({ paidAt: PAID_A.toISOString(), extra: 'x' }), 'utf8').toString(
+        'base64url',
+      ),
+    ],
+    [
+      'non-string time',
+      Buffer.from(JSON.stringify({ paidAt: 1, id: 'a'.repeat(16) }), 'utf8').toString('base64url'),
+    ],
+    [
+      'non-ISO time',
+      Buffer.from(
+        JSON.stringify({ paidAt: '2026-11-11T13:31:01.000X', id: 'a'.repeat(16) }),
+        'utf8',
+      ).toString('base64url'),
+    ],
+    [
+      'short time',
+      Buffer.from(JSON.stringify({ paidAt: '2026-11-11', id: 'a'.repeat(16) }), 'utf8').toString(
+        'base64url',
+      ),
+    ],
+    [
+      'non-canonical ISO time',
+      Buffer.from(
+        JSON.stringify({ paidAt: '2026-11-11t13:31:01.000z', id: 'a'.repeat(16) }),
+        'utf8',
+      ).toString('base64url'),
+    ],
+    [
+      'non-string id',
+      Buffer.from(JSON.stringify({ paidAt: PAID_A.toISOString(), id: 1 }), 'utf8').toString(
+        'base64url',
+      ),
+    ],
+    [
+      'empty id',
+      Buffer.from(JSON.stringify({ paidAt: PAID_A.toISOString(), id: '' }), 'utf8').toString(
+        'base64url',
+      ),
+    ],
+    [
+      'uppercase id',
+      Buffer.from(
+        JSON.stringify({ paidAt: PAID_A.toISOString(), id: 'A'.repeat(16) }),
+        'utf8',
+      ).toString('base64url'),
+    ],
+    [
+      'non-hex id',
+      Buffer.from(
+        JSON.stringify({ paidAt: PAID_A.toISOString(), id: 'g'.repeat(16) }),
+        'utf8',
+      ).toString('base64url'),
+    ],
+    [
+      'short id',
+      Buffer.from(
+        JSON.stringify({ paidAt: PAID_A.toISOString(), id: 'a'.repeat(15) }),
+        'utf8',
+      ).toString('base64url'),
+    ],
+    [
+      'legacy paymentId key',
+      Buffer.from(
+        JSON.stringify({ paidAt: PAID_A.toISOString(), paymentId: 'p' }),
+        'utf8',
+      ).toString('base64url'),
+    ],
+  ])('returns 400 Invalid cursor for %s', async (_name, before) => {
+    const { app, walletStore } = await makeApp();
+    const list = vi.spyOn(walletStore, 'listPayments');
+    const res = await app.request(`/fond/payments?before=${encodeURIComponent(before)}`);
+    expect(res.status).toBe(400);
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+    expect(await res.json()).toEqual({ error: 'Invalid cursor' });
+    expect(list).not.toHaveBeenCalled();
+  });
+
+  it('returns 503 and logs when the account lookup throws', async () => {
+    const events = captureEvents();
+    const { app, auth } = await makeApp();
+    vi.spyOn(auth, 'getAccountByUsername').mockRejectedValue(new Error('down'));
+    const res = await app.request('/fond/payments');
+    expect(res.status).toBe(503);
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+    expect(await res.json()).toEqual({ error: 'Fond payments are unavailable' });
+    expect(events).toEqual(['fond.payments.failed']);
+  });
+
+  it('returns 503 and logs when the payment list throws', async () => {
+    const events = captureEvents();
+    const { app, walletStore } = await makeApp();
+    vi.spyOn(walletStore, 'listPayments').mockRejectedValue(new Error('down'));
+    const res = await app.request('/fond/payments');
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ error: 'Fond payments are unavailable' });
+    expect(events).toEqual(['fond.payments.failed']);
+  });
+
+  it('returns 503 and logs when the counterparty lookup throws', async () => {
+    const events = captureEvents();
+    const { app, auth, walletStore } = await makeApp();
+    await seedFondPayments(auth, walletStore);
+    vi.spyOn(auth, 'getAccounts').mockRejectedValue(new Error('down'));
+    const res = await app.request('/fond/payments');
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ error: 'Fond payments are unavailable' });
+    expect(events).toEqual(['fond.payments.failed']);
   });
 });
 
@@ -2312,5 +3157,218 @@ describe('PUT /fond/deposit-address', () => {
     expect(res.status).toBe(200);
     expect(lookup).not.toHaveBeenCalled();
     expect(await payouts.depositAddress('fond-account')).toBe(P2WPKH);
+  });
+});
+
+describe('GET /fond/payments with payments the wallet has not reported', () => {
+  const WALLET = `02${'cd'.repeat(32)}`;
+  const at = (second: number): Date => new Date(NOW - second * 1000);
+
+  function transferRow(partial: Partial<WalletTransferRecord>): WalletTransferRecord {
+    return {
+      accountId: 'fond-account',
+      walletPubkey: WALLET,
+      transferId: 't',
+      direction: 'in',
+      type: 'transfer',
+      status: 'completed',
+      amountSats: 5,
+      counterpartyPubkey: RECIPIENT_SPARK_PUBKEY,
+      counterpartyPubkeys: [RECIPIENT_SPARK_PUBKEY],
+      sparkInvoice: null,
+      transferCreatedAt: at(0),
+      transferUpdatedAt: null,
+      seenAt: at(0),
+      ...partial,
+    };
+  }
+
+  async function withWallet(
+    options: AppOptions = {},
+  ): Promise<Awaited<ReturnType<typeof makeApp>>> {
+    const made = await makeApp(options);
+    await made.auth.claimSparkPubkey('fond-account', WALLET);
+    await made.auth.markSparkPubkeyVerified('fond-account', WALLET, FOND, 1);
+    return made;
+  }
+
+  interface Page {
+    payments: Array<{ amountSats: number; counterparty: unknown; storedFiat: unknown }>;
+    next: string | null;
+  }
+
+  async function page(app: Hono, before: string | null = null): Promise<Page> {
+    const res = await app.request(
+      `/fond/payments${before === null ? '' : `?before=${encodeURIComponent(before)}`}`,
+    );
+    expect(res.status).toBe(200);
+    return (await res.json()) as Page;
+  }
+
+  it('shows an observed payment without a name, and once after its report', async () => {
+    const { app, payouts, transfers, walletStore } = await withWallet();
+    await payouts.enqueue(rowInput({ id: 'paid' }));
+    await payouts.claimForInvoice('paid', TODAY);
+    await payouts.setInvoiced('paid', {
+      invoiceId: 'inv-paid',
+      paymentHash: HASH,
+      bolt11: BOLT11,
+      sparkInvoice: 'spark1paid',
+      amountMsat: 5_000,
+    });
+    await payouts.claimSettlement('paid');
+    await payouts.markPaid('paid');
+    await transfers.upsertTransfer(
+      transferRow({ transferId: 'out', direction: 'out', sparkInvoice: 'spark1paid' }),
+    );
+    await walletStore.upsertPayments([walletPayment({ paymentId: 'old', paidAt: at(9) })]);
+    expect(await page(app)).toMatchObject({
+      payments: [
+        { amountSats: 5, counterparty: null, storedFiat: { currency: 'USD', amount: '1.00' } },
+        { amountSats: 21 },
+      ],
+      next: null,
+    });
+    await walletStore.upsertPayments([
+      walletPayment({ paymentId: 'out', direction: 'out', amountSats: 5, paidAt: at(0) }),
+    ]);
+    expect((await page(app)).payments).toHaveLength(2);
+  });
+
+  it('pages over reported and observed payments in one order', async () => {
+    const { app, transfers, walletStore } = await withWallet();
+    for (let i = 0; i < 60; i += 1) {
+      if (i % 2 === 0) {
+        await transfers.upsertTransfer(
+          transferRow({ transferId: `p${i}`, amountSats: i + 1, transferCreatedAt: at(i) }),
+        );
+      } else {
+        await walletStore.upsertPayments([
+          walletPayment({ paymentId: `p${i}`, amountSats: i + 1, paidAt: at(i) }),
+        ]);
+      }
+    }
+    const first = await page(app);
+    expect(first.payments.map((row) => row.amountSats)).toEqual(
+      Array.from({ length: 50 }, (_, i) => i + 1),
+    );
+    const second = await page(app, first.next);
+    expect(second.payments.map((row) => row.amountSats)).toEqual(
+      Array.from({ length: 10 }, (_, i) => i + 51),
+    );
+    expect(second.next).toBeNull();
+  });
+
+  it('reads no observed payment older than a full page of reported ones', async () => {
+    const { app, transfers, walletStore } = await withWallet();
+    await walletStore.upsertPayments(
+      Array.from({ length: 51 }, (_, i) => walletPayment({ paymentId: `p${i}`, paidAt: at(i) })),
+    );
+    const list = vi.spyOn(transfers, 'listObservedPayments');
+    await page(app);
+    expect(list).toHaveBeenCalledWith('fond-account', WALLET, 51, {
+      after: undefined,
+      since: at(50),
+    });
+  });
+});
+
+describe('GET /fond/payments/events', () => {
+  const WALLET = `02${'cd'.repeat(32)}`;
+
+  async function opened(res: Response): Promise<{
+    next: () => Promise<string>;
+    end: () => Promise<void>;
+  }> {
+    const reader = (res.body as ReadableStream<Uint8Array>).getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe('retry: 1000\n\n');
+    return {
+      next: async () => new TextDecoder().decode((await reader.read()).value),
+      end: () => reader.cancel(),
+    };
+  }
+
+  it('returns 404 unless PAYOUT_SIGNER is fond', async () => {
+    const { app } = await makeApp({ signer: 'none' });
+    const res = await app.request('/fond/payments/events');
+    expect(res.status).toBe(404);
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+  });
+
+  it('returns 503 without the public-id key or a free connection', async () => {
+    const events = captureEvents();
+    const { app } = await makeApp({ spendApiToken: null });
+    expect((await app.request('/fond/payments/events')).status).toBe(503);
+    const paymentFeed = new FondPaymentFeed();
+    for (let i = 0; i < FOND_EVENTS_MAX_CONNECTIONS; i += 1) {
+      paymentFeed.subscribe(() => undefined);
+    }
+    const full = await makeApp({ paymentFeed });
+    const res = await full.app.request('/fond/payments/events');
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ error: 'Fond payments are unavailable' });
+    expect(events).toEqual([
+      'fond.payments.events_unavailable',
+      'fond.payments.events_unavailable',
+    ]);
+  });
+
+  it('compares the verified wallet at once and pushes every change', async () => {
+    const paymentFeed = new FondPaymentFeed();
+    const compareWallet = vi.fn(async () => true);
+    const { app, auth } = await makeApp({ paymentFeed, compareWallet });
+    await auth.claimSparkPubkey('fond-account', WALLET);
+    await auth.markSparkPubkeyVerified('fond-account', WALLET, FOND, 1);
+    const res = await app.request('/fond/payments/events');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Content-Type')).toBe('text/event-stream; charset=utf-8');
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+    expect(res.headers.get('X-Accel-Buffering')).toBe('no');
+    const stream = await opened(res);
+    expect(await stream.next()).toBe('event: compared\ndata: {"ok":true}\n\n');
+    expect(compareWallet.mock.calls).toEqual([[WALLET]]);
+    paymentFeed.publish();
+    expect(await stream.next()).toBe('event: payments\ndata: {}\n\n');
+    await stream.end();
+    expect(paymentFeed.size).toBe(0);
+  });
+
+  it('starts with the stored price, as GET /fx/spot answers it', async () => {
+    const spot = { asOf: '2026-11-09T00:00:00.000Z', source: 'test', rates: { USD: '100000' } };
+    const { app } = await makeApp({ spot });
+    const stream = await opened(await app.request('/fond/payments/events'));
+    expect(await stream.next()).toBe(`event: price\ndata: ${JSON.stringify(spot)}\n\n`);
+    await stream.end();
+  });
+
+  it('answers HEAD without a connection or a comparison', async () => {
+    const paymentFeed = new FondPaymentFeed();
+    const compareWallet = vi.fn(async () => true);
+    const { app, auth } = await makeApp({ paymentFeed, compareWallet });
+    await auth.claimSparkPubkey('fond-account', WALLET);
+    await auth.markSparkPubkeyVerified('fond-account', WALLET, FOND, 1);
+    const res = await app.request('/fond/payments/events', { method: 'HEAD' });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Content-Type')).toBe('text/event-stream; charset=utf-8');
+    expect(res.body).toBeNull();
+    expect(paymentFeed.size).toBe(0);
+    expect(compareWallet).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['the wallet is not verified', {}, false],
+    ['there is no Fond account', { seedFond: false }, false],
+    ['the server cannot read wallets', {}, true],
+  ] as const)('says that nothing was compared when %s', async (_name, options, verify) => {
+    const compareWallet = vi.fn(async () => true);
+    const { app, auth } = await makeApp(verify ? options : { ...options, compareWallet });
+    if (verify) {
+      await auth.claimSparkPubkey('fond-account', WALLET);
+      await auth.markSparkPubkeyVerified('fond-account', WALLET, FOND, 1);
+    }
+    const stream = await opened(await app.request('/fond/payments/events'));
+    expect(await stream.next()).toBe('event: compared\ndata: {"ok":false}\n\n');
+    expect(compareWallet).not.toHaveBeenCalled();
+    await stream.end();
   });
 });

@@ -40,6 +40,7 @@ import {
   type GiftRecorder,
 } from '@/lib/gift-recorder';
 import { logEvent } from '@/lib/log';
+import { deterministicUuidFromHex } from '@/lib/uuid';
 import { accountWelcomed, isWelcomeRecipient } from '@/lib/welcome-media';
 import {
   InMemoryWelcomeInvoiceReservationStore,
@@ -97,17 +98,6 @@ const ISSUE_ERROR = 'Lightning Address did not issue an invoice';
  * caller's conversion and the API's own lookup; a missing spot fails closed.
  */
 const WELCOME_AMOUNT_SPOT_TOLERANCE_PERCENT = 10;
-
-/**
- * Format a SHA-256 hex digest as a version-5-style UUID.
- *
- * @param hex - 64-character SHA-256 hex digest.
- * @returns UUID string.
- */
-function deterministicUuidFromHex(hex: string): string {
-  const variant = ((parseInt(hex.slice(16, 18), 16) & 0x3f) | 0x80).toString(16).padStart(2, '0');
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-${variant}${hex.slice(18, 20)}-${hex.slice(20, 32)}`;
-}
 
 /**
  * Deterministic gift-reply id for a gift invoice so a retry of the same

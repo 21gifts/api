@@ -129,6 +129,7 @@ import { deriveViewerIdentityPublicKey } from '@buildonspark/spark-sdk';
 import { generateMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
 import type { ForumPhoto, MessageRow } from '@/lib/message';
+import { memberEventRoutes } from '@/routes/member-events';
 import { messagesRoutes } from '@/routes/messages';
 
 const databaseUrl = process.env['DATABASE_URL'];
@@ -5152,6 +5153,38 @@ describe('GET /pos received without a till charge in Postgres', () => {
         'before',
       ]);
       expect(await read(2)).toEqual(['future-edge', 'ln']);
+
+      // Completed payments of one wallet that no completed report of the same direction brought.
+      const second = (date: Date): Date => new Date(Math.floor(date.getTime() / 1000) * 1000);
+      const observed = async (
+        limit: number,
+        window?: Parameters<PostgresWalletTransferStore['listObservedPayments']>[3],
+      ): Promise<string[]> =>
+        (await transfers.listObservedPayments(shopId, shopKey, limit, window)).map((entry) =>
+          entry.id.slice(prefix.length + 1),
+        );
+      expect(await observed(2)).toEqual(['future', 'future-edge']);
+      expect(
+        await observed(2, {
+          after: { paidAt: second(at(-5)), paymentId: id('future-edge') },
+          since: second(at(5)),
+        }),
+      ).toEqual(['self', 'from-previous']);
+      expect(await observed(9, { paidAt: second(at(13)) })).toEqual([]);
+      expect(await observed(9, { paidAt: second(at(15)) })).toEqual(['ln-out-report']);
+      expect(await observed(1, { paymentId: id('ln-out-report') })).toEqual(['ln-out-report']);
+      expect(await observed(1, { paymentId: id('ln-pending') })).toEqual([]);
+      expect(
+        await transfers.listObservedPayments(shopId, shopKey, 1, { paidAt: second(at(10)) }),
+      ).toEqual([
+        {
+          id: id('ln'),
+          direction: 'in',
+          amountSats: 2100,
+          paidAt: second(at(10)),
+          sparkInvoice: null,
+        },
+      ]);
       const both = (
         await transfers.listTillReceipts({
           accountId: shopId,
@@ -5747,6 +5780,122 @@ describe('PostgresWalletStore', () => {
       await closeIfPossible(sql);
     }
   });
+
+  test('lists completed payments with an exclusive (paidAt, paymentId) keyset', async () => {
+    const { client, sql } = createBunSqlClient(databaseUrl);
+    try {
+      await migrateAuthSchema(client);
+      await migrateWalletSchema(client);
+
+      const auth = new PostgresAuthStore(client);
+      const accountId = crypto.randomUUID();
+      const otherId = crypto.randomUUID();
+      const hex64 = (): string =>
+        `${crypto.randomUUID().replaceAll('-', '')}${crypto.randomUUID().replaceAll('-', '')}`;
+      for (const [id, username] of [
+        [accountId, `payments_${accountId.slice(0, 8)}`],
+        [otherId, `payments_${otherId.slice(0, 8)}`],
+      ] as const) {
+        await auth.createAccount({
+          id,
+          linkingKey: null,
+          role: 'basis',
+          name: null,
+          username,
+          location: null,
+          forumLawsDismissed: false,
+          viewKey: hex64(),
+          createdAt: Date.now(),
+          rulesAgreedAt: null,
+          walletRequired: true,
+        });
+      }
+
+      const store = new PostgresWalletStore(client);
+      const paidAt = new Date('2026-11-11T13:31:01.000Z');
+      const olderPaidAt = new Date('2026-11-11T13:30:01.000Z');
+      const row = (
+        account: string,
+        paymentId: string,
+        status: 'pending' | 'completed',
+        when = paidAt,
+      ): WalletPaymentRecord => ({
+        accountId: account,
+        paymentId,
+        direction: 'in',
+        status,
+        amountSats: 1,
+        feeSats: 0,
+        paidAt: when,
+        method: 'spark',
+        paymentHash: null,
+        invoice: null,
+        destination: null,
+        description: null,
+        lnurlComment: null,
+        category: 'unknown',
+        counterpartyAccountId: null,
+        firstSeenAt: paidAt,
+        updatedAt: paidAt,
+      });
+      const completedIds = Array.from(
+        { length: 51 },
+        (_, index) => `p-${String(index).padStart(2, '0')}`,
+      );
+      await store.upsertPayments([
+        ...completedIds.map((id) => row(accountId, id, 'completed')),
+        row(accountId, 'pending', 'pending'),
+        row(accountId, 'older', 'completed', olderPaidAt),
+        row(otherId, 'other', 'completed'),
+      ]);
+
+      const completedDescending = [...completedIds].reverse();
+      const first = await store.listPayments(accountId, 51, undefined, {
+        status: 'completed',
+      });
+      expect(first.map((item) => item.paymentId)).toEqual(completedDescending);
+      const tail = await store.listPayments(
+        accountId,
+        51,
+        { paidAt, paymentId: 'p-00' },
+        { status: 'completed' },
+      );
+      expect(tail.map((item) => item.paymentId)).toEqual(['older']);
+      const second = await store.listPayments(
+        accountId,
+        51,
+        { paidAt, paymentId: 'p-01' },
+        { status: 'completed' },
+      );
+      expect(second.map((item) => item.paymentId)).toEqual(['p-00', 'older']);
+      const exactPaidAt = await store.listPayments(accountId, 100, undefined, { paidAt });
+      expect(exactPaidAt.map((item) => item.paymentId)).toEqual([
+        'pending',
+        ...completedDescending,
+      ]);
+      const exactPaidAtAfter = await store.listPayments(
+        accountId,
+        100,
+        { paidAt, paymentId: 'pending' },
+        { paidAt },
+      );
+      expect(exactPaidAtAfter.map((item) => item.paymentId)).toEqual(completedDescending);
+      const exactCompleted = await store.listPayments(accountId, 100, undefined, {
+        status: 'completed',
+        paidAt,
+      });
+      expect(exactCompleted.map((item) => item.paymentId)).toEqual(completedDescending);
+      const exactCompletedAfter = await store.listPayments(
+        accountId,
+        100,
+        { paidAt, paymentId: 'p-01' },
+        { status: 'completed', paidAt },
+      );
+      expect(exactCompletedAfter.map((item) => item.paymentId)).toEqual(['p-00']);
+    } finally {
+      await closeIfPossible(sql);
+    }
+  });
 });
 
 describe('PostgresFondPayoutStore', () => {
@@ -5814,6 +5963,103 @@ describe('PostgresFondPayoutStore', () => {
         return BigInt(whole) * 100n + BigInt(frac.padEnd(2, '0'));
       };
       expect(cents(after.payoutsPaidUsd) - cents(before.payoutsPaidUsd)).toBe(350n);
+    } finally {
+      await closeIfPossible(sql);
+    }
+  });
+
+  test('reads only paid rows matching a requested hash, Spark invoice, or BOLT11', async () => {
+    const { client, sql } = createBunSqlClient(databaseUrl);
+    try {
+      await migrateFondPayoutSchema(client);
+      const store = new PostgresFondPayoutStore(client);
+      const stamp = `${Date.now()}_${Math.random().toString(16).slice(2, 10)}`;
+      const hashA = `a${crypto.randomUUID().replaceAll('-', '')}`.padEnd(64, '0');
+      const hashB = `b${crypto.randomUUID().replaceAll('-', '')}`.padEnd(64, '0');
+      const hashInvalid = `i${crypto.randomUUID().replaceAll('-', '')}`.padEnd(64, '0');
+      const hashOpen = `c${crypto.randomUUID().replaceAll('-', '')}`.padEnd(64, '0');
+      const sparkA = `spark1a_${stamp}`;
+      const sparkB = `spark1b_${stamp}`;
+      const sparkInvalid = `spark1invalid_${stamp}`;
+      const boltA = `lnbc1a_${stamp}`;
+      const boltB = `lnbc1b_${stamp}`;
+      const boltInvalid = `lnbc1invalid_${stamp}`;
+      const sparkOpen = `spark1open_${stamp}`;
+      const boltOpen = `lnbc1open_${stamp}`;
+      const paid = async (
+        suffix: string,
+        amountUsd: string,
+        paymentHash: string,
+        bolt11: string,
+        sparkInvoice: string | null,
+      ): Promise<void> => {
+        const row: FondPayoutEnqueue = {
+          id: crypto.randomUUID(),
+          utcDay: '2099-01-01',
+          kind: 'welcome',
+          address: `paid_usd_${suffix}_${stamp}@example.com`,
+          amountUsd,
+          comment: 'stored usd',
+          messageId: null,
+          groupMessageId: null,
+        };
+        await store.enqueue(row);
+        await store.claimForInvoice(row.id, row.utcDay);
+        await store.setInvoiced(row.id, {
+          invoiceId: `inv-${row.id}`,
+          paymentHash,
+          bolt11,
+          sparkInvoice,
+          amountMsat: 1_000_000,
+        });
+        await store.claimSettlement(row.id);
+        await store.markPaid(row.id);
+      };
+      await paid('a', '1', hashA, boltA, sparkA);
+      await paid('b', '2.5', hashB, boltB, sparkB);
+      await paid('invalid', '1.000', hashInvalid, boltInvalid, sparkInvalid);
+      const open: FondPayoutEnqueue = {
+        id: crypto.randomUUID(),
+        utcDay: '2099-01-01',
+        kind: 'welcome',
+        address: `paid_usd_open_${stamp}@example.com`,
+        amountUsd: '9.99',
+        comment: 'still invoiced',
+        messageId: null,
+        groupMessageId: null,
+      };
+      await store.enqueue(open);
+      await store.claimForInvoice(open.id, open.utcDay);
+      await store.setInvoiced(open.id, {
+        invoiceId: `inv-${open.id}`,
+        paymentHash: hashOpen,
+        bolt11: boltOpen,
+        sparkInvoice: sparkOpen,
+        amountMsat: 1_000_000,
+      });
+
+      const found = await store.paidUsdByPaymentHashOrInvoice(
+        [
+          hashA,
+          hashB,
+          hashInvalid,
+          hashOpen,
+          `d${crypto.randomUUID().replaceAll('-', '')}`.padEnd(64, '0'),
+          hashA,
+        ],
+        [sparkA, boltB, sparkInvalid, sparkOpen, boltOpen, 'unknown-invoice'],
+      );
+      expect(found.size).toBe(4);
+      expect(found.get(hashA)).toBe('1');
+      expect(found.get(hashB)).toBe('2.5');
+      expect(found.get(sparkA)).toBe('1');
+      expect(found.get(boltB)).toBe('2.5');
+      expect(found.has(hashInvalid)).toBe(false);
+      expect(found.has(sparkInvalid)).toBe(false);
+      expect(found.has(hashOpen)).toBe(false);
+      expect(found.has(sparkOpen)).toBe(false);
+      expect(found.has(boltOpen)).toBe(false);
+      expect(await store.paidUsdByPaymentHashOrInvoice([], [])).toEqual(new Map());
     } finally {
       await closeIfPossible(sql);
     }
@@ -6026,9 +6272,17 @@ describe('PostgresWalletStore pairing by payment id', () => {
       // Bare out-row first, categorized in-row later fills the earlier row.
       const [s2, r2] = [await newAccount(), await newAccount()];
       const p2 = transfer();
-      await store.upsertPayments([bare(s2, p2, { updatedAt: at(1) })]);
+      const heard: string[] = [];
+      const hear = (accountId: string): number => heard.push(accountId);
+      await store.upsertPayments([bare(s2, p2, { updatedAt: at(0) })], hear);
+      // The same payment again, then an older observation of it: nothing changes, nobody is told.
+      await store.upsertPayments([bare(s2, p2, { updatedAt: at(1) })], hear);
+      await store.upsertPayments([bare(s2, p2, { amountSats: 99, updatedAt: at(0) })], hear);
+      expect(heard).toEqual([s2]);
       expect((await row(s2))?.['category']).toBe('unknown');
-      await store.upsertPayments([zapIn(r2, p2, s2, { updatedAt: at(5) })]);
+      await store.upsertPayments([zapIn(r2, p2, s2, { updatedAt: at(5) })], hear);
+      // The stored row and the row of the other account that pairing filled.
+      expect(heard).toEqual([s2, r2, s2]);
       const filled = await row(s2);
       expect(filled).toMatchObject({ category: 'gift', counterparty_account_id: r2 });
       expect(new Date(filled?.['updated_at'] as string).getTime()).toBe(at(5).getTime());
@@ -6040,8 +6294,9 @@ describe('PostgresWalletStore pairing by payment id', () => {
          ORDER BY id ASC`,
         [s2],
       );
-      expect(changes.map((change) => change.op)).toEqual(['INSERT', 'UPDATE']);
-      expect(changes[1]?.before['category']).toBe('unknown');
+      // The stored row, its repetition (only `last_observed_at`), and the pairing.
+      expect(changes.map((change) => change.op)).toEqual(['INSERT', 'UPDATE', 'UPDATE']);
+      expect(changes[2]?.before['category']).toBe('unknown');
 
       // Reverse direction: a bare in-row from a shop's resolved out-row is a shop payment.
       const [shop, buyer] = [await newAccount(), await newAccount()];
@@ -6248,6 +6503,101 @@ describe('PostgresMemberEventStore', () => {
         [accountId],
       );
       expect(inserts).toHaveLength(2);
+    } finally {
+      await closeIfPossible(sql);
+    }
+  });
+
+  test('POST /me/events stores a resent event once and logs it once', async () => {
+    const { client, sql } = createBunSqlClient(databaseUrl);
+    try {
+      await migrateAuthSchema(client);
+      await migrateMemberEventSchema(client);
+      await migrateDbChangeSchema(client);
+
+      const auth = new PostgresAuthStore(client);
+      const hex64 = (): string =>
+        `${crypto.randomUUID().replaceAll('-', '')}${crypto.randomUUID().replaceAll('-', '')}`;
+      const signedIn = async (): Promise<{ accountId: string; token: string }> => {
+        const accountId = crypto.randomUUID();
+        const token = hex64();
+        await auth.createAccount({
+          id: accountId,
+          linkingKey: null,
+          role: 'basis',
+          name: null,
+          username: `resend_${Date.now()}_${Math.random().toString(16).slice(2, 10)}`,
+          location: null,
+          forumLawsDismissed: false,
+          viewKey: hex64(),
+          createdAt: Date.now(),
+          rulesAgreedAt: null,
+          walletRequired: true,
+        });
+        await auth.createSession({ token, accountId, createdAt: Date.now() });
+        return { accountId, token };
+      };
+      const member = await signedIn();
+      const other = await signedIn();
+
+      const store = new PostgresMemberEventStore(client);
+      const app = new Hono().route(
+        '/',
+        memberEventRoutes({ authStore: auth, store, now: Date.now }),
+      );
+      const send = async (token: string, events: unknown[]): Promise<unknown> => {
+        const res = await app.request('/me/events', {
+          method: 'POST',
+          headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ events }),
+        });
+        expect(res.status).toBe(200);
+        return res.json();
+      };
+
+      const atMs = Date.now() - 60_000;
+      const at = new Date(atMs).toISOString();
+      const view = { name: 'screen_view', at, path: '/home', props: { count: 1, term: 'cake' } };
+      const login = { name: 'login', at, path: '/home', props: {} };
+      const batch = [view, login];
+      expect(await send(member.token, batch)).toEqual({ accepted: 2, dropped: 0 });
+      const stored = await store.listForAccount(member.accountId, 50);
+      expect(stored).toHaveLength(2);
+
+      // The whole batch again, then the same props in another key order.
+      expect(await send(member.token, batch)).toEqual({ accepted: 2, dropped: 0 });
+      await send(member.token, [{ ...view, props: { term: 'cake', count: 1 } }]);
+      expect(await store.listForAccount(member.accountId, 50)).toEqual(stored);
+
+      // A resend with new events, each differing in one field and sent twice in the batch.
+      const fresh = [
+        { ...view, name: 'search' },
+        { ...view, at: new Date(atMs + 1).toISOString() },
+        { ...view, path: '/other' },
+        { ...view, props: { count: 2, term: 'cake' } },
+      ];
+      expect(await send(member.token, [...batch, ...fresh, ...fresh])).toEqual({
+        accepted: 10,
+        dropped: 0,
+      });
+      const listed = await store.listForAccount(member.accountId, 50);
+      expect(listed).toHaveLength(6);
+      const storedIds = new Set(stored.map((row) => row.id));
+      expect(listed.filter((row) => storedIds.has(row.id))).toHaveLength(2);
+
+      // Another account keeps its own row of the same event.
+      await send(other.token, [view]);
+      expect(await store.listForAccount(other.accountId, 50)).toHaveLength(1);
+      expect(await store.listForAccount(member.accountId, 50)).toHaveLength(6);
+
+      const inserts = await client.query<{ op: string }>(
+        `SELECT op
+         FROM db_change
+         WHERE table_name = 'member_event'
+           AND (after ->> 'account_id' = $1)`,
+        [member.accountId],
+      );
+      expect(inserts.map((row) => row.op)).toEqual(Array.from({ length: 6 }, () => 'INSERT'));
     } finally {
       await closeIfPossible(sql);
     }

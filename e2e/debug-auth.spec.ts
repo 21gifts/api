@@ -1,5 +1,11 @@
 import { expect, test, type APIRequestContext } from '@playwright/test';
-import { e2eFingerprint, e2eOperatorKeys, e2eSign, operatorHeaders } from './helpers/operator-keys';
+import {
+  e2eFingerprint,
+  e2eOperatorKeys,
+  e2eSign,
+  operatorHeaders,
+  ownClientAddress,
+} from './helpers/operator-keys';
 
 const keys = e2eOperatorKeys();
 
@@ -12,7 +18,7 @@ interface LoginBody {
 }
 
 async function challenge(request: APIRequestContext): Promise<string> {
-  const res = await request.get('/debug/auth/challenge');
+  const res = await request.get('/debug/auth/challenge', { headers: ownClientAddress() });
   expect(res.status()).toBe(200);
   return ((await res.json()) as { challenge: string }).challenge;
 }
@@ -24,6 +30,7 @@ async function signIn(
 ): Promise<{ status: number; body: unknown }> {
   const text = await challenge(request);
   const res = await request.post('/debug/auth', {
+    headers: ownClientAddress(),
     data: { challenge: text, signature: e2eSign(keyPath, text, namespace) },
   });
   return { status: res.status(), body: await res.json() };
@@ -33,15 +40,45 @@ test('Function: debugAuthRoutes — GET /debug/auth/challenge returns a 60-secon
   request,
 }) => {
   const before = Date.now();
-  const res = await request.get('/debug/auth/challenge');
+  const headers = ownClientAddress();
+  const res = await request.get('/debug/auth/challenge', { headers });
   expect(res.status()).toBe(200);
   const body = (await res.json()) as { challenge: string; expiresAt: string };
   expect(body.challenge).toMatch(/^[A-Za-z0-9_-]{43}$/);
   const ttl = Date.parse(body.expiresAt) - before;
   expect(ttl).toBeGreaterThan(55_000);
   expect(ttl).toBeLessThanOrEqual(61_000);
-  const invalid = await request.post('/debug/auth', { data: { challenge: body.challenge } });
+  const invalid = await request.post('/debug/auth', {
+    headers,
+    data: { challenge: body.challenge },
+  });
   expect(invalid.status()).toBe(400);
+});
+
+test('Function: clientRateLimitKey — logins count per client address, an IPv6 client by its /64', async ({
+  request,
+}) => {
+  const headers = ownClientAddress();
+  const attempt = async (client: Record<string, string>): Promise<number> =>
+    (await request.post('/debug/auth', { headers: client, data: {} })).status();
+  for (let i = 0; i < 10; i += 1) {
+    expect(await attempt(headers)).toBe(400);
+  }
+  expect(await attempt(headers)).toBe(429);
+  // Another address of the same network does not start a new count.
+  const neighbour = headers['cf-connecting-ip'].replace(/::1$/, '::2');
+  expect(await attempt({ 'cf-connecting-ip': neighbour })).toBe(429);
+  expect(await attempt(ownClientAddress())).toBe(400);
+});
+
+test('Function: resolveTrustedProxies — the default boot believes the loopback peer that names a client', async ({
+  request,
+}) => {
+  // More logins than one client may send, each from another client through one peer.
+  for (let i = 0; i < 12; i += 1) {
+    const res = await request.post('/debug/auth', { headers: ownClientAddress(), data: {} });
+    expect(res.status()).toBe(400);
+  }
 });
 
 test('Function: OperatorLogin — a read key logs in, opens GET debug routes, and gets 403 on writes', async ({
@@ -126,9 +163,11 @@ test('Function: InMemoryOperatorLoginStore — a challenge is single use on the 
 }) => {
   const text = await challenge(request);
   const signature = e2eSign(keys.readKey, text);
-  const first = await request.post('/debug/auth', { data: { challenge: text, signature } });
+  const headers = ownClientAddress();
+  const data = { challenge: text, signature };
+  const first = await request.post('/debug/auth', { headers, data });
   expect(first.status()).toBe(200);
-  const replay = await request.post('/debug/auth', { data: { challenge: text, signature } });
+  const replay = await request.post('/debug/auth', { headers, data });
   expect(replay.status()).toBe(401);
 });
 
