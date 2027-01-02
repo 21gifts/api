@@ -699,6 +699,7 @@ export function createApp(deps: AppDeps = {}): Hono {
     );
   const memoryTransfers = new InMemoryWalletTransferStore({
     completedReports: (accountId, keys) => walletStore.findCompletedPayments(accountId, keys),
+    reportedPayments: (...args) => walletStore.listPayments(...args),
   });
   const walletTransferStore = deps.walletTransferStore ?? memoryTransfers;
   const walletCounterparties = deps.walletCounterparties ?? memoryTransfers;
