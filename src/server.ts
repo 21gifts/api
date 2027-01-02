@@ -36,6 +36,9 @@ import { debugShopProofsRoutes } from '@/routes/debug-shop-proofs';
 import { OrchestraClient } from '@/lib/orchestra';
 import { ShopPayments } from '@/lib/shop-payment';
 import { InMemoryShopPaymentStore } from '@/lib/shop-payment-store';
+import { ShopPaymentsV2, shopNotFound } from '@/lib/shop-payment-v2';
+import { NO_SHOP_SPARK } from '@/lib/shop-spark';
+import { claimedSparkDebts } from '@/lib/shop-spark-debts';
 import { grantContinuationRoutes } from '@/routes/grant-continuation';
 import { shopActivityRoutes } from '@/routes/shop-activity';
 import { conversationRoutes } from '@/routes/conversations';
@@ -466,6 +469,12 @@ export interface AppDeps {
    */
   shopPayments?: ShopPayments;
   /**
+   * OpenCryptoPay v2 over `shopPayments`. Boot builds one per process and
+   * shares it with the workers, so its reads and limits count for both
+   * (default: one that does not offer Spark).
+   */
+  shopPaymentsV2?: ShopPaymentsV2;
+  /**
    * Private messaging threads (default: empty
    * {@link InMemoryConversationStore}). Boot injects
    * {@link PostgresConversationStore} when `DATABASE_URL` is set.
@@ -689,7 +698,15 @@ export function createApp(deps: AppDeps = {}): Hono {
           fetchImpl,
           now,
         }));
-  const shopDeps = shopPayments === undefined ? {} : { shopPayments };
+  const shopDeps =
+    shopPayments === undefined
+      ? {}
+      : {
+          shopPayments,
+          shopPaymentsV2:
+            deps.shopPaymentsV2 ??
+            new ShopPaymentsV2(shopPayments, NO_SHOP_SPARK, claimedSparkDebts),
+        };
   const apiLogStore = deps.apiLogStore ?? new InMemoryApiLogStore();
   const diagnosticStore = deps.diagnosticStore ?? new InMemoryDiagnosticStore();
   const walletStore =
@@ -759,6 +776,9 @@ export function createApp(deps: AppDeps = {}): Hono {
     deps.welcomeInvoiceReservationStore ?? new InMemoryWelcomeInvoiceReservationStore();
 
   const app = new Hono();
+  if (shopPayments !== undefined) {
+    app.notFound(shopNotFound);
+  }
 
   app.use('*', requestLog({ apiLogStore, authStore: store, trustedProxies, operatorLogin, now }));
   // NIP-05 must stay CORS `*` for any Origin (Damus / browsers). Register this
@@ -835,6 +855,9 @@ export function createApp(deps: AppDeps = {}): Hono {
         inboxUnreadCount: inboxUnreadCountFor(conversationStore, store),
         now,
         ...(deps.walletReadNow === undefined ? {} : { readWallet: deps.walletReadNow }),
+        ...(shopPayments === undefined
+          ? {}
+          : { settleShopPayment: (hash: string) => shopPayments.settleNotice(hash) }),
       }),
     );
   }

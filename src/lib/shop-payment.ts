@@ -11,7 +11,7 @@
  */
 
 import type { AuthStore, Account } from '@/lib/auth/store';
-import { bolt11ExpiresAtMs, decodeBolt11 } from '@/lib/bolt11';
+import { bolt11ExpiresAtMs, decodeBolt11, inspectBolt11, isNip57Invoice } from '@/lib/bolt11';
 import type { LnurlServerConfig, ShopPaymentConfig } from '@/lib/config';
 import { canonicalDecimal } from '@/lib/decimal';
 import { erc20TransferData, parseErc20TransferData, recommendedMinFee } from '@/lib/evm-transfer';
@@ -33,6 +33,7 @@ import type {
   ShopAsset,
   ShopEndReason,
   ShopOffer,
+  ShopPaidBy,
   ShopPayment,
   ShopPaymentStore,
   ShopProof,
@@ -42,6 +43,12 @@ import type {
   ShopTransferAmount,
   ShopTx,
 } from '@/lib/shop-payment-store';
+import {
+  refuseSparkTransfer,
+  sparkTransferUuid,
+  type SparkClaimResult,
+  type SparkTransferUse,
+} from '@/lib/spark-transfer-claim';
 import { normalizeUuid } from '@/lib/uuid';
 
 // ─── Lifetimes ────────────────────────────────────────────────────────────
@@ -70,7 +77,7 @@ export const SHOP_MINT_TIMEOUT_MS = 4_000;
  */
 export const SHOP_QUOTES_TIMEOUT_MS = 3_000;
 /**
- * Step 8 writes nothing when, after it holds its locks, the request arrived
+ * Step 5 writes nothing when, after it holds its locks, the request arrived
  * this long ago or longer. For a charge, the route list's 1 s starts at the
  * recheck, so that lock wait shortens the fetch. The mint's 4 s and the
  * quotes' 3 s start with their own steps. Those three are external-call
@@ -120,6 +127,11 @@ export const SHOP_SETTLE_SLOW_INTERVAL_MS = 30_000;
 export const SHOP_FIRST_STATUS_MS = 10_000;
 /** One history read per payment at most this often (also the first read after a detail). */
 export const SHOP_HISTORY_INTERVAL_MS = 10_000;
+/**
+ * A settlement a read found before the LNURL server's notice is reported as a
+ * defect when the notice has not arrived this long afterwards.
+ */
+export const SHOP_NOTICE_GRACE_MS = 30_000;
 
 // ─── Method table ─────────────────────────────────────────────────────────
 
@@ -807,6 +819,39 @@ export function proofWithinBounds(proof: ShopProof, offer: ShopOffer): boolean {
   const lower = BigInt(offer.requiredAmountIn ?? offer.amountIn);
   const upper = BigInt(offer.maxAcceptedAmountIn ?? offer.amountIn);
   return value >= lower && value <= upper;
+}
+
+/**
+ * Whether another way of paying this payment was already seen and can still
+ * complete: a verified EVM transfer within its offer's bounds whose proof has
+ * no final loss, a signed transaction the api took for broadcast, or a Spark
+ * transfer that is still settling. A reported hash nobody verified and a
+ * transfer of the wrong amount do not count.
+ *
+ * @param tx - Transaction.
+ * @param paymentId - Payment id.
+ * @returns `true` while no details may be handed out.
+ */
+export async function paymentSeen(tx: ShopTx, paymentId: string): Promise<boolean> {
+  if ((await tx.sparkProofsOf(paymentId)).some((proof) => proof.status === 'settling')) {
+    return true;
+  }
+  for (const proof of await tx.proofsOf(paymentId)) {
+    if (
+      (proof.logIndex === null && proof.source !== 'hex') ||
+      proof.result === 'refunded' ||
+      proof.result === 'failed' ||
+      proof.result === 'refused' ||
+      proof.result === 'late'
+    ) {
+      continue;
+    }
+    const offer = await tx.getOffer(proof.offerId);
+    if (offer !== null && proofWithinBounds(proof, offer)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -1569,7 +1614,7 @@ class HashHeldError extends Error {
 
 /**
  * Input of the creation procedure: a pending charge or an amount the payer
- * entered, with the arrival of the request that started it (step 8's 16 s
+ * entered, with the arrival of the request that started it (step 5's 16 s
  * limit) and, for a payer, the request's abort signal.
  */
 type ShopCreationInput =
@@ -1625,6 +1670,18 @@ function stillNewestQuote(startQuoteId: string, newest: ShopQuote): boolean {
   return newest.id === startQuoteId || newest.transferAmounts.length === 1;
 }
 
+/** A minted BOLT11 with what the payment stores of its mint. */
+interface MintedInvoice {
+  bolt11: string;
+  paymentHash: string;
+  expiresAtMs: number;
+  requestedAtMs: number;
+  /** The LNURL server's `metadata` string, or `null` when it served none. */
+  metadata: string | null;
+  /** The shop's Spark identity key at the mint. */
+  walletPubkey: string;
+}
+
 /**
  * Shop payment service: one instance per process, created at boot when the
  * LNURL server resolves. Holds the per-account creation locks, the two
@@ -1644,8 +1701,8 @@ export class ShopPayments {
   readonly #chargeCreations = new Map<string, Promise<ShopCreation>>();
   /**
    * The in-flight quote replacement of each payment, by payment id, from the
-   * moment it is queued until it ends. The offers fill of a payer-opened
-   * payment is registered here too. A second fetch joins either one.
+   * moment it is queued until it ends. The offers fill of a new payment is
+   * registered here too. A second fetch joins either one.
    */
   readonly #replacements = new Map<string, Promise<void>>();
   readonly #noPairUntil = new Map<string, number>();
@@ -1653,6 +1710,8 @@ export class ShopPayments {
   readonly #accountCreations = new IpRateLimiter(SHOP_ACCOUNT_CREATIONS_PER_MINUTE);
   #routes: { assets: OrchestraRouteAsset[]; untilMs: number } | null = null;
   #waiting = 0;
+  /** Payments a read settled before any notice, by payment hash, until the notice arrives. */
+  readonly #readSettled = new Map<string, { paymentId: string; atMs: number }>();
 
   /**
    * Store the collaborators and install the default id source
@@ -1711,6 +1770,88 @@ export class ShopPayments {
       this.#deps.orchestra !== null &&
       !isExcludedShopUsername(username)
     );
+  }
+
+  /**
+   * Take one of the {@link SHOP_MAX_WAITING_REQUESTS} places of pay-link
+   * requests that wait for a payment; v1 and v2 scans share them.
+   *
+   * @returns The release function, or `null` when every place is taken.
+   */
+  takeWaitingPlace(): (() => void) | null {
+    if (this.#waiting >= SHOP_MAX_WAITING_REQUESTS) {
+      return null;
+    }
+    this.#waiting += 1;
+    return () => {
+      this.#waiting -= 1;
+    };
+  }
+
+  /**
+   * One Orchestra offer for one pair of an open payment, with every offer
+   * check applied: the route list from its cache or one fetch, one gas price,
+   * and one exact-out quote. No lock is held.
+   *
+   * @param payment - The payment (its sats and BOLT11).
+   * @param method - Method name of the table.
+   * @param asset - `USDT` or `USDC`.
+   * @param deadlineMs - Absolute deadline of the external calls.
+   * @returns The offer without a quote id, or `null` when none passed.
+   */
+  async offerForPair(
+    payment: ShopPayment,
+    method: string,
+    asset: string,
+    deadlineMs: number,
+  ): Promise<ShopOffer | null> {
+    const config = this.#deps.config;
+    /* v8 ignore next 3 -- callers check offersStablecoins first */
+    if (config === null || this.#deps.orchestra === null) {
+      return null;
+    }
+    const routes = await this.#routeList(deadlineMs, payment.id);
+    const pair = candidatePairs(routes ?? [], config.evmRpc, payment.id).find(
+      (row) => row.method.method === method && row.asset === asset,
+    );
+    if (pair === undefined) {
+      return null;
+    }
+    const { offers } = await this.#requestOffers(
+      [pair],
+      {
+        paymentId: payment.id,
+        amountSats: payment.amountSats,
+        bolt11: payment.bolt11,
+        bolt11ExpiresAtMs: payment.bolt11ExpiresAt.getTime(),
+      },
+      deadlineMs,
+    );
+    return offers[0] ?? null;
+  }
+
+  /**
+   * Whether the account waits after a creation with no passing pair
+   * ({@link SHOP_NO_PAIR_WAIT_MS}).
+   *
+   * @param accountId - Account id.
+   * @param nowMs - Clock.
+   * @returns `true` while no v1 offers are requested for the account.
+   */
+  #inNoPairWait(accountId: string, nowMs: number): boolean {
+    const until = this.#noPairUntil.get(accountId);
+    return until !== undefined && nowMs < until;
+  }
+
+  /**
+   * Count one creation: the api-wide counter first, then the account's.
+   *
+   * @param accountId - Account id.
+   * @param nowMs - Clock.
+   * @returns `false` when a limit refuses it.
+   */
+  #countCreation(accountId: string, nowMs: number): boolean {
+    return this.#apiCreations.allow('api', nowMs) && this.#accountCreations.allow(accountId, nowMs);
   }
 
   /**
@@ -2004,7 +2145,7 @@ export class ShopPayments {
    */
   startForCharge(account: Account, charge: PosCharge, requestArrivedMs: number): void {
     const username = account.username ?? '';
-    if (!this.offersStablecoins(username)) {
+    if (username === '' || isExcludedShopUsername(username)) {
       return;
     }
     // The in-flight creation logs its own failure (`shop.creation.failed`).
@@ -2087,7 +2228,7 @@ export class ShopPayments {
    * @param username - Its username.
    * @param amountSats - Accepted sats.
    * @param requestArrivedMs - When the api received the request.
-   * @param signal - The request's abort signal; step 8 writes nothing once
+   * @param signal - The request's abort signal; step 5 writes nothing once
    *   it is set (the client disconnected).
    * @returns The outcome.
    */
@@ -2109,10 +2250,10 @@ export class ShopPayments {
   }
 
   /**
-   * Steps 1 to 8 of the creation procedure. The account's in-process creation
-   * lock covers the re-check, the local availability checks, and the insert,
-   * never an Orchestra call: route list, mint, and quotes run outside the
-   * lock. A second caller waits only for those short local sections and then
+   * The creation procedure: re-check, mint, hash checks, and insert. The
+   * account's in-process creation lock covers the re-check, the local
+   * availability checks, and the insert, never the mint; no Orchestra call
+   * runs before the insert. A second caller waits only for those short local sections and then
    * re-reads.
    *
    * @param input - Charge or payer creation.
@@ -2126,18 +2267,19 @@ export class ShopPayments {
       if (state !== null) {
         return state;
       }
-      if (!this.offersStablecoins(input.username)) {
+      if (isExcludedShopUsername(input.username)) {
         return { kind: 'unavailable' } as const;
       }
-      const waitUntil = this.#noPairUntil.get(account.id);
-      if (waitUntil !== undefined && recheckStartMs < waitUntil) {
-        return { kind: 'unavailable' } as const;
-      }
-      // Order 7: api-wide counter first, then the account counter.
+      // `POST /pay/:username/payment` keeps its answers: without stablecoins
+      // the app pays by Lightning without a stored payment. A till charge
+      // opens in either case.
       if (
-        !this.#apiCreations.allow('api', recheckStartMs) ||
-        !this.#accountCreations.allow(account.id, recheckStartMs)
+        input.kind === 'payer' &&
+        (!this.offersStablecoins(input.username) || this.#inNoPairWait(account.id, recheckStartMs))
       ) {
+        return { kind: 'unavailable' } as const;
+      }
+      if (!this.#countCreation(account.id, recheckStartMs)) {
         return { kind: 'unavailable' } as const;
       }
       return null;
@@ -2145,29 +2287,8 @@ export class ShopPayments {
     if (recheck !== null) {
       return recheck;
     }
-    const config = this.#deps.config;
-    /* v8 ignore next 3 -- offersStablecoins checked the config */
-    if (config === null) {
-      return { kind: 'unavailable' };
-    }
     const paymentId = this.#newId();
-    let pairs: ShopPair[] = [];
-    if (input.kind === 'charge') {
-      // Step 3: route list. A payer's creation opens Lightning-first and
-      // fills the offers in the background after step 8. This external call
-      // runs without the creation lock.
-      const routes = await this.#routeList(recheckStartMs + SHOP_ROUTES_TIMEOUT_MS, paymentId);
-      if (routes === null) {
-        // No stablecoin until a route-list fetch succeeds; the next creation fetches again.
-        return { kind: 'unavailable' };
-      }
-      pairs = candidatePairs(routes, config.evmRpc, paymentId);
-      if (pairs.length === 0) {
-        this.#noPairUntil.set(account.id, this.#deps.now() + SHOP_NO_PAIR_WAIT_MS);
-        return { kind: 'unavailable' };
-      }
-    }
-    // Step 4: mint. The LNURL server is ours, so the mint may also run while
+    // Step 3: mint. The LNURL server is ours, so the mint may also run while
     // a short local lock section runs; no Orchestra call is involved.
     const minted = await this.#mint(account, input.amountSats, paymentId);
     if (minted === null) {
@@ -2176,7 +2297,7 @@ export class ShopPayments {
     const held = await this.#deps.store.transaction((tx) => tx.paymentForHash(minted.paymentHash));
     if (held !== null) {
       if (input.kind === 'charge' && held.posChargeId === input.charge.id) {
-        // The charge's own shop payment holds the hash: use it, as step 8 does.
+        // The charge's own shop payment holds the hash: use it, as step 5 does.
         return { kind: 'payment', payment: held };
       }
       logEvent(
@@ -2229,50 +2350,53 @@ export class ShopPayments {
         return { kind: 'mint_failed' };
       }
     }
-    if (input.kind === 'charge') {
-      // Steps 5 and 6: quotes and offer checks, without the creation lock.
-      const { offers } = await this.#requestOffers(
-        pairs,
-        {
-          paymentId,
-          amountSats: input.amountSats,
-          bolt11: minted.bolt11,
-          bolt11ExpiresAtMs: minted.expiresAtMs,
-        },
-        this.#deps.now() + SHOP_QUOTES_TIMEOUT_MS,
-      );
-      // Step 7: no committed pair.
-      if (offers.length === 0) {
-        this.#noPairUntil.set(account.id, this.#deps.now() + SHOP_NO_PAIR_WAIT_MS);
-        return { kind: 'unavailable' };
-      }
-      // Step 8: insert under the short creation lock.
-      return this.#withLock(account.id, async () =>
-        this.#insertPayment(input, paymentId, minted, offers, recordedByUs),
-      );
-    }
-    // Step 8 for a payer: the payment opens at once with a Lightning-only
-    // first quote. The offers fill runs in the background after the insert.
+    // Step 5: the payment opens at once with a Lightning-only first quote. The
+    // v1 offers fill runs in the background after the insert.
     const created = await this.#withLock(account.id, async () =>
-      this.#insertPayment(input, paymentId, minted, [], false),
+      this.#insertPayment(input, paymentId, minted, recordedByUs),
     );
     if (created.kind === 'payment' && created.payment.id === paymentId) {
       const first = await this.#readCurrent(created.payment.id);
-      if (first === null) {
-        return created;
-      }
-      // Only a first (Lightning-only) quote is filled; a winner that already
-      // carries offers is served as it stands.
-      if (first.quote.transferAmounts.length === 1) {
-        this.#startOffersFill(account.id, config, created.payment.id, first.quote.id, {
-          replacements: first.payment.replacements,
-          amountSats: input.amountSats,
-          bolt11: minted.bolt11,
-          bolt11ExpiresAtMs: minted.expiresAtMs,
-        });
+      if (first !== null) {
+        this.#fillFirstQuote(account.id, input.username, first);
       }
     }
     return created;
+  }
+
+  /**
+   * Start the v1 offers fill of a payment that still has only its first,
+   * Lightning-only quote, unless stablecoins are off for the username, the
+   * account is in its no-pair wait, or the window is in its last stretch.
+   *
+   * @param accountId - Shop account id.
+   * @param username - Its username.
+   * @param current - The open payment, its quote, and whether that is its only quote.
+   */
+  #fillFirstQuote(
+    accountId: string,
+    username: string,
+    current: { payment: ShopPayment; quote: ShopQuote; only: boolean },
+  ): void {
+    const { payment, quote } = current;
+    const config = this.#deps.config;
+    const nowMs = this.#deps.now();
+    if (
+      config === null ||
+      !current.only ||
+      quote.transferAmounts.length > 1 ||
+      !this.offersStablecoins(username) ||
+      this.#inNoPairWait(accountId, nowMs) ||
+      payment.windowEndsAt.getTime() - nowMs < SHOP_REPLACE_BEFORE_MS
+    ) {
+      return;
+    }
+    this.#startOffersFill(accountId, config, payment.id, quote.id, {
+      replacements: payment.replacements,
+      amountSats: payment.amountSats,
+      bolt11: payment.bolt11,
+      bolt11ExpiresAtMs: payment.bolt11ExpiresAt.getTime(),
+    });
   }
 
   /**
@@ -2315,7 +2439,7 @@ export class ShopPayments {
   }
 
   /**
-   * Start the offers fill of a payer-opened payment in the background: route
+   * Start the v1 offers fill of a new payment in the background: route
    * list, quotes, and offer checks, then one quote with the passing offers.
    * Its Orchestra work runs without the account's in-process creation lock;
    * only its short re-read and commit take the lock. A concurrent fetch uses
@@ -2361,8 +2485,8 @@ export class ShopPayments {
   }
 
   /**
-   * The offers fill of a payer-opened payment: steps 3, 5, and 6 for the
-   * payment's sats and BOLT11, then one transaction under the account row
+   * The v1 offers fill of a new payment: route list, quotes, and checks for
+   * the payment's sats and BOLT11, then one transaction under the account row
    * lock that inserts a quote with the passing offers only while the payment
    * is still `open`, at least {@link SHOP_REPLACE_BEFORE_MS} remain before
    * `window_ends_at`, and its newest quote is still the Lightning-only first
@@ -2458,12 +2582,7 @@ export class ShopPayments {
     account: Account,
     amountSats: number,
     paymentId: string,
-  ): Promise<{
-    bolt11: string;
-    paymentHash: string;
-    expiresAtMs: number;
-    requestedAtMs: number;
-  } | null> {
+  ): Promise<MintedInvoice | null> {
     const receiving = receivingAddress(account, this.#deps.lnurlServer);
     /* v8 ignore next 3 -- callers resolved the verified wallet first */
     if (receiving === null) {
@@ -2492,35 +2611,41 @@ export class ShopPayments {
       logEvent('shop.mint.failed', { accountId: account.id, paymentId });
       return null;
     }
+    const metadata = invoice.metadata ?? null;
+    // A v2 wallet checks that the invoice commits to the served metadata
+    // (LUD-06): SHA-256 of the string's UTF-8 bytes, the same rule as NIP-57.
+    if (!isNip57Invoice(inspectBolt11(invoice.pr)?.descriptionHash ?? null, metadata)) {
+      logEvent('shop.alert.description_hash', { accountId: account.id, paymentId });
+    }
     return {
       bolt11: invoice.pr,
       paymentHash: decoded.paymentHash,
       expiresAtMs: bolt11ExpiresAtMs(invoice.pr, requestedAtMs),
       requestedAtMs,
+      metadata,
+      walletPubkey: receiving.sparkPubkey,
     };
   }
 
   /**
-   * Step 8: insert the payment, its first quote, and its offers in one
+   * The insert step: the payment and its Lightning-only first quote in one
    * transaction under the payment hash claim, the account row lock, and the
    * charge row lock, taken in that order.
    *
    * @param input - Charge or payer creation.
-   * @param paymentId - Id chosen before the quotes (their `tag`).
+   * @param paymentId - Id chosen before the mint.
    * @param minted - The BOLT11.
-   * @param offers - Offers that passed the checks.
    * @param recordedByUs - Whether step 4 inserted the charge invoice row.
    * @returns The outcome.
    */
   async #insertPayment(
     input: ShopCreationInput,
     paymentId: string,
-    minted: { bolt11: string; paymentHash: string; expiresAtMs: number },
-    offers: readonly ShopOffer[],
+    minted: MintedInvoice,
     recordedByUs: boolean,
   ): Promise<ShopCreation> {
     try {
-      return await this.#insertPaymentTx(input, paymentId, minted, offers);
+      return await this.#insertPaymentTx(input, paymentId, minted);
     } catch (error) {
       if (!(error instanceof HashHeldError)) {
         throw error;
@@ -2550,9 +2675,8 @@ export class ShopPayments {
    * (`mint_failed`, logs `shop.alert.duplicate_invoice`).
    *
    * @param input - Charge or payer creation.
-   * @param paymentId - Id chosen before the quotes.
+   * @param paymentId - Id chosen before the mint.
    * @param minted - The BOLT11.
-   * @param offers - Offers that passed the checks.
    * @returns The outcome.
    * @throws {@link HashHeldError} when another payment holds the hash, or
    *   another charge's invoice row claimed it after the check, so the
@@ -2561,8 +2685,7 @@ export class ShopPayments {
   async #insertPaymentTx(
     input: ShopCreationInput,
     paymentId: string,
-    minted: { bolt11: string; paymentHash: string; expiresAtMs: number },
-    offers: readonly ShopOffer[],
+    minted: MintedInvoice,
   ): Promise<ShopCreation> {
     return this.#deps.store.transaction(async (tx): Promise<ShopCreation> => {
       const accountId = input.account.id;
@@ -2619,6 +2742,10 @@ export class ShopPayments {
         paidAt: null,
         endedAt: null,
         closedAt: null,
+        metadata: minted.metadata,
+        walletPubkey: minted.walletPubkey,
+        v2QuoteKey: this.#newId(),
+        paidBy: null,
       };
       /** This charge's own payment when it holds the hash; throws for any other holder. */
       const hashHolder = async (): Promise<ShopPayment | null> => {
@@ -2651,7 +2778,7 @@ export class ShopPayments {
           await endPayment(tx, open, reason, nowMs);
         }
         if (await tx.insertPayment(payment)) {
-          await this.#insertQuote(tx, payment, offers, nowMs);
+          await this.#insertQuote(tx, payment, [], nowMs);
           logEvent('shop.payment.opened', { paymentId: payment.id });
           return { kind: 'payment', payment };
         }
@@ -2719,7 +2846,7 @@ export class ShopPayments {
    * @param metadata - Metadata of today's pay request.
    * @param query - `timeout`, `method`, `asset`, and repeated keys.
    * @param arrivedMs - When the api received the pay-link fetch; a charge
-   *   creation this fetch starts counts step 8's 16 s limit from here.
+   *   creation this fetch starts counts step 5's 16 s limit from here.
    * @returns Today's request (with an optional pin) or a full response.
    */
   async payLink(
@@ -2744,15 +2871,15 @@ export class ShopPayments {
     if (query.timeout !== null) {
       const parsed = /^[0-9]+$/.test(query.timeout) ? Number(query.timeout) : 0;
       const waitMs = Math.min(parsed, SHOP_MAX_TIMEOUT_SECONDS) * 1000;
-      if (!linkReady(state) && waitMs > 0 && this.#waiting < SHOP_MAX_WAITING_REQUESTS) {
-        this.#waiting += 1;
+      const release = !linkReady(state) && waitMs > 0 ? this.takeWaitingPlace() : null;
+      if (release !== null) {
         try {
           while (!linkReady(state) && this.#deps.now() - startMs < waitMs) {
             await this.#sleep(WAIT_SATS_POLL_MS);
             state = await this.#linkState(account.id, this.#deps.now());
           }
         } finally {
-          this.#waiting -= 1;
+          release();
         }
       }
       if (!linkReady(state)) {
@@ -2762,7 +2889,7 @@ export class ShopPayments {
         };
       }
     }
-    if (state.kind === 'charge' && state.payment === null && this.offersStablecoins(username)) {
+    if (state.kind === 'charge' && state.payment === null) {
       // The request starts or joins the charge's in-flight creation and
       // answers at once from the state it read: Orchestra never delays
       // Lightning. The creation goes on in the background, and a later scan
@@ -2886,6 +3013,17 @@ export class ShopPayments {
       // seen only by a later fetch. Only the run's commit waits for the
       // account's creation lock.
       void this.#replacement(account, read);
+    } else if (
+      read.payment.posChargeId !== null &&
+      read.only &&
+      !this.#inNoPairWait(account.id, this.#deps.now()) &&
+      this.offersStablecoins(username) &&
+      this.#countCreation(account.id, this.#deps.now())
+    ) {
+      // The fill of a till charge's payment ended without an offer: the next
+      // fetch asks again after the no-pair wait, as a creation did when a
+      // charge had no payment without an offer.
+      this.#fillFirstQuote(account.id, username, read);
     }
     if (read.quote.expiresAt.getTime() > this.#deps.now()) {
       return read;
@@ -2916,11 +3054,12 @@ export class ShopPayments {
    * Read a payment that is still the open amount, with its newest quote.
    *
    * @param paymentId - Payment id.
-   * @returns The rows, or `null` when the payment is no longer open.
+   * @returns The rows and whether the payment still has only its first,
+   *   Lightning-only quote (`only`), or `null` when it is no longer open.
    */
   async #readCurrent(
     paymentId: string,
-  ): Promise<{ payment: ShopPayment; quote: ShopQuote } | null> {
+  ): Promise<{ payment: ShopPayment; quote: ShopQuote; only: boolean } | null> {
     return this.#deps.store.transaction(async (tx) => {
       const payment = await tx.getPayment(paymentId);
       if (
@@ -2936,7 +3075,11 @@ export class ShopPayments {
       if (quote === undefined) {
         return null;
       }
-      return { payment, quote };
+      return {
+        payment,
+        quote,
+        only: quotes.length === 1 && quote.transferAmounts.length === 1,
+      };
     });
   }
 
@@ -3152,10 +3295,12 @@ export class ShopPayments {
     const state = await this.#linkState(account.id, nowMs);
     const open = state.kind === 'open' ? state.payment : null;
     if (query.method === null) {
-      if (open !== null && query.amount === String(open.amountSats * 1000)) {
-        return shopResponse({ pr: open.bolt11, routes: [] }, 200);
+      if (open === null) {
+        return shopError(404, 'No pending payment found');
       }
-      return shopError(400, 'Amount does not match this payment');
+      return query.amount === String(open.amountSats * 1000)
+        ? shopResponse({ pr: open.bolt11, routes: [] }, 200)
+        : shopError(400, 'Amount does not match this payment');
     }
     if (query.quote === null || query.asset === null || query.repeated) {
       return shopError(400, 'That payment is not offered');
@@ -3266,7 +3411,7 @@ export class ShopPayments {
    * @param account - Shop account.
    * @param row - The new charge.
    * @param requestArrivedMs - When the api received the `POST /pos` request;
-   *   the background creation counts step 8's 16 s limit from here.
+   *   the background creation counts step 5's 16 s limit from here.
    * @returns `false` when a pending charge already exists (nothing written).
    */
   async createCharge(account: Account, row: PosCharge, requestArrivedMs: number): Promise<boolean> {
@@ -3325,7 +3470,9 @@ export class ShopPayments {
    * before, that logs `shop.alert.double_settled` or
    * `shop.alert.cancelled_settled` ({@link markPaymentPaid}), and a cancelled
    * charge stays cancelled. The Spark invoice or another BOLT11 ends an
-   * `open` payment with `charge_paid`. The account to lock is the charge's
+   * `open` payment with `charge_paid`; the Spark invoice of a charge whose
+   * payment is already `paid` is a second receipt
+   * ({@link recordSecondReceipt}). The account to lock is the charge's
    * current one: an account merge can move the charge after the watch read
    * it, so the charge is read again under the account lock and, when it
    * moved, the new account is locked, at most twice; a charge that is gone
@@ -3334,9 +3481,18 @@ export class ShopPayments {
    * @param charge - The watched charge.
    * @param settled - The settled payment hash, or `null` for the Spark invoice.
    * @param nowMs - Clock.
-   * @returns The paid charge, or `null` when this call did not change it.
+   * @param transferId - The Spark transfer that paid the Spark invoice, or
+   *   `null` when the coordinator named none. The charge claims it in this
+   *   transaction; the transfer of another debt does not pay the charge.
+   * @returns The paid charge, or `null` when this call did not change it, also
+   *   because the transfer belongs to another debt.
    */
-  chargePaid(charge: PosCharge, settled: string | null, nowMs: number): Promise<PosCharge | null> {
+  chargePaid(
+    charge: PosCharge,
+    settled: string | null,
+    nowMs: number,
+    transferId: string | null = null,
+  ): Promise<PosCharge | null> {
     return this.#deps.store.transaction(async (tx) => {
       if (!(await lockAccountOfCharge(tx, charge.id, charge.accountId))) {
         return null;
@@ -3344,23 +3500,44 @@ export class ShopPayments {
       // The charge as it was before this call: markChargePaid leaves a paid
       // or cancelled charge unchanged and returns null for it.
       const before = await tx.lockCharge(charge.id);
-      const paid = await tx.markChargePaid(charge.id, nowMs);
       const found = await tx.paymentForCharge(charge.id);
-      if (found === null) {
-        return paid;
+      const payment = found === null ? null : await tx.lockPayment(found.id);
+      if (settled === null) {
+        const claim = await holdChargeTransfer(tx, charge, payment, transferId, nowMs);
+        if (claim === 'taken') {
+          return null;
+        }
+        if (claim === 'new' && payment?.status === 'paid') {
+          // A proof or the BOLT11 paid the sale before: these sats are its second receipt.
+          const ref = sparkTransferUuid(transferId) ?? charge.id;
+          await recordSecondReceipt(tx, payment, { id: this.#newId(), kind: 'spark', ref }, nowMs);
+        }
       }
-      const payment = await tx.lockPayment(found.id);
-      /* v8 ignore next 3 -- the row was just read, and no path deletes a payment */
+      const paid = await tx.markChargePaid(charge.id, nowMs);
       if (payment === null) {
         return paid;
       }
       if (settled !== null && settled === payment.paymentHash) {
-        await markPaymentPaid(tx, payment, nowMs, { before, marked: paid !== null });
+        if (await this.#bolt11Settled(tx, payment, nowMs, { before, marked: paid !== null })) {
+          this.#readSettled.set(payment.paymentHash, { paymentId: payment.id, atMs: nowMs });
+        }
       } else if (payment.status === 'open') {
         await endPayment(tx, payment, 'charge_paid', nowMs);
       }
       return paid;
     });
+  }
+
+  /**
+   * Charges whose payment a Spark proof paid and whose own Spark invoice can
+   * still be paid too. The charge watch lists no paid charge, so it asks here
+   * which invoices it reads on, as the settlement reads go on for the BOLT11.
+   *
+   * @param sinceMs - Charges that expired before this instant are left out.
+   * @returns The charges, oldest first.
+   */
+  chargesPaidBySpark(sinceMs: number): Promise<PosCharge[]> {
+    return this.#deps.store.transaction((tx) => tx.chargesPaidBySpark(sinceMs));
   }
 
   /**
@@ -3408,32 +3585,28 @@ export class ShopPayments {
     nowMs: number,
   ): Promise<number | null> {
     return this.#deps.store.transaction(async (tx) => {
-      const peek = await tx.getPayment(paymentId);
-      if (peek === null) {
+      const locked = await lockPaymentAndCharge(tx, await tx.getPayment(paymentId));
+      if (locked === null) {
         return null;
       }
-      let charge: PosCharge | null = null;
-      if (peek.posChargeId !== null) {
-        if (!(await lockAccountOf(tx, paymentId, peek.accountId))) {
-          return null;
-        }
-        charge = await tx.lockCharge(peek.posChargeId);
-      }
-      const payment = await tx.lockPayment(paymentId);
-      /* v8 ignore next 3 -- the row was just read, and no path deletes a payment */
-      if (payment === null) {
-        return null;
-      }
-      if (payment.status === 'paid' || payment.closedAt !== null) {
+      const { payment, charge } = locked;
+      // A payment paid by Spark is read on until its final read.
+      if (payment.closedAt !== null || payment.nextSettleAt === null) {
         return null;
       }
       if (settled === true) {
-        await markPaymentPaid(tx, payment, nowMs, { before: charge, marked: false });
+        if (await this.#bolt11Settled(tx, payment, nowMs, { before: charge, marked: false })) {
+          this.#readSettled.set(payment.paymentHash, { paymentId, atMs: nowMs });
+        }
         return null;
       }
       const finalAtMs = payment.bolt11ExpiresAt.getTime() + SHOP_FINAL_SETTLE_DELAY_MS;
       if (settled === false && nowMs >= finalAtMs) {
-        await closePayment(tx, payment, nowMs);
+        if (payment.status === 'paid') {
+          await tx.updatePayment(payment.id, {}, { nextSettleAt: null });
+        } else {
+          await closePayment(tx, payment, nowMs);
+        }
         return null;
       }
       const cadence =
@@ -3442,6 +3615,84 @@ export class ShopPayments {
           : SHOP_SETTLE_SLOW_INTERVAL_MS;
       return nowMs >= finalAtMs ? nowMs + cadence : Math.min(nowMs + cadence, finalAtMs);
     });
+  }
+
+  /**
+   * The LNURL server's signed notice named a settled payment hash: settle its
+   * shop payment and its till charge at once, or record the second receipt of
+   * a payment that Spark paid. A repeated notice changes nothing.
+   *
+   * @param paymentHash - Settled payment hash, lowercase hex.
+   * @returns `true` when the hash belongs to a shop payment.
+   * @throws When the store fails or the payment kept moving between accounts;
+   *   the notice's sender repeats it then.
+   */
+  async settleNotice(paymentHash: string): Promise<boolean> {
+    const known = await this.#deps.store.transaction(async (tx) => {
+      const peek = await tx.paymentForHash(paymentHash);
+      if (peek === null) {
+        return false;
+      }
+      const locked = await lockPaymentAndCharge(tx, peek);
+      if (locked === null) {
+        throw new Error('Shop payment moved during its settlement');
+      }
+      const { payment, charge } = locked;
+      if (payment.closedAt !== null) {
+        logEvent('shop.alert.closed_settled', { paymentId: payment.id });
+        return true;
+      }
+      await this.#bolt11Settled(tx, payment, this.#deps.now(), { before: charge, marked: false });
+      return true;
+    });
+    this.#readSettled.delete(paymentHash);
+    return known;
+  }
+
+  /**
+   * Log `shop.defect.notice_missed` once for every payment a settlement read
+   * paid and whose notice did not arrive within {@link SHOP_NOTICE_GRACE_MS}.
+   *
+   * @param nowMs - Clock.
+   */
+  reportMissedNotices(nowMs: number): void {
+    for (const [hash, { paymentId, atMs }] of this.#readSettled) {
+      if (nowMs - atMs >= SHOP_NOTICE_GRACE_MS) {
+        this.#readSettled.delete(hash);
+        logEvent('shop.defect.notice_missed', { paymentId });
+      }
+    }
+  }
+
+  /**
+   * The payment's own BOLT11 settled: pay the payment, or record the second
+   * receipt of one that Spark already paid and stop its settlement reads.
+   *
+   * @param tx - Transaction with the locks of {@link markPaymentPaid}.
+   * @param payment - Locked payment, not closed.
+   * @param nowMs - Clock.
+   * @param charge - As for {@link markPaymentPaid}.
+   * @returns `true` when this call moved the payment to `paid`.
+   */
+  async #bolt11Settled(
+    tx: ShopTx,
+    payment: ShopPayment,
+    nowMs: number,
+    charge: { before: PosCharge | null; marked: boolean },
+  ): Promise<boolean> {
+    if (payment.status !== 'paid') {
+      return (await markPaymentPaid(tx, payment, nowMs, charge)) !== null;
+    }
+    if (payment.paidBy === 'spark') {
+      await recordSecondReceipt(
+        tx,
+        payment,
+        { id: this.#newId(), kind: 'lightning', ref: payment.paymentHash },
+        nowMs,
+      );
+      await tx.updatePayment(payment.id, {}, { nextSettleAt: null });
+    }
+    return false;
   }
 }
 
@@ -3481,6 +3732,66 @@ export async function lockAccountOf(
 }
 
 /**
+ * Lock what a settlement changes, in the lock order of the contract: for a
+ * charge-backed payment its account, then its charge, then the payment; for a
+ * payer's payment only the payment.
+ *
+ * @param tx - Transaction.
+ * @param peek - The payment as an unlocked read returned it, or `null`.
+ * @returns The locked payment and its charge (`null` for a payer's payment),
+ *   or `null` when the payment is gone or kept moving between accounts.
+ */
+export async function lockPaymentAndCharge(
+  tx: ShopTx,
+  peek: ShopPayment | null,
+): Promise<{ payment: ShopPayment; charge: PosCharge | null } | null> {
+  if (peek === null) {
+    return null;
+  }
+  let charge: PosCharge | null = null;
+  if (peek.posChargeId !== null) {
+    if (!(await lockAccountOf(tx, peek.id, peek.accountId))) {
+      return null;
+    }
+    charge = await tx.lockCharge(peek.posChargeId);
+  }
+  const payment = await tx.lockPayment(peek.id);
+  /* v8 ignore next -- the row was just read, and no path deletes a payment */
+  return payment === null ? null : { payment, charge };
+}
+
+/**
+ * Record sats that reached the shop for a payment that was already paid, once
+ * per payment hash or transfer ID, and log `shop.alert.second_payment` when
+ * this call recorded them. The payment stays as it is.
+ *
+ * @param tx - Transaction; the caller holds the payment row.
+ * @param payment - The payment.
+ * @param receipt - Row id, `lightning` or `spark`, and the hash or transfer ID.
+ * @param nowMs - Clock.
+ */
+export async function recordSecondReceipt(
+  tx: ShopTx,
+  payment: ShopPayment,
+  receipt: { id: string; kind: ShopPaidBy; ref: string },
+  nowMs: number,
+): Promise<void> {
+  const inserted = await tx.insertSecondReceipt({
+    ...receipt,
+    paymentId: payment.id,
+    amountSats: payment.amountSats,
+    createdAt: new Date(nowMs),
+  });
+  if (inserted) {
+    logEvent('shop.alert.second_payment', {
+      paymentId: payment.id,
+      receiptId: receipt.id,
+      kind: receipt.kind,
+    });
+  }
+}
+
+/**
  * Lock the account a charge belongs to, as {@link lockAccountOf} does for a
  * payment: after each account lock the charge is read again; when an account
  * merge moved it meanwhile, the account it moved to is locked, at most twice
@@ -3510,6 +3821,49 @@ async function lockAccountOfCharge(
     accountId = current.accountId;
   }
   return false;
+}
+
+/**
+ * Claim the transfer that paid the Spark invoice of a till charge. A transfer
+ * that another debt holds is recorded and logged once; the charge stays open
+ * for its other invoices. A transfer a proof of this very sale already used is
+ * no loss, so nothing is recorded; when the coordinator named no transfer, that
+ * is not known, and it is recorded like the transfer of another debt.
+ *
+ * @param tx - Transaction; the caller holds the account, charge, and payment rows.
+ * @param charge - The charge.
+ * @param payment - Its shop payment, or `null`.
+ * @param transferId - The transfer, or `null` when the coordinator named none.
+ * @param nowMs - Clock.
+ * @returns `taken` when another debt holds the transfer, so the charge may not
+ *   be paid; else whether this call claimed it (`new`) or an earlier one (`own`).
+ */
+async function holdChargeTransfer(
+  tx: ShopTx,
+  charge: PosCharge,
+  payment: ShopPayment | null,
+  transferId: string | null,
+  nowMs: number,
+): Promise<SparkClaimResult['kind']> {
+  const use: SparkTransferUse = {
+    debt: 'pos_charge',
+    debtRef: charge.id,
+    transferId,
+    receiverPubkey: payment?.walletPubkey ?? null,
+    amountSats: charge.amountSats,
+    sinceMs: charge.createdAt.getTime(),
+    nowMs,
+  };
+  const claim = await tx.sparkClaims.claim(use);
+  if (
+    claim.kind === 'taken' &&
+    (claim.debt !== 'shop_payment' ||
+      claim.debtRef !== payment?.id ||
+      sparkTransferUuid(transferId) === null)
+  ) {
+    await refuseSparkTransfer(tx.sparkClaims, use, claim);
+  }
+  return claim.kind;
 }
 
 /**
@@ -3554,6 +3908,8 @@ export async function endPayment(
  *   before any change in this transaction (`null` for a payer's payment);
  *   `marked`: `true` when the caller (the charge watch) already marked that
  *   charge paid in this transaction.
+ * @param by - How it was paid. A payment paid by a Spark transfer keeps its
+ *   settlement reads until the final one, because its BOLT11 stays payable.
  * @returns The `paid` payment, or `null` when this call did not move it
  *   (already paid, closed, or gone).
  */
@@ -3562,11 +3918,19 @@ export async function markPaymentPaid(
   payment: ShopPayment,
   nowMs: number,
   charge: { before: PosCharge | null; marked: boolean },
+  by: ShopPaidBy = 'lightning',
 ): Promise<ShopPayment | null> {
   const paid = await tx.updatePayment(
     payment.id,
     { statuses: ['open', 'ended', 'accepted'], notClosed: true },
-    { status: 'paid', paidAt: new Date(nowMs), endedAt: null, endReason: null, nextSettleAt: null },
+    {
+      status: 'paid',
+      paidBy: by,
+      paidAt: new Date(nowMs),
+      endedAt: null,
+      endReason: null,
+      ...(by === 'lightning' ? { nextSettleAt: null } : {}),
+    },
   );
   if (paid === null) {
     return null;

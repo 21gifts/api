@@ -87,7 +87,7 @@ const shopServers = [
     timeout: 30_000,
   },
   {
-    command: 'bun src/index.ts',
+    command: 'bun --preload ./e2e/shop-payment/stand-ins/spark.ts src/index.ts',
     url: `http://127.0.0.1:${API_PORT}/healthz`,
     reuseExistingServer: false,
     timeout: 60_000,

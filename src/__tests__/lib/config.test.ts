@@ -335,6 +335,25 @@ describe('resolveShopPaymentConfig', () => {
     }
   });
 
+  it('takes the optional SHOP_EVM_WS, and is off when it is set but no chain-id-to-wss object', () => {
+    for (const value of [undefined, '', '  ']) {
+      expect(withEnv({ SHOP_EVM_WS: value })).not.toHaveProperty('evmWs');
+    }
+    expect(
+      withEnv({ SHOP_EVM_WS: JSON.stringify({ '137': ' wss://ws.example/key ' }) })?.evmWs,
+    ).toEqual(new Map([[137, 'wss://ws.example/key']]));
+    for (const value of [
+      '{not json',
+      '{}',
+      JSON.stringify({ '137': 'https://ws.example' }),
+      JSON.stringify({ '137': 'ws://ws.example' }),
+      JSON.stringify({ '137': 'wss://user:pw@ws.example' }),
+    ]) {
+      expect(withEnv({ SHOP_EVM_WS: value })).toBeNull();
+    }
+    expect(withEnv({ SHOP_EVM_RPC: JSON.stringify({ '1': 'wss://x.example' }) })).toBeNull();
+  });
+
   it('is off without a 0x + 40 hex refund address', () => {
     for (const value of [
       undefined,

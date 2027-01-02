@@ -36,6 +36,7 @@ import {
   type FondPayoutStore,
 } from '@/lib/fond-payout-store';
 import {
+  EVENT_STREAM_HEADERS,
   FOND_EVENTS_MAX_CONNECTIONS,
   comparableWallet,
   fondPaymentEventStream,
@@ -126,13 +127,6 @@ const SUMMARY_UNAVAILABLE = 'Fond summary is unavailable';
 
 /** `503` body when the Fond payment list or its counterparty lookup throws. */
 const PAYMENTS_UNAVAILABLE = 'Fond payments are unavailable';
-
-/** Headers of the `GET /fond/payments/events` stream; the last one keeps a proxy from holding it back. */
-const EVENT_STREAM_HEADERS = {
-  ...FOND_NO_STORE,
-  'Content-Type': 'text/event-stream; charset=utf-8',
-  'X-Accel-Buffering': 'no',
-} as const;
 
 /** Completed payments in one `GET /fond/payments` page. */
 const PAYMENTS_PAGE_SIZE = 50;

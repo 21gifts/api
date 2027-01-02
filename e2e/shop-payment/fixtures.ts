@@ -12,8 +12,8 @@
  * the key verified.
  */
 
-import { randomBytes } from 'node:crypto';
-import { expect, type APIRequestContext } from '@playwright/test';
+import { createHmac, randomBytes } from 'node:crypto';
+import { expect, type APIRequestContext, type APIResponse } from '@playwright/test';
 import { operatorHeaders, ownClientAddress } from '../helpers/operator-keys';
 import { TestPasskey } from '../helpers/passkey';
 import type {
@@ -21,10 +21,12 @@ import type {
   ReplaceResult,
   ShopBehaviour,
   ShopState,
+  SparkTransferRequest,
+  SparkTransferRow,
   TransferRequest,
   TransferResult,
 } from './stand-ins/control-types';
-import { CONTROL_URL, PUBLIC_BASE_URL, WEBAUTHN_ORIGIN } from './stand-ins/ports';
+import { CONTROL_URL, PUBLIC_BASE_URL, WEBAUTHN_ORIGIN, WEBHOOK_SECRET } from './stand-ins/ports';
 import {
   OPEN_CRYPTO_PAY_RAILS,
   encodeLnurl,
@@ -162,6 +164,57 @@ export async function paymentStatus(
   return (await res.json()) as { status: string; paymentStatus: string; invoiceExpiresAt: string };
 }
 
+/**
+ * The LNURL server's notice of a received payment.
+ *
+ * @param userPubkey - Spark key of the receiving wallet.
+ * @param paymentHash - Payment hash of the invoice; random when omitted.
+ * @returns The JSON body the LNURL server signs.
+ */
+export function paymentNotice(
+  userPubkey: string,
+  paymentHash: string = randomBytes(32).toString('hex'),
+): string {
+  return JSON.stringify({
+    template: 'spark_payment_received',
+    data: {
+      payment_hash: paymentHash,
+      user_pubkey: userPubkey,
+      invoice: 'lnbc210n1',
+      preimage: randomBytes(32).toString('hex'),
+      amount_sat: 21,
+      lightning_address: null,
+      sender_comment: null,
+      timestamp: Date.now(),
+      nostr_zap_request: null,
+    },
+  });
+}
+
+/**
+ * `POST /webhooks/lnurl` with the LNURL server's signature.
+ *
+ * @param request - Playwright request context of the api.
+ * @param body - JSON body.
+ * @param secret - Signing secret, or `null` for an unsigned request.
+ * @returns The answer.
+ */
+export function postWebhook(
+  request: APIRequestContext,
+  body: string,
+  secret: string | null = WEBHOOK_SECRET,
+): Promise<APIResponse> {
+  return request.post('/webhooks/lnurl', {
+    headers: {
+      'content-type': 'application/json',
+      ...(secret === null
+        ? {}
+        : { 'x-breez-signature': createHmac('sha256', secret).update(body).digest('hex') }),
+    },
+    data: body,
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Control of the stand-ins.
 
@@ -210,6 +263,32 @@ export class Control {
     const res = await this.request.post(`${CONTROL_URL}/__control/transfer`, { data: input });
     expect(res.status(), await res.text()).toBe(200);
     return (await res.json()) as TransferResult;
+  }
+
+  /**
+   * Send sats to a Spark address.
+   *
+   * @param input - Address, amount, status, and whether the api stored it earlier.
+   * @returns The transfer with its ID.
+   */
+  async sparkTransfer(input: SparkTransferRequest): Promise<SparkTransferRow> {
+    const res = await this.request.post(`${CONTROL_URL}/__control/spark`, { data: input });
+    expect(res.status()).toBe(200);
+    return (await res.json()) as SparkTransferRow;
+  }
+
+  /**
+   * Move every transfer of a wallet that the api did not store earlier to a status.
+   *
+   * @param sparkAddress - Receiving Spark address.
+   * @param status - `TransferStatus` of the Spark SDK.
+   * @returns Resolves once the stand-in answered 200.
+   */
+  async setSparkStatus(sparkAddress: string, status: number): Promise<void> {
+    const res = await this.request.post(`${CONTROL_URL}/__control/spark/${sparkAddress}`, {
+      data: { status },
+    });
+    expect(res.status()).toBe(200);
   }
 
   /**

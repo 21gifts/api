@@ -15,6 +15,11 @@ export const ORCHESTRA_QUOTES_PER_MINUTE = 240;
  * stay below Orchestra's 60 per address for routes and limits.
  */
 export const ORCHESTRA_ROUTES_PER_MINUTE = 25;
+/**
+ * Order event streams opened per sliding minute in one container, so two
+ * containers stay below Orchestra's 30 per address.
+ */
+export const ORCHESTRA_FOLLOWS_PER_MINUTE = 14;
 
 /** Orchestra order statuses that end an order. */
 export const ORCHESTRA_FINAL_STATUSES: ReadonlySet<string> = new Set([
@@ -149,8 +154,11 @@ export const ORCHESTRA_HISTORY_PAGE_SIZE = 200;
 /** Length of a budget window: {@link IP_RATE_WINDOW_MS}, as for the IP rate limiters. */
 const WINDOW_MS = IP_RATE_WINDOW_MS;
 
-type Endpoint = 'routes' | 'quote' | 'submit' | 'history' | 'status';
-type Group = 'routes' | 'quote' | 'submit' | 'read';
+/** An event stream without a byte for this long is broken; Orchestra sends a heartbeat every 15 s. */
+const FOLLOW_SILENCE_MS = 40_000;
+
+type Endpoint = 'routes' | 'quote' | 'submit' | 'history' | 'status' | 'follow';
+type Group = 'routes' | 'quote' | 'submit' | 'read' | 'follow';
 type Gate = 'ok' | 'budget' | 'paused';
 
 type Sent = { kind: 'transport' } | { kind: 'answer'; status: number; body: unknown; code: string };
@@ -166,7 +174,21 @@ const GROUP_OF: Readonly<Record<Endpoint, Group>> = {
   submit: 'submit',
   history: 'read',
   status: 'read',
+  follow: 'follow',
 };
+
+/** The status a line of an order's event stream names, or `null` for any other line. */
+function followedStatus(line: string): string | null {
+  if (!line.startsWith('data:')) {
+    return null;
+  }
+  try {
+    const status = asRecord(JSON.parse(line.slice('data:'.length)))?.['status'];
+    return typeof status === 'string' && status !== '' ? status : null;
+  } catch {
+    return null;
+  }
+}
 
 /** Narrow `value` to a plain object. */
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -320,14 +342,16 @@ function pauseUntil(headers: Headers, now: number): number | null {
 /**
  * Client for the Orchestra calls of the shop stablecoin payment.
  *
- * Every call sends `Authorization: Bearer <apiKey>`, refuses redirects, and
- * aborts after its timeout. Calls with a body also send
+ * Every call but {@link OrchestraClient.follow} sends
+ * `Authorization: Bearer <apiKey>`, refuses redirects, and aborts after its
+ * timeout. Calls with a body also send
  * `Content-Type: application/json` and `X-Idempotency-Key`. Each endpoint
  * group has an in-process budget over a sliding 60 s window: quotes
  * {@link ORCHESTRA_QUOTES_PER_MINUTE}, submits
  * {@link ORCHESTRA_SUBMITS_PER_MINUTE}, status plus history together
- * {@link ORCHESTRA_STATUS_READS_PER_MINUTE}, and route-list fetches
- * {@link ORCHESTRA_ROUTES_PER_MINUTE}. Every attempt
+ * {@link ORCHESTRA_STATUS_READS_PER_MINUTE}, route-list fetches
+ * {@link ORCHESTRA_ROUTES_PER_MINUTE}, and order event streams
+ * {@link ORCHESTRA_FOLLOWS_PER_MINUTE}. Every attempt
  * sent counts, retries included. A call its budget refuses is not sent and
  * logs `shop.orchestra.budget_exhausted`. An HTTP 429 pauses only the
  * endpoint that answered it, even where endpoints share a budget, until
@@ -356,6 +380,7 @@ export class OrchestraClient {
     quote: [],
     submit: [],
     read: [],
+    follow: [],
   };
   /** Pause end per endpoint: a 429 pauses only the endpoint that answered it. */
   private readonly pausedUntil: Record<Endpoint, number> = {
@@ -364,6 +389,7 @@ export class OrchestraClient {
     submit: 0,
     history: 0,
     status: 0,
+    follow: 0,
   };
 
   /**
@@ -692,6 +718,84 @@ export class OrchestraClient {
     return order === null ? { ok: false, reason: 'error' } : { ok: true, order };
   }
 
+  /**
+   * Follow the status changes of an order over
+   * `GET /v1/sse/operations/<orderId>` (server-sent events) until the stream
+   * ends. Orchestra repeats no change that happened before the stream
+   * opened, so the caller reads the status once it is open. The stream takes
+   * the key only as a query parameter; neither it nor the URL is logged. A
+   * stream without any sign of life for {@link FOLLOW_SILENCE_MS} ends.
+   *
+   * @param orderId - Orchestra order id.
+   * @param listener - `opened` once the stream is open, `status` for every
+   *   status the stream names.
+   * @param stop - Ends the stream.
+   * @param log - Ids of the proof whose order is followed, on every log line.
+   * @returns Resolves when the stream ended, or was not or no longer allowed.
+   */
+  async follow(
+    orderId: string,
+    listener: { opened: () => void; status: (status: string) => void },
+    stop: AbortSignal,
+    log: LogFields,
+  ): Promise<void> {
+    if (this.gate('follow', null, log) !== 'ok') {
+      return;
+    }
+    this.attempts.follow.push({ at: this.deps.now(), proof: false });
+    const query = new URLSearchParams({ token: this.deps.apiKey });
+    const silence = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const alive = (): void => {
+      clearTimeout(timer);
+      timer = setTimeout(() => silence.abort(), FOLLOW_SILENCE_MS);
+    };
+    const failed = (status: number | 'timeout' | 'transport'): void => {
+      if (!stop.aborted) {
+        logEvent('shop.orchestra.error', { ...log, endpoint: 'follow', status });
+      }
+    };
+    alive();
+    try {
+      const response = await this.deps.fetchImpl(
+        `${this.deps.baseUrl}/v1/sse/operations/${encodeURIComponent(orderId)}?${query.toString()}`,
+        {
+          headers: { Accept: 'text/event-stream' },
+          redirect: 'error',
+          signal: AbortSignal.any([stop, silence.signal]),
+        },
+      );
+      if (response.status === 429) {
+        this.pause('follow', response.headers, log);
+      }
+      if (response.status !== 200 || response.body === null) {
+        await response.body?.cancel();
+        failed(response.status);
+        return;
+      }
+      listener.opened();
+      let text = '';
+      const decoder = new TextDecoder();
+      const reader = response.body.getReader();
+      for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+        alive();
+        const lines = (text + decoder.decode(chunk.value, { stream: true })).split('\n');
+        // The last line may still grow with the next chunk.
+        text = lines.pop()!;
+        for (const line of lines) {
+          const status = followedStatus(line);
+          if (status !== null) {
+            listener.status(status);
+          }
+        }
+      }
+    } catch {
+      failed(silence.signal.aborted ? 'timeout' : 'transport');
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   /** Attempts of `group` inside the window ending at `now`, after dropping older ones. */
   private window(group: Group, now: number): Attempt[] {
     const kept = this.attempts[group].filter((attempt) => attempt.at > now - WINDOW_MS);
@@ -714,6 +818,8 @@ export class OrchestraClient {
       allowed = window.length < ORCHESTRA_STATUS_READS_PER_MINUTE;
     } else if (group === 'routes') {
       allowed = window.length < ORCHESTRA_ROUTES_PER_MINUTE;
+    } else if (group === 'follow') {
+      allowed = window.length < ORCHESTRA_FOLLOWS_PER_MINUTE;
     } else {
       const proof = window.filter((attempt) => attempt.proof).length;
       // A repeat leaves one proof slot and one overall slot for a first submit.
@@ -794,12 +900,17 @@ export class OrchestraClient {
       logEvent('shop.orchestra.error', { ...log, endpoint, status: response.status });
     }
     if (response.status === 429) {
-      const until = pauseUntil(response.headers, this.deps.now());
-      if (until !== null) {
-        this.pausedUntil[endpoint] = Math.max(this.pausedUntil[endpoint], until);
-      }
-      logEvent('shop.orchestra.rate_limited', { ...log, endpoint });
+      this.pause(endpoint, response.headers, log);
     }
     return { kind: 'answer', status: response.status, body: parsed, code };
+  }
+
+  /** Pause an endpoint that answered 429 for as long as it asks. */
+  private pause(endpoint: Endpoint, headers: Headers, log: LogFields): void {
+    const until = pauseUntil(headers, this.deps.now());
+    if (until !== null) {
+      this.pausedUntil[endpoint] = Math.max(this.pausedUntil[endpoint], until);
+    }
+    logEvent('shop.orchestra.rate_limited', { ...log, endpoint });
   }
 }

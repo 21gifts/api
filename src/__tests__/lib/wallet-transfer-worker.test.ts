@@ -1408,6 +1408,60 @@ describe('runWalletTransferTick', () => {
     );
   });
 
+  it('tells onTransfer of every stored or changed transfer and of no other', async () => {
+    const outcomes = [
+      { inserted: true, updated: false, shopPaymentBecameCompleted: false },
+      { inserted: false, updated: true, shopPaymentBecameCompleted: false },
+      { inserted: false, updated: false, shopPaymentBecameCompleted: false },
+    ];
+    const store: WalletTransferStore = {
+      listWallets: async () => [
+        { accountId: 'account', sparkPubkey: OWNER, sparkAddress: 'spark1address' },
+      ],
+      syncState: async () => ({
+        newestCreatedAt: new Date(NOW),
+        oldestPendingCreatedAt: null,
+        pendingWithoutCreatedAt: false,
+        lastFullSyncAt: new Date(NOW),
+      }),
+      upsertTransfer: async () => outcomes.shift()!,
+      upsertTokenTransaction: noTokenWrite,
+      markFullSync: noFullSyncWrite,
+      shopPaymentSats: async () => 0,
+      shopPaymentPendingSats: async () => 0,
+      hasShopPayment: async () => false,
+    };
+    const told: string[] = [];
+    await runWalletTransferTick({
+      viewer: {
+        transfers: async () => ({
+          transfers: ['new', 'changed', 'same'].map((id) => transfer({ id })),
+          offset: -1,
+          rawCount: 3,
+        }),
+        tokenTransactions: noTokenTransactions,
+        balance: async () => 0,
+      },
+      transfers: store,
+      balances: { recordBalance: async () => undefined },
+      auth: {
+        getAccount: async () => undefined,
+        hasRecoveryShareForVerifiedWallet: async () => false,
+      },
+      funding: { getByAccountId: async () => undefined },
+      ping: {
+        messageStore: {
+          latestLiveTopLevelMediaId: async () => null,
+          getById: async () => undefined,
+        },
+        authStore: { hasRecoveryShareForVerifiedWallet: async () => false },
+      },
+      onTransfer: (_accountId, id) => told.push(id),
+      now: () => NOW,
+    });
+    expect(told).toEqual(['new', 'changed']);
+  });
+
   it('fails a wallet when the transfer offset repeats', async () => {
     const store: WalletTransferStore = {
       listWallets: async () => [
@@ -2641,6 +2695,8 @@ describe('previous wallets', () => {
     fullScan: boolean,
     wallet: Awaited<ReturnType<WalletTransferStore['listWallets']>>[number] = PREVIOUS_WALLET,
     viewer: SparkViewer = sdkLikeViewer(EMPTY),
+    onWalletRead: (accountId: string, walletPubkey: string, hasData: boolean) => void = () =>
+      undefined,
   ): Promise<{
     failed: Map<string, boolean>;
     balances: number[];
@@ -2698,12 +2754,40 @@ describe('previous wallets', () => {
           authStore: { hasRecoveryShareForVerifiedWallet: async () => false },
         },
         now: () => NOW,
+        onWalletRead,
       });
       return { failed, balances, fullSyncs, events };
     } finally {
       warn.mockRestore();
     }
   }
+
+  it('tells whether a read of a current wallet returned data, and nothing of a previous one', async () => {
+    const plain = fakeReader(async () => null, false);
+    const reads = async (
+      reader: PreviousWalletReader,
+      data: Parameters<typeof sdkLikeViewer>[0],
+      wallet = CURRENT_WALLET,
+    ): Promise<unknown[]> => {
+      const onWalletRead = vi.fn();
+      await previousPass(reader, false, wallet, sdkLikeViewer(data), onWalletRead);
+      return onWalletRead.mock.calls;
+    };
+    for (const data of [
+      { balance: 1, transfers: 0, tokens: 0 },
+      { balance: 0, transfers: 1, tokens: 0 },
+      { balance: 0, transfers: 0, tokens: 1 },
+    ]) {
+      expect(await reads(plain, data)).toEqual([['account', OWNER, true]]);
+    }
+    expect(await reads(plain, EMPTY)).toEqual([['account', OWNER, false]]);
+    // No viewer in the chain returned data.
+    const none = fakeReader(async () => null);
+    expect(await reads(none, EMPTY)).toEqual([['account', OWNER, false]]);
+    expect(await reads(none, EMPTY, PREVIOUS_WALLET)).toEqual([]);
+    const one = fakeReader(async () => sdkLikeViewer({ balance: 1, transfers: 0, tokens: 0 }));
+    expect(await reads(one, EMPTY, PREVIOUS_WALLET)).toEqual([]);
+  });
 
   it('reads a previous wallet with the viewer the reader chose, passing its replacement time', async () => {
     const reader = fakeReader(async () => sdkLikeViewer({ balance: 0, transfers: 1, tokens: 0 }));

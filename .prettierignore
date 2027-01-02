@@ -8,3 +8,5 @@ public/*.png
 public/*.svg
 playwright-report
 test-results
+# Vendored unchanged; its SHA-256 is checked.
+src/__tests__/conformance/opencryptopay-v2-conformance.json

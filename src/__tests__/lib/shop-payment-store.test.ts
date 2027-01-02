@@ -15,6 +15,7 @@ import {
   migrateShopPaymentSchema,
   PostgresShopPaymentStore,
   SHOP_PAYMENT_SCHEMA_SQL,
+  type ShopDetails,
   type ShopOffer,
   type ShopPayment,
   type ShopPaymentPatch,
@@ -22,6 +23,8 @@ import {
   type ShopProofLookup,
   type ShopProofPatch,
   type ShopQuote,
+  type ShopSecondReceipt,
+  type ShopSparkProof,
   type ShopTx,
 } from '@/lib/shop-payment-store';
 
@@ -57,6 +60,10 @@ function payment(partial: Partial<ShopPayment> = {}): ShopPayment {
     paidAt: null,
     endedAt: null,
     closedAt: null,
+    metadata: null,
+    walletPubkey: null,
+    v2QuoteKey: null,
+    paidBy: null,
     ...partial,
   };
 }
@@ -146,6 +153,51 @@ function lookup(partial: Partial<ShopProofLookup> = {}): ShopProofLookup {
     nextTryAt: new Date(T0 + 10_000),
     tries: 0,
     doneAt: null,
+    hexReceivedAt: null,
+    createdAt: new Date(T0),
+    ...partial,
+  };
+}
+
+function details(partial: Partial<ShopDetails> = {}): ShopDetails {
+  return {
+    id: uid(0x601),
+    paymentId: uid(1),
+    scanId: uid(0x5a1),
+    method: 'Spark',
+    asset: 'BTC',
+    expiresAt: new Date(T0 + 300_000),
+    createdAt: new Date(T0),
+    closedAt: null,
+    clientRef: 'client-1',
+    ...partial,
+  };
+}
+
+function sparkProof(partial: Partial<ShopSparkProof> = {}): ShopSparkProof {
+  return {
+    id: uid(0x801),
+    paymentId: uid(1),
+    quoteId: uid(0x601),
+    transferId: 'transfer-1',
+    status: 'reported',
+    reason: null,
+    nextTryAt: new Date(T0 + 60_000),
+    giveUpAt: new Date(T0 + 900_000),
+    resolvedAt: null,
+    createdAt: new Date(T0),
+    clientRef: 'client-1',
+    ...partial,
+  };
+}
+
+function receipt(partial: Partial<ShopSecondReceipt> = {}): ShopSecondReceipt {
+  return {
+    id: uid(0x901),
+    paymentId: uid(1),
+    kind: 'spark',
+    ref: 'transfer-1',
+    amountSats: 2100,
     createdAt: new Date(T0),
     ...partial,
   };
@@ -189,7 +241,9 @@ describe('SHOP_PAYMENT_SCHEMA_SQL', () => {
 
   it('is idempotent DDL only', () => {
     for (const statement of SHOP_PAYMENT_SCHEMA_SQL) {
-      expect(statement).toMatch(/^CREATE (UNIQUE )?(TABLE|INDEX) IF NOT EXISTS /);
+      expect(statement).toMatch(
+        /^(CREATE (UNIQUE )?(TABLE|INDEX) IF NOT EXISTS |ALTER TABLE \w+ ADD COLUMN IF NOT EXISTS )/,
+      );
     }
   });
 });
@@ -680,6 +734,8 @@ describe('InMemoryShopPaymentStore', () => {
         uid(4),
         uid(3),
         uid(2),
+        // Paid by Spark: its BOLT11 stays payable, so it is still read.
+        uid(6),
         uid(1),
         uid(5),
       ]);
@@ -702,7 +758,7 @@ describe('InMemoryShopPaymentStore', () => {
             ]),
           )
         ).map((row) => row.id),
-      ).toEqual([uid(3), uid(2), uid(5), uid(1)]);
+      ).toEqual([uid(3), uid(2), uid(6), uid(5), uid(1)]);
       expect((await tx.duePayments('history', T0 + 10, 10)).map((row) => row.id)).toEqual([
         uid(6),
         uid(7),
@@ -1051,6 +1107,113 @@ describe('InMemoryShopPaymentStore', () => {
       expect((await tx.dueLookups(T0 + 10_000, 1)).map((row) => row.id)).toEqual([uid(0x402)]);
     });
   });
+
+  it('details: one open row per scan, method, and asset; v1 readers never list them', async () => {
+    await run(async (tx) => {
+      await tx.insertPayment(payment({ v2QuoteKey: uid(0x701) }));
+      expect(await tx.insertDetails(details())).toBe(true);
+      expect(await tx.insertDetails(details({ id: uid(0x602) }))).toBe(false);
+      expect(await tx.insertDetails(details({ id: uid(0x603), method: 'Lightning' }))).toBe(true);
+      expect(
+        await tx.insertDetails(
+          details({ id: uid(0x604), scanId: uid(0x5a2), createdAt: new Date(T0 + 4) }),
+        ),
+      ).toBe(true);
+      await tx.closeDetails(uid(0x601), T0 + 1);
+      await tx.closeDetails(uid(0x601), T0 + 2);
+      await tx.closeDetails(uid(0x6ff), T0 + 2);
+      expect(await tx.insertDetails(details({ id: uid(0x602), createdAt: new Date(T0 + 3) }))).toBe(
+        true,
+      );
+      expect(await tx.getDetails(uid(0x601))).toEqual(details({ closedAt: new Date(T0 + 1) }));
+      expect(await tx.getDetails(uid(0x6ff))).toBeNull();
+      expect((await tx.detailsOf(uid(1))).map((row) => row.id)).toEqual([
+        uid(0x601),
+        uid(0x603),
+        uid(0x602),
+        uid(0x604),
+      ]);
+      expect(await tx.quotesOf(uid(1))).toEqual([]);
+      expect(await tx.getQuote(uid(0x601))).toEqual({
+        id: uid(0x601),
+        paymentId: uid(1),
+        expiresAt: new Date(T0 + 300_000),
+        transferAmounts: [],
+        createdAt: new Date(T0),
+      });
+    });
+  });
+
+  it('Spark proofs: once per details, one holder per transfer, due in order', async () => {
+    await run(async (tx) => {
+      expect(await tx.insertSparkProof(sparkProof())).toBe(true);
+      expect(await tx.insertSparkProof(sparkProof({ id: uid(0x802) }))).toBe(false);
+      expect(
+        await tx.insertSparkProof(
+          sparkProof({ id: uid(0x802), quoteId: uid(0x602), nextTryAt: new Date(T0 + 1) }),
+        ),
+      ).toBe(true);
+      expect((await tx.sparkProofsOf(uid(1))).map((row) => row.id)).toEqual([
+        uid(0x801),
+        uid(0x802),
+      ]);
+      expect(await tx.sparkProofsFor('transfer-1')).toHaveLength(2);
+      expect(await tx.sparkProofsFor('transfer-2')).toEqual([]);
+      expect((await tx.dueSparkProofs(T0 + 60_000, 4)).map((row) => row.id)).toEqual([
+        uid(0x802),
+        uid(0x801),
+      ]);
+      expect(await tx.dueSparkProofs(T0 + 60_000, 1)).toHaveLength(1);
+      expect(await tx.updateSparkProof(uid(0x801), { status: 'settling' })).toMatchObject({
+        status: 'settling',
+      });
+      expect(await tx.updateSparkProof(uid(0x802), { status: 'accepted' })).toBe('conflict');
+      expect(await tx.updateSparkProof(uid(0x8ff), { status: 'accepted' })).toBeNull();
+      expect((await tx.sparkProofsOf(uid(1)))[1]?.status).toBe('reported');
+      // A double payment keeps its transfer ID, too.
+      await tx.updateSparkProof(uid(0x801), { status: 'rejected', reason: 'double' });
+      expect(await tx.updateSparkProof(uid(0x802), { status: 'accepted' })).toBe('conflict');
+      await tx.updateSparkProof(uid(0x801), { status: 'rejected', reason: 'time' });
+      expect(await tx.updateSparkProof(uid(0x802), { status: 'accepted' })).toMatchObject({
+        status: 'accepted',
+      });
+    });
+  });
+
+  it('second receipts: once per payment, kind, and reference', async () => {
+    await run(async (tx) => {
+      expect(await tx.insertSecondReceipt(receipt())).toBe(true);
+      expect(await tx.insertSecondReceipt(receipt({ id: uid(0x902) }))).toBe(false);
+      expect(await tx.insertSecondReceipt(receipt({ id: uid(0x903), kind: 'lightning' }))).toBe(
+        true,
+      );
+      expect(await tx.secondReceiptsOf(uid(1))).toHaveLength(2);
+      expect(await tx.secondReceiptsOf(uid(2))).toEqual([]);
+    });
+  });
+
+  it('a rejected transaction restores the v2 tables and raises no signal', async () => {
+    await run((tx) => tx.insertDetails(details()));
+    const changes = store.signal.subscribe(uid(1));
+    await expect(
+      run(async (tx) => {
+        await tx.insertPayment(payment());
+        await tx.closeDetails(uid(0x601), T0);
+        await tx.insertSparkProof(sparkProof());
+        await tx.insertSecondReceipt(receipt());
+        throw new Error('boom');
+      }),
+    ).rejects.toThrow('boom');
+    expect(await changes.wait(0)).toBe(false);
+    await run(async (tx) => {
+      expect(await tx.getDetails(uid(0x601))).toEqual(details());
+      expect(await tx.sparkProofsOf(uid(1))).toEqual([]);
+      expect(await tx.secondReceiptsOf(uid(1))).toEqual([]);
+      await tx.insertPayment(payment());
+    });
+    expect(await changes.wait(1_000)).toBe(true);
+    changes.close();
+  });
 });
 
 /** Recorded statements and a configurable answer per statement. */
@@ -1106,6 +1269,10 @@ function paymentSqlRow(overrides: Record<string, unknown> = {}): Record<string, 
     paid_at: null,
     ended_at: null,
     closed_at: null,
+    metadata: null,
+    wallet_pubkey: null,
+    v2_quote_key: null,
+    paid_by: null,
     ...overrides,
   };
 }
@@ -1189,6 +1356,7 @@ function lookupSqlRow(overrides: Record<string, unknown> = {}): Record<string, u
     tries: 0,
     done_at: null,
     created_at: ISO(0),
+    hex_received_at: null,
     ...overrides,
   };
 }
@@ -1352,6 +1520,28 @@ describe('PostgresShopPaymentStore', () => {
     expect(tx.calls[0]?.params).toEqual([uid(0x501)]);
   });
 
+  it('chargesPaidBySpark finds the charges by their payments and reads each one', async () => {
+    const { tx, store } = postgresStore();
+    const row = {
+      id: uid(0x501),
+      account_id: ACC,
+      amount_sats: 2100,
+      status: 'pending',
+      created_at: ISO(0),
+      expires_at: ISO(POS_CHARGE_TTL_MS),
+      paid_at: null,
+      spark_invoice: null,
+    };
+    tx.respond = (text) => (text.includes('FROM shop_payment p') ? [{ id: row.id }] : [row]);
+    await store.transaction(async (t) => {
+      expect(await t.chargesPaidBySpark(T0)).toEqual([charge()]);
+    });
+    expect(tx.calls.map((call) => call.params)).toEqual([[ISO(0)], [uid(0x501)]]);
+    expect(tx.calls[0]?.text).toContain(
+      `WHERE p.paid_by = 'spark' AND p.next_settle_at IS NOT NULL AND p.closed_at IS NULL`,
+    );
+  });
+
   it('lockCharge answers null when the row is missing or vanished', async () => {
     const { tx, store } = postgresStore();
     await store.transaction(async (t) => {
@@ -1483,7 +1673,7 @@ describe('PostgresShopPaymentStore', () => {
       expect(await t.insertPayment(payment())).toBe(false);
     });
     expect(tx.calls[0]?.text).toMatch(
-      /INSERT INTO shop_payment \(id, account_id,[\s\S]*VALUES \(\$1, [\s\S]*\$20\)\s+ON CONFLICT DO NOTHING\s+RETURNING id/,
+      /INSERT INTO shop_payment \(id, account_id,[\s\S]*VALUES \(\$1, [\s\S]*\$24\)\s+ON CONFLICT DO NOTHING\s+RETURNING id/,
     );
     expect(tx.calls[0]?.params).toEqual([
       uid(1),
@@ -1502,6 +1692,10 @@ describe('PostgresShopPaymentStore', () => {
       0,
       null,
       ISO(0),
+      null,
+      null,
+      null,
+      null,
       null,
       null,
       null,
@@ -1582,7 +1776,7 @@ describe('PostgresShopPaymentStore', () => {
       ],
     });
     expect(tx.calls[1]?.text).toMatch(
-      /FROM shop_payment\nLEFT JOIN unnest\(\$3::uuid\[\], \$4::timestamptz\[\]\) AS next_read \(payment_id, at\)\n {2}ON next_read.payment_id = shop_payment.id\nWHERE status <> 'paid' AND closed_at IS NULL AND next_settle_at <= \$1\n {2}AND \(next_read.at IS NULL OR next_read.at <= \$1\)\nORDER BY \(status = 'accepted'\) DESC, \(pos_charge_id IS NOT NULL\) DESC, COALESCE\(next_read.at, next_settle_at\), id\nLIMIT \$2/,
+      /FROM shop_payment\nLEFT JOIN unnest\(\$3::uuid\[\], \$4::timestamptz\[\]\) AS next_read \(payment_id, at\)\n {2}ON next_read.payment_id = shop_payment.id\nWHERE closed_at IS NULL AND next_settle_at <= \$1\n {2}AND \(next_read.at IS NULL OR next_read.at <= \$1\)\nORDER BY \(status = 'accepted'\) DESC, \(pos_charge_id IS NOT NULL\) DESC, COALESCE\(next_read.at, next_settle_at\), id\nLIMIT \$2/,
     );
     expect(tx.calls[2]).toMatchObject({ params: [ISO(0), 1, '{}', '{}'] });
     expect(tx.calls[2]?.text).toMatch(
@@ -1617,7 +1811,10 @@ describe('PostgresShopPaymentStore', () => {
       /SET expires_at = \$2, transfer_amounts = \$3::jsonb\nWHERE id = \$1/,
     );
     expect(tx.calls[1]?.params).toEqual([uid(0x101), ISO(0), '[]']);
-    expect(tx.calls[3]?.text).toMatch(/WHERE payment_id = \$1 ORDER BY created_at, id$/);
+    // Details rows of v2 are never a quote of v1.
+    expect(tx.calls[3]?.text).toMatch(
+      /WHERE payment_id = \$1 AND version = 1\nORDER BY created_at, id$/,
+    );
   });
 
   it('offers: one ON CONFLICT (deposit_address) insert per row, reads, and detail mark', async () => {
@@ -1626,9 +1823,9 @@ describe('PostgresShopPaymentStore', () => {
     tx.respond = (text) => {
       if (text.startsWith('INSERT')) {
         inserts += 1;
-        return inserts === 2 ? [] : [{ id: 'x' }];
+        return inserts === 2 ? [] : [{ payment_id: uid(1) }];
       }
-      if (text.startsWith('UPDATE')) return [{ id: uid(0x201) }];
+      if (text.startsWith('UPDATE')) return [{ payment_id: uid(2) }];
       return [
         offerSqlRow({
           required_amount_in: '1',
@@ -1656,8 +1853,13 @@ describe('PostgresShopPaymentStore', () => {
       expect(await t.getOffer(uid(0x201))).toBeNull();
     });
     expect(tx.calls[0]?.text).toMatch(
-      /VALUES \(\$1, [\s\S]*\$17\)\nON CONFLICT \(deposit_address\) DO NOTHING\nRETURNING id/,
+      /VALUES \(\$1, [\s\S]*\$17\)\nON CONFLICT \(deposit_address\) DO NOTHING\nRETURNING \(SELECT payment_id FROM shop_quote WHERE shop_quote\.id = quote_id\) AS payment_id$/,
     );
+    // The event streams learn of the new address and of the payer who got it.
+    expect(tx.calls.at(-1)).toEqual({
+      text: 'SELECT pg_notify($1, $2)',
+      params: ['shop_payment_changed', `${uid(1)} ${uid(2)}`],
+    });
     expect(tx.calls[0]?.params).toEqual([
       uid(0x201),
       uid(0x101),
@@ -1796,6 +1998,27 @@ describe('PostgresShopPaymentStore', () => {
     ]);
   });
 
+  it('tells of a proof change the event streams follow, not of a schedule', async () => {
+    const { tx, store } = postgresStore();
+    tx.respond = (text) => (text.startsWith('UPDATE') ? [proofSqlRow()] : []);
+    const told = vi.fn();
+    store.signal.listen(told);
+    await store.transaction((t) =>
+      t.updateProof(uid(0x301), {}, { tries: 1, nextStatusAt: new Date(T0) }),
+    );
+    expect(told).not.toHaveBeenCalled();
+    for (const patch of [
+      { logIndex: 3 },
+      { result: 'accepted' as const },
+      { providerOrder: 'o1' },
+      { sentAt: new Date(T0) },
+    ]) {
+      told.mockClear();
+      await store.transaction((t) => t.updateProof(uid(0x301), {}, patch));
+      expect(told).toHaveBeenCalledWith([uid(1)]);
+    }
+  });
+
   it('updateProof lets any other failure through', async () => {
     const { tx, store } = postgresStore();
     tx.respond = (text) => {
@@ -1841,16 +2064,24 @@ describe('PostgresShopPaymentStore', () => {
     tx.respond = (text) => {
       if (text.includes('count(*)')) return [{ total: '2' }];
       if (text.startsWith('INSERT')) return [{ id: uid(0x401) }];
-      return [lookupSqlRow({ tries: '1', done_at: ISO(1) })];
+      return [lookupSqlRow({ tries: '1', done_at: ISO(1), hex_received_at: ISO(2) })];
     };
-    const mapped = lookup({ tries: 1, doneAt: new Date(T0 + 1) });
+    const mapped = lookup({
+      tries: 1,
+      doneAt: new Date(T0 + 1),
+      hexReceivedAt: new Date(T0 + 2),
+    });
     await store.transaction(async (t) => {
       expect(await t.countLookups(uid(0x101))).toBe(2);
       expect(await t.insertLookup(lookup())).toBe(true);
       expect(await t.findLookup(1, '0xf', uid(0x101))).toEqual(mapped);
-      expect(await t.updateLookup(uid(0x401), { tries: 1, doneAt: new Date(T0 + 1) })).toEqual(
-        mapped,
-      );
+      expect(
+        await t.updateLookup(uid(0x401), {
+          tries: 1,
+          doneAt: new Date(T0 + 1),
+          hexReceivedAt: new Date(T0 + 2),
+        }),
+      ).toEqual(mapped);
       expect(await t.dueLookups(T0, 4)).toEqual([mapped]);
       tx.respond = () => [];
       expect(await t.countLookups(uid(0x101))).toBe(0);
@@ -1862,7 +2093,7 @@ describe('PostgresShopPaymentStore', () => {
       text: 'SELECT count(*) AS total FROM shop_proof_lookup WHERE quote_id = $1',
       params: [uid(0x101)],
     });
-    expect(tx.calls[1]?.text).toMatch(/\$10\)\nON CONFLICT DO NOTHING\nRETURNING id/);
+    expect(tx.calls[1]?.text).toMatch(/\$11\)\nON CONFLICT DO NOTHING\nRETURNING id/);
     expect(tx.calls[1]?.params).toEqual([
       uid(0x401),
       uid(0x101),
@@ -1874,15 +2105,213 @@ describe('PostgresShopPaymentStore', () => {
       0,
       null,
       ISO(0),
+      null,
     ]);
     expect(tx.calls[2]).toMatchObject({ params: [1, '0xf', uid(0x101)] });
     expect(tx.calls[3]?.text).toMatch(
-      /UPDATE shop_proof_lookup SET tries = \$2, done_at = \$3 WHERE id = \$1 RETURNING/,
+      /UPDATE shop_proof_lookup SET tries = \$2, done_at = \$3, hex_received_at = \$4 WHERE id = \$1 RETURNING/,
     );
     expect(tx.calls[4]?.text).toMatch(
       /WHERE done_at IS NULL AND next_try_at <= \$1\nORDER BY next_try_at, id\nLIMIT \$2/,
     );
     expect(tx.calls[8]?.text).toMatch(/SET id = id WHERE id = \$1/);
+  });
+
+  it('details: insert once per open pair, read, list, and close only version 2 rows', async () => {
+    const { tx, store } = postgresStore();
+    const row = {
+      id: uid(0x601),
+      payment_id: uid(1),
+      method: 'Spark',
+      asset: 'BTC',
+      expires_at: ISO(300_000),
+      created_at: ISO(0),
+      closed_at: null,
+      scan_id: uid(0x5a1),
+      client_ref: 'client-1',
+    };
+    tx.respond = () => [row];
+    await store.transaction(async (t) => {
+      expect(await t.insertDetails(details())).toBe(true);
+      expect(await t.getDetails(uid(0x601))).toEqual(details());
+      expect(await t.detailsOf(uid(1))).toEqual([details()]);
+      await t.closeDetails(uid(0x601), T0 + 5);
+      tx.respond = () => [];
+      expect(await t.insertDetails(details())).toBe(false);
+      expect(await t.getDetails(uid(0x601))).toBeNull();
+      expect(await t.getDetails('nope')).toBeNull();
+      tx.respond = () => [paymentSqlRow({ v2_quote_key: uid(0x701), paid_by: 'spark' })];
+      expect(await t.getPayment(uid(1))).toEqual(
+        payment({ v2QuoteKey: uid(0x701), paidBy: 'spark' }),
+      );
+    });
+    expect(tx.calls).toHaveLength(7);
+    expect(tx.calls[0]?.text).toMatch(
+      /VALUES \(\$1, \$2, \$3, \$4, \$5, \$6, \$7, \$8, \$9, '\[\]'::jsonb, 2\)\nON CONFLICT \(payment_id, scan_id, method, asset\) WHERE version = 2 AND closed_at IS NULL DO NOTHING\nRETURNING id$/,
+    );
+    expect(tx.calls[0]?.params).toEqual([
+      uid(0x601),
+      uid(1),
+      'Spark',
+      'BTC',
+      ISO(300_000),
+      ISO(0),
+      null,
+      uid(0x5a1),
+      'client-1',
+    ]);
+    expect(tx.calls[1]?.text).toMatch(/WHERE id = \$1 AND version = 2$/);
+    expect(tx.calls[2]?.text).toMatch(
+      /WHERE payment_id = \$1 AND version = 2\nORDER BY created_at, id$/,
+    );
+    expect(tx.calls[3]).toEqual({
+      text: 'UPDATE shop_quote SET closed_at = $2 WHERE id = $1 AND version = 2 AND closed_at IS NULL',
+      params: [uid(0x601), ISO(5)],
+    });
+  });
+
+  it('Spark proofs: insert, read by payment and transfer, update under a savepoint, and due', async () => {
+    const { tx, store } = postgresStore();
+    const row = {
+      id: uid(0x801),
+      payment_id: uid(1),
+      quote_id: uid(0x601),
+      transfer_id: 'transfer-1',
+      status: 'reported',
+      reason: null,
+      next_try_at: ISO(60_000),
+      give_up_at: ISO(900_000),
+      resolved_at: null,
+      created_at: ISO(0),
+      client_ref: 'client-1',
+    };
+    tx.respond = (text) => (text.includes('SAVEPOINT') ? [] : [row]);
+    await store.transaction(async (t) => {
+      expect(await t.insertSparkProof(sparkProof())).toBe(true);
+      expect(await t.sparkProofsOf(uid(1))).toEqual([sparkProof()]);
+      expect(await t.sparkProofsFor('transfer-1')).toEqual([sparkProof()]);
+      expect(await t.updateSparkProof(uid(0x801), { status: 'settling' })).toEqual(sparkProof());
+      expect(await t.dueSparkProofs(T0, 4)).toEqual([sparkProof()]);
+      tx.respond = () => [];
+      expect(await t.insertSparkProof(sparkProof())).toBe(false);
+      expect(await t.updateSparkProof(uid(0x801), { nextTryAt: null })).toBeNull();
+      tx.respond = (text) => {
+        if (text.startsWith('UPDATE')) throw uniqueError();
+        return [];
+      };
+      expect(await t.updateSparkProof(uid(0x801), { status: 'accepted' })).toBe('conflict');
+    });
+    expect(tx.calls[0]?.text).toMatch(/\$11\)\nON CONFLICT DO NOTHING\nRETURNING id$/);
+    expect(tx.calls[0]?.params).toEqual([
+      uid(0x801),
+      uid(1),
+      uid(0x601),
+      'transfer-1',
+      'reported',
+      null,
+      ISO(60_000),
+      ISO(900_000),
+      null,
+      ISO(0),
+      'client-1',
+    ]);
+    expect(tx.calls[1]?.text).toMatch(/WHERE payment_id = \$1 ORDER BY created_at, id$/);
+    expect(tx.calls[2]?.text).toMatch(/WHERE transfer_id = \$1 ORDER BY created_at, id$/);
+    expect(tx.calls[3]?.text).toBe('SAVEPOINT shop_store_guard');
+    expect(tx.calls[4]).toMatchObject({ params: [uid(0x801), 'settling'] });
+    expect(tx.calls[4]?.text).toMatch(/^UPDATE shop_spark_proof SET status = \$2 WHERE id = \$1/);
+    expect(tx.calls[6]?.text).toMatch(
+      /WHERE next_try_at <= \$1\nORDER BY next_try_at, id\nLIMIT \$2$/,
+    );
+    expect(tx.calls[6]?.params).toEqual([ISO(0), 4]);
+  });
+
+  it('Spark proofs: store the next read, and tell of a decision only', async () => {
+    const { tx, store } = postgresStore();
+    const row = {
+      id: uid(0x801),
+      payment_id: uid(1),
+      quote_id: uid(0x601),
+      transfer_id: 'transfer-1',
+      status: 'settling',
+      reason: null,
+      next_try_at: ISO(60_000),
+      give_up_at: ISO(900_000),
+      resolved_at: null as string | null,
+      created_at: ISO(0),
+      client_ref: 'client-1',
+    };
+    tx.respond = (text) => (text.startsWith('UPDATE') ? [row] : []);
+    const changes = store.signal.subscribe(uid(1));
+    const nextTryAt = new Date(T0 + 60_000);
+    await store.transaction(async (t) => {
+      expect(await t.updateSparkProof(uid(0x801), { nextTryAt })).toEqual(
+        sparkProof({ status: 'settling', nextTryAt }),
+      );
+    });
+    expect(tx.calls[1]).toMatchObject({ params: [uid(0x801), ISO(60_000)] });
+    expect(tx.calls[1]?.text).toMatch(/SET next_try_at = \$2 WHERE id = \$1/);
+    expect(await changes.wait(0)).toBe(false);
+    row.resolved_at = ISO(1);
+    await store.transaction((t) => t.updateSparkProof(uid(0x801), { resolvedAt: new Date(T0) }));
+    expect(tx.calls.at(-1)).toEqual({
+      text: 'SELECT pg_notify($1, $2)',
+      params: ['shop_payment_changed', uid(1)],
+    });
+    expect(await changes.wait(1_000)).toBe(true);
+    changes.close();
+  });
+
+  it('second receipts: insert once and list oldest first', async () => {
+    const { tx, store } = postgresStore();
+    tx.respond = () => [
+      {
+        id: uid(0x901),
+        payment_id: uid(1),
+        kind: 'spark',
+        ref: 'transfer-1',
+        amount_sats: '2100',
+        created_at: ISO(0),
+      },
+    ];
+    await store.transaction(async (t) => {
+      expect(await t.insertSecondReceipt(receipt())).toBe(true);
+      expect(await t.secondReceiptsOf(uid(1))).toEqual([receipt()]);
+      tx.respond = () => [];
+      expect(await t.insertSecondReceipt(receipt())).toBe(false);
+    });
+    expect(tx.calls[0]?.text).toMatch(/\$6\)\nON CONFLICT DO NOTHING\nRETURNING id$/);
+    expect(tx.calls[0]?.params).toEqual([uid(0x901), uid(1), 'spark', 'transfer-1', 2100, ISO(0)]);
+    expect(tx.calls[1]?.text).toMatch(/WHERE payment_id = \$1\nORDER BY created_at, id$/);
+  });
+
+  it('raises the signal of the payment and its account after the commit only', async () => {
+    const { tx, store } = postgresStore();
+    tx.respond = () => [paymentSqlRow()];
+    const changes = store.signal.subscribe(uid(1));
+    const account = store.signal.subscribe(ACC);
+    await expect(
+      store.transaction(async (t) => {
+        await t.insertPayment(payment());
+        throw new Error('boom');
+      }),
+    ).rejects.toThrow('boom');
+    expect(await changes.wait(0)).toBe(false);
+    expect(tx.texts().some((text) => text.includes('pg_notify'))).toBe(false);
+    await store.transaction((t) => t.insertPayment(payment()));
+    // The other container learns it from the transaction's last statement.
+    expect(tx.calls.at(-1)).toEqual({
+      text: 'SELECT pg_notify($1, $2)',
+      params: ['shop_payment_changed', `${uid(1)} ${ACC}`],
+    });
+    expect(await changes.wait(1_000)).toBe(true);
+    expect(await account.wait(1_000)).toBe(true);
+    await store.transaction((t) => t.updatePayment(uid(1), {}, { replacements: 1 }));
+    expect(await changes.wait(1_000)).toBe(true);
+    await store.transaction((t) => t.endLapsedWindows(T0));
+    expect(await changes.wait(1_000)).toBe(true);
+    changes.close();
+    account.close();
   });
 
   it('countLookups counts every lookup row of the quote, done or not', async () => {

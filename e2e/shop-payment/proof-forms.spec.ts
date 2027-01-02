@@ -95,6 +95,8 @@ test('a hex transaction mined after the proof request is not submitted until the
     submit: 'accept',
     completeAfterMs: 500,
     mineAfterMs: 20_000,
+    // No event tells of its block: the watcher's read is the safety net.
+    silent: true,
   });
   const opened = await openPayerPayment(request, shop.username, 2_650);
   await waitForStablecoinOffers(request, shop.username, ['polygon-usdt']);

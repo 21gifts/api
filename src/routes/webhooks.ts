@@ -26,6 +26,11 @@ export interface WebhookRouteDeps extends PaymentReceivedDeps {
    * throw and its outcome never changes the answer. Omitted → nothing is read.
    */
   readWallet?: (walletPubkey: string) => void;
+  /**
+   * Settle the shop payment that holds the paid invoice's payment hash, if
+   * any. A failure answers 503, so the LNURL server sends the notice again.
+   */
+  settleShopPayment?: (paymentHash: string) => Promise<unknown>;
 }
 
 /**
@@ -37,7 +42,8 @@ export interface WebhookRouteDeps extends PaymentReceivedDeps {
  * because the LNURL server retries every other answer without end. A failed store call answers 503, so it retries; the push is
  * enqueued at most once per payment hash. A signed, usable notice also asks
  * `readWallet` to read the receiving wallet now; that request never changes
- * the answer.
+ * the answer. Before the push, `settleShopPayment` settles the shop payment of
+ * the invoice.
  *
  * @param deps - Secret, stores, and clock.
  * @returns A Hono app exposing `POST /lnurl`.
@@ -63,6 +69,7 @@ export function webhookRoutes(deps: WebhookRouteDeps): Hono {
       logEvent('payment_received.read_failed');
     }
     try {
+      await deps.settleShopPayment?.(payment.paymentHash);
       const outcome = await notifyPaymentReceived(deps, payment);
       logEvent('payment_received', { outcome });
       return c.json({ outcome }, 200);

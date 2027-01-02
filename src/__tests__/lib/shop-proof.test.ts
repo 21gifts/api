@@ -965,6 +965,23 @@ describe('handleShopProof with hex', () => {
     expect(h.rpcCalls.map((call) => call.method)).not.toContain('eth_sendRawTransaction');
   });
 
+  it.each([
+    ['accepted', { acceptedAt: new Date(T0) }],
+    ['paid', { paidAt: new Date(T0) }],
+  ] as const)(
+    'refuses a new transaction for a payment that is %s, without sending it',
+    async (status, times) => {
+      const h = harness();
+      await seed(h, { status, ...times });
+      expect(await answer(await prove(h, { hex: await signedTransfer() }))).toMatchObject({
+        status: 400,
+        body: { reason: 'Payment was not accepted' },
+      });
+      expect(await proofsOf(h)).toEqual([]);
+      expect(h.rpcCalls).toEqual([]);
+    },
+  );
+
   it('answers 503 when the gas price cannot be read', async () => {
     const h = harness();
     await seed(h);
@@ -1009,25 +1026,23 @@ describe('handleShopProof with hex', () => {
     expect(h.orchestra.submit).not.toHaveBeenCalled();
   });
 
-  it('counts already known or nonce too low as sent only when the node finds the hash', async () => {
-    const h = harness();
-    await seed(h);
-    h.rpc['eth_sendRawTransaction'] = () => ({ error: 'already known' });
-    h.rpc['eth_getTransactionByHash'] = () => ({ result: { hash: '0x' } });
-    await prove(h, { hex: await signedTransfer({ nonce: 1 }) });
-    h.rpc['eth_sendRawTransaction'] = () => ({ error: 'nonce too low' });
-    h.rpc['eth_getTransactionByHash'] = () => ({ result: null });
-    await prove(h, { hex: await signedTransfer({ nonce: 2 }) });
-    h.rpc['eth_getTransactionByHash'] = () => 'transport';
-    await prove(h, { hex: await signedTransfer({ nonce: 3 }) });
-    expect((await proofsOf(h)).map((row) => row.sentAt?.getTime() ?? null)).toEqual([
-      T0,
-      null,
-      null,
-    ]);
-    // No receipt yet: nothing is submitted.
-    expect(h.orchestra.submit).not.toHaveBeenCalled();
-  });
+  it.each([
+    ['already known', () => ({ result: { hash: '0x' } }), T0],
+    ['nonce too low', () => ({ result: null }), null],
+    ['nonce too low', () => 'transport' as const, null],
+  ])(
+    'counts "%s" as sent only when the node finds the hash',
+    async (error, transactionByHash, sentAt) => {
+      const h = harness();
+      await seed(h);
+      h.rpc['eth_sendRawTransaction'] = () => ({ error });
+      h.rpc['eth_getTransactionByHash'] = transactionByHash;
+      await prove(h, { hex: await signedTransfer() });
+      expect((await proofsOf(h)).map((row) => row.sentAt?.getTime() ?? null)).toEqual([sentAt]);
+      // No receipt yet: nothing is submitted.
+      expect(h.orchestra.submit).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe('storeProof', () => {
@@ -2901,13 +2916,13 @@ describe('readProofReceipt', () => {
     expect(calls).not.toContain('lockAccount');
   });
 
-  it('reports filled when another call filled the row first', async () => {
+  it('reports known when another call filled the row first', async () => {
     const h = harness();
     await seed(h);
     await insertProofs(h, proofRow());
     h.rpc['eth_getTransactionReceipt'] = receiptFor(H1, [usdtLog()]);
     const stale = proofRow({ logIndex: null });
-    expect(await readProofReceipt(h.shop, stale, POLYGON_RPC, 1_000)).toBe('filled');
+    expect(await readProofReceipt(h.shop, stale, POLYGON_RPC, 1_000)).toBe('known');
   });
 
   it('takes a transfer log no other row of the offer and transaction holds, so two orders keep two rows', async () => {

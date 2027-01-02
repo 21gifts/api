@@ -1,7 +1,7 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { Hono } from 'hono';
 import { createApp } from '@/server';
-import { InMemoryAuthStore } from '@/lib/auth/store';
+import { InMemoryAuthStore, type AuthStore } from '@/lib/auth/store';
 import { resolveTrustedProxies } from '@/lib/client-address';
 import type { LnurlServerConfig } from '@/lib/config';
 import { LNURL_PAY_REQUEST_TIMEOUT_MS } from '@/lib/lnurl-server';
@@ -20,6 +20,8 @@ import { InMemoryFxSpotStore } from '@/lib/fx-spot-store';
 import { InMemoryShopPaymentStore } from '@/lib/shop-payment-store';
 import { wellKnownRoutes } from '@/routes/well-known';
 import { resolveWriteSet, writeRelayUrls } from '@/lib/nostr/relays';
+import { PAYMENT_ID } from '@/__tests__/helpers/shop-proof-fixture';
+import { SHOP, USER, open, v2Harness, type V2Harness } from '@/__tests__/helpers/shop-v2-fixture';
 
 const PUBKEY = `02${'a'.repeat(64)}`;
 const LNURL_CONFIG: LnurlServerConfig = {
@@ -582,6 +584,104 @@ describe('GET /.well-known/lnurlp/:username with shop payments', () => {
     const res = await app.request('/.well-known/lnurlp/ada');
     expect(res.status).toBe(502);
     expect(await res.json()).toEqual(shopErrorBody(502, 'Lightning Address could not be resolved'));
+  });
+
+  describe('with version=2', () => {
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify(walletPayDoc())));
+
+    /** The route over an open payment of the shop, with every outside call recorded. */
+    async function mountV2(): Promise<{ app: Hono; h: V2Harness; auth: AuthStore }> {
+      fetchImpl.mockClear();
+      const h = v2Harness();
+      await open(h);
+      const auth = {
+        getAccountByUsername: async (name: string) =>
+          name === USER
+            ? SHOP
+            : name === 'bob'
+              ? { ...SHOP, sparkPubkeyVerifiedAt: null }
+              : undefined,
+      } as unknown as AuthStore;
+      const app = new Hono().route(
+        '/.well-known',
+        wellKnownRoutes({
+          trustedProxies: TRUSTED,
+          auth,
+          fetchImpl,
+          now: () => h.clock.now,
+          lnurlServer: LNURL_CONFIG,
+          shopPayments: h.shop,
+          shopPaymentsV2: h.v2,
+        }),
+      );
+      return { app, h, auth };
+    }
+
+    it('answers the scan from the database, without any outside call', async () => {
+      const { app, h } = await mountV2();
+      const res = await app.request('/.well-known/lnurlp/Shop?version=2');
+      expect(res.status).toBe(200);
+      expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*');
+      expect(res.headers.get('Cache-Control')).toBe('no-store');
+      expect(await res.json()).toMatchObject({
+        version: 2,
+        id: USER,
+        quote: {
+          id: expect.stringMatching(new RegExp(`^${PAYMENT_ID}\\.`)),
+          payment: PAYMENT_ID,
+        },
+      });
+      expect(fetchImpl).not.toHaveBeenCalled();
+      expect(h.routes).not.toHaveBeenCalled();
+      expect(h.quote).not.toHaveBeenCalled();
+      expect(h.find).not.toHaveBeenCalled();
+      expect(h.rpcCalls).toEqual([]);
+    });
+
+    it('answers every other version as if it were absent', async () => {
+      const { app } = await mountV2();
+      for (const query of ['', '?version=1', '?version=02', '?version=2&version=2']) {
+        const body = await (await app.request(`/.well-known/lnurlp/shop${query}`)).json();
+        expect(body).not.toHaveProperty('version');
+      }
+      expect(fetchImpl).toHaveBeenCalledTimes(4);
+    });
+
+    it('answers UNKNOWN_LINK for an invalid, unknown, or unverified username', async () => {
+      const { app } = await mountV2();
+      for (const name of ['_', 'missing', 'bob']) {
+        const res = await app.request(`/.well-known/lnurlp/${name}?version=2`);
+        expect(res.status).toBe(404);
+        expect(await res.json()).toMatchObject({ version: 2, code: 'UNKNOWN_LINK' });
+      }
+    });
+
+    it('answers RATE_LIMITED over the client limit', async () => {
+      const { app } = await mountV2();
+      const headers = { 'cf-connecting-ip': '203.0.113.120' };
+      for (let i = 0; i < 120; i += 1) {
+        await app.request('/.well-known/lnurlp/shop?version=2', { headers });
+      }
+      const res = await app.request('/.well-known/lnurlp/shop?version=2', { headers });
+      expect(res.status).toBe(503);
+      expect(await res.json()).toMatchObject({ code: 'RATE_LIMITED', retryAfter: 60 });
+    });
+
+    it('answers INTERNAL_ERROR and logs when the lookup fails', async () => {
+      const { app, auth } = await mountV2();
+      vi.spyOn(auth, 'getAccountByUsername').mockRejectedValue(new Error('down'));
+      for (const [name, username] of [
+        ['shop', 'shop'],
+        ['Shop', 'shop'],
+      ]) {
+        const res = await app.request(`/.well-known/lnurlp/${name}?version=2`);
+        expect(res.status).toBe(500);
+        expect(await res.json()).toMatchObject({ version: 2, code: 'INTERNAL_ERROR' });
+        expect(parsedEvents(warn)).toContainEqual(
+          expect.objectContaining({ event: 'lnurlp.failed', username }),
+        );
+      }
+    });
   });
 
   describe('with a real service and no Orchestra config', () => {

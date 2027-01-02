@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { SQL } from 'bun';
 import { describe, expect, spyOn, test } from 'bun:test';
 import { Hono } from 'hono';
@@ -10,7 +10,7 @@ import {
 } from '@/lib/auth/postgres-store';
 import { AUTH_SCHEMA_SQL } from '@/lib/auth/schema';
 import { sqlState, type SqlClient } from '@/lib/auth/sql';
-import type { PasskeyChallenge, PendingRecovery } from '@/lib/auth/store';
+import type { Account, PasskeyChallenge, PendingRecovery } from '@/lib/auth/store';
 import { CHALLENGE_TTL_MS } from '@/lib/config';
 import { repaymentDescription, repaymentPartDescription } from '@/lib/credit-repayment';
 import {
@@ -55,12 +55,23 @@ import {
   followsOrderStatus,
   migrateShopPaymentSchema,
   PostgresShopPaymentStore,
+  type ShopDetails,
   type ShopOffer,
   type ShopPayment,
   type ShopProof,
   type ShopProofLookup,
+  type ShopSparkProof,
   type ShopTx,
 } from '@/lib/shop-payment-store';
+import { ShopPaymentsV2 } from '@/lib/shop-payment-v2';
+import { handleShopProofV2 } from '@/lib/shop-proof-v2';
+import { SHOP_CHANGE_CHANNEL } from '@/lib/shop-signal';
+import type { ShopSpark, ShopSparkLookup, ShopSparkTransfer } from '@/lib/shop-spark';
+import {
+  claimedSparkDebts,
+  coordinatorSparkDebts,
+  type ShopSparkDebts,
+} from '@/lib/shop-spark-debts';
 import { encodeSparkAddress } from '@/lib/spark-address';
 import {
   MEMBER_SPARK_CLAIM_LEASE_MS,
@@ -68,6 +79,13 @@ import {
   migrateSparkInvoiceSchema,
   PostgresSparkInvoiceStore,
 } from '@/lib/spark-invoice-store';
+import {
+  migrateSparkTransferClaimSchema,
+  PostgresSparkTransferClaims,
+  type SparkClaimResult,
+  type SparkTransferUse,
+} from '@/lib/spark-transfer-claim';
+import { concatBytes, decodeProto, protoBytesField, protoVarintField } from '@/lib/protobuf';
 import { migrateMemberEventSchema, PostgresMemberEventStore } from '@/lib/member-event-store';
 import { migrateLoginGateSchema, PostgresLoginGateStore } from '@/lib/login-gate-store';
 import { migrateOperatorLoginSchema, PostgresOperatorLoginStore } from '@/lib/operator-login-store';
@@ -2600,6 +2618,10 @@ describe('PostgresSparkInvoiceStore sent invoices', () => {
       expect(await store.sentAt(hashes.completed)).toEqual(sentAt);
       expect(await store.sentAt(hashes.returned)).toBeNull();
       expect(await store.sentAt(hashes.foreign)).toBeNull();
+      expect(await store.sentTransferId(hashes.pending)).toBe(`sent-${hashes.pending}`);
+      expect(await store.sentTransferId(hashes.completed)).toBe(`sent-${hashes.completed}`);
+      expect(await store.sentTransferId(hashes.returned)).toBeNull();
+      expect(await store.sentTransferId(hashes.foreign)).toBeNull();
       expect(
         (await store.listByPaymentHashes([hashes.pending, hashes.foreign, hex64()]))
           .map((row) => row.paymentHash)
@@ -2714,6 +2736,14 @@ describe('PostgresSparkInvoiceStore member invoices', () => {
       expect(await retries(new Date(leaseEnd.getTime() + MEMBER_SPARK_CLAIM_LEASE_MS))).toEqual([]);
       expect(await mine(expiresAt)).toEqual([]);
 
+      // A paid row stays for two days, whoever deletes: a shop proof may still ask about it.
+      await store.pruneMember(afterExpiry);
+      expect(await count()).toBe('1');
+      await client.execute(
+        `UPDATE member_spark_invoice SET expires_at = now() - interval '2 days 1 minute'
+         WHERE account_id = $1`,
+        [accountId],
+      );
       expect(await store.pruneMember(afterExpiry)).toBeGreaterThanOrEqual(1);
       expect(await count()).toBe('0');
 
@@ -2743,6 +2773,60 @@ describe('PostgresSparkInvoiceStore member invoices', () => {
       expect(changes.filter((change) => change.op === 'DELETE')).toHaveLength(
         MEMBER_SPARK_INVOICE_CAP + 1,
       );
+    } finally {
+      await closeIfPossible(sql);
+    }
+  });
+
+  test('the prune neither locks nor deletes a paid row for two days, then deletes it', async () => {
+    const { client, sql } = createBunSqlClient(databaseUrl);
+    try {
+      await migrateAuthSchema(client);
+      await migrateSparkInvoiceSchema(client);
+      const store = new PostgresSparkInvoiceStore(client);
+      const accountId = crypto.randomUUID();
+      const stamp = crypto.randomUUID().replaceAll('-', '');
+      const pushed = `spark1a${stamp}`;
+      const handedBack = `spark1b${stamp}`;
+      const unpaid = `spark1c${stamp}`;
+      // Expired two hours ago, so every retry window is over.
+      const issuedAt = new Date(Date.now() - 3 * 60 * 60_000);
+      for (const invoice of [pushed, handedBack, unpaid]) {
+        await store.issueMember({
+          invoice,
+          kind: 'pay',
+          accountId,
+          receiverPubkey: `02${'a'.repeat(64)}`,
+          amountSats: 21,
+          createdAt: issuedAt,
+          expiresAt: new Date(issuedAt.getTime() + 60 * 60_000),
+        });
+      }
+      for (const invoice of [pushed, handedBack]) {
+        expect(await store.claimMemberNotified(invoice, issuedAt)).toBe(true);
+      }
+      expect(await store.completeMemberNotified(pushed, issuedAt)).toBe(true);
+      expect(await store.releaseMemberNotified(handedBack, issuedAt)).toBe(true);
+      // A row lock leaves the locking transaction in xmax, also after its commit.
+      const rows = (): Promise<{ invoice: string; xmax: string }[]> =>
+        client.query(
+          `SELECT invoice, xmax::text AS xmax FROM member_spark_invoice
+           WHERE account_id = $1 ORDER BY invoice`,
+          [accountId],
+        );
+      const before = await rows();
+      expect(before.map((row) => row.invoice)).toEqual([pushed, handedBack, unpaid]);
+      await store.pruneMember(new Date());
+      await store.pruneMember(new Date());
+      expect(await rows()).toEqual(before.slice(0, 2));
+
+      await client.execute(
+        `UPDATE member_spark_invoice SET expires_at = now() - interval '2 days 1 minute'
+         WHERE account_id = $1`,
+        [accountId],
+      );
+      await store.pruneMember(new Date());
+      expect(await rows()).toEqual([]);
     } finally {
       await closeIfPossible(sql);
     }
@@ -8600,6 +8684,8 @@ describe('PostgresShopPaymentStore', () => {
     await migratePosSchema(client);
     await migrateShopPaymentSchema(client);
     await migrateShopPaymentSchema(client);
+    await migrateSparkTransferClaimSchema(client);
+    await migrateSparkTransferClaimSchema(client);
     await migrateDbChangeSchema(client);
     const auth = new PostgresAuthStore(client);
     const newAccount = async (): Promise<string> => {
@@ -8655,6 +8741,10 @@ describe('PostgresShopPaymentStore', () => {
       paidAt: null,
       endedAt: null,
       closedAt: null,
+      metadata: null,
+      walletPubkey: null,
+      v2QuoteKey: null,
+      paidBy: null,
       ...partial,
     };
   }
@@ -8922,6 +9012,7 @@ describe('PostgresShopPaymentStore', () => {
           nextTryAt: new Date(now),
           tries: 0,
           doneAt: null,
+          hexReceivedAt: null,
           createdAt: new Date(now),
         };
         expect(await tx.insertLookup(lookup)).toBe(true);
@@ -8929,10 +9020,17 @@ describe('PostgresShopPaymentStore', () => {
         expect(await tx.countLookups(quoteId)).toBe(1);
         expect(await tx.findLookup(1, lookup.hash, quoteId)).toEqual(lookup);
         expect((await tx.dueLookups(now, 100_000)).some((row) => row.id === lookup.id)).toBe(true);
-        expect(await tx.updateLookup(lookup.id, { tries: 1, doneAt: new Date(now) })).toEqual({
+        expect(
+          await tx.updateLookup(lookup.id, {
+            tries: 1,
+            doneAt: new Date(now),
+            hexReceivedAt: new Date(now + 1),
+          }),
+        ).toEqual({
           ...lookup,
           tries: 1,
           doneAt: new Date(now),
+          hexReceivedAt: new Date(now + 1),
         });
         // A done row still counts against the cap of 4 rows per quote.
         expect(await tx.countLookups(quoteId)).toBe(1);
@@ -10242,6 +10340,1086 @@ describe('PostgresShopPaymentStore', () => {
       await closeIfPossible(sql);
     }
   });
+
+  /** The v2 surface of one api container on the shared database, with a stand-in for Spark. */
+  function v2Container(
+    client: SqlClient,
+    mergeDb: MergeDb,
+    pos: PostgresPosStore,
+    transfer: ShopSparkTransfer | null = null,
+    sparkDebts: ShopSparkDebts = claimedSparkDebts,
+  ): ShopPaymentsV2 {
+    const shop = new ShopPayments({
+      store: new PostgresShopPaymentStore(client, mergeDb),
+      posStore: pos,
+      auth: new PostgresAuthStore(client),
+      lnurlServer: {
+        baseUrl: 'http://lnurl.test',
+        publicBaseUrl: 'https://example.test',
+        host: 'example.test',
+      },
+      config: null,
+      orchestra: null,
+      fxSpot: new PostgresFxSpotStore(client),
+      fetchImpl: async () => {
+        throw new Error('no outside call expected');
+      },
+      now: () => Date.now(),
+    });
+    const lookup = (): ShopSparkLookup =>
+      transfer === null ? { kind: 'not_found' } : { kind: 'found', transfer: { ...transfer } };
+    const spark: ShopSpark = {
+      readable: async () => true,
+      find: async () => lookup(),
+      findAll: async (_walletPubkey, ids) => new Map(ids.map((id) => [id, lookup()])),
+      walletRead: () => undefined,
+      watch: () => false,
+      unwatch: () => undefined,
+    };
+    return new ShopPaymentsV2(shop, spark, sparkDebts);
+  }
+
+  /** A final transfer to the plain address, as the viewer shows it. */
+  function plainTransfer(amountSats: number, createdAt = new Date()): ShopSparkTransfer {
+    return {
+      id: crypto.randomUUID(),
+      incoming: true,
+      sparkInvoice: null,
+      amountSats,
+      createdAt,
+      state: 'final',
+    };
+  }
+
+  /** An amount no other test uses, so that claims of earlier tests do not meet it. */
+  const freshSats = (): number => 1_000_000 + Math.floor(Math.random() * 1_000_000_000);
+
+  /** A till charge of an account. */
+  function tillCharge(accountId: string, amountSats: number, sparkInvoice: string): PosCharge {
+    const now = Date.now();
+    return {
+      id: crypto.randomUUID(),
+      accountId,
+      amountSats,
+      status: 'pending',
+      createdAt: new Date(now),
+      expiresAt: new Date(now + POS_CHARGE_TTL_MS),
+      paidAt: null,
+      sparkInvoice,
+      amountCurrency: null,
+      amountText: null,
+      fiatUsd: null,
+      fiatChf: null,
+      fiatEur: null,
+      fiatPhp: null,
+    };
+  }
+
+  /** The Spark coordinator, which says which transfer paid which invoice. */
+  function coordinatorOf(client: SqlClient, paid: ReadonlyMap<string, string>): ShopSparkDebts {
+    const frame = (flags: number, payload: Uint8Array): Uint8Array => {
+      const header = new Uint8Array(5);
+      header[0] = flags;
+      new DataView(header.buffer).setUint32(1, payload.byteLength);
+      return concatBytes(header, payload);
+    };
+    return coordinatorSparkDebts({
+      sql: client,
+      operatorUrl: 'https://op.example',
+      now: () => Date.now(),
+      fetchImpl: async (_url, init) => {
+        const entries = decodeProto((init?.body as Uint8Array).subarray(5))
+          .filter((field) => field.field === 3)
+          .map((field) => new TextDecoder().decode(field.value as Uint8Array))
+          .map((invoice) => {
+            const transferId = paid.get(invoice);
+            const bytes = Buffer.from((transferId ?? '').replaceAll('-', ''), 'hex');
+            return protoBytesField(
+              2,
+              concatBytes(
+                protoBytesField(1, invoice),
+                ...(transferId === undefined
+                  ? []
+                  : [
+                      protoVarintField(2, 2),
+                      protoBytesField(3, protoBytesField(1, Uint8Array.from(bytes))),
+                    ]),
+              ),
+            );
+          });
+        return new Response(
+          concatBytes(
+            frame(0, concatBytes(...entries)),
+            frame(0x80, new TextEncoder().encode('grpc-status: 0')),
+          ),
+        );
+      },
+    });
+  }
+
+  /** Run two requests that both wait for the payment row, then let them go. */
+  async function bothBehindPaymentLock<T>(
+    client: SqlClient,
+    store: PostgresShopPaymentStore,
+    paymentId: string,
+    requests: readonly [() => Promise<T>, () => Promise<T>],
+  ): Promise<T[]> {
+    let held = (): void => undefined;
+    const rowHeld = new Promise<void>((resolve) => {
+      held = resolve;
+    });
+    let release = (): void => undefined;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const holder = store.transaction(async (tx) => {
+      await tx.lockPayment(paymentId);
+      held();
+      await released;
+    });
+    await rowHeld;
+    const running = Promise.all(requests.map((request) => request()));
+    try {
+      await untilShopPaymentLockWaiters(client, 2);
+    } finally {
+      release();
+      await holder;
+    }
+    return running;
+  }
+
+  /** An open payment with a v2 scan quote and valid Spark details, for a verified wallet. */
+  async function sparkPayable(
+    client: SqlClient,
+    store: PostgresShopPaymentStore,
+    accountId: string,
+    partial: Partial<ShopPayment> = {},
+  ): Promise<{ payment: ShopPayment; details: ShopDetails; account: Account }> {
+    const now = Date.now();
+    const walletPubkey = `02${hex64()}`;
+    await client.execute(`UPDATE account SET spark_pubkey = $2 WHERE id = $1`, [
+      accountId,
+      walletPubkey,
+    ]);
+    const payment = shopPayment(accountId, now, {
+      metadata: '[["text/plain","Shop"]]',
+      walletPubkey,
+      v2QuoteKey: crypto.randomUUID(),
+      ...partial,
+    });
+    const details: ShopDetails = {
+      id: crypto.randomUUID(),
+      paymentId: payment.id,
+      scanId: crypto.randomUUID(),
+      method: 'Spark',
+      asset: 'BTC',
+      expiresAt: payment.windowEndsAt,
+      createdAt: new Date(now - 1_000),
+      closedAt: null,
+      clientRef: 'd'.repeat(32),
+    };
+    await store.transaction(async (tx) => {
+      expect(await tx.insertPayment(payment)).toBe(true);
+      expect(await tx.insertDetails(details)).toBe(true);
+    });
+    const account = await new PostgresAuthStore(client).getAccount(accountId);
+    if (account === undefined) {
+      throw new Error('account missing');
+    }
+    return { payment, details, account };
+  }
+
+  const sparkProofQuery = (details: ShopDetails, transferId: string) => ({
+    quote: [details.id],
+    method: ['Spark'],
+    asset: ['BTC'],
+    tx: [transferId],
+  });
+
+  test('v2 details, Spark proofs, and second receipts keep their unique rules inside one living transaction', async () => {
+    const { client, sql, store, newAccount } = await setup();
+    try {
+      const now = Date.now();
+      const { payment, details } = await sparkPayable(client, store, await newAccount());
+      const other = await sparkPayable(client, store, await newAccount());
+      const transferId = crypto.randomUUID();
+      await store.transaction(async (tx) => {
+        expect(await tx.getPayment(payment.id)).toEqual(payment);
+
+        // One open details row per scan, method, and asset; a closed one makes room.
+        const second = { ...details, id: crypto.randomUUID(), createdAt: new Date(now) };
+        const otherScan = {
+          ...second,
+          id: crypto.randomUUID(),
+          scanId: crypto.randomUUID(),
+          createdAt: new Date(now + 1),
+        };
+        expect(await tx.insertDetails(second)).toBe(false);
+        expect(await tx.insertDetails(otherScan)).toBe(true);
+        await tx.closeDetails(details.id, now);
+        expect(await tx.insertDetails(second)).toBe(true);
+        expect(await tx.getDetails(details.id)).toEqual({ ...details, closedAt: new Date(now) });
+        expect((await tx.detailsOf(payment.id)).map((row) => row.id)).toEqual([
+          details.id,
+          second.id,
+          otherScan.id,
+        ]);
+
+        // v1 readers never see a v2 row, and v2 readers never a v1 quote.
+        const v1Quote = {
+          id: crypto.randomUUID(),
+          paymentId: payment.id,
+          expiresAt: new Date(now + 120_000),
+          transferAmounts: [],
+          createdAt: new Date(now),
+        };
+        await tx.insertQuote(v1Quote);
+        expect(await tx.quotesOf(payment.id)).toEqual([v1Quote]);
+        expect(await tx.getDetails(v1Quote.id)).toBeNull();
+
+        const proof: ShopSparkProof = {
+          id: crypto.randomUUID(),
+          paymentId: payment.id,
+          quoteId: second.id,
+          transferId,
+          status: 'reported',
+          reason: null,
+          nextTryAt: new Date(now),
+          giveUpAt: new Date(now + 900_000),
+          resolvedAt: null,
+          createdAt: new Date(now),
+          clientRef: 'c'.repeat(32),
+        };
+        const foreign = {
+          ...proof,
+          id: crypto.randomUUID(),
+          paymentId: other.payment.id,
+          quoteId: other.details.id,
+          createdAt: new Date(now + 1),
+        };
+        expect(await tx.insertSparkProof(proof)).toBe(true);
+        expect(await tx.insertSparkProof({ ...proof, id: crypto.randomUUID() })).toBe(false);
+        expect(await tx.insertSparkProof(foreign)).toBe(true);
+        expect((await tx.sparkProofsFor(transferId)).map((row) => row.id)).toEqual([
+          proof.id,
+          foreign.id,
+        ]);
+        expect((await tx.dueSparkProofs(now, 100_000)).map((row) => row.id)).toContain(proof.id);
+        expect((await tx.dueSparkProofs(now - 1, 100_000)).map((row) => row.id)).not.toContain(
+          proof.id,
+        );
+        const accepted = {
+          status: 'accepted' as const,
+          nextTryAt: null,
+          resolvedAt: new Date(now),
+        };
+        expect(await tx.updateSparkProof(proof.id, accepted)).toEqual({ ...proof, ...accepted });
+        // The transfer pays one payment only; the transaction goes on after the conflict.
+        expect(await tx.updateSparkProof(foreign.id, accepted)).toBe('conflict');
+        expect(await tx.updateSparkProof(foreign.id, { status: 'settling' })).toBe('conflict');
+        const used = { ...accepted, status: 'rejected' as const, reason: 'used' as const };
+        expect(await tx.updateSparkProof(foreign.id, used)).toEqual({ ...foreign, ...used });
+        // A double payment holds its transfer, too.
+        const double = { ...accepted, status: 'rejected' as const, reason: 'double' as const };
+        expect(await tx.updateSparkProof(foreign.id, double)).toBe('conflict');
+        expect(await tx.updateSparkProof(proof.id, double)).toEqual({ ...proof, ...double });
+        expect(await tx.updateSparkProof(foreign.id, { ...accepted, reason: null })).toBe(
+          'conflict',
+        );
+        await tx.updateSparkProof(proof.id, { ...accepted, reason: null });
+        expect(await tx.updateSparkProof(crypto.randomUUID(), accepted)).toBeNull();
+        expect(await tx.sparkProofsOf(payment.id)).toEqual([{ ...proof, ...accepted }]);
+
+        const receipt = {
+          id: crypto.randomUUID(),
+          paymentId: payment.id,
+          kind: 'spark' as const,
+          ref: transferId,
+          amountSats: payment.amountSats,
+          createdAt: new Date(now),
+        };
+        expect(await tx.insertSecondReceipt(receipt)).toBe(true);
+        expect(await tx.insertSecondReceipt({ ...receipt, id: crypto.randomUUID() })).toBe(false);
+        expect(await tx.secondReceiptsOf(payment.id)).toEqual([receipt]);
+      });
+    } finally {
+      await closeIfPossible(sql);
+    }
+  });
+
+  test('a payment and a quote an earlier version inserts work: two containers give it one v2 quote part', async () => {
+    const { client, mergeDb, sql, store, pos, newAccount } = await setup();
+    try {
+      const accountId = await newAccount();
+      const account = await new PostgresAuthStore(client).getAccount(accountId);
+      if (account === undefined) {
+        throw new Error('account missing');
+      }
+      const now = Date.now();
+      const id = crypto.randomUUID();
+      // The column lists of the version before OpenCryptoPay v2.
+      await client.execute(
+        `INSERT INTO shop_payment (id, account_id, amount_sats, pos_charge_id, bolt11, payment_hash,
+           bolt11_expires_at, status, end_reason, window_ends_at, replacements, next_settle_at,
+           next_history_at, history_offset, successor_wait_until, created_at, accepted_at, paid_at,
+           ended_at, closed_at)
+         VALUES ($1, $2, 2100, NULL, 'lnbc21', $3, $4, 'open', NULL, $5, 0, $6, NULL, 0, NULL, $6,
+           NULL, NULL, NULL, NULL)`,
+        [
+          id,
+          accountId,
+          hex64(),
+          new Date(now + 600_000).toISOString(),
+          new Date(now + 300_000).toISOString(),
+          new Date(now).toISOString(),
+        ],
+      );
+      const quoteId = crypto.randomUUID();
+      await client.execute(
+        `INSERT INTO shop_quote (id, payment_id, expires_at, transfer_amounts, created_at)
+         VALUES ($1, $2, $3, '[]'::jsonb, $4)`,
+        [quoteId, id, new Date(now + 120_000).toISOString(), new Date(now).toISOString()],
+      );
+      expect((await store.transaction((tx) => tx.quotesOf(id))).map((quote) => quote.id)).toEqual([
+        quoteId,
+      ]);
+
+      const username = account.username ?? '';
+      const scan = (): Promise<Response> =>
+        v2Container(client, mergeDb, pos).scan(
+          account,
+          username,
+          { version: ['2'] },
+          Date.now(),
+          null,
+        );
+      const answers = await bothBehindPaymentLock(client, store, id, [scan, scan]);
+      expect(answers.map((answer) => answer.status)).toEqual([200, 200]);
+      const [first, second] = (await Promise.all(answers.map((answer) => answer.json()))) as [
+        Record<string, unknown>,
+        Record<string, unknown>,
+      ];
+      const stored = await store.transaction((tx) => tx.getPayment(id));
+      for (const answer of [first, second]) {
+        const issued = String((answer['quote'] as Record<string, unknown>)['id']);
+        const [paymentPart, scanPart] = issued.split('.');
+        const code = createHmac('sha256', stored?.v2QuoteKey ?? '')
+          .update(`${paymentPart}.${scanPart}`)
+          .digest('hex');
+        expect(answer['quote']).toEqual({
+          id: `${id}.${scanPart}.${code.slice(0, 32)}`,
+          expiration: new Date(now + 300_000).toISOString(),
+          payment: id,
+        });
+      }
+      // Its BOLT11 commits to a metadata string nobody stored.
+      expect(first['methods']).toContainEqual({
+        method: 'Lightning',
+        available: false,
+        proofKinds: [],
+        assets: [],
+      });
+    } finally {
+      await closeIfPossible(sql);
+    }
+  });
+
+  test('two containers that answer the same v2 callback at once issue one details row', async () => {
+    const { client, mergeDb, sql, store, pos, newAccount } = await setup();
+    const warn = spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const { payment, account } = await sparkPayable(client, store, await newAccount());
+      const scanned = (await (
+        await v2Container(client, mergeDb, pos).scan(
+          account,
+          account.username ?? '',
+          { version: ['2'] },
+          Date.now(),
+          null,
+        )
+      ).json()) as { quote: { id: string } };
+      const quote = scanned.quote.id;
+      const callback = (): Promise<Response> =>
+        v2Container(client, mergeDb, pos).callback(
+          account,
+          account.username ?? '',
+          { version: ['2'], quote: [quote], method: ['Lightning'], asset: ['BTC'] },
+          null,
+        );
+      const answers = await bothBehindPaymentLock(client, store, payment.id, [callback, callback]);
+      expect(answers.map((answer) => answer.status)).toEqual([200, 200]);
+      const [first, second] = await Promise.all(answers.map((answer) => answer.json()));
+      expect(second).toEqual(first);
+      const rows = await store.transaction((tx) => tx.detailsOf(payment.id));
+      expect(rows.filter((row) => row.method === 'Lightning')).toHaveLength(1);
+    } finally {
+      warn.mockRestore();
+      await closeIfPossible(sql);
+    }
+  });
+
+  test('a change another container commits wakes a held v2 status request at once', async () => {
+    const { client, mergeDb, sql, store, pos, newAccount } = await setup();
+    const other = createBunSqlClient(databaseUrl);
+    try {
+      const { payment } = await sparkPayable(client, store, await newAccount());
+      const container = v2Container(client, mergeDb, pos);
+      const { signal } = container.shop.store;
+      // The listener of `createBunDatabase(...)` in `src/index.ts`; the pinned types lack it.
+      type Listen = (
+        channel: string,
+        onnotify: (payload: string) => void,
+        onlisten: () => void,
+      ) => Promise<unknown>;
+      let listened = 0;
+      const listening = sql as unknown as { listen: Listen };
+      await listening.listen(
+        SHOP_CHANGE_CHANNEL,
+        (payload) => signal.receive(payload),
+        () => {
+          listened += 1;
+          signal.raiseAll();
+        },
+      );
+      expect(listened).toBe(1);
+
+      const otherStore = new PostgresShopPaymentStore(other.client, other.mergeDb);
+      const pay = (fails: boolean): Promise<void> =>
+        otherStore.transaction(async (tx) => {
+          await tx.updatePayment(payment.id, {}, { status: 'paid', paidAt: new Date() });
+          if (fails) {
+            throw new Error('rolled back');
+          }
+        });
+      const began = Date.now();
+      let answered = false;
+      const held = container.status(payment.id, { wait: ['20'] }).then((response) => {
+        answered = true;
+        return response;
+      });
+      await Bun.sleep(300);
+      // A change that is rolled back tells nobody.
+      const quiet = signal.subscribe(payment.id);
+      await expect(pay(true)).rejects.toThrow('rolled back');
+      expect(await quiet.wait(500)).toBe(false);
+      quiet.close();
+      expect(answered).toBe(false);
+
+      await pay(false);
+      expect(await (await held).json()).toEqual({ version: 2, status: 'Completed' });
+      expect(Date.now() - began).toBeLessThan(5_000);
+
+      // Postgres repeats no notification: after a lost connection everybody reads again.
+      const waiting = signal.subscribe('any');
+      await client.query(
+        `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+         WHERE datname = current_database() AND query ILIKE 'LISTEN%shop_payment_changed%'`,
+      );
+      expect(await waiting.wait(10_000)).toBe(true);
+      expect(listened).toBe(2);
+      waiting.close();
+    } finally {
+      await closeIfPossible(other.sql);
+      await closeIfPossible(sql);
+    }
+  }, 30_000);
+
+  test('one Spark transfer proven for two payments in two containers pays exactly one', async () => {
+    const { client, mergeDb, sql, store, pos, newAccount } = await setup();
+    const warn = spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const sides = [
+        await sparkPayable(client, store, await newAccount()),
+        await sparkPayable(client, store, await newAccount()),
+      ];
+      const transferId = crypto.randomUUID();
+      const transfer: ShopSparkTransfer = {
+        id: transferId,
+        incoming: true,
+        sparkInvoice: null,
+        amountSats: 2100,
+        createdAt: new Date(),
+        state: 'final',
+      };
+      const answers = await Promise.all(
+        sides.map((side) =>
+          handleShopProofV2(
+            v2Container(client, mergeDb, pos, transfer),
+            side.account,
+            sparkProofQuery(side.details, transferId),
+            false,
+            null,
+          ),
+        ),
+      );
+      expect(answers.map((answer) => answer?.status).sort()).toEqual([200, 400]);
+      const payments = await store.transaction(async (tx) =>
+        Promise.all(sides.map((side) => tx.getPayment(side.payment.id))),
+      );
+      expect(payments.map((row) => row?.status).sort()).toEqual(['open', 'paid']);
+      const proofs = await store.transaction((tx) => tx.sparkProofsFor(transferId));
+      expect(proofs.map((row) => row.status).sort()).toEqual(['accepted', 'rejected']);
+      expect(proofs.find((row) => row.status === 'rejected')?.reason).toBe('used');
+    } finally {
+      warn.mockRestore();
+      await closeIfPossible(sql);
+    }
+  });
+
+  test('a transfer that paid the Spark invoice of the till charge pays the charge once beside its proof', async () => {
+    const { client, mergeDb, sql, store, pos, newAccount } = await setup();
+    const warn = spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      for (const order of ['watch first', 'proof first', 'both at once'] as const) {
+        const accountId = await newAccount();
+        const now = Date.now();
+        const charge: PosCharge = {
+          id: crypto.randomUUID(),
+          accountId,
+          amountSats: 2100,
+          status: 'pending',
+          createdAt: new Date(now),
+          expiresAt: new Date(now + POS_CHARGE_TTL_MS),
+          paidAt: null,
+          sparkInvoice: null,
+          amountCurrency: null,
+          amountText: null,
+          fiatUsd: null,
+          fiatChf: null,
+          fiatEur: null,
+          fiatPhp: null,
+        };
+        await pos.create(charge);
+        const { payment, details, account } = await sparkPayable(client, store, accountId, {
+          posChargeId: charge.id,
+        });
+        const transferId = crypto.randomUUID();
+        // Two containers: one watches the invoice, the other gets the proof.
+        const proving = v2Container(client, mergeDb, pos, {
+          id: transferId,
+          incoming: true,
+          sparkInvoice: `spark1${charge.id}`,
+          amountSats: 2100,
+          createdAt: new Date(),
+          state: 'final',
+        });
+        const watching = v2Container(client, mergeDb, pos);
+        const watch = async (): Promise<string | undefined> =>
+          (await watching.shop.chargePaid(charge, null, Date.now()))?.status;
+        const proof = async (): Promise<number | undefined> =>
+          (
+            await handleShopProofV2(
+              proving,
+              account,
+              sparkProofQuery(details, transferId),
+              false,
+              null,
+            )
+          )?.status;
+        let paid: string | undefined;
+        let answered: number | undefined;
+        if (order === 'watch first') {
+          paid = await watch();
+          answered = await proof();
+        } else if (order === 'proof first') {
+          answered = await proof();
+          paid = await watch();
+        } else {
+          [paid, answered] = await Promise.all([watch(), proof()]);
+        }
+        expect([order, paid, answered]).toEqual([order, 'paid', 400]);
+        const after = await store.transaction(async (tx) => ({
+          payment: await tx.getPayment(payment.id),
+          proofs: await tx.sparkProofsFor(transferId),
+          receipts: await tx.secondReceiptsOf(payment.id),
+        }));
+        expect(after.payment).toMatchObject({
+          status: 'ended',
+          endReason: 'charge_paid',
+          paidBy: null,
+        });
+        expect(after.proofs).toMatchObject([{ status: 'rejected', reason: 'used' }]);
+        expect(after.receipts).toEqual([]);
+        const alerts = warn.mock.calls
+          .map((call) => String(call[0]))
+          .filter((text) => text.includes(payment.id) && text.includes('shop.alert.'));
+        expect(alerts).toEqual([]);
+      }
+    } finally {
+      warn.mockRestore();
+      await closeIfPossible(sql);
+    }
+  });
+
+  test('a Spark proof beside two notices of the settled BOLT11 pays the till charge once and records one second receipt', async () => {
+    const { client, mergeDb, sql, store, pos, newAccount } = await setup();
+    const warn = spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const accountId = await newAccount();
+      const now = Date.now();
+      const charge: PosCharge = {
+        id: crypto.randomUUID(),
+        accountId,
+        amountSats: 2100,
+        status: 'pending',
+        createdAt: new Date(now),
+        expiresAt: new Date(now + POS_CHARGE_TTL_MS),
+        paidAt: null,
+        sparkInvoice: null,
+        amountCurrency: null,
+        amountText: null,
+        fiatUsd: null,
+        fiatChf: null,
+        fiatEur: null,
+        fiatPhp: null,
+      };
+      await pos.create(charge);
+      const { payment, details, account } = await sparkPayable(client, store, accountId, {
+        posChargeId: charge.id,
+      });
+      const transferId = crypto.randomUUID();
+      const container = v2Container(client, mergeDb, pos, {
+        id: transferId,
+        incoming: true,
+        sparkInvoice: null,
+        amountSats: 2100,
+        createdAt: new Date(),
+        state: 'final',
+      });
+      const notified = v2Container(client, mergeDb, pos);
+      const [answer, ...settled] = await Promise.all([
+        handleShopProofV2(container, account, sparkProofQuery(details, transferId), false, null),
+        notified.shop.settleNotice(payment.paymentHash),
+        notified.shop.settleNotice(payment.paymentHash),
+      ]);
+      expect(settled).toEqual([true, true]);
+      const after = await store.transaction(async (tx) => ({
+        payment: await tx.getPayment(payment.id),
+        receipts: await tx.secondReceiptsOf(payment.id),
+      }));
+      expect(after.payment?.status).toBe('paid');
+      expect(answer?.status).toBe(after.payment?.paidBy === 'spark' ? 200 : 400);
+      expect((await pos.findChargeForPayment({ chargeId: charge.id }))?.status).toBe('paid');
+      // Whichever came second is the one second receipt.
+      expect(after.receipts.map(({ kind, ref }) => ({ kind, ref }))).toEqual([
+        after.payment?.paidBy === 'spark'
+          ? { kind: 'lightning', ref: payment.paymentHash }
+          : { kind: 'spark', ref: transferId },
+      ]);
+      const alerts = warn.mock.calls
+        .map((call) => String(call[0]))
+        .filter((text) => text.startsWith('{'))
+        .map((text) => JSON.parse(text) as Record<string, unknown>)
+        .filter((line) => line['paymentId'] === payment.id)
+        .map((line) => line['event']);
+      expect(alerts.filter((event) => event === 'shop.alert.second_payment')).toHaveLength(1);
+      expect(alerts.filter((event) => event === 'shop.payment.paid')).toHaveLength(1);
+    } finally {
+      warn.mockRestore();
+      await closeIfPossible(sql);
+    }
+  });
+
+  test('the Spark invoice of a till charge is read on after a proof paid it, and its payment is one second receipt', async () => {
+    const { client, mergeDb, sql, store, pos, newAccount } = await setup();
+    const warn = spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const accountId = await newAccount();
+      const amountSats = freshSats();
+      const charge = tillCharge(accountId, amountSats, `spark1${crypto.randomUUID()}`);
+      await pos.create(charge);
+      const { payment, details, account } = await sparkPayable(client, store, accountId, {
+        amountSats,
+        posChargeId: charge.id,
+      });
+      const transfer = plainTransfer(amountSats);
+      const container = v2Container(client, mergeDb, pos, transfer);
+      const isWatched = async (sinceMs = Date.now()): Promise<boolean> =>
+        (await container.shop.chargesPaidBySpark(sinceMs)).some((row) => row.id === charge.id);
+      expect(await isWatched()).toBe(false);
+      const query = sparkProofQuery(details, transfer.id);
+      expect((await handleShopProofV2(container, account, query, false, null))?.status).toBe(200);
+      expect(await isWatched()).toBe(true);
+      expect(await isWatched(charge.expiresAt.getTime())).toBe(false);
+      const second = crypto.randomUUID();
+      const watch = (): Promise<PosCharge | null> =>
+        container.shop.chargePaid(charge, null, Date.now(), second.replaceAll('-', ''));
+      expect(await Promise.all([watch(), watch()])).toEqual([null, null]);
+      const receipts = await store.transaction((tx) => tx.secondReceiptsOf(payment.id));
+      expect(receipts).toMatchObject([{ kind: 'spark', ref: second, amountSats }]);
+      await store.transaction((tx) => tx.updatePayment(payment.id, {}, { nextSettleAt: null }));
+      expect(await isWatched()).toBe(false);
+    } finally {
+      warn.mockRestore();
+      await closeIfPossible(sql);
+    }
+  });
+
+  test('a Spark transfer whose invoice the viewer does not return pays one debt, in every order and in two containers', async () => {
+    const { client, mergeDb, sql, store, pos, newAccount } = await setup();
+    const other = createBunSqlClient(databaseUrl);
+    const warn = spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const otherPos = new PostgresPosStore(other.client, other.mergeDb);
+      for (const debt of ['zap', 'member_invoice', 'fond_payout', 'pos_charge'] as const) {
+        for (const order of ['debt first', 'proof first', 'both at once', 'both again'] as const) {
+          const amountSats = freshSats();
+          const { payment, details, account } = await sparkPayable(
+            client,
+            store,
+            await newAccount(),
+            { amountSats },
+          );
+          const transfer = plainTransfer(amountSats);
+          const charge = tillCharge(await newAccount(), amountSats, `spark1${payment.id}`);
+          await pos.create(charge);
+          // The coordinator answers the bare bytes of the ID.
+          const transferId = transfer.id.replaceAll('-', '');
+          const credit = async (): Promise<boolean> => {
+            if (debt === 'pos_charge') {
+              const { shop } = v2Container(other.client, other.mergeDb, otherPos);
+              return (await shop.chargePaid(charge, null, Date.now(), transferId)) !== null;
+            }
+            const claim = await new PostgresSparkTransferClaims(other.mergeDb).claim({
+              debt,
+              debtRef: payment.id,
+              transferId,
+              receiverPubkey: debt === 'fond_payout' ? null : payment.walletPubkey,
+              amountSats,
+              sinceMs: Date.now() - 60_000,
+              nowMs: Date.now(),
+            });
+            return claim.kind !== 'taken';
+          };
+          const proof = async (): Promise<boolean> => {
+            const container = v2Container(client, mergeDb, pos, transfer);
+            const query = sparkProofQuery(details, transfer.id);
+            return (
+              (await handleShopProofV2(container, account, query, false, null))?.status === 200
+            );
+          };
+          let credited: boolean;
+          let proven: boolean;
+          if (order === 'debt first') {
+            credited = await credit();
+            proven = await proof();
+            expect([debt, credited, proven]).toEqual([debt, true, false]);
+          } else if (order === 'proof first') {
+            proven = await proof();
+            credited = await credit();
+            expect([debt, credited, proven]).toEqual([debt, false, true]);
+          } else {
+            [credited, proven] = await Promise.all([credit(), proof()]);
+            expect([debt, order, credited !== proven]).toEqual([debt, order, true]);
+          }
+          const after = await store.transaction(async (tx) => ({
+            payment: await tx.getPayment(payment.id),
+            proofs: await tx.sparkProofsOf(payment.id),
+            charge: await tx.getCharge(charge.id),
+          }));
+          expect(after.payment?.status).toBe(proven ? 'paid' : 'open');
+          expect(after.proofs).toMatchObject([
+            proven ? { status: 'accepted' } : { status: 'rejected', reason: 'used' },
+          ]);
+          if (debt === 'pos_charge') {
+            expect(after.charge?.status).toBe(credited ? 'paid' : 'pending');
+            const refused = await client.query<{ debt_ref: string }>(
+              'SELECT debt_ref FROM spark_transfer_refusal WHERE transfer_id = $1',
+              [transfer.id],
+            );
+            expect(refused).toEqual(credited ? [] : [{ debt_ref: charge.id }]);
+          }
+          const held = await client.query<{ debt: string }>(
+            'SELECT debt FROM spark_transfer_claim WHERE transfer_id = $1',
+            [transfer.id],
+          );
+          expect(held).toEqual([{ debt: proven ? 'shop_payment' : debt }]);
+        }
+      }
+    } finally {
+      warn.mockRestore();
+      await closeIfPossible(other.sql);
+      await closeIfPossible(sql);
+    }
+  }, 60_000);
+
+  test('a claim outlives a restart and an interrupted credit, and goes with a credit that rolls back', async () => {
+    const { client, mergeDb, sql, store, newAccount } = await setup();
+    try {
+      const amountSats = freshSats();
+      const { payment } = await sparkPayable(client, store, await newAccount(), { amountSats });
+      const use = (debt: 'zap' | 'shop_payment', transferId: string | null): SparkTransferUse => ({
+        debt,
+        debtRef: debt === 'zap' ? `zap-${payment.id}` : payment.id,
+        transferId,
+        receiverPubkey: payment.walletPubkey,
+        amountSats,
+        sinceMs: Date.now() - 60_000,
+        nowMs: Date.now(),
+      });
+      const transferId = crypto.randomUUID();
+      expect(await new PostgresSparkTransferClaims(mergeDb).claim(use('zap', transferId))).toEqual({
+        kind: 'new',
+      });
+      // The process ended between the claim and the credit: the debt goes on, no other one starts.
+      const restarted = createBunSqlClient(databaseUrl);
+      try {
+        const claims = new PostgresSparkTransferClaims(restarted.mergeDb);
+        expect(await claims.claim(use('zap', transferId))).toEqual({ kind: 'own' });
+        const taken: SparkClaimResult = {
+          kind: 'taken',
+          debt: 'zap',
+          debtRef: `zap-${payment.id}`,
+        };
+        expect(await claims.claim(use('shop_payment', transferId))).toEqual(taken);
+
+        const undone = crypto.randomUUID();
+        await expect(
+          store.transaction(async (tx) => {
+            expect(await tx.sparkClaims.claim(use('shop_payment', undone))).toEqual({
+              kind: 'new',
+            });
+            throw new Error('rolled back');
+          }),
+        ).rejects.toThrow('rolled back');
+        expect(await claims.claim({ ...use('zap', undone), debtRef: undone })).toEqual({
+          kind: 'new',
+        });
+      } finally {
+        await closeIfPossible(restarted.sql);
+      }
+      const logged = await client.query<{ op: string }>(
+        `SELECT op FROM db_change
+         WHERE table_name = 'spark_transfer_claim' AND after ->> 'transfer_id' = $1`,
+        [transferId],
+      );
+      expect(logged).toEqual([{ op: 'INSERT' }]);
+    } finally {
+      await closeIfPossible(sql);
+    }
+  });
+
+  test('a purchase and a debt whose transfer the coordinator did not name never both take the same sats', async () => {
+    const { client, mergeDb, sql, store, newAccount } = await setup();
+    const other = createBunSqlClient(databaseUrl);
+    try {
+      for (let round = 0; round < 5; round += 1) {
+        const amountSats = freshSats();
+        const { payment } = await sparkPayable(client, store, await newAccount(), { amountSats });
+        const use = {
+          receiverPubkey: payment.walletPubkey,
+          amountSats,
+          sinceMs: Date.now() - 60_000,
+          nowMs: Date.now(),
+        };
+        const claims = await Promise.all([
+          new PostgresSparkTransferClaims(mergeDb).claim({
+            ...use,
+            debt: 'shop_payment',
+            debtRef: payment.id,
+            transferId: crypto.randomUUID(),
+          }),
+          new PostgresSparkTransferClaims(other.mergeDb).claim({
+            ...use,
+            debt: 'zap',
+            debtRef: `zap-${payment.id}`,
+            transferId: null,
+          }),
+        ]);
+        expect(claims.map((claim) => claim.kind).sort()).toEqual(['new', 'taken']);
+      }
+    } finally {
+      await closeIfPossible(other.sql);
+      await closeIfPossible(sql);
+    }
+  });
+
+  test('a debt a container of an earlier version credits without a claim is not paid by a purchase too', async () => {
+    const { client, mergeDb, sql, store, pos, newAccount } = await setup();
+    const warn = spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      await migrateFondPayoutSchema(client);
+      await migrateSparkInvoiceSchema(client);
+      await migrateSparkInvoiceSchema(client);
+      const invoices = new PostgresSparkInvoiceStore(client);
+      const paid = new Map<string, string>();
+      for (const kind of ['zap', 'settled zap', 'member', 'pushed member', 'charge', 'fond']) {
+        const amountSats = freshSats();
+        const { payment, details, account } = await sparkPayable(
+          client,
+          store,
+          await newAccount(),
+          { amountSats },
+        );
+        const transfer = plainTransfer(amountSats);
+        const invoice = `spark1${kind.replace(' ', '')}${payment.id.replaceAll('-', '')}`;
+        const now = Date.now();
+        const receiverPubkey = payment.walletPubkey ?? '';
+        if (kind === 'zap' || kind === 'settled zap') {
+          const paymentHash = hex64();
+          await invoices.issue({
+            paymentHash,
+            invoice,
+            receiverPubkey,
+            amountSats,
+            bolt11: 'lnbc1',
+            zapRequest: '{}',
+            createdAt: new Date(now - 60_000),
+          });
+          if (kind === 'settled zap') {
+            await invoices.markSettled(paymentHash, transfer.id.replaceAll('-', ''), hex64());
+          }
+        } else if (kind === 'member' || kind === 'pushed member') {
+          await invoices.issueMember({
+            invoice,
+            kind: 'pay',
+            accountId: payment.accountId,
+            receiverPubkey,
+            amountSats,
+            createdAt: new Date(now - 60_000),
+            expiresAt: new Date(now + 1_000),
+          });
+          if (kind === 'pushed member') {
+            const claimedAt = new Date(now);
+            expect(await invoices.claimMemberNotified(invoice, claimedAt)).toBe(true);
+            expect(await invoices.completeMemberNotified(invoice, claimedAt)).toBe(true);
+            // The prune of any container, as if the invoice had expired.
+            await client.execute('DELETE FROM member_spark_invoice WHERE invoice = $1', [invoice]);
+          }
+        } else if (kind === 'charge') {
+          await pos.create(tillCharge(payment.accountId, amountSats, invoice));
+        } else {
+          const payouts = new PostgresFondPayoutStore(client);
+          const id = crypto.randomUUID();
+          const utcDay = new Date(now).toISOString().slice(0, 10);
+          await payouts.enqueue({
+            id,
+            utcDay,
+            kind: 'daily',
+            address: `${id}@example.com`,
+            amountUsd: '1.00',
+            comment: 'thanks',
+            messageId: null,
+            groupMessageId: null,
+          });
+          await payouts.claimForInvoice(id, utcDay);
+          await payouts.setInvoiced(id, {
+            invoiceId: id,
+            paymentHash: hex64(),
+            bolt11: 'lnbc1',
+            sparkInvoice: invoice,
+            amountMsat: amountSats * 1000,
+          });
+        }
+        paid.set(invoice, transfer.id);
+        const coordinator = coordinatorOf(client, paid);
+        const prove = async (sent: ShopSparkTransfer): Promise<number | undefined> =>
+          (
+            await handleShopProofV2(
+              v2Container(client, mergeDb, pos, sent, coordinator),
+              account,
+              sparkProofQuery(details, sent.id),
+              false,
+              null,
+            )
+          )?.status;
+        expect([kind, await prove(transfer)]).toEqual([kind, 400]);
+        expect(await store.transaction((tx) => tx.sparkProofsOf(payment.id))).toMatchObject([
+          { status: 'rejected', reason: 'used' },
+        ]);
+        const claims = await client.query(
+          'SELECT id FROM spark_transfer_claim WHERE transfer_id = $1',
+          [transfer.id],
+        );
+        expect(claims).toEqual([]);
+      }
+
+      // The same sats in a transfer of their own still buy.
+      const amountSats = freshSats();
+      const honest = await sparkPayable(client, store, await newAccount(), { amountSats });
+      const own = plainTransfer(amountSats);
+      const answer = await handleShopProofV2(
+        v2Container(client, mergeDb, pos, own, coordinatorOf(client, paid)),
+        honest.account,
+        sparkProofQuery(honest.details, own.id),
+        false,
+        null,
+      );
+      expect(answer?.status).toBe(200);
+    } finally {
+      warn.mockRestore();
+      await closeIfPossible(sql);
+    }
+  }, 30_000);
+
+  test('a transfer credited before the claim table existed is older than every v2 payment', async () => {
+    const { client, mergeDb, sql, store, pos, newAccount } = await setup();
+    const warn = spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const amountSats = freshSats();
+      const { payment, details, account } = await sparkPayable(client, store, await newAccount(), {
+        amountSats,
+      });
+      const credited = plainTransfer(amountSats, new Date(details.createdAt.getTime() - 1));
+      const container = v2Container(client, mergeDb, pos, credited);
+      const query = sparkProofQuery(details, credited.id);
+      expect((await handleShopProofV2(container, account, query, false, null))?.status).toBe(400);
+      expect(await store.transaction((tx) => tx.sparkProofsOf(payment.id))).toMatchObject([
+        { status: 'rejected', reason: 'time' },
+      ]);
+    } finally {
+      warn.mockRestore();
+      await closeIfPossible(sql);
+    }
+  });
+
+  test('a merge takes a payment that Spark paid along, with its details, proof, and second receipt', async () => {
+    const { client, mergeDb, sql, store, newAccount } = await setup();
+    try {
+      await migrateMergeTables(client);
+      const from = await newAccount();
+      const into = await newAccount();
+      const now = Date.now();
+      const { payment, details } = await sparkPayable(client, store, from, {
+        status: 'paid',
+        paidAt: new Date(now),
+        paidBy: 'spark',
+      });
+      const transferId = crypto.randomUUID();
+      await store.transaction(async (tx) => {
+        await tx.insertSparkProof({
+          id: crypto.randomUUID(),
+          paymentId: payment.id,
+          quoteId: details.id,
+          transferId,
+          status: 'accepted',
+          reason: null,
+          nextTryAt: null,
+          giveUpAt: new Date(now),
+          resolvedAt: new Date(now),
+          createdAt: new Date(now),
+          clientRef: null,
+        });
+        await tx.insertSecondReceipt({
+          id: crypto.randomUUID(),
+          paymentId: payment.id,
+          kind: 'lightning',
+          ref: payment.paymentHash,
+          amountSats: payment.amountSats,
+          createdAt: new Date(now),
+        });
+      });
+      expect((await mergeAccounts(mergeDb, { from, into, verify: 'into' })).ok).toBe(true);
+      await store.transaction(async (tx) => {
+        expect(await tx.getPayment(payment.id)).toEqual({ ...payment, accountId: into });
+        expect((await tx.detailsOf(payment.id)).map((row) => row.id)).toEqual([details.id]);
+        expect((await tx.sparkProofsOf(payment.id))[0]?.transferId).toBe(transferId);
+        expect(await tx.secondReceiptsOf(payment.id)).toHaveLength(1);
+      });
+    } finally {
+      await closeIfPossible(sql);
+    }
+  });
 });
 
 describe('mergeAccounts and the shop payment rows', () => {
@@ -10400,6 +11578,10 @@ describe('mergeAccounts and the shop payment rows', () => {
         paidAt: null,
         endedAt: null,
         closedAt: null,
+        metadata: null,
+        walletPubkey: null,
+        v2QuoteKey: null,
+        paidBy: null,
       };
       expect(await shop.transaction((tx) => tx.insertPayment(open))).toBe(true);
       expect(await mergeAccounts(mergeDb, { from, into, verify: 'into' })).toEqual({
@@ -10457,6 +11639,10 @@ describe('mergeAccounts and the shop payment rows', () => {
         paidAt: null,
         endedAt: null,
         closedAt: null,
+        metadata: null,
+        walletPubkey: null,
+        v2QuoteKey: null,
+        paidBy: null,
       };
       expect(await shop.transaction((tx) => tx.insertPayment(open))).toBe(true);
       expect((await mergeAccounts(mergeDb, { from, into, verify: 'into' })).ok).toBe(true);
@@ -10506,6 +11692,10 @@ describe('mergeAccounts and the shop payment rows', () => {
         paidAt: new Date(now),
         endedAt: null,
         closedAt: null,
+        metadata: null,
+        walletPubkey: null,
+        v2QuoteKey: null,
+        paidBy: null,
       };
       expect(await shop.transaction((tx) => tx.insertPayment(paid))).toBe(true);
 
@@ -10542,9 +11732,9 @@ describe('mergeAccounts and the shop payment rows', () => {
         // While it waits it holds no payment row of the merged account.
         const probe = await mergeDb.begin((tx) =>
           tx
-            .query<{ id: string }>('SELECT id FROM shop_payment WHERE id = $1 FOR UPDATE NOWAIT', [
-              paid.id,
-            ])
+            .query<{
+              id: string;
+            }>('SELECT id FROM shop_payment WHERE id = $1 FOR UPDATE NOWAIT', [paid.id])
             .then(
               (rows) => rows.map((row) => row.id),
               (error: unknown) => sqlState(error),
@@ -10605,6 +11795,10 @@ describe('mergeAccounts and the shop payment rows', () => {
         paidAt: null,
         endedAt: null,
         closedAt: null,
+        metadata: null,
+        walletPubkey: null,
+        v2QuoteKey: null,
+        paidBy: null,
       };
       expect(await shop.transaction((tx) => tx.insertPayment(open))).toBe(true);
       expect(await mergeAccounts(mergeDb, { from, into, verify: 'into' })).toEqual({

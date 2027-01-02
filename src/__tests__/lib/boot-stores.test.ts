@@ -1588,7 +1588,7 @@ describe('process entry store wiring', () => {
   it('starts the Fond paid worker only for a Fond payout signer, next to the POS worker', () => {
     const source = readFileSync(join(process.cwd(), 'src/index.ts'), 'utf8');
     const pos = source.indexOf('startPosPaidWorker({');
-    const signer = source.indexOf("if (payoutSigner === 'fond') {");
+    const signer = source.indexOf("if (payoutSigner === 'fond') {", pos);
     const fond = source.indexOf('startFondPaidWorker({');
     const close = source.indexOf('});', fond);
     expect(pos).toBeGreaterThanOrEqual(0);

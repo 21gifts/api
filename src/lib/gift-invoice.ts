@@ -11,7 +11,13 @@ import { resolveLnurlp } from '@/lib/lnurlp';
 
 /** Successful gift invoice fetch, or a collapsed failure. */
 export type GiftInvoiceFetchResult =
-  { ok: true; pr: string } | { ok: false; reason: 'unreachable' };
+  | {
+      ok: true;
+      pr: string;
+      /** The provider's LUD-06 `metadata` string, when it served one. */
+      metadata?: string;
+    }
+  | { ok: false; reason: 'unreachable' };
 
 /** Arguments for {@link requestGiftInvoice}. */
 export interface RequestGiftInvoiceArgs {
@@ -60,7 +66,8 @@ const lnurlpInvoiceSchema = z.object({
  * Resolve a LUD-16 address to a BOLT11 invoice for an exact millisat amount.
  *
  * @param args - Address, amount, optional comment, fetch, and optional deadline.
- * @returns `{ ok: true, pr }` or `{ ok: false, reason: 'unreachable' }`.
+ * @returns `{ ok: true, pr }`, with the provider's `metadata` string when it
+ *   served one, or `{ ok: false, reason: 'unreachable' }`.
  */
 export async function requestGiftInvoice(
   args: RequestGiftInvoiceArgs,
@@ -99,7 +106,11 @@ export async function requestGiftInvoice(
   if (invoice === null) {
     return { ok: false, reason: 'unreachable' };
   }
-  return { ok: true, pr: invoice.pr };
+  return {
+    ok: true,
+    pr: invoice.pr,
+    ...(metadata.metadataText === undefined ? {} : { metadata: metadata.metadataText }),
+  };
 }
 
 /**
