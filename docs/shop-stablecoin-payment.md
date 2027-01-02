@@ -1332,7 +1332,10 @@ most 1000 open connections per container.
     nothing is asked any more.
   - An order read takes one of the 2 places per 10 s of [v2 status](#v2-status).
     A page waits in a queue for one, and no status request takes it first. A
-    payment without an order to ask about takes none.
+    payment without an order to ask about takes none, and neither does one
+    whose pages have all left when its turn comes: the next one is read then.
+  - When a followed order turns out to be replaced, its successor is not known
+    yet. The history that names it is then a source of this comparison too.
   - The reads are shared with the other requests of the container. A result
     from before the page connected does not count; the next read of a source
     starts 2 s after its last one.

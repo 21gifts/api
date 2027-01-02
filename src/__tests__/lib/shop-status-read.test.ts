@@ -275,6 +275,66 @@ describe('confirmShopPayment', () => {
     expect(h.orchestra.status.mock.calls.map(([id]) => id as unknown)).toEqual(['due', 'late']);
   });
 
+  it('asks the history for the successor of an order that was replaced', async () => {
+    const h = await seeded();
+    await insertProofs(h, ordered(0x411, 'o1'));
+    h.orchestra.status.mockImplementation((async (id: string) => ({
+      ok: true,
+      order: { ...ORDER, id, status: 'unfulfilled', supersededByOperationId: 'o2' },
+    })) as never);
+    h.orchestra.history.mockResolvedValueOnce({ ok: false, reason: 'error' });
+    h.orchestra.history.mockResolvedValue({
+      ok: true,
+      orders: [{ ...ORDER, id: 'o2', sourceTxHash: txHash('a2') }],
+      full: false,
+    });
+    const { isOver } = page(h);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.orchestra.status).toHaveBeenCalledTimes(1);
+    expect(isOver()).toBe(false);
+    await pass(h, SHOP_STATUS_REST_MS);
+    expect(h.orchestra.history).toHaveBeenCalledTimes(1);
+    // The source that names the successor did not answer: nothing is compared yet.
+    expect(isOver()).toBe(false);
+    await pass(h, SHOP_HISTORY_INTERVAL_MS);
+    expect(h.orchestra.history).toHaveBeenCalledTimes(2);
+    expect(isOver()).toBe(true);
+    expect((await proofsOf(h)).map((proof) => proof.providerOrder).sort()).toEqual(['o1', 'o2']);
+    // The successor came with its status, and the replaced order is asked for once.
+    expect(h.orchestra.status).toHaveBeenCalledTimes(1);
+    // A page that opens later has no history to wait for.
+    page(h);
+    await pass(h, SHOP_HISTORY_INTERVAL_MS);
+    expect(h.orchestra.history).toHaveBeenCalledTimes(2);
+  });
+
+  it('gives the turn of a page that left to the next one, but not that of a page that stays', async () => {
+    const h = await seeded();
+    h.orchestra.history.mockResolvedValue({ ok: true, orders: [], full: true });
+    const ids = await others(h, SHOP_STATUS_ORDER_READS + 2);
+    for (const id of ids.slice(0, SHOP_STATUS_ORDER_READS)) {
+      await compareShopPayment(h.shop, id, WAIT_MS);
+    }
+    h.orchestra.history.mockClear();
+    const gone = page(h, ids[SHOP_STATUS_ORDER_READS]);
+    const left = page(h, ids[SHOP_STATUS_ORDER_READS + 1]);
+    const stays = page(h, ids[SHOP_STATUS_ORDER_READS + 1]);
+    await vi.advanceTimersByTimeAsync(0);
+    const last = page(h);
+    await pass(h, 1_000);
+    gone.leave();
+    left.leave();
+    await pass(h, SHOP_HISTORY_INTERVAL_MS - 1_000);
+    const asked = h.orchestra.history.mock.calls.map(([bolt11]) => bolt11 as unknown);
+    expect(asked).toEqual(['lnbc3', 'lnbc21u1test']);
+    expect([gone, left, stays, last].map(({ isOver }) => isOver())).toEqual([
+      true,
+      true,
+      true,
+      true,
+    ]);
+  });
+
   it('is over when the payment was paid while it waited for its turn', async () => {
     const h = await seeded();
     h.orchestra.history.mockResolvedValue({ ok: true, orders: [], full: true });

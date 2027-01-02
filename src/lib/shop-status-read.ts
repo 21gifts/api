@@ -32,7 +32,7 @@ const RETRY_MAX_PAUSE_MS = 10_000;
 
 /** The source of an order that is not known yet: Orchestra's history of the payment. */
 const HISTORY = 'history';
-/** A queued order read found nothing to ask any more. */
+/** A queued order read found nothing to ask any more, or nobody who waits for it. */
 const NOTHING = '';
 
 /** A pending payment and its proofs. */
@@ -63,6 +63,8 @@ interface StatusReads {
   queue: Promise<void>;
   /** How many of them wait. */
   waiting: number;
+  /** The open pages that compare a payment, by payment; each signal is aborted once its page left. */
+  pages: Map<string, Set<AbortSignal>>;
 }
 
 const statusReads = new WeakMap<ShopPayments, StatusReads>();
@@ -84,6 +86,7 @@ function statusReadsOf(shop: ShopPayments): StatusReads {
       places: [],
       queue: Promise.resolve(),
       waiting: 0,
+      pages: new Map(),
     };
     statusReads.set(shop, reads);
   }
@@ -197,8 +200,27 @@ async function readSettlement(shop: ShopPayments, payment: ShopPayment): Promise
 }
 
 /**
+ * Whether an order of a payment was replaced and its successor is not known
+ * yet: only the history names it. `successor_wait_until` ends that wait.
+ *
+ * @param pending - The payment and its proofs.
+ * @returns `true` while the history is asked for the successor.
+ */
+function missesSuccessor({ payment, proofs }: PendingPayment): boolean {
+  return (
+    payment.successorWaitUntil !== null &&
+    proofs.some(
+      ({ supersededByOrder }) =>
+        supersededByOrder !== null &&
+        !proofs.some((other) => other.providerOrder === supersededByOrder),
+    )
+  );
+}
+
+/**
  * Where Orchestra can tell something about a payment: each order that is
- * followed, the one whose next read is due first in front, or the history of a
+ * followed, the one whose next read is due first in front, then the history when
+ * it has to name the successor of a replaced order; or the history alone of a
  * payment whose order is not known.
  *
  * @param shop - Service.
@@ -219,9 +241,10 @@ function orderSources(
     .filter(followsOrderStatus)
     .sort((a, b) => a.nextStatusAt!.getTime() - b.nextStatusAt!.getTime())
     .map((proof) => proof.providerOrder!);
-  return followed.length === 0 && (owesHistory || payment.nextHistoryAt !== null)
-    ? [HISTORY]
-    : followed;
+  const asksHistory =
+    missesSuccessor({ payment, proofs }) ||
+    (followed.length === 0 && (owesHistory || payment.nextHistoryAt !== null));
+  return asksHistory ? [...followed, HISTORY] : followed;
 }
 
 /**
@@ -285,14 +308,16 @@ async function until(now: () => number, at: (nowMs: number) => number): Promise<
 /**
  * Ask Orchestra as soon as it is this payment's turn: after the rest of its
  * last order read, and behind the payments that came before. Nothing takes the
- * place of a read that waits, so each of them gets its turn.
+ * place of a read that waits, so each of them gets its turn. When every page
+ * that compares the payment has left by then, it asks nothing and takes no
+ * place, so the next one has its turn at once.
  *
  * @param shop - Service.
  * @param reads - State of the service.
  * @param paymentId - The payment.
  * @param source - What to ask.
  * @returns The source, `null` when it did not answer, or {@link NOTHING} when
- *   there is nothing to ask there any more.
+ *   there is nothing to ask there any more or no page waits for it.
  */
 async function queuedOrderRead(
   shop: ShopPayments,
@@ -306,6 +331,10 @@ async function queuedOrderRead(
   const turn = reads.queue.then(async () => {
     try {
       await until(now, (nowMs) => nextPlaceAt(reads, nowMs));
+      // The page that started this read keeps its entry until the read ended.
+      if ([...reads.pages.get(paymentId)!].every((page) => page.aborted)) {
+        return { read: NOTHING };
+      }
       const pending = await pendingPayment(shop, paymentId);
       const isOpen =
         pending !== null && orderSources(shop, pending, source === HISTORY).includes(source);
@@ -464,7 +493,9 @@ export async function untilRead(signal: AbortSignal, read: () => Promise<boolean
  * and every order it has until each source has answered after the page asked.
  * Only a read that runs then or starts later counts, a source that fails is asked
  * again, and a read without a free place waits for its turn, so the page never
- * takes a state for compared that is not. What a read changes raises the payment's signal.
+ * takes a state for compared that is not. When an order turns out to be replaced,
+ * the history that names its successor is read too. What a read changes raises the
+ * payment's signal.
  *
  * @param shop - Service.
  * @param paymentId - The payment.
@@ -478,6 +509,8 @@ export async function confirmShopPayment(
   signal: AbortSignal,
 ): Promise<void> {
   const reads = statusReadsOf(shop);
+  const pages = reads.pages.get(paymentId) ?? new Set<AbortSignal>();
+  reads.pages.set(paymentId, pages.add(signal));
   const openedMs = shop.deps.now();
   forgetSettled(reads, openedMs);
   const settlement = async (): Promise<boolean> => {
@@ -503,8 +536,12 @@ export async function confirmShopPayment(
       const pending = await pendingPayment(shop, paymentId);
       const owesHistory = wanted?.includes(HISTORY) === true;
       const sources = pending === null ? [] : orderSources(shop, pending, owesHistory);
-      // An order that appears later came with an event or with one of these reads.
+      // An order that appears later came with an event or with one of these reads. Only the
+      // successor of a replaced order is still unknown, and the history has to name it.
       wanted ??= sources;
+      if (pending !== null && missesSuccessor(pending) && !wanted.includes(HISTORY)) {
+        wanted = [...wanted, HISTORY];
+      }
       const source = wanted.find((name) => sources.includes(name) && !answered.has(name));
       if (source === undefined || signal.aborted) {
         return true;
@@ -522,4 +559,8 @@ export async function confirmShopPayment(
     untilRead(signal, settlement),
     untilRead(signal, () => logged(paymentId, orders(), false)),
   ]);
+  pages.delete(signal);
+  if (pages.size === 0) {
+    reads.pages.delete(paymentId);
+  }
 }
