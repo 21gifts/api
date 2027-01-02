@@ -18,6 +18,7 @@ import * as shopProof from '@/lib/shop-proof';
 import { lnurlServerRoutes } from '@/routes/lnurl-server';
 import { WAIT_SATS_TIMEOUT_MS } from '@/lib/message';
 import {
+  PAYMENT_HASH,
   PAYMENT_ID,
   QUOTE_ID,
   getPayment,
@@ -2242,6 +2243,16 @@ describe('shop payment routes', () => {
       const [retry, event] = await texts(res, 2);
       expect(retry).toBe('retry: 1000\n\n');
       expect(event).toContain(`event: payment\ndata: {"payment":"${PAYMENT_ID}"`);
+    });
+
+    it('asks the sources on opening, so a settlement without its notice reaches the page', async () => {
+      const h = harness();
+      await seed(h, { nextSettleAt: new Date(h.clock.now) });
+      h.verify.set(PAYMENT_HASH, 'settled');
+      const { app } = await shopApp(h.shop);
+      const [, onHand, compared] = await texts(await app.request(PATH), 3);
+      expect(onHand).toContain('"status":"Pending","paymentStatus":"open","comparing":true');
+      expect(compared).toContain('"status":"Completed","paymentStatus":"paid","comparing":false');
     });
 
     it('follows a charge by its id', async () => {

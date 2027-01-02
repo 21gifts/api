@@ -210,6 +210,31 @@ describe('compareShopPayment', () => {
     expect(h.orchestra.history).not.toHaveBeenCalled();
   });
 
+  it('waits for the order too when asked, also for one another request started, and no longer than it may', async () => {
+    const h = await seeded();
+    let answer: (value: unknown) => void = () => undefined;
+    h.orchestra.history.mockReturnValue(
+      new Promise((resolve) => {
+        answer = resolve;
+      }) as never,
+    );
+    await compareShopPayment(h.shop, PAYMENT_ID, WAIT_MS);
+    let isOver = false;
+    const asked = compareShopPayment(h.shop, PAYMENT_ID, WAIT_MS, true).then(() => {
+      isOver = true;
+    });
+    await vi.advanceTimersByTimeAsync(WAIT_MS - 1);
+    expect(isOver).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await asked;
+    const again = compareShopPayment(h.shop, PAYMENT_ID, WAIT_MS, true);
+    answer({ ok: true, orders: [ORDER], full: false });
+    await again;
+    expect(await proofsOf(h)).toMatchObject([{ providerOrder: 'o1' }]);
+    expect(h.orchestra.history).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('answers while Orchestra is still silent', async () => {
     const h = await seeded();
     h.orchestra.history.mockReturnValue(new Promise(() => undefined));

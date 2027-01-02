@@ -44,6 +44,7 @@ import {
   type ShopEventSubject,
 } from '@/lib/shop-payment-events';
 import {
+  SHOP_V2_COMPARE_WAIT_MS,
   SHOP_V2_RETRY_SECONDS,
   ShopPaymentsV2,
   isShopV2,
@@ -867,7 +868,11 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
         }
         openEvents += 1;
         const stream = shopPaymentEventStream(
-          { store: shop.store, now: deps.now },
+          {
+            store: shop.store,
+            compare: (paymentId) => v2.compareSources(paymentId, SHOP_V2_COMPARE_WAIT_MS, true),
+            now: deps.now,
+          },
           found.account.id,
           subject,
           () => {

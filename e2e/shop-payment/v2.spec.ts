@@ -209,6 +209,29 @@ test('Function: shopPaymentEventStream — an open page hears of the settlement 
   await reader.cancel();
 });
 
+test('a page that is loaded again hears of a settlement whose notice was lost', async ({
+  request,
+  baseURL,
+}) => {
+  const scene = await scanned(request, 'v2reload', 2_113);
+  await detailsOf(scene, 'Lightning', 'BTC');
+  const [invoice] = (await scene.control.state(scene.shop.username)).invoices;
+  await scene.control.settleInvoice(invoice?.paymentHash ?? '');
+  const openedMs = Date.now();
+  const stream = await fetch(
+    `${baseURL}/lnurlp/events/${scene.shop.username}?payment=${scene.payment}`,
+  );
+  const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
+  let text = '';
+  while (!text.includes('"paymentStatus":"paid"')) {
+    text += String((await reader.read()).value);
+  }
+  expect(Date.now() - openedMs).toBeLessThan(1_000);
+  expect(text).toContain('"status":"Pending","paymentStatus":"open","comparing":true');
+  expect(text).toContain('"status":"Completed","paymentStatus":"paid","comparing":false');
+  await reader.cancel();
+});
+
 test('Function: compareShopPayment — a settled invoice whose notice was lost completes the next status request', async ({
   request,
 }) => {

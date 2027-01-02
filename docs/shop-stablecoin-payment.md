@@ -1312,12 +1312,23 @@ most 1000 open connections per container.
   `amountSats`, and `status` and `paymentStatus` as the [Wait](#wait) route
   names them. Identity, sats, and state come in one message, so a page that
   shows a charge and its sats can tell that a state belongs to exactly these.
+  `comparing` is `true` while the comparison below runs.
 - **`event: gone`** says that the api does not know the payment, or that the
   charge has no payment and is not pending, for example because the till opened
   another charge in its place.
 - **On opening** it sends the state on hand, also of a payment that is accepted
   and no longer named by the pay link. A page that is loaded again, and one
   whose connection broke, therefore learn what they missed.
+- **Comparison:** an event of a source can be lost, so the state on hand can be
+  old. Every new connection of a `Pending` payment therefore compares it with
+  the sources at once, with the same reads and limits as a status request
+  ([v2 status](#v2-status)): the settlement at the LNURL server, the order at
+  Orchestra, and a settling Spark transfer. The first event does not wait for
+  it and says `comparing: true`. When the reads have ended, after at most 4 s,
+  the state follows with `comparing: false`. A source that has not answered by
+  then changes nothing, and what it still brings comes as the next event. A
+  paid or closed payment is final and is not compared, nor is one that opens
+  while the page is connected, because its opening is the event.
 - **After that** only the payment's own signal (`ShopSignal`, raised by the
   commit in any container) makes it read the payment. Nothing is read at an
   interval. While the payment of a pending charge opens, it says nothing.
@@ -2064,10 +2075,10 @@ each be lost, so a status request of a `Pending` payment does not answer from
 the store alone. It asks the sources (`compareShopPayment`), as it has a
 settling Spark transfer compared ([Spark](#spark)):
 
-| Source                                          | Read                                                                                                                                     | Limits                                                                                                                                                                    |
-| ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Settlement (`/verify` of the LNURL server)      | Applied like a read of duty 2. Without `wait` the answer waits for it, at most 4 s; with `wait` it runs once when the hold begins.       | One read per payment for all requests of a container, 5 s per call. A request within 2 s of the last read gets its result.                                                |
-| Order (Orchestra: its status, else the history) | Applied like a read of duties 3 and 8. No answer waits for it, because an order moves the payment to `accepted`, which is `Pending` too. | Once per 10 s and payment, and for at most 2 payments in 10 s: 12 of the 50 reads per minute, beside the 30 of the duties. A payment without issued details has no order. |
+| Source                                          | Read                                                                                                                                                                                                                             | Limits                                                                                                                                                                    |
+| ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Settlement (`/verify` of the LNURL server)      | Applied like a read of duty 2. Without `wait` the answer waits for it, at most 4 s; with `wait` it runs once when the hold begins.                                                                                               | One read per payment for all requests of a container, 5 s per call. A request within 2 s of the last read gets its result.                                                |
+| Order (Orchestra: its status, else the history) | Applied like a read of duties 3 and 8. No status answer waits for it, because an order moves the payment to `accepted`, which is `Pending` too. The [payment events](#payment-events) show `accepted`, so their comparison does. | Once per 10 s and payment, and for at most 2 payments in 10 s: 12 of the 50 reads per minute, beside the 30 of the duties. A payment without issued details has no order. |
 
 The read runs on when the request stops waiting, and what it changes wakes
 every held request. A source that does not answer changes nothing. A failing
@@ -2613,12 +2624,15 @@ page.
 - It keeps `GET /lnurlp/events/:username` open, with the charge's id or the id
   of the payment it opened, and follows `paymentStatus`: "waiting" (`open`),
   "on its way" (`accepted`), "paid", or "ended" (`ended`). It shows a status only
-  from an event that names its charge or payment and the sats it shows. On
-  `accepted` and on `ended` it hides the invoice and the Wallet of Satoshi
+  from an event that names its charge or payment and the sats it shows, and
+  whose `status` and `paymentStatus` belong together ([Wait](#wait)). It offers
+  the invoice and the methods only while the newest event says `open` with
+  `comparing: false` and the connection stands; until then it says that it
+  checks the payment. On `accepted` and on `ended` it hides the invoice and the Wallet of Satoshi
   button at once, so the invoice is not paid a second time by Lightning, and it
   keeps listening, because a transfer made in time can still move the payment to
   `accepted` or `paid` until `status` is final. The browser reconnects by itself,
-  and a new connection starts with the state on hand.
+  and a new connection starts with the state on hand and its comparison.
 - The app adds a proxy route for `POST /pay/[username]/payment`, like the
   existing `POST /pay/[username]/invoice` route. `/lnurlp/*` reaches the
   api without an app route.

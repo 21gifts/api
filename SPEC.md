@@ -2065,13 +2065,17 @@ no-store`, `X-Accel-Buffering: no`. The first line is `retry: 1000`.
 
 ```text
 event: payment
-data: {"payment":"<id>","charge":"<id or null>","amountSats":21,"status":"Pending","paymentStatus":"accepted"}
+data: {"payment":"<id>","charge":"<id or null>","amountSats":21,"status":"Pending","paymentStatus":"accepted","comparing":false}
 ```
 
 `status` and `paymentStatus` are those of `GET /lnurlp/wait/:payment`. The
 state on hand comes when the connection opens, so a new connection brings what
-was missed, and then every other state as soon as its commit raises the signal
-of the payment, in any container. Nothing is read between two signals; a
+was missed. While the payment is `Pending`, the connection compares it with its
+sources at the same time, as `GET /lnurlp/status/:payment` does
+(`ShopPaymentsV2.compareSources`): that state says `comparing: true`, and it
+follows with `comparing: false` when the reads have ended, after at most 4 s. A
+source that does not answer changes nothing. Then every other state comes as
+soon as its commit raises the signal of the payment, in any container. Nothing is read between two signals; a
 comment line every 5 seconds keeps an idle connection open. A pending charge
 whose payment has not opened yet sends nothing until it opens. `event: gone`
 (`data: {}`) says that the api does not know the payment, or that the charge has

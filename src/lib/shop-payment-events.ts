@@ -19,18 +19,29 @@ export type ShopEventSubject = { kind: 'charge' | 'payment'; id: string };
 export interface ShopPaymentEventDeps {
   /** Shop payment rows and their signal. */
   store: Pick<ShopPaymentStore, 'transaction' | 'signal'>;
+  /**
+   * Compares a payment with its sources, within a time limit of its own. It
+   * never rejects: a source that does not answer changes nothing.
+   */
+  compare: (paymentId: string) => Promise<unknown>;
   /** Clock in epoch milliseconds. */
   now: () => number;
 }
 
-/** The event that names a payment: its identity, its sats, and its state in one message. */
-function paymentEvent(payment: ShopPayment): string {
+/**
+ * The event that names a payment: its identity, its sats, and its state in one
+ * message, and whether that state is still being compared with its sources.
+ */
+function paymentEvent(payment: ShopPayment, comparing: boolean): string {
+  const status = dfxPaymentStatus(payment);
   const data = {
     payment: payment.id,
     charge: payment.posChargeId,
     amountSats: payment.amountSats,
-    status: dfxPaymentStatus(payment),
+    status,
     paymentStatus: payment.status,
+    // Paid and closed are final; nothing a source says changes them.
+    comparing: comparing && status === 'Pending',
   };
   return `event: payment\ndata: ${JSON.stringify(data)}\n\n`;
 }
@@ -41,13 +52,17 @@ const GONE_EVENT = 'event: gone\ndata: {}\n\n';
 /**
  * The body of one `GET /lnurlp/events/:username` answer.
  *
- * It sends the state on hand when the connection opens, so a new connection
- * brings what was missed, and then every other state as soon as its commit
- * raises the signal. Nothing is read between two signals. A pending charge
- * without a payment sends nothing until its payment opens. A failed read ends
- * the connection, and the browser opens a new one.
+ * It sends the state on hand when the connection opens and, while the payment
+ * is pending, starts a comparison with its sources at the same time. The state
+ * is marked `comparing` until that comparison ended, and then sent once more,
+ * so a lost notice does not leave a page that is loaded again with an old
+ * state. After that every other state follows as soon as its commit raises the
+ * signal. Nothing is read between two signals. A pending charge without a
+ * payment sends nothing until its payment opens, which is an event itself and
+ * needs no comparison. A failed read ends the connection, and the browser
+ * opens a new one.
  *
- * @param deps - Store and clock.
+ * @param deps - Store, comparison, and clock.
  * @param accountId - Account of the shop.
  * @param subject - The charge or the payment to follow.
  * @param onEnd - Called once when the connection ends.
@@ -59,7 +74,7 @@ export function shopPaymentEventStream(
   subject: ShopEventSubject,
   onEnd: () => void,
 ): ReadableStream<Uint8Array> {
-  const { store, now } = deps;
+  const { store, compare, now } = deps;
   const encoder = new TextEncoder();
   // A charge without a payment hears of its payment by the account's id. Once the payment is known
   // its own id counts, which an account merge never changes.
@@ -68,6 +83,11 @@ export function shopPaymentEventStream(
   let ended = false;
   let changed = true;
   let told = '';
+  let isFirst = true;
+  /** The comparison with the sources while it runs. */
+  let comparison: Promise<void> | null = null;
+  /** The wait for the signal while it runs. */
+  let signalled: Promise<void> | null = null;
 
   const end = (): void => {
     if (!ended) {
@@ -90,6 +110,8 @@ export function shopPaymentEventStream(
       const pending = await tx.pendingCharge(accountId, now());
       return pending?.id === subject.id ? 'opening' : 'gone';
     });
+    const isOnHand = isFirst;
+    isFirst = false;
     if (found === 'gone') {
       return GONE_EVENT;
     }
@@ -103,7 +125,23 @@ export function shopPaymentEventStream(
       // A change between the read and this subscription is read again.
       changed = true;
     }
-    return paymentEvent(found);
+    if (isOnHand && !ended && dfxPaymentStatus(found) === 'Pending') {
+      comparison = compare(found.id).then(() => {
+        comparison = null;
+        changed = true;
+      });
+    }
+    return paymentEvent(found, comparison !== null);
+  };
+
+  /** Waits for the next change, the end of the comparison, or the next comment line. */
+  const wait = async (): Promise<void> => {
+    // A subscription carries one wait at a time, so one the comparison overtook is waited on further.
+    signalled ??= changes.wait(FOND_EVENTS_KEEPALIVE_MS).then((raised) => {
+      signalled = null;
+      changed ||= raised;
+    });
+    await (comparison === null ? signalled : Promise.race([signalled, comparison]));
   };
 
   /** The next text to send; the end of the connection ends the wait for it too. */
@@ -117,7 +155,7 @@ export function shopPaymentEventStream(
           return text;
         }
       } else {
-        changed = await changes.wait(FOND_EVENTS_KEEPALIVE_MS);
+        await wait();
         if (!changed) {
           return ':\n\n';
         }

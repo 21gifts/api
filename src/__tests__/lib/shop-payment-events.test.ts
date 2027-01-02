@@ -49,11 +49,15 @@ function charge(): PosCharge {
   };
 }
 
-/** One open connection: `next` reads its next text. */
-function open(h: Harness, subject: ShopEventSubject) {
+/** One open connection: `next` reads its next text. Nothing differs at the sources by default. */
+function open(
+  h: Harness,
+  subject: ShopEventSubject,
+  compare: (paymentId: string) => Promise<unknown> = () => Promise.resolve(),
+) {
   const onEnd = vi.fn();
   const reader = shopPaymentEventStream(
-    { store: h.store, now: () => h.clock.now },
+    { store: h.store, compare, now: () => h.clock.now },
     ACCOUNT_ID,
     subject,
     onEnd,
@@ -67,13 +71,19 @@ function open(h: Harness, subject: ShopEventSubject) {
 }
 
 /** The `payment` event of the fixture's payment. */
-function payment(status: string, paymentStatus: string, of: string | null = null): string {
+function payment(
+  status: string,
+  paymentStatus: string,
+  of: string | null = null,
+  comparing = false,
+): string {
   const data = {
     payment: PAYMENT_ID,
     charge: of,
     amountSats: paymentRow().amountSats,
     status,
     paymentStatus,
+    comparing,
   };
   return `event: payment\ndata: ${JSON.stringify(data)}\n\n`;
 }
@@ -92,6 +102,7 @@ describe('shopPaymentEventStream', () => {
     await h.store.transaction((tx) => tx.insertPayment(paymentRow()));
     const { next, reader, onEnd } = open(h, { kind: 'payment', id: PAYMENT_ID });
     expect(await next()).toBe(RETRY);
+    expect(await next()).toBe(payment('Pending', 'open', null, true));
     expect(await next()).toBe(payment('Pending', 'open'));
     const accepted = next();
     await patch(h, ACCEPTED);
@@ -112,6 +123,7 @@ describe('shopPaymentEventStream', () => {
     });
     const { next } = open(h, { kind: 'charge', id: CHARGE_ID });
     await next();
+    expect(await next()).toBe(payment('Pending', 'accepted', CHARGE_ID, true));
     expect(await next()).toBe(payment('Pending', 'accepted', CHARGE_ID));
     const paid = next();
     await patch(h, PAID);
@@ -121,20 +133,101 @@ describe('shopPaymentEventStream', () => {
   it('says nothing while the payment of a pending charge opens, and then names it', async () => {
     const h = harness();
     await h.store.transaction((tx) => tx.insertCharge(charge()));
-    const { next } = open(h, { kind: 'charge', id: CHARGE_ID });
+    const compare = vi.fn(() => Promise.resolve());
+    const { next } = open(h, { kind: 'charge', id: CHARGE_ID }, compare);
     await next();
     const opened = next();
     await vi.advanceTimersByTimeAsync(FOND_EVENTS_KEEPALIVE_MS);
     expect(await opened).toBe(':\n\n');
     const named = next();
     await h.store.transaction((tx) => tx.insertPayment(paymentRow({ posChargeId: CHARGE_ID })));
+    // Its opening is the event, so there is nothing to compare.
     expect(await named).toBe(payment('Pending', 'open', CHARGE_ID));
+    expect(compare).not.toHaveBeenCalled();
+  });
+
+  it('compares a pending payment with its sources on every new connection, beside the first event', async () => {
+    const h = harness();
+    await h.store.transaction((tx) => tx.insertPayment(paymentRow()));
+    let finish = (): void => undefined;
+    const compare = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    for (let connection = 1; connection <= 2; connection += 1) {
+      const { next, reader } = open(h, { kind: 'payment', id: PAYMENT_ID }, compare);
+      await next();
+      expect(await next()).toBe(payment('Pending', 'open', null, true));
+      expect(compare).toHaveBeenCalledTimes(connection);
+      expect(compare).toHaveBeenLastCalledWith(PAYMENT_ID);
+      const compared = next();
+      await vi.advanceTimersByTimeAsync(1_000);
+      finish();
+      expect(await compared).toBe(payment('Pending', 'open'));
+      await reader.cancel();
+    }
+  });
+
+  it('tells a settlement the comparison found, whose notice was lost, and then only waits', async () => {
+    const h = harness();
+    await h.store.transaction((tx) => tx.insertPayment(paymentRow()));
+    const { next } = open(h, { kind: 'payment', id: PAYMENT_ID }, () => patch(h, PAID));
+    await next();
+    expect(await next()).toBe(payment('Pending', 'open', null, true));
+    expect(await next()).toBe(payment('Completed', 'paid'));
+    const idle = next();
+    await vi.advanceTimersByTimeAsync(FOND_EVENTS_KEEPALIVE_MS);
+    expect(await idle).toBe(':\n\n');
+  });
+
+  it('tells a change that comes during and after a comparison, which runs on beside comment lines', async () => {
+    const h = harness();
+    await h.store.transaction((tx) => tx.insertPayment(paymentRow()));
+    let finish = (): void => undefined;
+    const { next } = open(
+      h,
+      { kind: 'payment', id: PAYMENT_ID },
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    await next();
+    await next();
+    const idle = next();
+    await vi.advanceTimersByTimeAsync(FOND_EVENTS_KEEPALIVE_MS);
+    expect(await idle).toBe(':\n\n');
+    const accepted = next();
+    await patch(h, ACCEPTED);
+    expect(await accepted).toBe(payment('Pending', 'accepted', null, true));
+    const compared = next();
+    await vi.advanceTimersByTimeAsync(0);
+    finish();
+    expect(await compared).toBe(payment('Pending', 'accepted'));
+    // The wait the comparison overtook still hears the signal.
+    const paid = next();
+    await vi.advanceTimersByTimeAsync(0);
+    await patch(h, PAID);
+    expect(await paid).toBe(payment('Completed', 'paid'));
+  });
+
+  it('asks no source about a payment that is paid', async () => {
+    const h = harness();
+    await h.store.transaction((tx) => tx.insertPayment(paymentRow(PAID as never)));
+    const compare = vi.fn(() => Promise.resolve());
+    const { next } = open(h, { kind: 'payment', id: PAYMENT_ID }, compare);
+    await next();
+    expect(await next()).toBe(payment('Completed', 'paid'));
+    expect(compare).not.toHaveBeenCalled();
   });
 
   it('keeps hearing of the payment after its account changed', async () => {
     const h = harness();
     await h.store.transaction((tx) => tx.insertPayment(paymentRow({ posChargeId: CHARGE_ID })));
     const { next } = open(h, { kind: 'charge', id: CHARGE_ID });
+    await next();
     await next();
     await next();
     const paid = next();
@@ -160,6 +253,7 @@ describe('shopPaymentEventStream', () => {
     const h = harness();
     await h.store.transaction((tx) => tx.insertPayment(paymentRow()));
     const { next } = open(h, { kind: 'payment', id: PAYMENT_ID });
+    await next();
     await next();
     await next();
     const reads = vi.spyOn(h.store, 'transaction');

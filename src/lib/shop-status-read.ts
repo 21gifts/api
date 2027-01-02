@@ -36,6 +36,8 @@ interface StatusReads {
   settled: Map<string, number>;
   /** When the last order read of a payment began, by payment. */
   orders: Map<string, number>;
+  /** The order read of a payment that runs. */
+  orderRuns: Map<string, Promise<void>>;
 }
 
 const statusReads = new WeakMap<ShopPayments, StatusReads>();
@@ -49,7 +51,7 @@ const statusReads = new WeakMap<ShopPayments, StatusReads>();
 function statusReadsOf(shop: ShopPayments): StatusReads {
   let reads = statusReads.get(shop);
   if (reads === undefined) {
-    reads = { running: new Map(), settled: new Map(), orders: new Map() };
+    reads = { running: new Map(), settled: new Map(), orders: new Map(), orderRuns: new Map() };
     statusReads.set(shop, reads);
   }
   return reads;
@@ -132,7 +134,8 @@ async function readOrder(
 /**
  * Read the sources of a payment that is still `Pending`. The order read runs
  * on by itself: an order moves a payment to `accepted`, which a wallet is told
- * as `Pending` too, so no answer waits for it.
+ * as `Pending` too, so no answer to a wallet waits for it. The payment page
+ * shows `accepted`, so its connection does.
  *
  * @param shop - Service.
  * @param reads - State of the service.
@@ -160,7 +163,10 @@ async function readSources(
     reads.orders.size < SHOP_STATUS_ORDER_PAYMENTS
   ) {
     reads.orders.set(paymentId, nowMs);
-    void logged(paymentId, readOrder(shop, payment, proofs));
+    const order = logged(paymentId, readOrder(shop, payment, proofs)).finally(() =>
+      reads.orderRuns.delete(paymentId),
+    );
+    reads.orderRuns.set(paymentId, order);
   }
   try {
     await readSettlement(shop, payment);
@@ -170,9 +176,9 @@ async function readSources(
 }
 
 /**
- * A status request met this payment: while it is `Pending`, read its
- * settlement at the LNURL server and its order at Orchestra, so that a lost
- * event does not hold the answer back. Requests that come meanwhile share the
+ * A status request or a new connection of the payment page met this payment:
+ * while it is `Pending`, read its settlement at the LNURL server and its order
+ * at Orchestra, so that a lost event does not hold the answer back. Requests that come meanwhile share the
  * read, and one within {@link SHOP_STATUS_REST_MS} after it gets its result.
  * Orders are read at most every {@link SHOP_HISTORY_INTERVAL_MS} per payment
  * and for {@link SHOP_STATUS_ORDER_PAYMENTS} payments in that time.
@@ -181,6 +187,8 @@ async function readSources(
  * @param paymentId - The payment.
  * @param waitMs - How long the request waits for the settlement read. The
  *   reads run on after it, and what they change raises the payment's signal.
+ * @param withOrder - Whether the request waits within `waitMs` for a running
+ *   order read too.
  * @returns Resolves with the settlement read or after `waitMs`. A source that
  *   does not answer changes nothing, and a failing store is logged as
  *   `shop.status.read_failed`; the request then answers from the store.
@@ -189,14 +197,12 @@ export async function compareShopPayment(
   shop: ShopPayments,
   paymentId: string,
   waitMs: number,
+  withOrder = false,
 ): Promise<void> {
   const reads = statusReadsOf(shop);
   forget(reads.settled, shop.deps.now() - SHOP_STATUS_REST_MS);
   let read = reads.running.get(paymentId);
-  if (read === undefined) {
-    if (reads.settled.has(paymentId)) {
-      return;
-    }
+  if (read === undefined && !reads.settled.has(paymentId)) {
     read = logged(paymentId, readSources(shop, reads, paymentId)).finally(() =>
       reads.running.delete(paymentId),
     );
@@ -204,7 +210,7 @@ export async function compareShopPayment(
   }
   let timer: ReturnType<typeof setTimeout> | undefined;
   await Promise.race([
-    read,
+    withOrder ? Promise.resolve(read).then(() => reads.orderRuns.get(paymentId)) : read,
     new Promise<void>((resolve) => {
       timer = setTimeout(resolve, waitMs);
     }),
