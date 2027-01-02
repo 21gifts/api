@@ -209,12 +209,15 @@ export interface FxSpotWorkerDeps {
   url: string;
   /** Clock for `asOf`. */
   now: () => number;
+  /** Hears of each quote once it was handed to the store. */
+  onQuote?: (quote: FxSpotQuote) => void;
 }
 
 /**
- * Fetch one quote and store it. A failed fetch keeps the stored quote.
+ * Fetch one quote, store it, and hand it to `onQuote`. A failed fetch keeps the
+ * stored quote.
  *
- * @param deps - Store, fetch, URL, and clock.
+ * @param deps - Store, fetch, URL, clock, and who hears of the quote.
  * @returns `true` when a fetched quote was handed to `store.save` (which may keep
  * a newer stored quote instead), `false` when the fetch failed.
  * @throws When the store write fails.
@@ -226,6 +229,7 @@ export async function runFxSpotTick(deps: FxSpotWorkerDeps): Promise<boolean> {
     return false;
   }
   await deps.store.save(quote);
+  deps.onQuote?.(quote);
   return true;
 }
 
