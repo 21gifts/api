@@ -16,6 +16,7 @@ import type { FetchFn } from '@/lib/lnurlp';
 import type { PosCharge } from '@/lib/pos-charge';
 import type { PosStore, PosWatch } from '@/lib/pos-store';
 import type { ShopPayments } from '@/lib/shop-payment';
+import type { ShopPaymentsV2 } from '@/lib/shop-payment-v2';
 import { startShopPaymentWorker } from '@/lib/shop-payment-worker';
 import { SPARK_QUERY_LIMIT, querySparkInvoices } from '@/lib/spark-operator';
 import { SPARK_WORKER_INTERVAL_MS } from '@/lib/spark-worker';
@@ -41,26 +42,33 @@ export interface PosPaidWorkerDeps {
    * {@link startPosPaidWorker} starts the shop payment tick.
    */
   shop?: ShopPayments;
+  /** OpenCryptoPay v2 over {@link PosPaidWorkerDeps.shop}, for its Spark proofs. */
+  shopV2?: ShopPaymentsV2;
 }
 
 /**
  * Mark a watched charge paid; with the shop payment service, in one
- * transaction with its shop payment.
+ * transaction with its shop payment and with the claim on the Spark transfer.
+ * Without that service there are no Spark proofs the transfer could pay too.
  *
  * @param deps - Worker collaborators.
  * @param charge - The watched charge.
  * @param settledHash - The settled BOLT11 payment hash, or `null` for the Spark invoice.
+ * @param transferId - The transfer that paid the Spark invoice, or `null`.
+ * @returns `false` when the service did not mark it paid, for example because
+ *   the transfer belongs to another debt.
  */
 async function markChargePaid(
   deps: PosPaidWorkerDeps,
   charge: PosCharge,
   settledHash: string | null,
-): Promise<void> {
+  transferId: string | null,
+): Promise<boolean> {
   if (deps.shop === undefined) {
     await deps.store.markPaid(charge.id, deps.now());
-    return;
+    return true;
   }
-  await deps.shop.chargePaid(charge, settledHash, deps.now());
+  return (await deps.shop.chargePaid(charge, settledHash, deps.now(), transferId)) !== null;
 }
 
 /** Outcome of one LUD-21 verify call. */
@@ -104,7 +112,7 @@ export async function verifyLightningPayment(
  *
  * Batches of {@link SPARK_QUERY_LIMIT}; a failed batch logs
  * `pos.spark.query_failed` and the next batch still runs. Only `finalized`
- * marks a charge paid.
+ * marks a charge paid, and only when its transfer is not claimed by another debt.
  *
  * @param deps - Worker collaborators.
  * @param operatorUrl - Spark coordinator base URL.
@@ -142,13 +150,15 @@ async function pollSpark(
       if (state.status !== 'finalized' || chargeId === undefined || !open.has(chargeId)) {
         continue;
       }
-      open.delete(chargeId);
       const entry = watched.find((candidate) => candidate.charge.id === chargeId);
       /* v8 ignore next 3 -- byInvoice holds only watched charges */
       if (entry === undefined) {
         continue;
       }
-      await markChargePaid(deps, entry.charge, null);
+      // A charge that was not marked stays open: its BOLT11 can still be paid.
+      if (await markChargePaid(deps, entry.charge, null, state.transferId)) {
+        open.delete(chargeId);
+      }
     }
   }
 }
@@ -156,7 +166,9 @@ async function pollSpark(
 /**
  * Check every watched charge once.
  *
- * Spark invoices are polled first (only when `operatorUrl` is set), then the
+ * Spark invoices are polled first (only when `operatorUrl` is set), with those
+ * of the charges a shop proof paid, because one that is paid too is a second
+ * receipt the shop has to return. Then the
  * recorded payment hashes of the charges still unpaid, one `/verify` call
  * each, stopping at a charge's first settled hash. Failed verify calls are
  * counted and logged once per tick as `pos.verify.failed`.
@@ -169,7 +181,12 @@ export async function runPosPaidTick(deps: PosPaidWorkerDeps): Promise<void> {
   const watched = await deps.store.listWatched(deps.now() - POS_PAID_WATCH_MS);
   const open = new Set(watched.map((entry) => entry.charge.id));
   if (deps.operatorUrl !== undefined) {
-    await pollSpark(deps, deps.operatorUrl, watched, open);
+    const proven = (await deps.shop?.chargesPaidBySpark(deps.now() - POS_PAID_WATCH_MS)) ?? [];
+    for (const charge of proven) {
+      open.add(charge.id);
+    }
+    const entries = [...watched, ...proven.map((charge) => ({ charge, paymentHashes: [] }))];
+    await pollSpark(deps, deps.operatorUrl, entries, open);
   }
   let failures = 0;
   for (const entry of watched) {
@@ -182,7 +199,7 @@ export async function runPosPaidTick(deps: PosPaidWorkerDeps): Promise<void> {
         failures += 1;
       } else if (outcome === 'settled') {
         open.delete(entry.charge.id);
-        await markChargePaid(deps, entry.charge, paymentHash);
+        await markChargePaid(deps, entry.charge, paymentHash, null);
       }
     }
   }
@@ -224,7 +241,8 @@ export function startPosPaidWorker(
   };
   tick();
   const timer = setInterval(tick, intervalMs);
-  const shopWorker = deps.shop === undefined ? null : startShopPaymentWorker(deps.shop);
+  const shopWorker =
+    deps.shop === undefined ? null : startShopPaymentWorker(deps.shop, undefined, deps.shopV2);
   return {
     stop: () => {
       clearInterval(timer);

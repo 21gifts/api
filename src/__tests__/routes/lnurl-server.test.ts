@@ -13,17 +13,24 @@ import { decodeBolt11 } from '@/lib/bolt11';
 import type { PosCharge } from '@/lib/pos-charge';
 import { InMemoryPosStore, type PosStore } from '@/lib/pos-store';
 import { shopError, shopErrorBody, waitBody, type ShopPayments } from '@/lib/shop-payment';
+import {
+  SHOP_EVENTS_MAX_CONNECTIONS,
+  SHOP_EVENTS_MAX_CONNECTIONS_PER_CLIENT,
+} from '@/lib/shop-payment-events';
 import * as shopProof from '@/lib/shop-proof';
 import { lnurlServerRoutes } from '@/routes/lnurl-server';
 import { WAIT_SATS_TIMEOUT_MS } from '@/lib/message';
 import {
+  PAYMENT_HASH,
   PAYMENT_ID,
   QUOTE_ID,
   getPayment,
   harness,
+  paymentRow,
   seed,
   txHash,
 } from '@/__tests__/helpers/shop-proof-fixture';
+import { QUOTE_KEY, SCAN_QUOTE } from '@/__tests__/helpers/shop-v2-fixture';
 import {
   PINNED,
   PINNED_PRIVATE_KEYS,
@@ -1900,7 +1907,13 @@ describe('shop payment routes', () => {
     const app = mount(store, async () => {
       throw new Error('fetch must not be called');
     });
-    for (const path of ['/lnurlp/cb/ada', '/lnurlp/tx/ada', `/lnurlp/wait/${PAYMENT_ID}`]) {
+    for (const path of [
+      '/lnurlp/cb/ada',
+      '/lnurlp/tx/ada',
+      `/lnurlp/wait/${PAYMENT_ID}`,
+      `/lnurlp/status/${PAYMENT_ID}`,
+      `/lnurlp/events/ada?payment=${PAYMENT_ID}`,
+    ]) {
       const res = await app.request(path);
       expect(res.status).toBe(404);
       expect(await res.text()).toBe('404 Not Found');
@@ -1952,9 +1965,9 @@ describe('shop payment routes', () => {
       const h = harness();
       const { app } = await shopApp(h.shop);
       const res = await app.request('/lnurlp/cb/Ada?amount=1000');
-      expect(res.status).toBe(400);
+      expect(res.status).toBe(404);
       expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*');
-      expect(await res.json()).toEqual(shopErrorBody(400, 'Amount does not match this payment'));
+      expect(await res.json()).toEqual(shopErrorBody(404, 'No pending payment found'));
     });
 
     it('passes the query and the repeated keys to the service', async () => {
@@ -2015,13 +2028,26 @@ describe('shop payment routes', () => {
   describe('GET /lnurlp/tx/:username', () => {
     it('answers 503 Payment is being confirmed and logs when the proof handler throws', async () => {
       const h = harness();
+      await seed(h);
       vi.spyOn(shopProof, 'handleShopProof').mockRejectedValue(storeError());
       const { app } = await shopApp(h.shop);
-      await expectStoreFailure(
-        await app.request(`/lnurlp/tx/ada?quote=${QUOTE_ID}&method=Polygon&tx=${txHash('a1')}`),
-        warn,
-        'proof',
-        'Payment is being confirmed',
+      const res = await app.request(
+        `/lnurlp/tx/ada?quote=${QUOTE_ID}&method=Polygon&tx=${txHash('a1')}`,
+      );
+      expect(res.status).toBe(503);
+      expect(res.headers.get('Cache-Control')).toBe('no-store');
+      expect(await res.json()).toEqual({
+        version: 2,
+        status: 'ERROR',
+        code: 'PROOF_PENDING',
+        reason: 'Payment is being confirmed',
+        statusCode: 503,
+        message: 'Payment is being confirmed',
+        error: 'Service Unavailable',
+        retryAfter: 5,
+      });
+      expect(parsedEvents(warn)).toContainEqual(
+        expect.objectContaining({ event: 'lnurl_server.failed', route: 'proof', code: '57P01' }),
       );
     });
 
@@ -2038,35 +2064,46 @@ describe('shop payment routes', () => {
 
     it('passes the query, the repeated keys, and the limit to the proof handler', async () => {
       const h = harness();
+      await seed(h);
       const proof = vi
         .spyOn(shopProof, 'handleShopProof')
         .mockImplementation(async () => new Response('ok', { status: 200 }));
       const { app } = await shopApp(h.shop);
-      await app.request('/lnurlp/tx/Ada?quote=q&method=Polygon&asset=USDT&tx=t&hex=h');
+      // A v1 quote: the version is taken from it.
+      await app.request(`/lnurlp/tx/Ada?quote=${QUOTE_ID}&method=Polygon&asset=USDT&tx=t&hex=h`);
       expect(proof).toHaveBeenLastCalledWith(
         h.shop,
         expect.objectContaining({ id: ACCOUNT_ID }),
         'ada',
-        { quote: 'q', method: 'Polygon', asset: 'USDT', tx: 't', hex: 'h', repeated: false },
+        { quote: QUOTE_ID, method: 'Polygon', asset: 'USDT', tx: 't', hex: 'h', repeated: false },
         false,
       );
-      await app.request('/lnurlp/tx/ada');
+      await app.request(`/lnurlp/tx/ada?quote=${QUOTE_ID}`);
       expect(proof.mock.lastCall?.[3]).toEqual({
-        quote: null,
+        quote: QUOTE_ID,
         method: null,
         asset: null,
         tx: null,
         hex: null,
         repeated: false,
       });
-      for (const key of ['quote', 'method', 'asset', 'tx', 'hex']) {
-        await app.request(`/lnurlp/tx/ada?${key}=1&${key}=2`);
+      for (const key of ['method', 'asset', 'tx', 'hex']) {
+        await app.request(`/lnurlp/tx/ada?quote=${QUOTE_ID}&${key}=1&${key}=2`);
         expect(proof.mock.lastCall?.[3]).toMatchObject({ repeated: true });
       }
+      // Without exactly one quote the request has no version: the v2 text decides.
+      const calls = proof.mock.calls.length;
+      for (const query of ['', `?quote=${QUOTE_ID}&quote=${QUOTE_ID}`]) {
+        const res = await app.request(`/lnurlp/tx/ada${query}`);
+        expect(res.status).toBe(400);
+        expect(await res.json()).toMatchObject({ code: 'INVALID_REQUEST', field: 'quote' });
+      }
+      expect(proof).toHaveBeenCalledTimes(calls);
     });
 
     it('answers 404 for an unknown username, and 503 once over the limit', async () => {
       const h = harness();
+      await seed(h);
       const proof = vi
         .spyOn(shopProof, 'handleShopProof')
         .mockImplementation(async () => new Response('ok', { status: 200 }));
@@ -2075,21 +2112,274 @@ describe('shop payment routes', () => {
       for (let i = 0; i < 120; i += 1) {
         const res = await app.request('/lnurlp/tx/missing', { headers });
         expect(res.status).toBe(404);
-        // No quote of a shop payment of an unknown username exists.
-        expect(await res.json()).toEqual(shopErrorBody(404, 'Quote expired'));
+        expect(await res.json()).toMatchObject({ version: 2, code: 'UNKNOWN_LINK' });
       }
       const limited = await app.request('/lnurlp/tx/missing', { headers });
       expect(limited.status).toBe(503);
-      expect(await limited.json()).toEqual(shopErrorBody(503, 'Too many requests'));
+      expect(await limited.json()).toMatchObject({ code: 'RATE_LIMITED', retryAfter: 60 });
       expect(proof).not.toHaveBeenCalled();
       // A known username over the limit still reaches the handler, which may answer from a stored row.
-      await app.request('/lnurlp/tx/ada', { headers });
+      await app.request(`/lnurlp/tx/ada?quote=${QUOTE_ID}`, { headers });
       expect(proof.mock.lastCall?.[4]).toBe(true);
     });
 
     it('returns 404 for HEAD', async () => {
       const { app } = await shopApp(harness().shop);
       expect((await app.request('/lnurlp/tx/ada', { method: 'HEAD' })).status).toBe(404);
+    });
+  });
+
+  describe('OpenCryptoPay v2', () => {
+    /** The mounted routes with an open payment of `ada` that has a v2 scan quote. */
+    async function v2App(): Promise<{ app: Hono; h: ReturnType<typeof harness> }> {
+      const h = harness();
+      await h.store.transaction((tx) =>
+        tx.insertPayment(
+          paymentRow({ accountId: ACCOUNT_ID, v2QuoteKey: QUOTE_KEY, metadata: '[]' }),
+        ),
+      );
+      const { app } = await shopApp(h.shop);
+      return { app, h };
+    }
+
+    it('answers a version=2 callback, its proof, and the status', async () => {
+      const { app } = await v2App();
+      const scan = `quote=${SCAN_QUOTE}&method=Lightning&asset=BTC`;
+      const details = await app.request(`/lnurlp/cb/Ada?version=2&${scan}`);
+      expect(details.status).toBe(200);
+      expect(details.headers.get('Access-Control-Allow-Origin')).toBe('*');
+      const body = (await details.json()) as Record<string, string>;
+      expect(body).toMatchObject({ version: 2, method: 'Lightning', proof: null });
+      // The same quote is unknown to v1.
+      const old = await app.request(`/lnurlp/cb/ada?${scan}`);
+      expect(old.status).toBe(404);
+      expect(await old.json()).not.toHaveProperty('version');
+      // The proof takes its version from the quote.
+      const proof = await app.request(
+        `/lnurlp/tx/ada?quote=${body['quote']}&method=Lightning&asset=BTC&tx=${txHash('a1')}`,
+      );
+      expect(proof.status).toBe(400);
+      expect(await proof.json()).toMatchObject({
+        version: 2,
+        code: 'INVALID_REQUEST',
+        field: 'tx',
+      });
+      const status = await app.request(`/lnurlp/status/${PAYMENT_ID}`);
+      expect(await status.json()).toEqual({ version: 2, status: 'Pending' });
+    });
+
+    it('answers UNKNOWN_LINK for an unknown or unverified username', async () => {
+      const { app } = await v2App();
+      for (const username of ['missing', 'bob']) {
+        const res = await app.request(`/lnurlp/cb/${username}?version=2`);
+        expect(res.status).toBe(404);
+        expect(await res.json()).toMatchObject({ version: 2, code: 'UNKNOWN_LINK' });
+      }
+    });
+
+    it('answers RATE_LIMITED over the client limit of the callback and the status', async () => {
+      const { app } = await v2App();
+      const headers = { 'cf-connecting-ip': '203.0.113.95' };
+      for (const path of ['/lnurlp/cb/missing?version=2', '/lnurlp/status/x']) {
+        for (let i = 0; i < 120; i += 1) {
+          expect((await app.request(path, { headers })).status).toBe(404);
+        }
+        const limited = await app.request(path, { headers });
+        expect(limited.status).toBe(503);
+        expect(await limited.json()).toMatchObject({
+          version: 2,
+          code: 'RATE_LIMITED',
+          retryAfter: 60,
+        });
+      }
+    });
+
+    it('answers INTERNAL_ERROR and logs when the store fails', async () => {
+      const { app, h } = await v2App();
+      vi.spyOn(h.store, 'transaction').mockRejectedValue(storeError());
+      for (const [path, route] of [
+        [`/lnurlp/cb/ada?version=2&quote=${SCAN_QUOTE}&method=Spark&asset=BTC`, 'callback'],
+        [`/lnurlp/status/${PAYMENT_ID}`, 'status'],
+      ]) {
+        const res = await app.request(path!);
+        expect(res.status).toBe(500);
+        expect(await res.json()).toMatchObject({ version: 2, code: 'INTERNAL_ERROR' });
+        expect(parsedEvents(warn)).toContainEqual(
+          expect.objectContaining({ event: 'lnurl_server.failed', route, code: '57P01' }),
+        );
+      }
+    });
+
+    it('returns 404 for HEAD', async () => {
+      const { app } = await v2App();
+      expect((await app.request(`/lnurlp/status/${PAYMENT_ID}`, { method: 'HEAD' })).status).toBe(
+        404,
+      );
+    });
+  });
+
+  describe('GET /lnurlp/events/:username', () => {
+    const PATH = `/lnurlp/events/ada?payment=${PAYMENT_ID}`;
+
+    /** The first texts of a stream. */
+    async function texts(res: Response, count: number): Promise<string[]> {
+      const reader = res.body!.getReader();
+      const read: string[] = [];
+      while (read.length < count) {
+        read.push(new TextDecoder().decode((await reader.read()).value));
+      }
+      await reader.cancel();
+      return read;
+    }
+
+    it('opens an event stream that starts with the state of the payment', async () => {
+      const h = harness();
+      await seed(h);
+      const { app } = await shopApp(h.shop);
+      const res = await app.request(`/lnurlp/events/Ada?payment=${PAYMENT_ID.toUpperCase()}`);
+      expect(res.status).toBe(200);
+      expect(Object.fromEntries(res.headers)).toMatchObject({
+        'cache-control': 'no-store',
+        'content-type': 'text/event-stream; charset=utf-8',
+        'x-accel-buffering': 'no',
+      });
+      const [retry, event] = await texts(res, 2);
+      expect(retry).toBe('retry: 1000\n\n');
+      expect(event).toContain(`event: payment\ndata: {"payment":"${PAYMENT_ID}"`);
+    });
+
+    it('asks the sources on opening, so a settlement without its notice reaches the page', async () => {
+      const h = harness();
+      await seed(h, { nextSettleAt: new Date(h.clock.now) });
+      h.verify.set(PAYMENT_HASH, 'settled');
+      const { app } = await shopApp(h.shop);
+      const [, onHand, compared] = await texts(await app.request(PATH), 3);
+      expect(onHand).toContain('"status":"Pending","paymentStatus":"open","comparing":true');
+      expect(compared).toContain('"status":"Completed","paymentStatus":"paid","comparing":false');
+    });
+
+    it('says that it compares until every source answered, not when one failed', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const h = harness();
+      await seed(h, { nextSettleAt: new Date(h.clock.now) });
+      h.verify.set(PAYMENT_HASH, 'failed');
+      const { app } = await shopApp(h.shop);
+      const reader = (await app.request(PATH)).body!.getReader();
+      let text = '';
+      void (async () => {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) {
+            return;
+          }
+          text += new TextDecoder().decode(value);
+        }
+      })();
+      for (let second = 0; second < 30; second += 1) {
+        h.clock.now += 1_000;
+        await vi.advanceTimersByTimeAsync(1_000);
+      }
+      expect(h.verifyReads.calls).toBeGreaterThan(2);
+      expect(text).toContain('"comparing":true');
+      expect(text).not.toContain('"comparing":false');
+      h.verify.set(PAYMENT_HASH, 'open');
+      h.clock.now += 10_000;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(text).toContain('"status":"Pending","paymentStatus":"open","comparing":false');
+      await reader.cancel();
+      vi.useRealTimers();
+    });
+
+    it('follows a charge by its id', async () => {
+      const { app } = await shopApp(harness().shop);
+      const [, event] = await texts(await app.request(`/lnurlp/events/ada?charge=${QUOTE_ID}`), 2);
+      expect(event).toBe('event: gone\ndata: {}\n\n');
+    });
+
+    it.each([
+      ['nothing', ''],
+      ['two payments', `?payment=${PAYMENT_ID}&payment=${PAYMENT_ID}`],
+      ['a charge and a payment', `?payment=${PAYMENT_ID}&charge=${PAYMENT_ID}`],
+      ['no id', '?charge=x'],
+    ])('answers 400 for %s', async (_name, query) => {
+      const { app } = await shopApp(harness().shop);
+      const res = await app.request(`/lnurlp/events/ada${query}`);
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual(shopErrorBody(400, 'Name one charge or one payment'));
+    });
+
+    it('answers 404 for an unknown username and for HEAD', async () => {
+      const { app } = await shopApp(harness().shop);
+      const res = await app.request(`/lnurlp/events/missing?payment=${PAYMENT_ID}`);
+      expect(res.status).toBe(404);
+      expect(await res.json()).toEqual(shopErrorBody(404, 'Not found'));
+      expect((await app.request(PATH, { method: 'HEAD' })).status).toBe(404);
+    });
+
+    it('answers 429 over 120 requests per minute per client address', async () => {
+      const { app } = await shopApp(harness().shop);
+      const headers = { 'cf-connecting-ip': '203.0.113.96' };
+      for (let i = 0; i < 120; i += 1) {
+        expect((await app.request('/lnurlp/events/missing', { headers })).status).toBe(404);
+      }
+      expect((await app.request('/lnurlp/events/missing', { headers })).status).toBe(429);
+    });
+
+    it('answers 429 to a client that holds its share of connections, and to no other', async () => {
+      const { app } = await shopApp(harness().shop);
+      const ask = (client: string): Promise<Response> =>
+        Promise.resolve(
+          app.request(PATH, { headers: { 'cf-connecting-ip': client } }, BEHIND_PROXY),
+        );
+      const taken: Response[] = [];
+      for (let i = 0; i < SHOP_EVENTS_MAX_CONNECTIONS_PER_CLIENT; i += 1) {
+        taken.push(await ask('203.0.113.97'));
+      }
+      expect(taken.map((res) => res.status)).toEqual(taken.map(() => 200));
+      const refused = await ask('203.0.113.97');
+      expect(refused.status).toBe(429);
+      expect(await refused.json()).toEqual(shopErrorBody(429, 'Too many requests'));
+      const other = await ask('203.0.113.98');
+      expect(other.status).toBe(200);
+      await other.body!.cancel();
+      await taken[0]!.body!.cancel();
+      const again = await ask('203.0.113.97');
+      expect(again.status).toBe(200);
+      expect((await ask('203.0.113.97')).status).toBe(429);
+    });
+
+    it('answers 503 while every connection is taken, and serves again once one ended', async () => {
+      const { app } = await shopApp(harness().shop);
+      const ask = (i: number): Promise<Response> =>
+        Promise.resolve(
+          app.request(
+            PATH,
+            { headers: { 'cf-connecting-ip': `10.0.${i >> 8}.${i & 255}` } },
+            BEHIND_PROXY,
+          ),
+        );
+      const taken: Response[] = [];
+      for (let i = 0; i < SHOP_EVENTS_MAX_CONNECTIONS; i += 1) {
+        taken.push(await ask(i));
+      }
+      const refused = await ask(1);
+      expect(refused.status).toBe(503);
+      expect(parsedEvents(warn)).toContainEqual(
+        expect.objectContaining({ event: 'shop.events.unavailable' }),
+      );
+      await taken[0]!.body!.cancel();
+      expect((await ask(2)).status).toBe(200);
+    });
+
+    it('answers 503 with the shared body and logs when the account cannot be read', async () => {
+      const { app, store } = await shopApp(harness().shop);
+      vi.spyOn(store, 'getAccountByUsername').mockRejectedValue(storeError());
+      await expectStoreFailure(
+        await app.request(PATH),
+        warn,
+        'events',
+        'Lightning address service is unavailable',
+      );
     });
   });
 

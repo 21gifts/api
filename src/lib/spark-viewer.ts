@@ -33,6 +33,11 @@ export interface SparkViewerTransfer {
   totalValue: number;
   createdTime: Date | undefined;
   updatedTime: Date | undefined;
+  /**
+   * When the operator may end a transfer whose sender did not complete it. A
+   * transfer without such a time carries 1970-01-01.
+   */
+  expiryTime?: Date | undefined;
   type: number;
   sparkInvoice: string;
   senders: Array<{ id: string; identityPublicKey: Uint8Array }>;
@@ -72,6 +77,15 @@ export interface SparkViewerTokenOwnerResolution {
   next(): Promise<SparkViewerTokenOwnerPage>;
 }
 
+/** One event of {@link SparkViewer.watchTransfers}. */
+export type SparkViewerEvent =
+  /** The stream is open: every transfer that becomes final from now on is told. */
+  | { kind: 'connected' }
+  /** Sign of life of an open stream; the operators send one every 5 s. */
+  | { kind: 'heartbeat' }
+  /** An incoming transfer became final (its sender cannot take it back). */
+  | { kind: 'transfer'; transferId: string };
+
 /** Read-only operator access used by the wallet transfer worker. */
 export interface SparkViewer {
   transfers(input: {
@@ -93,6 +107,22 @@ export interface SparkViewer {
     ownerResolution?: SparkViewerTokenOwnerResolution;
   }>;
   balance(sparkAddress: string): Promise<number>;
+  /**
+   * Hear of the incoming transfers of a wallet from the operator's event
+   * stream. The operator lets a viewer the wallet granted subscribe
+   * (`HasReadAccessToWallet` in its `SubscribeToEvents`), repeats no missed
+   * event, and tells only the sender of a returned transfer.
+   *
+   * @param input - Wallet key, the signal that ends the stream, and the
+   *   listener.
+   * @returns Resolves when the operator ends the stream; rejects when it
+   *   refuses or breaks it.
+   */
+  watchTransfers?(input: {
+    walletPubkey: string;
+    signal: AbortSignal;
+    onEvent: (event: SparkViewerEvent) => void;
+  }): Promise<void>;
 }
 
 /** A retired viewer KEK rotation kept, and when it was retired. */
@@ -281,6 +311,38 @@ type SdkViewer = {
   }): Promise<SdkTransferPage>;
   getTokenTransactions(input: QueryTokenTransactionsParams): Promise<SdkTokenPage>;
   getOwnedBalance(sparkAddress: string): Promise<unknown>;
+  // Protected members of `SparkReadonlyClient`: its own `subscribeToEvents`
+  // names only the key of its signer, not a wallet that granted it access.
+  config: { getCoordinatorAddress(): string };
+  connectionManager: {
+    createSparkStreamClient(address: string): Promise<{
+      subscribe_to_events(
+        input: { identityPublicKey: Uint8Array },
+        options: { signal: AbortSignal },
+      ): AsyncIterable<{ event?: SdkEvent | undefined }>;
+    }>;
+    /** Names the channel an address is reached over; the SDK shares channels by this name. */
+    makeChannelKey(address: string, stream?: boolean): string;
+  };
+};
+
+/**
+ * Event streams one connection carries. A server should allow at least 100 on
+ * one HTTP/2 connection (RFC 9113, 6.5.2); the next ones get a connection of
+ * their own, so the number of wallets followed at once has no limit here.
+ */
+const STREAMS_PER_CONNECTION = 50;
+
+/** One connection to the coordinator and the event streams it carries. */
+interface StreamConnection {
+  sdk: Promise<SdkViewer>;
+  streams: number;
+}
+
+/** `SubscribeToEventsResponse.event` of the SDK, as far as it is read. */
+type SdkEvent = {
+  $case: string;
+  receiverTransfer?: { transfer?: { id: string } | undefined };
 };
 
 function participantOf(value: unknown): { id: string; identityPublicKey: Uint8Array } | null {
@@ -336,6 +398,7 @@ function transferOf(value: unknown): SparkViewerTransfer | null {
   }
   const createdTime = row['createdTime'];
   const updatedTime = row['updatedTime'];
+  const expiryTime = row['expiryTime'];
   return {
     id: row['id'],
     senderIdentityPublicKey:
@@ -350,6 +413,7 @@ function transferOf(value: unknown): SparkViewerTransfer | null {
     totalValue: row['totalValue'],
     createdTime: createdTime instanceof Date ? new Date(createdTime.getTime()) : undefined,
     updatedTime: updatedTime instanceof Date ? new Date(updatedTime.getTime()) : undefined,
+    expiryTime: expiryTime instanceof Date ? new Date(expiryTime.getTime()) : undefined,
     type: row['type'],
     sparkInvoice: typeof row['sparkInvoice'] === 'string' ? row['sparkInvoice'] : '',
     senders: Array.isArray(row['senders'])
@@ -807,11 +871,42 @@ function balanceSats(value: unknown): number {
   return amount;
 }
 
+/**
+ * The SDK shares one channel per address in the whole process, so a further
+ * client alone would use the same connection. A client whose channels carry
+ * another name opens its own.
+ */
+async function clientOnOwnConnection(mnemonic: string, name: number): Promise<SdkViewer> {
+  const sdk = (await SparkReadonlyClient.createWithViewerKey(
+    SPARK_MAINNET,
+    mnemonic,
+  )) as unknown as SdkViewer;
+  const manager = sdk.connectionManager;
+  const channelKey = manager.makeChannelKey.bind(manager);
+  manager.makeChannelKey = (address, stream) => `${channelKey(address, stream)}|${String(name)}`;
+  return sdk;
+}
+
 async function viewerFromMnemonic(mnemonic: string): Promise<SparkViewer> {
   const sdk = (await SparkReadonlyClient.createWithViewerKey(
     SPARK_MAINNET,
     mnemonic,
   )) as unknown as SdkViewer;
+  const connections: StreamConnection[] = [{ sdk: Promise.resolve(sdk), streams: 0 }];
+  let named = 0;
+  /** A connection with room for one more stream. */
+  const connectionWithRoom = (): StreamConnection => {
+    const known = connections.find((connection) => connection.streams < STREAMS_PER_CONNECTION);
+    if (known !== undefined) {
+      return known;
+    }
+    named += 1;
+    const opened = { sdk: clientOnOwnConnection(mnemonic, named), streams: 0 };
+    connections.push(opened);
+    // A connection that could not be made takes no further stream.
+    opened.sdk.catch(() => connections.splice(connections.indexOf(opened), 1));
+    return opened;
+  };
   const ownerResolutions = new Map<string, CachedTokenOwnerResolution>();
   const waitingOwnerResolutions = new Set<string>();
   return {
@@ -932,6 +1027,30 @@ async function viewerFromMnemonic(mnemonic: string): Promise<SparkViewer> {
     },
     async balance(sparkAddress) {
       return balanceSats(await sdk.getOwnedBalance(sparkAddress));
+    },
+    async watchTransfers({ walletPubkey, signal, onEvent }) {
+      const connection = connectionWithRoom();
+      connection.streams += 1;
+      try {
+        const { connectionManager, config } = await connection.sdk;
+        const client = await connectionManager.createSparkStreamClient(
+          config.getCoordinatorAddress(),
+        );
+        const identityPublicKey = new Uint8Array(Buffer.from(walletPubkey, 'hex'));
+        for await (const { event } of client.subscribe_to_events(
+          { identityPublicKey },
+          { signal },
+        )) {
+          const transferId = event?.receiverTransfer?.transfer?.id;
+          if (event?.$case === 'connected' || event?.$case === 'heartbeat') {
+            onEvent({ kind: event.$case });
+          } else if (event?.$case === 'receiverTransfer' && transferId !== undefined) {
+            onEvent({ kind: 'transfer', transferId });
+          }
+        }
+      } finally {
+        connection.streams -= 1;
+      }
     },
   };
 }

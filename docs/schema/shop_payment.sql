@@ -137,3 +137,69 @@ CREATE TABLE IF NOT EXISTS shop_proof_lookup (
 );
 CREATE INDEX IF NOT EXISTS shop_proof_lookup_due_idx
   ON shop_proof_lookup (next_try_at) WHERE done_at IS NULL;
+
+-- OpenCryptoPay v2: the BOLT11's metadata and wallet, the secret that
+-- signs its scan quotes, and how it was paid. Issued details are shop_quote rows
+-- with version 2; scan_id is the second part of the scan quote they belong to.
+ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS metadata text;
+ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS wallet_pubkey text;
+ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS v2_quote_key uuid;
+ALTER TABLE shop_payment ADD COLUMN IF NOT EXISTS paid_by text
+  CHECK (paid_by IN ('lightning', 'spark'));
+CREATE INDEX IF NOT EXISTS shop_payment_settle_due_idx
+  ON shop_payment (next_settle_at) WHERE next_settle_at IS NOT NULL AND closed_at IS NULL;
+ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS version smallint NOT NULL DEFAULT 1
+  CHECK (version IN (1, 2));
+ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS method text;
+ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS asset text;
+ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS closed_at timestamptz;
+ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS scan_id uuid;
+CREATE UNIQUE INDEX IF NOT EXISTS shop_quote_details_idx
+  ON shop_quote (payment_id, scan_id, method, asset) WHERE version = 2 AND closed_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS shop_spark_proof (
+  id           uuid PRIMARY KEY,
+  payment_id   uuid NOT NULL REFERENCES shop_payment (id),
+  quote_id     uuid NOT NULL REFERENCES shop_quote (id),
+  transfer_id  text NOT NULL,
+  status       text NOT NULL CHECK (status IN ('reported', 'settling', 'accepted', 'rejected')),
+  reason       text CHECK (reason IN ('returned', 'mismatch', 'amount', 'time', 'used',
+               'double')),
+  next_try_at  timestamptz,
+  give_up_at   timestamptz NOT NULL,
+  resolved_at  timestamptz,
+  created_at   timestamptz NOT NULL,
+  CHECK ((status = 'rejected') = (reason IS NOT NULL)),
+  CHECK ((status IN ('accepted', 'rejected')) = (resolved_at IS NOT NULL)),
+  UNIQUE (quote_id, transfer_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS shop_spark_proof_transfer_idx
+  ON shop_spark_proof (transfer_id)
+  WHERE status IN ('settling', 'accepted') OR reason = 'double';
+CREATE INDEX IF NOT EXISTS shop_spark_proof_payment_idx
+  ON shop_spark_proof (payment_id, created_at);
+CREATE INDEX IF NOT EXISTS shop_spark_proof_due_idx
+  ON shop_spark_proof (next_try_at) WHERE next_try_at IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS shop_second_receipt (
+  id           uuid PRIMARY KEY,
+  payment_id   uuid NOT NULL REFERENCES shop_payment (id),
+  kind         text NOT NULL CHECK (kind IN ('lightning', 'spark')),
+  ref          text NOT NULL,
+  amount_sats  bigint NOT NULL CHECK (amount_sats > 0),
+  created_at   timestamptz NOT NULL,
+  UNIQUE (payment_id, kind, ref)
+);
+
+-- The client that reported a Spark transfer (a keyed hash, for the limit per
+-- client), and the lookup of every report of one transfer.
+ALTER TABLE shop_spark_proof ADD COLUMN IF NOT EXISTS client_ref text;
+CREATE INDEX IF NOT EXISTS shop_spark_proof_transfer_lookup_idx
+  ON shop_spark_proof (transfer_id);
+
+-- The client that got the details, as the same keyed hash.
+ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS client_ref text;
+
+-- When the signed bytes of a transaction arrived in time; a reported hash
+-- alone leaves it null.
+ALTER TABLE shop_proof_lookup ADD COLUMN IF NOT EXISTS hex_received_at timestamptz;

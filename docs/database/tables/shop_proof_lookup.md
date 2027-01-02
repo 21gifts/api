@@ -6,18 +6,19 @@ Source: [src/lib/shop-payment-store.ts](../../../src/lib/shop-payment-store.ts)
 
 ## Columns
 
-| Column        | Kind               | Database type              | Nullable | Default | References                         |
-| ------------- | ------------------ | -------------------------- | -------- | ------- | ---------------------------------- |
-| `id`          | UUID (primary key) | `uuid`                     | No       | –       | –                                  |
-| `quote_id`    | UUID (foreign key) | `uuid`                     | No       | –       | [`shop_quote`.`id`](shop_quote.md) |
-| `method`      | Free text          | `text`                     | No       | –       | –                                  |
-| `asset`       | Free text          | `text`                     | Yes      | –       | –                                  |
-| `chain_id`    | Integer            | `integer`                  | No       | –       | –                                  |
-| `hash`        | Free text          | `text`                     | No       | –       | –                                  |
-| `next_try_at` | Date/time          | `timestamp with time zone` | No       | –       | –                                  |
-| `tries`       | Integer            | `integer`                  | No       | `0`     | –                                  |
-| `done_at`     | Date/time          | `timestamp with time zone` | Yes      | –       | –                                  |
-| `created_at`  | Date/time          | `timestamp with time zone` | No       | –       | –                                  |
+| Column            | Kind               | Database type              | Nullable | Default | References                         |
+| ----------------- | ------------------ | -------------------------- | -------- | ------- | ---------------------------------- |
+| `id`              | UUID (primary key) | `uuid`                     | No       | –       | –                                  |
+| `quote_id`        | UUID (foreign key) | `uuid`                     | No       | –       | [`shop_quote`.`id`](shop_quote.md) |
+| `method`          | Free text          | `text`                     | No       | –       | –                                  |
+| `asset`           | Free text          | `text`                     | Yes      | –       | –                                  |
+| `chain_id`        | Integer            | `integer`                  | No       | –       | –                                  |
+| `hash`            | Free text          | `text`                     | No       | –       | –                                  |
+| `next_try_at`     | Date/time          | `timestamp with time zone` | No       | –       | –                                  |
+| `tries`           | Integer            | `integer`                  | No       | `0`     | –                                  |
+| `done_at`         | Date/time          | `timestamp with time zone` | Yes      | –       | –                                  |
+| `created_at`      | Date/time          | `timestamp with time zone` | No       | –       | –                                  |
+| `hex_received_at` | Date/time          | `timestamp with time zone` | Yes      | –       | –                                  |
 
 ## Indexes
 

@@ -29,6 +29,7 @@ import { errorLogFields, logEvent } from '@/lib/log';
 import type { GiftActionDeps } from '@/routes/invoices';
 import { settleProvenGift } from '@/routes/invoices';
 import { SPARK_QUERY_LIMIT, querySparkInvoices } from '@/lib/spark-operator';
+import { holdSparkTransfer, type SparkTransferClaims } from '@/lib/spark-transfer-claim';
 import { SPARK_WORKER_INTERVAL_MS } from '@/lib/spark-worker';
 
 /** Collaborators for {@link runFondPaidTick}. */
@@ -39,6 +40,8 @@ export interface FondPaidWorkerDeps {
   lnurlServer: LnurlServerConfig;
   /** Spark coordinator base URL; omitted when free in-app payments are off. */
   operatorUrl?: string;
+  /** Claims on Spark transfers: a transfer that paid a shop payment settles no payout. */
+  transferClaims: SparkTransferClaims;
   /** Fetch for the coordinator and the LNURL server (fake in tests). */
   fetchImpl: FetchFn;
   /** Clock in epoch milliseconds. */
@@ -217,8 +220,8 @@ async function settleConfirmed(deps: FondPaidWorkerDeps, row: FondPayoutRow): Pr
  *
  * Batches of {@link SPARK_QUERY_LIMIT}; a failed batch logs
  * `fond.paid.spark_query_failed` and the next batch still runs. Only
- * `finalized` confirms a payout. The id is removed from `open` before
- * settlement, so the LUD-21 pass does not try the same row again.
+ * `finalized` confirms a payout, and only with the claim on its transfer. The
+ * id is removed from `open` before settlement, so the LUD-21 pass does not try the same row again.
  *
  * @param deps - Worker collaborators.
  * @param operatorUrl - Spark coordinator base URL.
@@ -256,9 +259,46 @@ async function pollSpark(
       if (state.status !== 'finalized' || row === undefined || !open.has(row.id)) {
         continue;
       }
-      open.delete(row.id);
-      await settleConfirmed(deps, row);
+      // A row whose transfer belongs to another debt stays open for its BOLT11.
+      if (await holdPayoutTransfer(deps, row, state.transferId)) {
+        open.delete(row.id);
+        await settleConfirmed(deps, row);
+      }
     }
+  }
+}
+
+/**
+ * Claim the transfer that paid the Spark invoice of a payout, before the
+ * payout is settled. The settlement is more than one transaction and can be
+ * repeated; the claim is committed first and belongs to the row, so a repeated
+ * settlement owns it already. A taken transfer is recorded once
+ * (`holdSparkTransfer`).
+ *
+ * @param deps - Worker collaborators.
+ * @param row - Confirmed row.
+ * @param transferId - Paying transfer id, or `null`.
+ * @returns `true` when the row may be settled.
+ */
+async function holdPayoutTransfer(
+  deps: FondPaidWorkerDeps,
+  row: FondPayoutRow,
+  transferId: string | null,
+): Promise<boolean> {
+  try {
+    return await holdSparkTransfer(deps.transferClaims, {
+      debt: 'fond_payout',
+      debtRef: row.id,
+      transferId,
+      receiverPubkey: null,
+      // A stored Spark invoice has whole sats; the amount is stored with it.
+      amountSats: Math.max(1, Math.floor((row.amountMsat ?? 0) / 1000)),
+      sinceMs: row.createdAt.getTime(),
+      nowMs: deps.now(),
+    });
+  } catch {
+    logEvent('fond.proof.failed', { id: row.id });
+    return false;
   }
 }
 

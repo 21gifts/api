@@ -10,16 +10,28 @@ const sdk = vi.hoisted(() => {
   const getTransfers = vi.fn();
   const getTokenTransactions = vi.fn();
   const getOwnedBalance = vi.fn();
+  const createSparkStreamClient = vi.fn();
   return {
     publicBytes,
     getTransfers,
     getTokenTransactions,
     getOwnedBalance,
-    createWithViewerKey: vi.fn(async () => ({
-      getTransfers,
-      getTokenTransactions,
-      getOwnedBalance,
-    })),
+    createSparkStreamClient,
+    createWithViewerKey: vi.fn(async () => {
+      // As in the SDK: a stream goes over the channel its key names.
+      const connectionManager = {
+        makeChannelKey: (address: string, stream?: boolean) => `${address}|${String(stream)}`,
+        createSparkStreamClient: (address: string): unknown =>
+          createSparkStreamClient(address, connectionManager.makeChannelKey(address, true)),
+      };
+      return {
+        getTransfers,
+        getTokenTransactions,
+        getOwnedBalance,
+        config: { getCoordinatorAddress: () => 'https://operator.test' },
+        connectionManager,
+      };
+    }),
     deriveViewerIdentityPublicKey: vi.fn<() => Promise<unknown>>(async () => publicBytes),
   };
 });
@@ -28,6 +40,7 @@ const {
   getTransfers,
   getTokenTransactions,
   getOwnedBalance,
+  createSparkStreamClient,
   createWithViewerKey,
   deriveViewerIdentityPublicKey,
 } = sdk;
@@ -1058,6 +1071,85 @@ describe('ensureSparkViewer', () => {
     await expect(ensureSparkViewer(sql, KEK)).rejects.toThrow('custody');
   });
 
+  it('subscribes to the events of the wallet, not of its own key', async () => {
+    const subscribe = vi.fn(async function* () {
+      yield { event: { $case: 'connected', connected: {} } };
+      yield { event: { $case: 'heartbeat', heartbeat: {} } };
+      yield { event: undefined };
+      yield { event: { $case: 'senderTransfer', senderTransfer: { transfer: { id: 'sent' } } } };
+      yield { event: { $case: 'receiverTransfer', receiverTransfer: {} } };
+      yield { event: { $case: 'receiverTransfer', receiverTransfer: { transfer: { id: 'in' } } } };
+    });
+    createSparkStreamClient.mockResolvedValueOnce({ subscribe_to_events: subscribe });
+    const { viewer } = await ensureSparkViewer(undefined, undefined);
+    const walletPubkey = `03${'08'.repeat(32)}`;
+    const { signal } = new AbortController();
+    const onEvent = vi.fn();
+    await viewer.watchTransfers!({ walletPubkey, signal, onEvent });
+    expect(createSparkStreamClient).toHaveBeenCalledWith(
+      'https://operator.test',
+      'https://operator.test|true',
+    );
+    expect(subscribe).toHaveBeenCalledWith(
+      { identityPublicKey: new Uint8Array([3, ...Array<number>(32).fill(8)]) },
+      { signal },
+    );
+    expect(onEvent.mock.calls).toEqual([
+      [{ kind: 'connected' }],
+      [{ kind: 'heartbeat' }],
+      [{ kind: 'transfer', transferId: 'in' }],
+    ]);
+    createSparkStreamClient.mockRejectedValueOnce(new Error('refused'));
+    await expect(viewer.watchTransfers!({ walletPubkey, signal, onEvent })).rejects.toThrow(
+      'refused',
+    );
+  });
+
+  it('opens one more connection for every fifty streams that are open at once', async () => {
+    createSparkStreamClient.mockReset();
+    const ends: (() => void)[] = [];
+    createSparkStreamClient.mockImplementation(async () => ({
+      // eslint-disable-next-line require-yield -- an open stream without an event
+      async *subscribe_to_events() {
+        await new Promise<void>((resolve) => {
+          ends.push(resolve);
+        });
+      },
+    }));
+    const { viewer } = await ensureSparkViewer(undefined, undefined);
+    const { signal } = new AbortController();
+    const watch = (): Promise<void> =>
+      viewer.watchTransfers!({
+        walletPubkey: `03${'08'.repeat(32)}`,
+        signal,
+        onEvent: () => undefined,
+      });
+    const channels = (): unknown[] => createSparkStreamClient.mock.calls.map((call) => call[1]);
+    const open = Array.from({ length: 50 }, watch);
+    await vi.waitFor(() => expect(ends).toHaveLength(50));
+    expect(new Set(channels())).toEqual(new Set(['https://operator.test|true']));
+
+    // A connection that cannot be made takes no stream with it but its own.
+    createWithViewerKey.mockRejectedValueOnce(new Error('no connection'));
+    await expect(watch()).rejects.toThrow('no connection');
+    open.push(...Array.from({ length: 51 }, watch));
+    await vi.waitFor(() => expect(ends).toHaveLength(101));
+    expect(channels().slice(50, 100)).toEqual(
+      Array<string>(50).fill('https://operator.test|true|2'),
+    );
+    expect(channels()[100]).toBe('https://operator.test|true|3');
+
+    // A place that is free again is used before another connection is opened.
+    ends[0]!();
+    await open[0];
+    open.push(watch());
+    await vi.waitFor(() => expect(ends).toHaveLength(102));
+    expect(channels()[101]).toBe('https://operator.test|true');
+    ends.forEach((end) => end());
+    await Promise.all(open);
+    createSparkStreamClient.mockReset();
+  });
+
   it('rejects an invalid balance from the SDK', async () => {
     const opened = await ensureSparkViewer(undefined, undefined);
     for (const invalid of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, '1', {}, null]) {
@@ -1129,6 +1221,7 @@ describe('Spark viewer SDK value mapping', () => {
     const receiverKey = new Uint8Array([3, 4]);
     const createdTime = new Date('2025-01-02T03:04:05.000Z');
     const updatedTime = new Date('2025-01-02T04:05:06.000Z');
+    const expiryTime = new Date('2025-01-02T05:06:07.000Z');
 
     getTransfers.mockResolvedValueOnce({
       transfers: [
@@ -1138,6 +1231,7 @@ describe('Spark viewer SDK value mapping', () => {
           receiverIdentityPublicKey: receiverKey,
           createdTime,
           updatedTime,
+          expiryTime,
           sparkInvoice: 'spark:invoice',
           senders: [{ id: 'sender', identityPublicKey: senderKey }],
           receivers: [
@@ -1173,6 +1267,7 @@ describe('Spark viewer SDK value mapping', () => {
       receiverIdentityPublicKey: receiverKey,
       createdTime,
       updatedTime,
+      expiryTime,
       sparkInvoice: 'spark:invoice',
       senders: [{ id: 'sender', identityPublicKey: senderKey }],
       receivers: [{ id: 'receiver', identityPublicKey: receiverKey, status: 1 }],

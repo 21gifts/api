@@ -12,6 +12,7 @@ function mount(
   push: InMemoryPushStore,
   unreadCount = async (): Promise<number> => 0,
   readWallet?: (walletPubkey: string) => void,
+  settleShopPayment?: (paymentHash: string) => Promise<unknown>,
 ): Hono {
   return new Hono().route(
     '/webhooks',
@@ -29,6 +30,7 @@ function mount(
       inboxUnreadCount: async () => 0,
       now: () => 1_700_000_000_000,
       ...(readWallet === undefined ? {} : { readWallet }),
+      ...(settleShopPayment === undefined ? {} : { settleShopPayment }),
     }),
   );
 }
@@ -111,6 +113,29 @@ describe('POST /webhooks/lnurl', () => {
     expect(res.status).toBe(503);
     expect(await res.json()).toEqual({ error: 'Notifications are unavailable' });
     expect(await push.listAllOutbox(10)).toEqual([]);
+  });
+});
+
+describe('POST /webhooks/lnurl shop payment', () => {
+  it('settles the shop payment of a signed, usable notice only', async () => {
+    const settle = vi.fn(async () => true);
+    const app = mount(new InMemoryPushStore(), undefined, undefined, settle);
+    expect((await post(app, PAYMENT)).status).toBe(401);
+    expect(settle).not.toHaveBeenCalled();
+    expect((await post(app, PAYMENT, sign(PAYMENT))).status).toBe(200);
+    expect(settle.mock.calls).toEqual([['ab'.repeat(32)]]);
+  });
+
+  it('answers 503 before any push when the settlement fails, so the notice is sent again', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const push = await subscribedStore();
+    const settle = vi.fn(async () => {
+      throw new Error('down');
+    });
+    const res = await post(mount(push, undefined, undefined, settle), PAYMENT, sign(PAYMENT));
+    expect(res.status).toBe(503);
+    expect(await push.listAllOutbox(10)).toEqual([]);
+    warn.mockRestore();
   });
 });
 

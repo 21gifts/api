@@ -24,6 +24,8 @@ export interface LnurlpMetadata {
   allowsNostr?: boolean;
   /** NIP-57: pubkey that signs kind:9735 receipts. */
   nostrPubkey?: string;
+  /** The LUD-06 `metadata` string as served, when the answer has one. */
+  metadataText?: string;
 }
 
 /** Successful metadata resolve, or a collapsed failure reason. */
@@ -117,6 +119,10 @@ async function loadLnurlpJson(args: {
   }
   if (parsed.data.nostrPubkey !== undefined) {
     metadata.nostrPubkey = parsed.data.nostrPubkey;
+  }
+  const text = (body as Record<string, unknown>)['metadata'];
+  if (typeof text === 'string') {
+    metadata.metadataText = text;
   }
   return { ok: true, body: body as Record<string, unknown>, metadata };
 }

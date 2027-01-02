@@ -17,6 +17,7 @@ import { readCappedText } from '@/lib/capped-body';
 import { decodeBolt11 } from '@/lib/bolt11';
 import { clientRateLimitKey, type TrustedProxies } from '@/lib/client-address';
 import type { LnurlServerConfig } from '@/lib/config';
+import { EVENT_STREAM_HEADERS } from '@/lib/fond-payment-feed';
 import { IpRateLimiter } from '@/lib/ip-rate-limit';
 import { errorLogFields, logEvent } from '@/lib/log';
 import type { FetchFn } from '@/lib/lnurlp';
@@ -37,7 +38,22 @@ import {
   verifyLnurlDerSignature,
 } from '@/lib/recovery-signature';
 import { shopError, shopResponse, type ShopPayments } from '@/lib/shop-payment';
+import {
+  SHOP_EVENTS_MAX_CONNECTIONS,
+  SHOP_EVENTS_MAX_CONNECTIONS_PER_CLIENT,
+  shopPaymentEventStream,
+  type ShopEventSubject,
+} from '@/lib/shop-payment-events';
+import {
+  SHOP_V2_RETRY_SECONDS,
+  ShopPaymentsV2,
+  isShopV2,
+  shopV2Error,
+} from '@/lib/shop-payment-v2';
 import { handleShopProof } from '@/lib/shop-proof';
+import { SHOP_V2_PROOF_RETRY_SECONDS, handleShopProofV2 } from '@/lib/shop-proof-v2';
+import { NO_SHOP_SPARK } from '@/lib/shop-spark';
+import { claimedSparkDebts } from '@/lib/shop-spark-debts';
 import { normalizeSparkPubkey } from '@/lib/spark-pubkey';
 import { normalizeUsername } from '@/lib/username';
 import { normalizeUuid } from '@/lib/uuid';
@@ -58,6 +74,8 @@ export interface LnurlServerRouteDeps {
   posStore: PosStore;
   /** Shop payments in USDT and USDC (callback, proof, and wait routes); omitted → not mounted. */
   shopPayments?: ShopPayments;
+  /** OpenCryptoPay v2 over `shopPayments` (default: one that reads no Spark wallet). */
+  shopPaymentsV2?: ShopPaymentsV2;
   /** Hold limit of `GET /lnurlp/wait/:payment` (default {@link WAIT_SATS_TIMEOUT_MS}). */
   waitTimeoutMs?: number;
 }
@@ -109,7 +127,7 @@ interface TransferClaim {
 }
 
 /** Shop route name for diagnostic logs (never a path or query). */
-type ShopRouteName = 'callback' | 'proof' | 'wait';
+type ShopRouteName = 'callback' | 'proof' | 'wait' | 'status' | 'events';
 
 /**
  * Log a store or service failure on a shop route and answer it with the
@@ -379,8 +397,25 @@ async function shopAccount(
 }
 
 /**
+ * What `GET /lnurlp/events/:username` follows: exactly one of `charge` and
+ * `payment`, once, with a UUID.
+ *
+ * @param query - All values per key.
+ * @returns The subject with its id in lowercase, or `null`.
+ */
+function eventSubject(query: Record<string, string[]>): ShopEventSubject | null {
+  const named = (['charge', 'payment'] as const).flatMap((kind) =>
+    (query[kind] ?? []).map((raw) => ({ kind, id: normalizeUuid(raw) })),
+  );
+  const [subject] = named;
+  return subject === undefined || named.length > 1 || subject.id === null
+    ? null
+    : { kind: subject.kind, id: subject.id };
+}
+
+/**
  * Build the forwarded LNURL route group, plus the shop payment callback,
- * proof, and wait routes when {@link LnurlServerRouteDeps.shopPayments} is set.
+ * proof, status, wait, and event routes when {@link LnurlServerRouteDeps.shopPayments} is set.
  *
  * The address transfer forwards a claim only for a pending social recovery it
  * admits (`markRecoveryForwarded`) and commits that recovery on the upstream
@@ -401,6 +436,10 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
   const callbackLimiter = new IpRateLimiter(120);
   const proofLimiter = new IpRateLimiter(120);
   const waitLimiter = new IpRateLimiter(120);
+  const eventsLimiter = new IpRateLimiter(120);
+  let openEvents = 0;
+  /** The open event connections of each client that has one. */
+  const eventClients = new Map<string | null, { open: number }>();
 
   const app = new Hono()
     .post('/lnurlpay/:pubkey', async (c) => {
@@ -689,6 +728,7 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
   if (shop === undefined) {
     return app;
   }
+  const v2 = deps.shopPaymentsV2 ?? new ShopPaymentsV2(shop, NO_SHOP_SPARK, claimedSparkDebts);
   // Registered after `/lnurlp/:username/invoice`, which keeps the literal
   // segment `invoice` (`/lnurlp/cb/invoice` stays the forward of user `cb`).
   return app
@@ -696,14 +736,20 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
       if (c.req.method !== 'GET') {
         return c.notFound();
       }
+      const isV2 = isShopV2(c.req.queries());
       try {
         const clientKey = clientRateLimitKey(c, deps.trustedProxies);
         if (!callbackLimiter.allow(clientKey, deps.now())) {
-          return shopError(503, 'Too many requests');
+          return isV2
+            ? shopV2Error('RATE_LIMITED', { retryAfter: SHOP_V2_RETRY_SECONDS })
+            : shopError(503, 'Too many requests');
         }
         const found = await shopAccount(deps, c.req.param('username'));
         if (found === null) {
-          return shopError(404, 'Not found');
+          return isV2 ? shopV2Error('UNKNOWN_LINK') : shopError(404, 'Not found');
+        }
+        if (isV2) {
+          return await v2.callback(found.account, found.username, c.req.queries(), clientKey);
         }
         return await shop.callback(found.account, found.username, {
           amount: c.req.query('amount') ?? null,
@@ -713,7 +759,8 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
           repeated: repeatedKey(c.req.queries(), ['quote', 'method', 'asset', 'amount']),
         });
       } catch (error) {
-        return shopRouteFailed('callback', error, UNAVAILABLE.error);
+        const failed = shopRouteFailed('callback', error, UNAVAILABLE.error);
+        return isV2 ? shopV2Error('INTERNAL_ERROR') : failed;
       }
     })
     .get('/lnurlp/tx/:username', async (c) => {
@@ -725,14 +772,28 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
         const overLimit = !proofLimiter.allow(clientKey, deps.now());
         const found = await shopAccount(deps, c.req.param('username'));
         if (found === null) {
-          return overLimit ? shopError(503, 'Too many requests') : shopError(404, 'Quote expired');
+          return overLimit
+            ? shopV2Error('RATE_LIMITED', { retryAfter: SHOP_V2_RETRY_SECONDS })
+            : shopV2Error('UNKNOWN_LINK');
+        }
+        // The version is the quote's: null leaves a v1 quote to v1.
+        const answer = await handleShopProofV2(
+          v2,
+          found.account,
+          c.req.queries(),
+          overLimit,
+          clientKey,
+        );
+        if (answer !== null) {
+          return answer;
         }
         return await handleShopProof(
           shop,
           found.account,
           found.username,
           {
-            quote: c.req.query('quote') ?? null,
+            // The v1 quote that made the answer null.
+            quote: c.req.query('quote')!,
             method: c.req.query('method') ?? null,
             asset: c.req.query('asset') ?? null,
             tx: c.req.query('tx') ?? null,
@@ -742,8 +803,25 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
           overLimit,
         );
       } catch (error) {
-        // A 5xx, so the wallet repeats the proof, as it does after any 5xx.
-        return shopRouteFailed('proof', error, 'Payment is being confirmed');
+        // A 5xx, so the wallet repeats the proof, as it does after any 5xx. The
+        // v2 body holds every v1 field: the failed store cannot tell the version.
+        shopRouteFailed('proof', error, 'Payment is being confirmed');
+        return shopV2Error('PROOF_PENDING', { retryAfter: SHOP_V2_PROOF_RETRY_SECONDS });
+      }
+    })
+    .get('/lnurlp/status/:payment', async (c) => {
+      if (c.req.method !== 'GET') {
+        return c.notFound();
+      }
+      try {
+        const clientKey = clientRateLimitKey(c, deps.trustedProxies);
+        if (!waitLimiter.allow(clientKey, deps.now())) {
+          return shopV2Error('RATE_LIMITED', { retryAfter: SHOP_V2_RETRY_SECONDS });
+        }
+        return await v2.status(c.req.param('payment'), c.req.queries());
+      } catch (error) {
+        shopRouteFailed('status', error, UNAVAILABLE.error);
+        return shopV2Error('INTERNAL_ERROR');
       }
     })
     .get('/lnurlp/wait/:payment', async (c) => {
@@ -767,6 +845,55 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
         return body === null ? shopError(404, 'Not found') : shopResponse(body, 200);
       } catch (error) {
         return shopRouteFailed('wait', error, UNAVAILABLE.error);
+      }
+    })
+    .get('/lnurlp/events/:username', async (c) => {
+      if (c.req.method !== 'GET') {
+        return c.notFound();
+      }
+      try {
+        const clientKey = clientRateLimitKey(c, deps.trustedProxies);
+        if (!eventsLimiter.allow(clientKey, deps.now())) {
+          return shopError(429, 'Too many requests');
+        }
+        const found = await shopAccount(deps, c.req.param('username'));
+        if (found === null) {
+          return shopError(404, 'Not found');
+        }
+        const subject = eventSubject(c.req.queries());
+        if (subject === null) {
+          return shopError(400, 'Name one charge or one payment');
+        }
+        const client = eventClients.get(clientKey) ?? { open: 0 };
+        if (client.open >= SHOP_EVENTS_MAX_CONNECTIONS_PER_CLIENT) {
+          return shopError(429, 'Too many requests');
+        }
+        if (openEvents >= SHOP_EVENTS_MAX_CONNECTIONS) {
+          logEvent('shop.events.unavailable');
+          return shopError(503, UNAVAILABLE.error);
+        }
+        openEvents += 1;
+        client.open += 1;
+        eventClients.set(clientKey, client);
+        const stream = shopPaymentEventStream(
+          {
+            store: shop.store,
+            compare: (paymentId, left) => v2.confirmSources(paymentId, left),
+            now: deps.now,
+          },
+          found.account.id,
+          subject,
+          () => {
+            openEvents -= 1;
+            client.open -= 1;
+            if (client.open === 0) {
+              eventClients.delete(clientKey);
+            }
+          },
+        );
+        return c.body(stream, 200, EVENT_STREAM_HEADERS);
+      } catch (error) {
+        return shopRouteFailed('events', error, UNAVAILABLE.error);
       }
     });
 }

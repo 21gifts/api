@@ -276,6 +276,11 @@ export interface ShopPaymentConfig {
   orchestraApiKey: string;
   /** JSON-RPC URL per EVM chain id (`SHOP_EVM_RPC`). Never logged. */
   evmRpc: ReadonlyMap<number, string>;
+  /**
+   * WebSocket URL of a chain's events (`SHOP_EVM_WS`) where it is not the
+   * JSON-RPC URL with `wss:`. Never logged.
+   */
+  evmWs?: ReadonlyMap<number, string>;
   /** Refund address sent on every quote (`SHOP_REFUND_ADDRESS`), lowercase `0x` + 40 hex. */
   refundAddress: string;
 }
@@ -300,14 +305,18 @@ function parseHttpsUrl(value: string): URL | null {
 }
 
 /**
- * Parse `SHOP_EVM_RPC`: a JSON object from decimal chain id (no sign, no
- * leading zero) to an absolute `https` URL.
+ * Parse `SHOP_EVM_RPC` or `SHOP_EVM_WS`: a JSON object from decimal chain id
+ * (no sign, no leading zero) to an absolute URL of one scheme.
  *
  * @param raw - Raw env value.
+ * @param scheme - `https` or `wss`.
  * @returns The endpoints by chain id, or `null` when the value is missing,
  *   blank, not such an object, or has no entry.
  */
-function parseEvmRpc(raw: string | undefined): ReadonlyMap<number, string> | null {
+function parseEvmEndpoints(
+  raw: string | undefined,
+  scheme: 'https' | 'wss',
+): ReadonlyMap<number, string> | null {
   if (raw === undefined || raw.trim() === '') {
     return null;
   }
@@ -326,7 +335,11 @@ function parseEvmRpc(raw: string | undefined): ReadonlyMap<number, string> | nul
     if (!/^[1-9][0-9]*$/.test(key) || !Number.isSafeInteger(chainId)) {
       return null;
     }
-    if (typeof value !== 'string' || parseHttpsUrl(value.trim()) === null) {
+    if (
+      typeof value !== 'string' ||
+      !value.trim().startsWith(`${scheme}://`) ||
+      parseHttpsUrl(value.trim().replace(/^wss:/, 'https:')) === null
+    ) {
       return null;
     }
     endpoints.set(chainId, value.trim());
@@ -343,7 +356,8 @@ function parseEvmRpc(raw: string | undefined): ReadonlyMap<number, string> | nul
  * `ORCHESTRA_API_KEY` must be a server key (`fn_…`; a client key `fnp_…` is
  * refused); `SHOP_EVM_RPC` must be a non-empty JSON object from decimal chain
  * id to an absolute `https` URL; `SHOP_REFUND_ADDRESS` must be `0x` and 40
- * hexadecimal characters. Never logs a value.
+ * hexadecimal characters. `SHOP_EVM_WS` is optional; when it is set, it must
+ * be such an object with `wss` URLs. Never logs a value.
  *
  * @param env - Environment slice.
  * @returns The resolved config, or `null` when the feature is off.
@@ -360,8 +374,10 @@ export function resolveShopPaymentConfig(
   if (!apiKey.startsWith('fn_') || apiKey.length <= 'fn_'.length) {
     return null;
   }
-  const evmRpc = parseEvmRpc(env['SHOP_EVM_RPC']);
-  if (evmRpc === null) {
+  const evmRpc = parseEvmEndpoints(env['SHOP_EVM_RPC'], 'https');
+  const hasEvmWs = (env['SHOP_EVM_WS'] ?? '').trim() !== '';
+  const evmWs = parseEvmEndpoints(env['SHOP_EVM_WS'], 'wss');
+  if (evmRpc === null || (hasEvmWs && evmWs === null)) {
     return null;
   }
   const refund = (env['SHOP_REFUND_ADDRESS'] ?? '').trim();
@@ -372,6 +388,7 @@ export function resolveShopPaymentConfig(
     orchestraBaseUrl: base.origin,
     orchestraApiKey: apiKey,
     evmRpc,
+    ...(evmWs === null ? {} : { evmWs }),
     refundAddress: refund.toLowerCase(),
   };
 }

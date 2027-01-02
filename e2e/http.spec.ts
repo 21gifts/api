@@ -1951,6 +1951,18 @@ test('GET /lnurlp/wait/:payment is 404 when LNURL server is off', async ({ reque
   expect(await res.text()).toBe('404 Not Found');
 });
 
+test('GET /lnurlp/events/:username is 404 when LNURL server is off', async ({ request }) => {
+  const res = await request.get('/lnurlp/events/:username');
+  expect(res.status()).toBe(404);
+  expect(await res.text()).toBe('404 Not Found');
+});
+
+test('GET /lnurlp/status/:payment is 404 when LNURL server is off', async ({ request }) => {
+  const res = await request.get('/lnurlp/status/:payment');
+  expect(res.status()).toBe(404);
+  expect(await res.text()).toBe('404 Not Found');
+});
+
 test('POST /debug/shop-proofs/:id/retry is 404 when LNURL server is off', async ({ request }) => {
   const res = await request.post('/debug/shop-proofs/:id/retry', {
     headers: await operatorHeaders(request, 'write'),

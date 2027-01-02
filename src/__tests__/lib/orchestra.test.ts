@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } fr
 import type { FetchFn } from '@/lib/lnurlp';
 import {
   ORCHESTRA_FINAL_STATUSES,
+  ORCHESTRA_FOLLOWS_PER_MINUTE,
   ORCHESTRA_PROGRESSING_STATUSES,
   ORCHESTRA_PROOF_SUBMITS_PER_MINUTE,
   ORCHESTRA_QUOTES_PER_MINUTE,
@@ -1076,6 +1077,115 @@ describe('OrchestraClient.status', () => {
     expect(lines).not.toContain(KEY);
     expect(lines).not.toContain(BOLT11);
     expect(lines).not.toContain(BASE);
+  });
+});
+
+describe('OrchestraClient.follow', () => {
+  /** An event stream the test writes. */
+  function sse() {
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({
+      start: (given) => {
+        controller = given;
+      },
+    });
+    const encoder = new TextEncoder();
+    return {
+      answer: () => new Response(body, { headers: { 'content-type': 'text/event-stream' } }),
+      write: (text: string) => controller.enqueue(encoder.encode(text)),
+      end: () => controller.close(),
+      fail: () => controller.error(new Error('reset')),
+    };
+  }
+
+  function listener() {
+    return { opened: vi.fn(), status: vi.fn() };
+  }
+
+  const never = new AbortController().signal;
+
+  it('names every status of the stream until it ends', async () => {
+    const stream = sse();
+    const { client, calls } = harness([stream.answer]);
+    const heard = listener();
+    const following = client.follow('ord/1', heard, never, LOG);
+    stream.write(': heartbeat\n\nevent: status\ndata: {"status":"swa');
+    stream.write('pping"}\n\ndata: {"status":""}\ndata: {"other":1}\ndata: nonsense\ndata: 4\n');
+    stream.write('data:{"status":"completed"}\r\n\n');
+    stream.end();
+    await following;
+    expect(heard.opened).toHaveBeenCalledTimes(1);
+    expect(heard.status.mock.calls).toEqual([['swapping'], ['completed']]);
+    expect(calls[0]?.url).toBe(`${BASE}/v1/sse/operations/ord%2F1?token=${KEY}`);
+    expect(calls[0]?.init.redirect).toBe('error');
+    expect(events()).toEqual([]);
+  });
+
+  it.each([
+    ['an error status', () => json({}, 404), 404],
+    ['an empty answer', () => new Response(null, { status: 200 }), 200],
+    ['a broken connection', () => Promise.reject(new Error('reset')), 'transport'],
+  ])('ends and logs %s, without the key', async (_name, responder, status) => {
+    const { client } = harness([responder]);
+    const heard = listener();
+    await client.follow('ord_1', heard, never, LOG);
+    expect(heard.opened).not.toHaveBeenCalled();
+    expect(eventsNamed('shop.orchestra.error')).toEqual([{ ...LOG, endpoint: 'follow', status }]);
+    expect(JSON.stringify(warn.mock.calls)).not.toContain(KEY);
+  });
+
+  it('logs a stream that breaks, and nothing for one the caller stopped', async () => {
+    const broken = sse();
+    const stopped = sse();
+    const { client } = harness([broken.answer, stopped.answer]);
+    const first = client.follow('ord_1', listener(), never, LOG);
+    broken.fail();
+    await first;
+    expect(eventsNamed('shop.orchestra.error')).toHaveLength(1);
+    const stop = new AbortController();
+    const second = client.follow('ord_1', listener(), stop.signal, LOG);
+    stop.abort();
+    stopped.fail();
+    await second;
+    expect(eventsNamed('shop.orchestra.error')).toHaveLength(1);
+  });
+
+  it('ends a stream that gives no sign of life for 40 s', async () => {
+    vi.useFakeTimers();
+    const { client, calls } = harness(
+      [],
+      () =>
+        new Promise((_resolve, reject) => {
+          calls[0]!.init.signal!.addEventListener('abort', () => reject(new Error('aborted')));
+        }),
+    );
+    const following = client.follow('ord_1', listener(), never, LOG);
+    await vi.advanceTimersByTimeAsync(39_999);
+    expect(events()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    await following;
+    vi.useRealTimers();
+    expect(eventsNamed('shop.orchestra.error')).toEqual([
+      { ...LOG, endpoint: 'follow', status: 'timeout' },
+    ]);
+  });
+
+  it('opens 14 streams a minute at most and waits out a 429', async () => {
+    const { client, calls, clock } = harness([], () => json({}, 404));
+    for (let n = 0; n < ORCHESTRA_FOLLOWS_PER_MINUTE + 1; n += 1) {
+      await client.follow('ord_1', listener(), never, LOG);
+    }
+    expect(ORCHESTRA_FOLLOWS_PER_MINUTE).toBe(14);
+    expect(calls).toHaveLength(14);
+    expect(eventsNamed('shop.orchestra.budget_exhausted')).toEqual([
+      { ...LOG, endpoint: 'follow' },
+    ]);
+    clock.t += 60_000;
+    const limited = harness([() => json({}, 429, { 'retry-after': '5' })]);
+    await limited.client.follow('ord_1', listener(), never, LOG);
+    await limited.client.follow('ord_1', listener(), never, LOG);
+    expect(limited.calls).toHaveLength(1);
+    expect(eventsNamed('shop.orchestra.rate_limited')).toEqual([{ ...LOG, endpoint: 'follow' }]);
   });
 });
 

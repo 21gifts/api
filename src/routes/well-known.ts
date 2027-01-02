@@ -11,6 +11,9 @@
  * server's payRequest (callback under this api's public base URL). Any other
  * username is not found. While an unexpired pending point-of-sale charge
  * exists, both sendable bounds become that amount in millisats.
+ *
+ * With exactly `version=2` the shop's OpenCryptoPay v2 pay request answers
+ * instead (`shop-payment-v2.ts`), without a call to the LNURL server.
  */
 
 import { Hono } from 'hono';
@@ -26,8 +29,14 @@ import {
 } from '@/lib/lnurl-server';
 import { InMemoryPosStore, type PosStore } from '@/lib/pos-store';
 import { buildNostrJson } from '@/lib/nip05';
-import { logEvent } from '@/lib/log';
+import { errorLogFields, logEvent } from '@/lib/log';
 import { shopErrorBody, type ShopPayments } from '@/lib/shop-payment';
+import {
+  SHOP_V2_RETRY_SECONDS,
+  isShopV2,
+  shopV2Error,
+  type ShopPaymentsV2,
+} from '@/lib/shop-payment-v2';
 import { normalizeUsername } from '@/lib/username';
 import type { MessageStore } from '@/lib/message-store';
 import type { ShopIdentityStore } from '@/lib/shop-identity';
@@ -50,6 +59,8 @@ export interface WellKnownRouteDeps {
   lnurlServer?: LnurlServerConfig;
   /** Shop payments in USDT and USDC; omitted when the LNURL server is off. */
   shopPayments?: ShopPayments;
+  /** OpenCryptoPay v2 over `shopPayments`; omitted, `version=2` is answered as v1. */
+  shopPaymentsV2?: ShopPaymentsV2;
   /**
    * Shop identities and the forum store. Public shops join `nostr.json`
    * after every account. Omitted → accounts only.
@@ -100,6 +111,7 @@ export function wellKnownRoutes(deps: WellKnownRouteDeps): Hono {
   const posStore = deps.posStore ?? new InMemoryPosStore();
   const now = deps.now ?? (() => Date.now());
   const walletPayLimiter = new IpRateLimiter(120);
+  const v2 = deps.shopPaymentsV2;
   return new Hono()
     .get('/nostr.json', async (c) => {
       try {
@@ -115,6 +127,26 @@ export function wellKnownRoutes(deps: WellKnownRouteDeps): Hono {
       // The fetch's arrival: a charge creation it starts counts its 16 s limit from here.
       const arrivedMs = now();
       const username = normalizeUsername(c.req.param('username'));
+      if (v2 !== undefined && isShopV2(c.req.queries())) {
+        // Before the LNURL server call: a v2 scan reads the database only.
+        if (username === null) {
+          return shopV2Error('UNKNOWN_LINK');
+        }
+        try {
+          const account = await deps.auth.getAccountByUsername(username);
+          if (account === undefined || typeof account.sparkPubkeyVerifiedAt !== 'number') {
+            return shopV2Error('UNKNOWN_LINK');
+          }
+          const clientKey = clientRateLimitKey(c, deps.trustedProxies);
+          if (!walletPayLimiter.allow(clientKey, arrivedMs)) {
+            return shopV2Error('RATE_LIMITED', { retryAfter: SHOP_V2_RETRY_SECONDS });
+          }
+          return await v2.scan(account, username, c.req.queries(), arrivedMs, clientKey);
+        } catch (error) {
+          logEvent('lnurlp.failed', { username, ...errorLogFields(error) });
+          return shopV2Error('INTERNAL_ERROR');
+        }
+      }
       if (username === null) {
         return c.json(shopErrorBody(404, 'Not found'), 404, LNURLP_HEADERS);
       }

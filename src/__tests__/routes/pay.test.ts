@@ -392,8 +392,7 @@ describe('POST /pay/:username/invoice', () => {
     });
     expect(res.status).toBe(200);
     const body = (await res.json()) as Record<string, unknown>;
-    expect(body).toEqual({ pr: PR, amountSats: PR_SATS, sparkInvoice: null });
-    expect(Object.keys(body).sort()).toEqual(['amountSats', 'pr', 'sparkInvoice']);
+    expect(body).toEqual({ pr: PR, amountSats: PR_SATS, sparkInvoice: null, charge: null });
     expect(urls.length).toBeGreaterThan(1);
     expect(urls[0]).toBe(WELL_KNOWN_URL);
     expect(urls[1]).toBe(WELL_KNOWN_URL);
@@ -649,7 +648,12 @@ describe('POST /pay/:username/invoice', () => {
       body: JSON.stringify({ amountSats: PR_SATS }),
     });
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ pr: PR, amountSats: PR_SATS, sparkInvoice: null });
+    expect(await res.json()).toEqual({
+      pr: PR,
+      amountSats: PR_SATS,
+      sparkInvoice: null,
+      charge: '55555555-5555-4555-8555-555555555555',
+    });
   });
 
   it('pins GET to a charge outside the provider window and rejects that POST amount', async () => {
@@ -735,7 +739,12 @@ describe('wallet-backed pay link', () => {
       body: JSON.stringify({ amountSats: PR_SATS }),
     });
     expect(invoice.status).toBe(200);
-    expect(await invoice.json()).toEqual({ pr: PR, amountSats: PR_SATS, sparkInvoice: null });
+    expect(await invoice.json()).toEqual({
+      pr: PR,
+      amountSats: PR_SATS,
+      sparkInvoice: null,
+      charge: null,
+    });
     expect(allInternal(seen)).toBe(true);
     expect(seen.some((request) => request.url.includes('/lnurlp/wally/invoice?'))).toBe(true);
   });
@@ -852,9 +861,10 @@ describe('till payments on POST /pay/:username/invoice', () => {
     });
     const first = await mint(app);
     expect(first.status).toBe(200);
-    expect(await first.json()).toEqual({ pr: PR, amountSats: PR_SATS, sparkInvoice: expected });
+    const answer = { pr: PR, amountSats: PR_SATS, sparkInvoice: expected, charge: CHARGE_ID };
+    expect(await first.json()).toEqual(answer);
     const second = await mint(app);
-    expect(await second.json()).toEqual({ pr: PR, amountSats: PR_SATS, sparkInvoice: expected });
+    expect(await second.json()).toEqual(answer);
     expect(fill).toBe(1);
     const watched = await posStore.listWatched(NOW_MS);
     expect(watched).toEqual([
@@ -900,7 +910,7 @@ describe('till payments on POST /pay/:username/invoice', () => {
     const posStore = new InMemoryPosStore();
     await posStore.create(pendingCharge());
     const res = await mint(await tillApp({ posStore }));
-    expect(await res.json()).toEqual({ pr: PR, amountSats: PR_SATS, sparkInvoice: null });
+    expect(await res.json()).toMatchObject({ pr: PR, sparkInvoice: null, charge: CHARGE_ID });
     expect((await posStore.listWatched(NOW_MS))[0]?.paymentHashes).toEqual([PAYMENT_HASH]);
     expect((await posStore.listWatched(NOW_MS))[0]?.charge.sparkInvoice).toBeNull();
   });
@@ -919,9 +929,84 @@ describe('till payments on POST /pay/:username/invoice', () => {
       pr: PR,
       amountSats: PR_SATS,
       sparkInvoice: memberInvoice(),
+      charge: null,
     });
     expect(await posStore.listWatched(0)).toEqual([]);
     expect(events()).toEqual(['pay.invoice']);
+  });
+
+  /** A till app whose mint runs `during` before it answers. */
+  async function mintWhile(posStore: PosStore, during: () => Promise<unknown>): Promise<Response> {
+    const auth = new InMemoryAuthStore();
+    await auth.createAccount(createAccount());
+    await auth.claimSparkPubkey(ADA_ID, WALLET_PUBKEY);
+    await auth.markSparkPubkeyVerified(ADA_ID, WALLET_PUBKEY, 'ada', 2);
+    const fetchImpl = async (input: string | URL | Request): Promise<Response> => {
+      if (String(input).includes('/.well-known/lnurlp/')) {
+        return metadataResponse(1000, WIDE_MAX_SENDABLE);
+      }
+      await during();
+      return invoiceResponse();
+    };
+    const deps = { auth, fetchImpl, posStore, now: () => NOW_MS, lnurlServer: LNURL_SERVER };
+    return mint(new Hono().route('/pay', payRoutes(deps)));
+  }
+
+  it.each(['paid', 'cancelled'])(
+    'names the charge that owns the BOLT11 when it was %s during the mint',
+    async (status) => {
+      const posStore = new InMemoryPosStore();
+      await posStore.create(pendingCharge());
+      const res = await mintWhile(posStore, () =>
+        status === 'paid'
+          ? posStore.markPaid(CHARGE_ID, NOW_MS)
+          : posStore.cancelPending(ADA_ID, NOW_MS),
+      );
+      expect(await res.json()).toMatchObject({ pr: PR, charge: CHARGE_ID });
+      expect(await posStore.currentPending(ADA_ID, NOW_MS)).toBeNull();
+    },
+  );
+
+  it('names a charge that was opened and closed during the mint, and no older one', async () => {
+    const older = {
+      ...pendingCharge(),
+      id: '88888888-8888-4888-8888-888888888888',
+      createdAt: new Date(NOW_MS - 20_000),
+      status: 'paid' as const,
+    };
+    const posStore = new InMemoryPosStore();
+    await posStore.create(older);
+    const alone = await mintWhile(posStore, async () => undefined);
+    expect(await alone.json()).toMatchObject({ charge: null });
+    const res = await mintWhile(posStore, async () => {
+      // The till noted the time before the request arrived, and stored the charge after it.
+      await posStore.create({ ...pendingCharge(), createdAt: new Date(NOW_MS - 1_000) });
+      await posStore.cancelPending(ADA_ID, NOW_MS);
+    });
+    expect(await res.json()).toMatchObject({ charge: CHARGE_ID });
+  });
+
+  it('names a charge that was stored just before the first read of the newest one', async () => {
+    const posStore = new InMemoryPosStore();
+    posStore.listForAccount = async () => [pendingCharge()];
+    const res = await mint(await tillApp({ posStore }));
+    expect(await res.json()).toMatchObject({ charge: CHARGE_ID });
+  });
+
+  it.each([1, 2])('answers 502 when read %i of the newest charge fails', async (failing) => {
+    const posStore = new InMemoryPosStore();
+    let reads = 0;
+    posStore.listForAccount = async () => {
+      reads += 1;
+      if (reads === failing) {
+        throw new Error('down');
+      }
+      return [];
+    };
+    const res = await mint(await tillApp({ posStore }));
+    expect(res.status).toBe(502);
+    expect(await res.json()).toEqual({ error: 'Lightning Address could not be resolved' });
+    expect(events()).toEqual(['pay.failed']);
   });
 
   it('stores the member Spark invoice it returns for the worker to watch', async () => {
@@ -1009,7 +1094,7 @@ describe('till payments on POST /pay/:username/invoice', () => {
   it('returns no Spark invoice without an open charge when free in-app payments are off', async () => {
     const posStore = new InMemoryPosStore();
     const res = await mint(await tillApp({ posStore, commentAllowed: 100 }), { comment: 'hi' });
-    expect(await res.json()).toEqual({ pr: PR, amountSats: PR_SATS, sparkInvoice: null });
+    expect(await res.json()).toMatchObject({ pr: PR, sparkInvoice: null, charge: null });
   });
 
   it('puts the trimmed comment into the memo without an open charge', async () => {
@@ -1073,6 +1158,7 @@ describe('till payments on POST /pay/:username/invoice', () => {
         pr: PR,
         amountSats: PR_SATS,
         sparkInvoice: memberInvoice(),
+        charge: null,
       });
     }
   });
@@ -1223,7 +1309,7 @@ describe('till payments on POST /pay/:username/invoice', () => {
       await tillApp({ posStore, sparkInvoices: new InMemorySparkInvoiceStore() }),
     );
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ pr: PR, amountSats: PR_SATS, sparkInvoice: null });
+    expect(await res.json()).toMatchObject({ pr: PR, sparkInvoice: null, charge: CHARGE_ID });
     expect(events()).toContain('pos.spark_invoice.issue_failed');
   });
 
@@ -1785,7 +1871,7 @@ describe('POST /pay/:username/payment', () => {
       body: JSON.stringify({ amountSats: PR_SATS }),
     });
     expect(ok.status).toBe(200);
-    expect(await ok.json()).toEqual({ pr: PR, amountSats: PR_SATS, sparkInvoice: null });
+    expect(await ok.json()).toMatchObject({ pr: PR, amountSats: PR_SATS, charge: null });
     expect(urls.some((url) => url.includes('/lnurlp/ada/invoice?'))).toBe(true);
   });
 });

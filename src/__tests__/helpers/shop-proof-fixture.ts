@@ -225,6 +225,10 @@ export function paymentRow(partial: Partial<ShopPayment> = {}): ShopPayment {
     paidAt: null,
     endedAt: null,
     closedAt: null,
+    metadata: null,
+    walletPubkey: null,
+    v2QuoteKey: null,
+    paidBy: null,
     ...partial,
   };
 }

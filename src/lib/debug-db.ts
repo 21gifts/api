@@ -32,6 +32,7 @@ export const DEBUG_DB_SECRET_COLUMNS: readonly string[] = [
   'session_token',
   'recovery_share_ciphertext',
   'ciphertext',
+  'v2_quote_key',
 ];
 
 /** One ordinary public table and its row count. */

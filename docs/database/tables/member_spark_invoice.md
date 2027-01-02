@@ -20,11 +20,12 @@ Source: [src/lib/spark-invoice-store.ts](../../../src/lib/spark-invoice-store.ts
 
 ## Indexes
 
-| Columns                    | Unique | Where                     | Definition                                                                                                                                             |
-| -------------------------- | ------ | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `account_id`, `created_at` | No     | `(status = 'open'::text)` | `CREATE INDEX member_spark_invoice_account_open_idx ON public.member_spark_invoice USING btree (account_id, created_at) WHERE (status = 'open'::text)` |
-| `expires_at`               | No     | –                         | `CREATE INDEX member_spark_invoice_expires_idx ON public.member_spark_invoice USING btree (expires_at)`                                                |
-| `invoice`                  | Yes    | –                         | `CREATE UNIQUE INDEX member_spark_invoice_pkey ON public.member_spark_invoice USING btree (invoice)`                                                   |
+| Columns                          | Unique | Where                     | Definition                                                                                                                                             |
+| -------------------------------- | ------ | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `account_id`, `created_at`       | No     | `(status = 'open'::text)` | `CREATE INDEX member_spark_invoice_account_open_idx ON public.member_spark_invoice USING btree (account_id, created_at) WHERE (status = 'open'::text)` |
+| `expires_at`                     | No     | –                         | `CREATE INDEX member_spark_invoice_expires_idx ON public.member_spark_invoice USING btree (expires_at)`                                                |
+| `invoice`                        | Yes    | –                         | `CREATE UNIQUE INDEX member_spark_invoice_pkey ON public.member_spark_invoice USING btree (invoice)`                                                   |
+| `receiver_pubkey`, `amount_sats` | No     | –                         | `CREATE INDEX member_spark_invoice_receiver_amount_idx ON public.member_spark_invoice USING btree (receiver_pubkey, amount_sats)`                      |
 
 ## Referenced by
 
