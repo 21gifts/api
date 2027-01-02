@@ -519,6 +519,7 @@ if (import.meta.main) {
     fetchImpl: globalThis.fetch,
     url: resolveFxSpotUrl(process.env),
     now: Date.now,
+    onQuote: (quote) => fondPaymentFeed.publishPrice(quote),
   });
   // Always started: ticks send nothing without VAPID, but the hourly sweep
   // still drops subscriptions whose session ended and old outbox rows.

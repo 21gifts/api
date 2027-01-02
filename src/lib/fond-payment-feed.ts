@@ -1,5 +1,5 @@
 /**
- * Event path of the public Fond payment list: who tells it that a payment
+ * Event path of the public Fond page: who tells it that a payment or the price
  * changed, and the open connections that carry the news to the app.
  *
  * The api runs as one process, so the feed is in process. During a deploy the
@@ -9,6 +9,7 @@
 
 import { canSignFondPayouts } from '@/lib/auth/roles';
 import type { Account, AuthStore } from '@/lib/auth/store';
+import type { FxSpotQuote } from '@/lib/fx-spot';
 import { logEvent } from '@/lib/log';
 import type { ObservedPaymentStore } from '@/lib/wallet-transfer-store';
 
@@ -21,9 +22,15 @@ export const FOND_EVENTS_MAX_CONNECTIONS = 1_000;
 /** Unread chunks after which a connection that no longer reads is closed. */
 const MAX_UNREAD_CHUNKS = 100;
 
-/** Tells every open connection that the public Fond payment list changed. */
+/** Hears of a new price of 1 BTC, or with `null` that the payment list changed. */
+type FeedListener = (quote: FxSpotQuote | null) => void;
+
+/**
+ * Tells every open connection that the public Fond payment list changed, or
+ * what 1 BTC costs now: the page shows its amounts at that price.
+ */
 export class FondPaymentFeed {
-  readonly #listeners = new Set<() => void>();
+  readonly #listeners = new Set<FeedListener>();
 
   /** Number of open connections. */
   get size(): number {
@@ -33,10 +40,10 @@ export class FondPaymentFeed {
   /**
    * Hear of every later change.
    *
-   * @param listener - Called once per change.
+   * @param listener - Called once per change: with the quote for a new price, with `null` for the list.
    * @returns Ends the subscription.
    */
-  subscribe(listener: () => void): () => void {
+  subscribe(listener: FeedListener): () => void {
     this.#listeners.add(listener);
     return () => {
       this.#listeners.delete(listener);
@@ -45,10 +52,28 @@ export class FondPaymentFeed {
 
   /** Tell every open connection that the list changed. */
   publish(): void {
+    this.#tell(null);
+  }
+
+  /**
+   * Tell every open connection the new price.
+   *
+   * @param quote - Quote the price worker stored.
+   */
+  publishPrice(quote: FxSpotQuote): void {
+    this.#tell(quote);
+  }
+
+  #tell(quote: FxSpotQuote | null): void {
     for (const listener of [...this.#listeners]) {
-      listener();
+      listener(quote);
     }
   }
+}
+
+/** The event that carries a price; its data is the body of `GET /fx/spot`. */
+function priceEvent({ asOf, source, rates }: FxSpotQuote): string {
+  return `event: price\ndata: ${JSON.stringify({ asOf, source, rates })}\n\n`;
 }
 
 /** What the writers of Fond payments need to tell the feed. */
@@ -146,16 +171,20 @@ export async function publishWalletRead(
  *
  * `payments` says that the list changed. `compared` with `{ "ok": boolean }`
  * says that the comparison with the source, started with this connection,
- * ended and the list can be read again; `false` when it could not be made. A connection that no longer reads
- * is closed, and the app opens a new one.
+ * ended and the list can be read again; `false` when it could not be made.
+ * `price` carries the price of 1 BTC: the stored one when the connection opens,
+ * so a new connection brings what was missed, and each new one after that. A
+ * connection that no longer reads is closed, and the app opens a new one.
  *
  * @param feed - Source of the changes.
  * @param compare - Compares the Fond's wallet with the source now.
+ * @param latestPrice - Reads the stored price; without one, or when the read fails, none is sent on opening.
  * @returns The body of the answer; cancelling it ends the subscription.
  */
 export function fondPaymentEventStream(
   feed: FondPaymentFeed,
   compare: () => Promise<boolean>,
+  latestPrice: () => Promise<FxSpotQuote | null>,
 ): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
   let connection: ReadableStreamDefaultController<Uint8Array> | undefined;
@@ -170,7 +199,9 @@ export function fondPaymentEventStream(
       end();
     }
   };
-  const unsubscribe = feed.subscribe(() => send('event: payments\ndata: {}\n\n'));
+  const unsubscribe = feed.subscribe((quote) =>
+    send(quote === null ? 'event: payments\ndata: {}\n\n' : priceEvent(quote)),
+  );
   const keepalive = setInterval(() => send(':\n\n'), FOND_EVENTS_KEEPALIVE_MS);
   function end(): void {
     connection = undefined;
@@ -181,6 +212,14 @@ export function fondPaymentEventStream(
     start(controller) {
       connection = controller;
       send('retry: 1000\n\n');
+      void latestPrice().then(
+        (quote) => {
+          if (quote !== null) {
+            send(priceEvent(quote));
+          }
+        },
+        () => logEvent('fx.spot.read_failed'),
+      );
       void compare()
         .catch(() => false)
         .then((ok) => send(`event: compared\ndata: ${JSON.stringify({ ok })}\n\n`));

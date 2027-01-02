@@ -204,6 +204,24 @@ describe('runFxSpotTick', () => {
     });
   });
 
+  it('hands on each stored quote, and none after a failed fetch or write', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const store = new InMemoryFxSpotStore();
+    const onQuote = vi.fn();
+    const deps = { store, url: URL, now: () => NOW, onQuote };
+    await runFxSpotTick({
+      ...deps,
+      fetchImpl: async () => response(coinbase({ USD: '62345.12' })),
+    });
+    expect(onQuote.mock.calls).toEqual([[await store.latest()]]);
+    await runFxSpotTick({ ...deps, fetchImpl: async () => response({}, false) });
+    vi.spyOn(store, 'save').mockRejectedValue(new Error('db down'));
+    await expect(
+      runFxSpotTick({ ...deps, fetchImpl: async () => response(coinbase({ USD: '1' })) }),
+    ).rejects.toThrow('db down');
+    expect(onQuote).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps the last good quote when the fetch fails', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const kept = {
