@@ -41,8 +41,11 @@ self-custodial wallet in the app may keep the connections of its own SDK.
 the LNURL server reports to the api by event, with its signed payment notices, and even they do not reach every path
 that needs them. The only event stream the api offers the app is `GET /fond/payments/events`, for the public payment
 list of the Fond: it pushes every change, and every new connection starts a real comparison with the source. It also
-carries the price of 1 BTC, each time the api stores a new one. For everything else there is no connection that reconnects and catches up (point 5), and no route lets the user
-start a real comparison with the source (point 4). All of these are defects under point 8. Where a document of this
+carries the price of 1 BTC: the stored one when a connection opens, and each new one the api stores. That price comes
+from a timer that asks the provider every five minutes (point 3), and no route compares it with its source on request:
+`GET /fx/spot` and the stream only give the stored one (point 4). For everything else there is no connection that
+reconnects and catches up (point 5), and no route lets the user start a real comparison with the source (point 4). All
+of these are defects under point 8. Where a document of this
 repository describes a timer or a polling loop that carries an event, it describes such a defect, never the intended
 design.
 
