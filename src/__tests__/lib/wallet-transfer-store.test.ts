@@ -1151,6 +1151,25 @@ describe('InMemoryWalletTransferStore.listTillReceipts', () => {
     ]);
   });
 
+  it('shows a Spark transfer accepted for a charge only as that charge', async () => {
+    const charge: TillReceiptCharge = {
+      status: 'paid',
+      sparkInvoice: null,
+      paidAt: at(9),
+      invoices: [{ paymentHash: HASH_A, createdAt: at(12) }],
+      sparkTransferIds: ['shop-transfer'],
+    };
+    const store = await storeWith(
+      [
+        receipt('SHOP-TRANSFER', 10, { type: 'transfer' }),
+        // The charge's payment is known, so an unreported Lightning receipt is no longer withheld.
+        receipt('ln', 11),
+      ],
+      { charges: [charge] },
+    );
+    await expect(store.listTillReceipts(query())).resolves.toMatchObject([{ id: 'ln' }]);
+  });
+
   it('shows a payment that settled an open or paid charge only as that charge', async () => {
     const store = await storeWith(
       [

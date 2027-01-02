@@ -13,8 +13,15 @@ import type { FxSpotQuote } from '@/lib/fx-spot';
 import { logEvent } from '@/lib/log';
 import type { ObservedPaymentStore } from '@/lib/wallet-transfer-store';
 
-/** Pause between two comment lines that keep an idle connection open, below the 10 s idle limit of the server. */
+/** Pause between two comment lines that keep an idle connection open, well below the idle limit of the server. */
 export const FOND_EVENTS_KEEPALIVE_MS = 5_000;
+
+/** Headers of every event stream of the api; the last one keeps a proxy from holding it back. */
+export const EVENT_STREAM_HEADERS = {
+  'Cache-Control': 'no-store',
+  'Content-Type': 'text/event-stream; charset=utf-8',
+  'X-Accel-Buffering': 'no',
+} as const;
 
 /** Open connections the feed serves at the same time. */
 export const FOND_EVENTS_MAX_CONNECTIONS = 1_000;

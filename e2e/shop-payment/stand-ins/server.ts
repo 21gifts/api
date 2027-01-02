@@ -7,21 +7,24 @@
  *   api, so that `PUBLIC_BASE_URL` (and with it every callback, hint, and
  *   pay-request URL) is `https`;
  * - Orchestra on {@link ORCHESTRA_PORT}: `/v2/orchestration/routes`,
- *   `/v1/orchestration/quote`, `/submit`, `/history`, `/status`;
- * - one EVM JSON-RPC endpoint per Tether 1.11.0 rail ({@link RPC_PORTS}):
+ *   `/v1/orchestration/quote`, `/submit`, `/history`, `/status`, and the
+ *   event stream of an order, `/v1/sse/operations/<id>`;
+ * - one EVM JSON-RPC endpoint per chain of {@link RPC_PORTS}:
  *   `eth_gasPrice`, `eth_getTransactionReceipt`,
  *   `eth_getUserOperationReceipt`, `eth_getTransactionByHash`,
- *   `eth_sendRawTransaction`;
+ *   `eth_sendRawTransaction`; over WebSocket on the same port
+ *   `eth_subscribe` (`logs`, `newHeads`), `eth_unsubscribe`, `eth_chainId`;
  * - the LNURL server on {@link LNURL_PORT}: `/.well-known/lnurlp/<name>`,
  *   `/lnurlp/<name>/invoice` (with `nostr` for a zap), `/verify/<hash>`,
  *   `/lnurlpay/<pubkey>` with `/metadata`, `/recover` and `/transfer`;
  * - the control endpoint on {@link CONTROL_PORT}, which also serves the
- *   spot price at `/__spot` (the api's `BTC_FIAT_SPOT_URL`);
+ *   spot price at `/__spot` (the api's `BTC_FIAT_SPOT_URL`) and the Spark
+ *   transfers per wallet, which `spark.ts` reads inside the api;
  *
  * Every request the api makes is checked against the contract; a deviation
  * is recorded and served at `GET /__control/violations`, a `hex` transaction
- * the api submits to Orchestra before an RPC stand-in served its receipt
- * included.
+ * the api submits to Orchestra before an RPC stand-in served its receipt or
+ * its transfer event included.
  *
  * Run: `bun e2e/shop-payment/stand-ins/server.ts`.
  */
@@ -43,6 +46,8 @@ import type {
   ReplaceResult,
   ShopBehaviour,
   ShopState,
+  SparkTransferRequest,
+  SparkTransferRow,
   TransferRequest,
   TransferResult,
 } from './control-types';
@@ -145,6 +150,8 @@ const DEFAULT_BEHAVIOUR: ShopBehaviour = {
   quoteTtlMs: 120_000,
   refusePairs: [],
   mineAfterMs: null,
+  silent: false,
+  verifyDown: false,
 };
 
 // ---------------------------------------------------------------------------
@@ -212,6 +219,9 @@ const orders = new Map<string, Order>();
 const submits: Array<{ username: string; quoteId: string; txHash: string; status: number }> = [];
 const statusReads = new Map<string, number>();
 const historyReads = new Map<string, number>();
+const lnurlRequests = new Map<string, number>();
+/** Spark transfers by receiving Spark address, newest first. */
+const sparkTransfers = new Map<string, SparkTransferRow[]>();
 const receiptReads = new Map<string, number>();
 /**
  * Orchestra's idempotency store per `<endpoint>:<key>`: the body the key was
@@ -227,11 +237,27 @@ const broadcasts: Broadcast[] = [];
 /** Hashes of raw transactions the api broadcast. */
 const broadcastHashes = new Set<string>();
 /**
- * Hashes whose receipt an RPC stand-in has served: a broadcast `hex`
- * transaction may be submitted to Orchestra only after this (Verification of
- * `hex`, step 5: the proof is submitted once its receipt is found).
+ * Hashes whose receipt or transfer event an RPC stand-in has served: a
+ * broadcast `hex` transaction may be submitted to Orchestra only after this
+ * (Verification of `hex`, step 5: the proof is submitted once the chain
+ * showed it).
  */
 const receiptsServed = new Set<string>();
+/** Open event streams by order id. */
+const orderStreams = new Map<string, Set<ReadableStreamDefaultController<string>>>();
+/** What a WebSocket of an RPC stand-in belongs to. */
+interface SocketData {
+  chainId: number;
+}
+/** One `eth_subscribe`. */
+interface Subscription {
+  id: string;
+  chainId: number;
+  socket: Bun.ServerWebSocket<SocketData>;
+  /** The filter of `logs`, or `null` for `newHeads`. */
+  filter: { address: string; topics: (string | null)[] } | null;
+}
+const subscriptions = new Map<string, Subscription>();
 const chains = new Map<number, { txs: Map<string, ChainTx>; userOps: Map<string, UserOp> }>();
 for (const chainId of RPC_CHAIN_IDS) {
   chains.set(chainId, { txs: new Map(), userOps: new Map() });
@@ -306,6 +332,21 @@ function setStatus(order: Order, status: string, errorCode: string | null = null
   order.status = status;
   order.errorCode = errorCode;
   order.updatedAt = new Date().toISOString();
+  const quote = quotes.get(order.quoteId);
+  if (quote === undefined || behaviourOf(quote.username).silent) {
+    return;
+  }
+  const streams = [...(orderStreams.get(order.id) ?? [])];
+  for (const stream of streams) {
+    stream.enqueue(`event: status\ndata: ${JSON.stringify({ id: order.id, status })}\n\n`);
+    if (FINAL.has(status)) {
+      orderStreams.get(order.id)?.delete(stream);
+      stream.close();
+    }
+  }
+  if (streams.length > 0) {
+    failDuplicatesAfterRead([order]);
+  }
 }
 
 /** An order completes: it pays the BOLT11, or fails with `duplicate_lightning_invoice`. */
@@ -678,8 +719,51 @@ function statusRoute(req: Request, url: URL): Response {
   return json(body);
 }
 
+/**
+ * The event stream of an order: later statuses only, closed after a final
+ * one. The key comes as `token`, since an event stream takes no header in a
+ * browser.
+ */
+function streamRoute(url: URL): Response {
+  if (url.searchParams.get('token') !== ORCHESTRA_API_KEY) {
+    violation('orchestra stream: token is not the server key');
+  }
+  const id = decodeURIComponent(url.pathname.slice('/v1/sse/operations/'.length));
+  if (!orders.has(id)) {
+    return orchestraError(404, 'not_found', 'No order');
+  }
+  let beat: ReturnType<typeof setInterval> | undefined;
+  let own: ReadableStreamDefaultController<string> | undefined;
+  const streams = orderStreams.get(id) ?? new Set();
+  orderStreams.set(id, streams);
+  const body = new ReadableStream<string>({
+    start: (controller) => {
+      own = controller;
+      streams.add(controller);
+      controller.enqueue(': connected\n\n');
+      beat = setInterval(() => {
+        if (streams.has(controller)) {
+          controller.enqueue(': heartbeat\n\n');
+        } else {
+          clearInterval(beat);
+        }
+      }, 5_000);
+    },
+    cancel: () => {
+      clearInterval(beat);
+      streams.delete(own!);
+    },
+  });
+  return new Response(body.pipeThrough(new TextEncoderStream()), {
+    headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' },
+  });
+}
+
 async function orchestra(req: Request): Promise<Response> {
   const url = new URL(req.url);
+  if (req.method === 'GET' && url.pathname.startsWith('/v1/sse/operations/')) {
+    return streamRoute(url);
+  }
   if (req.method === 'GET' && url.pathname === '/v2/orchestration/routes') {
     checkAuth(req, 'routes');
     return routesResponse();
@@ -734,6 +818,81 @@ function receiptJson(tx: ChainTx): Record<string, unknown> {
     status: tx.status,
     type: '0x2',
   };
+}
+
+/** Whether a log pays a shop whose events get lost. */
+function isSilent(log: Log): boolean {
+  const quote = quotesByDeposit.get(`0x${(log.topics[2] ?? '').slice(-40)}`);
+  return quote !== undefined && behaviourOf(quote.username).silent;
+}
+
+/** A transaction is in a block: tell the subscribers of its chain. */
+function announce(chainId: number, tx: ChainTx): void {
+  if (tx.logs.some(isSilent)) {
+    return;
+  }
+  for (const { id, socket, filter, chainId: subscribed } of subscriptions.values()) {
+    if (subscribed !== chainId) {
+      continue;
+    }
+    const results: unknown[] =
+      filter === null
+        ? [{ number: `0x${tx.blockNumber.toString(16)}` }]
+        : tx.logs
+            .filter(
+              (log) =>
+                tx.status === '0x1' &&
+                log.address === filter.address &&
+                filter.topics.every((topic, n) => topic === null || topic === log.topics[n]),
+            )
+            .map((log) => logJson(log, tx));
+    for (const result of results) {
+      if (filter !== null) {
+        receiptsServed.add(tx.hash);
+      }
+      socket.send(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'eth_subscription',
+          params: { subscription: id, result },
+        }),
+      );
+    }
+  }
+}
+
+/** Answer one request on a WebSocket of an RPC stand-in. */
+function onSocketMessage(socket: Bun.ServerWebSocket<SocketData>, raw: string | Buffer): void {
+  const { chainId } = socket.data;
+  const request = JSON.parse(String(raw)) as { id: number; method: string; params: unknown[] };
+  const [kind, filter] = request.params;
+  const reply = (result: unknown): void => {
+    socket.send(JSON.stringify({ jsonrpc: '2.0', id: request.id, result }));
+  };
+  if (request.method === 'eth_chainId') {
+    reply(`0x${chainId.toString(16)}`);
+  } else if (request.method === 'eth_unsubscribe') {
+    reply(subscriptions.delete(String(kind)));
+  } else if (request.method === 'eth_subscribe' && (kind === 'logs' || kind === 'newHeads')) {
+    const id = hex32();
+    subscriptions.set(id, {
+      id,
+      chainId,
+      socket,
+      filter: kind === 'logs' ? (filter as NonNullable<Subscription['filter']>) : null,
+    });
+    reply(id);
+  } else {
+    violation(`rpc ${chainId}: unexpected WebSocket request ${request.method} ${String(kind)}`);
+  }
+}
+
+function onSocketClose(socket: Bun.ServerWebSocket<SocketData>): void {
+  for (const [id, subscription] of subscriptions) {
+    if (subscription.socket === socket) {
+      subscriptions.delete(id);
+    }
+  }
 }
 
 function rpc(chainId: number) {
@@ -852,10 +1011,13 @@ function rpc(chainId: number) {
           mined: mineAfterMs === null,
         };
         chain.txs.set(hash, sent);
-        if (mineAfterMs !== null) {
+        if (mineAfterMs === null) {
+          announce(chainId, sent);
+        } else {
           setTimeout(() => {
             sent.blockNumber = blockNumber += 1;
             sent.mined = true;
+            announce(chainId, sent);
           }, mineAfterMs);
         }
         return result(hash);
@@ -893,16 +1055,16 @@ function transfer(request: TransferRequest): TransferResult {
     data: `0x${pad32('1')}${pad32('1')}${pad32('1')}${pad32('1')}`,
     logIndex: 2,
   };
-  const bundler = address();
-  chain.txs.set(txHash, {
+  const bundle: ChainTx = {
     hash: txHash,
-    from: bundler,
+    from: address(),
     to: ENTRY_POINT,
     status: '0x1',
     logs: [transferLog, userOpLog],
     blockNumber,
     mined: true,
-  });
+  };
+  chain.txs.set(txHash, bundle);
   chain.userOps.set(userOpHash, {
     userOpHash,
     bundleHash: txHash,
@@ -919,6 +1081,7 @@ function transfer(request: TransferRequest): TransferResult {
     }
     orderId = order.id;
   }
+  announce(request.chainId, bundle);
   return {
     txHash,
     userOpHash,
@@ -934,6 +1097,18 @@ const PUBLIC_HOST = new URL(PUBLIC_BASE_URL).host;
 
 function lnurlError(status: number, reason: string): Response {
   return json({ status: 'ERROR', reason }, status);
+}
+
+/** The LUD-06 `metadata` of a name; an invoice without `nostr` commits to its hash. */
+function lnurlMetadata(name: string): string {
+  return JSON.stringify([
+    ['text/plain', `Pay to ${name}`],
+    ['text/identifier', `${name}@${PUBLIC_HOST}`],
+  ]);
+}
+
+function countLnurlRequest(name: string): void {
+  lnurlRequests.set(name, (lnurlRequests.get(name) ?? 0) + 1);
 }
 
 async function lnurl(req: Request): Promise<Response> {
@@ -981,6 +1156,7 @@ async function lnurl(req: Request): Promise<Response> {
   }
   if (parts[0] === '.well-known' && parts[1] === 'lnurlp' && parts.length === 3) {
     const name = parts[2] ?? '';
+    countLnurlRequest(name);
     if (!registrations.has(name)) {
       return lnurlError(404, 'Not found');
     }
@@ -989,10 +1165,7 @@ async function lnurl(req: Request): Promise<Response> {
       callback: `${PUBLIC_BASE_URL}/lnurlp/${name}/invoice`,
       minSendable: 1000,
       maxSendable: 100_000_000_000,
-      metadata: JSON.stringify([
-        ['text/plain', `Pay to ${name}`],
-        ['text/identifier', `${name}@${PUBLIC_HOST}`],
-      ]),
+      metadata: lnurlMetadata(name),
       commentAllowed: 255,
       allowsNostr: true,
       nostrPubkey: ZAP_PUBKEY,
@@ -1000,6 +1173,7 @@ async function lnurl(req: Request): Promise<Response> {
   }
   if (parts[0] === 'lnurlp' && parts[2] === 'invoice' && parts.length === 3) {
     const name = parts[1] ?? '';
+    countLnurlRequest(name);
     if (!registrations.has(name)) {
       return lnurlError(404, 'Not found');
     }
@@ -1010,7 +1184,9 @@ async function lnurl(req: Request): Promise<Response> {
     const zapRequest = url.searchParams.get('nostr');
     const minted = await mintBolt11(
       amount,
-      zapRequest === null ? `Pay to ${name}` : createHash('sha256').update(zapRequest).digest(),
+      createHash('sha256')
+        .update(zapRequest ?? lnurlMetadata(name))
+        .digest(),
       1200,
     );
     const invoice: Invoice = {
@@ -1033,6 +1209,9 @@ async function lnurl(req: Request): Promise<Response> {
     const invoice = invoicesByHash.get(parts[1] ?? '');
     if (invoice === undefined) {
       return lnurlError(404, 'Not found');
+    }
+    if (behaviourOf(invoice.username).verifyDown) {
+      return lnurlError(503, 'Unavailable');
     }
     return json({
       status: 'OK',
@@ -1057,7 +1236,7 @@ function replaceOrder(order: Order, quote: Quote): ReplaceResult {
   }
   const txHash = hex32();
   const from = address();
-  chain.txs.set(txHash, {
+  const source: ChainTx = {
     hash: txHash,
     from,
     to: quote.token,
@@ -1076,16 +1255,35 @@ function replaceOrder(order: Order, quote: Quote): ReplaceResult {
     ],
     blockNumber: (blockNumber += 1),
     mined: true,
-  });
+  };
+  chain.txs.set(txHash, source);
   const successor = createOrder(quote, txHash, false);
   successor.recoveredFrom = order.id;
   order.supersededBy = successor.id;
   setStatus(order, 'unfulfilled');
+  announce(quote.chainId, source);
   return { successorId: successor.id, successorTxHash: txHash };
 }
 
 // ---------------------------------------------------------------------------
 // Control.
+
+/** A payer sends sats to a Spark address. */
+function sparkTransfer(request: SparkTransferRequest): SparkTransferRow {
+  const row: SparkTransferRow = {
+    id: randomUUID(),
+    amountSats: request.amountSats,
+    status: request.status ?? 2,
+    stored: request.stored === true,
+    silent: request.silent === true,
+    createdAt: new Date().toISOString(),
+  };
+  sparkTransfers.set(request.sparkAddress, [
+    row,
+    ...(sparkTransfers.get(request.sparkAddress) ?? []),
+  ]);
+  return row;
+}
 
 function shopState(username: string): ShopState {
   const shopQuotes = [...quotes.values()].filter((quote) => quote.username === username);
@@ -1135,6 +1333,7 @@ function shopState(username: string): ShopState {
       shopOrders.map((order) => [order.id, statusReads.get(order.id) ?? 0]),
     ),
     historyReads: historyReads.get(username) ?? 0,
+    lnurlRequests: lnurlRequests.get(username) ?? 0,
     invoices: [...invoicesByHash.values()]
       .filter((invoice) => invoice.username === username)
       .map(({ paymentHash, amountMsat, settled }) => ({ paymentHash, amountMsat, settled })),
@@ -1176,6 +1375,22 @@ async function control(req: Request): Promise<Response> {
     if (parts[1] === 'transfer' && req.method === 'POST') {
       const { value } = await readJson(req);
       return json(transfer(value as TransferRequest));
+    }
+    if (parts[1] === 'spark' && parts.length === 2 && req.method === 'POST') {
+      const { value } = await readJson(req);
+      return json(sparkTransfer(value as SparkTransferRequest));
+    }
+    if (parts[1] === 'spark' && parts.length === 3) {
+      const rows = sparkTransfers.get(parts[2] ?? '') ?? [];
+      if (req.method === 'GET') {
+        return json({ transfers: rows });
+      }
+      // Every transfer of the wallet that is still settling gets the status.
+      const { value } = await readJson(req);
+      for (const row of rows.filter((candidate) => !candidate.stored)) {
+        row.status = (value as { status: number }).status;
+      }
+      return json({ transfers: rows });
     }
     if (parts[1] === 'invoices' && parts[3] === 'settle' && req.method === 'POST') {
       const invoice = invoicesByHash.get(parts[2] ?? '');
@@ -1243,11 +1458,20 @@ async function front(req: Request): Promise<Response> {
 
 const tls = selfSignedPair();
 const servers = [
-  Bun.serve({ hostname: HOST, port: FRONT_PORT, tls, fetch: front }),
-  Bun.serve({ hostname: HOST, port: ORCHESTRA_PORT, tls, fetch: orchestra }),
-  ...Object.entries(RPC_PORTS).map(([chainId, port]) =>
-    Bun.serve({ hostname: HOST, port, tls, fetch: rpc(Number(chainId)) }),
-  ),
+  // Longer than the 25 s hold of the api: Bun's default would cut a held request after 10 s.
+  Bun.serve({ hostname: HOST, port: FRONT_PORT, tls, idleTimeout: 60, fetch: front }),
+  Bun.serve({ hostname: HOST, port: ORCHESTRA_PORT, tls, idleTimeout: 60, fetch: orchestra }),
+  ...Object.entries(RPC_PORTS).map(([chainId, port]) => {
+    const answer = rpc(Number(chainId));
+    return Bun.serve<SocketData>({
+      hostname: HOST,
+      port,
+      tls,
+      fetch: (req, server) =>
+        server.upgrade(req, { data: { chainId: Number(chainId) } }) ? undefined : answer(req),
+      websocket: { message: onSocketMessage, close: onSocketClose },
+    });
+  }),
   Bun.serve({ hostname: HOST, port: LNURL_PORT, fetch: lnurl }),
   Bun.serve({ hostname: HOST, port: CONTROL_PORT, fetch: control }),
 ];

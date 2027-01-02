@@ -30,6 +30,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { bech32m, hex } from '@scure/base';
 import type { FreePaymentsConfig } from '@/lib/config';
 import { errorLogFields, logEvent } from '@/lib/log';
 import type { FetchFn } from '@/lib/lnurlp';
@@ -38,6 +39,7 @@ import type { NostrPublisher } from '@/lib/nostr/publish';
 import type { NostrEventFrame } from '@/lib/nostr/query';
 import { buildZapReceipt, zapReceiptSecretKey } from '@/lib/nostr/zap-receipt';
 import type { PaymentReceived, PaymentReceivedOutcome } from '@/lib/payment-received';
+import { decodeProto, type ProtoField } from '@/lib/protobuf';
 import type { WorkerReceipt } from '@/lib/nostr/zap-index';
 import type {
   MemberSparkInvoiceRow,
@@ -46,6 +48,11 @@ import type {
   SparkInvoiceStore,
 } from '@/lib/spark-invoice-store';
 import { SPARK_QUERY_LIMIT, querySparkInvoices } from '@/lib/spark-operator';
+import {
+  holdSparkTransfer,
+  sparkTransferUuid,
+  type SparkTransferClaims,
+} from '@/lib/spark-transfer-claim';
 
 /** Tick interval. */
 export const SPARK_WORKER_INTERVAL_MS = 2_000;
@@ -82,6 +89,9 @@ export const SPARK_RECEIPT_MAX_REFUSALS = 24;
 /** Prune interval of {@link startMemberSparkInvoicePrune}. */
 export const MEMBER_SPARK_INVOICE_PRUNE_INTERVAL_MS = 60 * 60_000;
 
+/** A length-delimited protobuf field. */
+type BytesField = Extract<ProtoField, { wire: 2 }>;
+
 /** Per-relay timeout when publishing a receipt. */
 const RECEIPT_PUBLISH_TIMEOUT_MS = 5_000;
 
@@ -103,6 +113,8 @@ export interface SparkWorkerDeps {
   ingest: (event: NostrEventFrame, workerReceipt: WorkerReceipt) => Promise<boolean>;
   /** Payment hash claims written by the receipt ingest. */
   claims: Pick<MessageStore, 'zapPaymentReceiptId'>;
+  /** Claims on Spark transfers: a transfer that paid a shop payment credits nothing here. */
+  transferClaims: SparkTransferClaims;
   /** The receive push of one paid member invoice (`notifyPaymentReceived` with its stores). */
   notifyPayment: (payment: PaymentReceived) => Promise<PaymentReceivedOutcome>;
   /** Clock in epoch milliseconds. */
@@ -195,6 +207,26 @@ function endRecoveryPass(state: SparkWorkerState): void {
 }
 
 /**
+ * When a Spark invoice of this api was first issued: the time in its UUIDv7 ID
+ * (`uuidV7`), which a second hand-out does not change.
+ *
+ * @param invoice - The stored `spark1…` string.
+ * @returns Epoch milliseconds, or `null` for a string without such an ID.
+ */
+function sparkInvoiceIssuedMs(invoice: string): number | null {
+  const bytes = (fields: readonly ProtoField[]): Uint8Array | undefined =>
+    fields.find((field): field is BytesField => field.field === 2 && field.wire === 2)?.value;
+  try {
+    const { words } = bech32m.decode(invoice as `${string}1${string}`, false);
+    const invoiceFields = bytes(decodeProto(bech32m.fromWords(words)));
+    const id = bytes(decodeProto(invoiceFields ?? new Uint8Array()));
+    return id?.byteLength === 16 ? Number.parseInt(hex.encode(id.subarray(0, 6)), 16) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Turn one finalized Spark invoice into an ingested and published receipt.
  *
  * The ingest gets the row's payment hash and receiver key next to the
@@ -221,6 +253,19 @@ function endRecoveryPass(state: SparkWorkerState): void {
  * of issue, and after that by the recovery pass when the payer's transfer is
  * stored, until {@link SPARK_RECEIPT_MAX_REFUSALS} refusals.
  *
+ * Before the ingest the row claims its transfer (`holdSparkTransfer`). The
+ * claim is committed on its own, because the ingest is more than one
+ * transaction: it says which invoice the transfer paid, which stays true when
+ * the ingest refuses the receipt, and the repeated try owns it already. When
+ * another debt holds the transfer, the row is recorded, nothing is ingested,
+ * and this process does not try it again.
+ *
+ * When the coordinator names no transfer, the ID comes from the payer's stored
+ * outgoing transfer (`sentTransferId`). Without one the row is refused only
+ * for a shop payment over the same sats to the same wallet that claimed since
+ * the invoice was first issued ({@link sparkInvoiceIssuedMs}), and it is tried
+ * again like a refused receipt, because the stored transfer can still arrive.
+ *
  * @param deps - Worker collaborators.
  * @param state - Worker state; a refusal is counted there and a settled row leaves it.
  * @param row - The open row.
@@ -240,6 +285,32 @@ async function settleRow(
   if (built === null) {
     logEvent('spark.receipt.invalid', { paymentHash: row.paymentHash });
     noteRefusal(deps, state, row.paymentHash);
+    return;
+  }
+  const paidBy =
+    transferId ??
+    sparkTransferUuid(await deps.store.sentTransferId(row.paymentHash))?.replaceAll('-', '') ??
+    null;
+  const held = await holdSparkTransfer(deps.transferClaims, {
+    debt: 'zap',
+    debtRef: row.paymentHash,
+    transferId: paidBy,
+    receiverPubkey: row.receiverPubkey,
+    amountSats: row.amountSats,
+    // Not `createdAt`, which moves when the bill is handed out again.
+    sinceMs: sparkInvoiceIssuedMs(row.invoice) ?? deps.now() - SPARK_RECOVERY_MAX_AGE_MS,
+    nowMs: deps.now(),
+  });
+  if (!held && paidBy === null) {
+    noteRefusal(deps, state, row.paymentHash);
+    return;
+  }
+  if (!held) {
+    state.refusals.set(row.paymentHash, {
+      count: SPARK_RECEIPT_MAX_REFUSALS,
+      retryAt: Number.POSITIVE_INFINITY,
+      pass: state.recovery.pass,
+    });
     return;
   }
   const credited = await deps.ingest(built.event, {
@@ -271,8 +342,41 @@ async function settleRow(
       logEvent('spark.receipt.publish_failed', { paymentHash: row.paymentHash });
     }
   }
-  if (await deps.store.markSettled(row.paymentHash, transferId, built.event.id)) {
+  if (await deps.store.markSettled(row.paymentHash, paidBy, built.event.id)) {
     logEvent('spark.invoice.settled', { paymentHash: row.paymentHash });
+  }
+}
+
+/** Payment key of a member invoice: the SHA-256 hex of its string. */
+function memberInvoiceKey(row: MemberSparkInvoiceRow): string {
+  return createHash('sha256').update(row.invoice, 'utf8').digest('hex');
+}
+
+/**
+ * A member invoice was reported finalized: claim its transfer, then push for
+ * it. A transfer another debt holds is recorded and pushed for nobody. A row
+ * due for a retry does not come here: it holds its transfer already.
+ *
+ * @param deps - Worker collaborators.
+ * @param row - The open member row.
+ * @param transferId - Paying transfer id, or `null`.
+ */
+async function settleMemberRow(
+  deps: SparkWorkerDeps,
+  row: MemberSparkInvoiceRow,
+  transferId: string | null,
+): Promise<void> {
+  const held = await holdSparkTransfer(deps.transferClaims, {
+    debt: 'member_invoice',
+    debtRef: memberInvoiceKey(row),
+    transferId,
+    receiverPubkey: row.receiverPubkey,
+    amountSats: row.amountSats,
+    sinceMs: row.createdAt.getTime(),
+    nowMs: deps.now(),
+  });
+  if (held) {
+    await notifyMemberRow(deps, row);
   }
 }
 
@@ -307,7 +411,7 @@ async function notifyMemberRow(deps: SparkWorkerDeps, row: MemberSparkInvoiceRow
   let outcome: PaymentReceivedOutcome;
   try {
     outcome = await deps.notifyPayment({
-      paymentHash: createHash('sha256').update(row.invoice, 'utf8').digest('hex'),
+      paymentHash: memberInvoiceKey(row),
       userPubkey: row.receiverPubkey,
       amountSats: row.amountSats,
       zapRequest: null,
@@ -459,7 +563,7 @@ export async function runSparkInvoiceTick(
     await notifyMemberRow(deps, row);
   }
   const members = await deps.store.listOpenMember(new Date(now));
-  await pollFinalized(deps, members, (row) => notifyMemberRow(deps, row));
+  await pollFinalized(deps, members, (row, transferId) => settleMemberRow(deps, row, transferId));
   await recoverSentRows(deps, state, now);
 }
 

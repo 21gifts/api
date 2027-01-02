@@ -165,6 +165,14 @@ export interface SparkInvoiceStore {
    */
   sentAt(paymentHash: string): Promise<Date | null>;
   /**
+   * The ID of the payer's stored outgoing Spark transfer for one row, as the
+   * operators reported it (`completed` or `pending`).
+   *
+   * @param paymentHash - Payment hash of the zap invoice.
+   * @returns The transfer ID, or `null` when none or more than one is stored.
+   */
+  sentTransferId(paymentHash: string): Promise<string | null>;
+  /**
    * Mark an open row settled with its transfer id and receipt id.
    *
    * @param paymentHash - Payment hash of the zap invoice.
@@ -253,7 +261,29 @@ export interface SparkInvoiceStore {
   pruneMember(now: Date): Promise<number>;
 }
 
-/** Idempotent DDL for `spark_invoice` and `member_spark_invoice` (matches `docs/schema/spark_invoice.sql`). */
+/** Advisory lock of the trigger migration (the ASCII bytes `MSIK`), so concurrent boots take turns. */
+const MEMBER_SPARK_KEEP_MIGRATION_LOCK = 1_297_303_883;
+
+/**
+ * The SQL condition of a paid member invoice that is kept for two days after
+ * its expiry. The trigger and the prune share it, so the prune never touches a
+ * row the trigger would keep.
+ *
+ * @param row - The row in the statement: `OLD`, or the table's name.
+ * @returns The condition.
+ */
+function keptMemberRowSql(row: string): string {
+  return `(${row}.status = 'notified' OR ${row}.claimed_at IS NOT NULL)
+AND ${row}.expires_at > now() - interval '2 days'`;
+}
+
+/**
+ * Idempotent DDL for `spark_invoice` and `member_spark_invoice` (matches
+ * `docs/schema/spark_invoice.sql`). The trigger keeps a paid member invoice
+ * for two days after its expiry, whichever version of the api prunes: a shop
+ * proof of the same transfer can come until a day after its window, and the
+ * row is what the coordinator is asked about (`shop-spark-debts.ts`).
+ */
 export const SPARK_INVOICE_SCHEMA_SQL: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS spark_invoice (
   payment_hash text PRIMARY KEY,
@@ -284,6 +314,31 @@ export const SPARK_INVOICE_SCHEMA_SQL: readonly string[] = [
   ON member_spark_invoice (account_id, created_at) WHERE status = 'open'`,
   `CREATE INDEX IF NOT EXISTS member_spark_invoice_expires_idx
   ON member_spark_invoice (expires_at)`,
+  `CREATE INDEX IF NOT EXISTS spark_invoice_receiver_amount_idx
+  ON spark_invoice (receiver_pubkey, amount_sats, created_at)`,
+  `CREATE INDEX IF NOT EXISTS member_spark_invoice_receiver_amount_idx
+  ON member_spark_invoice (receiver_pubkey, amount_sats)`,
+  `DO $member_spark_invoice$
+BEGIN
+  PERFORM pg_advisory_xact_lock(${String(MEMBER_SPARK_KEEP_MIGRATION_LOCK)});
+  CREATE OR REPLACE FUNCTION keep_paid_member_spark_invoice() RETURNS trigger AS $$
+  BEGIN
+    IF ${keptMemberRowSql('OLD')} THEN
+      RETURN NULL;
+    END IF;
+    RETURN OLD;
+  END
+  $$ LANGUAGE plpgsql;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgrelid = 'member_spark_invoice'::regclass
+      AND tgname = 'trg_keep_paid_member_spark_invoice'
+  ) THEN
+    CREATE TRIGGER trg_keep_paid_member_spark_invoice BEFORE DELETE ON member_spark_invoice
+      FOR EACH ROW EXECUTE FUNCTION keep_paid_member_spark_invoice();
+  END IF;
+END;
+$member_spark_invoice$`,
 ];
 
 /**
@@ -356,14 +411,20 @@ export class InMemorySparkInvoiceStore implements SparkInvoiceStore {
   readonly #rows = new Map<string, SparkInvoiceRow>();
   readonly #members = new Map<string, MemberSparkInvoiceRow>();
   readonly #sent: ReadonlyMap<string, Date | null>;
+  readonly #sentIds: ReadonlyMap<string, string>;
 
   /**
    * @param sent - Creation time (or `null` when unknown) of the payer's
    *   outgoing Spark transfer by `spark1…` invoice string. Postgres reads it
    *   from `wallet_transfer`; the process-local store has none by default.
+   * @param sentIds - ID of that transfer by the same invoice string.
    */
-  constructor(sent: ReadonlyMap<string, Date | null> = new Map()) {
+  constructor(
+    sent: ReadonlyMap<string, Date | null> = new Map(),
+    sentIds: ReadonlyMap<string, string> = new Map(),
+  ) {
     this.#sent = new Map([...sent].map(([invoice, at]) => [normalizedInvoice(invoice), at]));
+    this.#sentIds = new Map([...sentIds].map(([invoice, id]) => [normalizedInvoice(invoice), id]));
   }
 
   /**
@@ -453,6 +514,16 @@ export class InMemorySparkInvoiceStore implements SparkInvoiceStore {
    */
   async sentAt(paymentHash: string): Promise<Date | null> {
     return this.#sent.get(normalizedInvoice(this.#rows.get(paymentHash)?.invoice ?? '')) ?? null;
+  }
+
+  /**
+   * ID of the sent transfer of one row.
+   *
+   * @param paymentHash - Payment hash of the zap invoice.
+   * @returns The transfer ID, or `null` when none is known.
+   */
+  async sentTransferId(paymentHash: string): Promise<string | null> {
+    return this.#sentIds.get(normalizedInvoice(this.#rows.get(paymentHash)?.invoice ?? '')) ?? null;
   }
 
   /**
@@ -853,6 +924,30 @@ AND lower(btrim(wallet_transfer.spark_invoice)) = lower(btrim(spark_invoice.invo
   }
 
   /**
+   * The distinct transfer IDs over the same join as {@link sentAt}. Two of
+   * them cannot both have paid the invoice, so then none is named.
+   *
+   * @param paymentHash - Payment hash of the zap invoice.
+   * @returns The transfer ID, or `null` when none or more than one is stored.
+   * @throws Propagates SQL failures.
+   */
+  async sentTransferId(paymentHash: string): Promise<string | null> {
+    const rows = await this.#sql.query<{ transfer_id: string }>(
+      `SELECT DISTINCT wallet_transfer.transfer_id
+FROM spark_invoice
+JOIN message_invoice ON message_invoice.payment_hash = spark_invoice.payment_hash
+JOIN wallet_transfer ON wallet_transfer.account_id = message_invoice.payer_account_id
+WHERE spark_invoice.payment_hash = $1 AND message_invoice.result = 'ok'
+AND wallet_transfer.direction = 'out' AND wallet_transfer.status IN ('pending', 'completed')
+AND lower(btrim(wallet_transfer.spark_invoice)) = lower(btrim(spark_invoice.invoice))
+LIMIT 2`,
+      [paymentHash],
+    );
+    const [only, second] = rows;
+    return only === undefined || second !== undefined ? null : only.transfer_id;
+  }
+
+  /**
    * One conditional `UPDATE … WHERE status = 'open'` setting the transfer id
    * and receipt id.
    *
@@ -1034,7 +1129,9 @@ RETURNING invoice`,
   /**
    * Delete member invoices with `expires_at` at or before `now`, except
    * claimed rows whose `expires_at` plus {@link MEMBER_SPARK_PUSH_RETRY_MS}
-   * is after `now`.
+   * is after `now`, and except paid rows until two days after their expiry.
+   * The table's trigger would keep those too, but only after the `DELETE` had
+   * locked them; it stays for a container of an earlier version.
    *
    * @param now - Current time.
    * @returns How many rows were deleted.
@@ -1044,6 +1141,7 @@ RETURNING invoice`,
     const rows = await this.#sql.query<{ invoice: string }>(
       `DELETE FROM member_spark_invoice
 WHERE expires_at <= $1 AND (claimed_at IS NULL OR expires_at <= $2)
+AND NOT (${keptMemberRowSql('member_spark_invoice')})
 RETURNING invoice`,
       [now.toISOString(), new Date(now.getTime() - MEMBER_SPARK_PUSH_RETRY_MS).toISOString()],
     );

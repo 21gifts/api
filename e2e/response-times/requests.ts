@@ -503,6 +503,11 @@ async function payments(
     json: { amountSats: 50_000 },
   });
   await send('GET /lnurlp/wait/:payment', { params: { payment: text(opened.json, 'payment') } });
+  await send('GET /lnurlp/events/:username', {
+    params: { username },
+    query: `payment=${text(opened.json, 'payment')}`,
+    stream: true,
+  });
   await proof(story, username);
 
   const invoice = await send('GET /lnurlp/:username/invoice', {
@@ -552,6 +557,14 @@ async function payments(
 /** Pays the open amount of a shop with a stablecoin of the chain stand-in and proves it. */
 async function proof(story: Story, username: string): Promise<void> {
   const { send } = story;
+  // No event tells of the transfers, so the proof request itself verifies and
+  // submits them: with an event the api is already at it, and the request only
+  // answers 503 until that is done.
+  await fetch(`${CONTROL_URL}/__control/shops/${username}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ silent: true }),
+  });
   let offered = await send('GET /.well-known/lnurlp/:username', { params: { username } });
   for (let tries = 20; tries > 0 && !hasStablecoin(offered); tries -= 1) {
     await Bun.sleep(250);
@@ -560,7 +573,33 @@ async function proof(story: Story, username: string): Promise<void> {
   const quote = text(offered.json, 'quote', 'id');
   const asked = `quote=${quote}&method=Arbitrum&asset=USDT`;
   const detail = await send('GET /lnurlp/cb/:username', { params: { username }, query: asked });
-  const uri = text(detail.json, 'uri');
+
+  // The same payment for a wallet that speaks OpenCryptoPay v2.
+  const scan = await send('GET /.well-known/lnurlp/:username', {
+    params: { username },
+    query: 'version=2',
+  });
+  const chosen = 'method=Arbitrum&asset=USDC';
+  const details = await send('GET /lnurlp/cb/:username', {
+    params: { username },
+    query: `version=2&quote=${text(scan.json, 'quote', 'id')}&${chosen}`,
+  });
+  await send('GET /lnurlp/status/:payment', {
+    params: { payment: text(scan.json, 'quote', 'payment') },
+  });
+
+  await send('GET /lnurlp/tx/:username', {
+    params: { username },
+    query: `${asked}&tx=${await transferTo(text(detail.json, 'uri'))}`,
+  });
+  await send('GET /lnurlp/tx/:username', {
+    params: { username },
+    query: `quote=${text(details.json, 'quote')}&${chosen}&tx=${await transferTo(text(details.json, 'uri'))}`,
+  });
+}
+
+/** Pays an EIP-681 URI on the chain stand-in and answers the transaction hash. */
+async function transferTo(uri: string): Promise<string> {
   const found = /^ethereum:(0x\w{40})@(\d+)\/transfer\?address=(0x\w{40})&uint256=(\d+)/.exec(uri);
   const [, token = '', chainId = '42161', to = '', amount = '0'] = found ?? [];
   const paid = await fetch(`${CONTROL_URL}/__control/transfer`, {
@@ -569,10 +608,7 @@ async function proof(story: Story, username: string): Promise<void> {
     body: JSON.stringify({ chainId: Number(chainId), token, to, amount, detect: 'none' }),
   });
   const { txHash } = (paid.ok ? await paid.json() : {}) as { txHash?: string };
-  await send('GET /lnurlp/tx/:username', {
-    params: { username },
-    query: `${asked}&tx=${txHash ?? ''}`,
-  });
+  return txHash ?? '';
 }
 
 const hasStablecoin = (offered: Answer): boolean =>

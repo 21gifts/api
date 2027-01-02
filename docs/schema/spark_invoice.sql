@@ -33,7 +33,10 @@ CREATE INDEX IF NOT EXISTS spark_invoice_open_created_idx
 -- without claimed_at: the one just stored plus its 19 newest other ones;
 -- storing one more deletes the oldest of the others. Concurrent stores for
 -- one account can briefly leave more open rows; the account's next store
--- trims back.
+-- trims back. A row whose payment was confirmed (status notified, or
+-- claimed_at set) stays until two days after expires_at, whoever deletes it:
+-- a shop proof of the same transfer asks the coordinator about it. The
+-- worker's delete leaves such a row out by the trigger's condition.
 CREATE TABLE IF NOT EXISTS member_spark_invoice (
   invoice text PRIMARY KEY,
   kind text NOT NULL CHECK (kind IN ('pay')),
@@ -49,3 +52,24 @@ CREATE INDEX IF NOT EXISTS member_spark_invoice_account_open_idx
   ON member_spark_invoice (account_id, created_at) WHERE status = 'open';
 CREATE INDEX IF NOT EXISTS member_spark_invoice_expires_idx
   ON member_spark_invoice (expires_at);
+
+-- The invoices over the same sats to the same wallet, which a shop proof asks
+-- the coordinator about.
+CREATE INDEX IF NOT EXISTS spark_invoice_receiver_amount_idx
+  ON spark_invoice (receiver_pubkey, amount_sats, created_at);
+CREATE INDEX IF NOT EXISTS member_spark_invoice_receiver_amount_idx
+  ON member_spark_invoice (receiver_pubkey, amount_sats);
+
+-- The migration runs this under an advisory lock and creates the trigger only
+-- when it is missing.
+CREATE OR REPLACE FUNCTION keep_paid_member_spark_invoice() RETURNS trigger AS $$
+BEGIN
+  IF (OLD.status = 'notified' OR OLD.claimed_at IS NOT NULL)
+     AND OLD.expires_at > now() - interval '2 days' THEN
+    RETURN NULL;
+  END IF;
+  RETURN OLD;
+END
+$$ LANGUAGE plpgsql;
+CREATE TRIGGER trg_keep_paid_member_spark_invoice BEFORE DELETE ON member_spark_invoice
+  FOR EACH ROW EXECUTE FUNCTION keep_paid_member_spark_invoice();

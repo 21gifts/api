@@ -172,6 +172,7 @@ describe('issueSparkInvoice', () => {
       listByPaymentHashes: () => Promise.resolve([]),
       listSentBefore: () => Promise.resolve({ rows: [], next: null }),
       sentAt: () => Promise.resolve(null),
+      sentTransferId: () => Promise.resolve(null),
       markSettled: () => Promise.resolve(false),
       issueMember: () => Promise.resolve(),
       listOpenMember: () => Promise.resolve([]),

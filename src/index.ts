@@ -53,6 +53,7 @@ import { inboxUnreadCountFor } from './lib/conversation-push';
 import { notifyPaymentReceived } from './lib/payment-received';
 import { resolveMediaDir } from './lib/video';
 import {
+  DEFAULT_SPARK_OPERATOR_URL,
   resolveFreePaymentsConfig,
   resolveFondUsername,
   resolveLnurlServerConfig,
@@ -60,10 +61,21 @@ import {
   resolveShopPaymentConfig,
 } from './lib/config';
 import { resolveRecoveryShareRequiredFrom } from './lib/funding';
+import { errorLogFields, logEvent } from './lib/log';
 import { OrchestraClient } from './lib/orchestra';
+import { startShopEvmEvents } from './lib/shop-evm-events';
 import { ShopPayments } from './lib/shop-payment';
 import { InMemoryShopPaymentStore, PostgresShopPaymentStore } from './lib/shop-payment-store';
+import { ShopPaymentsV2 } from './lib/shop-payment-v2';
+import { shopSparkTransferSeen } from './lib/shop-proof-v2';
+import { SHOP_CHANGE_CHANNEL, type ShopSignal } from './lib/shop-signal';
+import { NO_SHOP_SPARK, viewerShopSpark, type ShopSpark } from './lib/shop-spark';
+import { claimedSparkDebts, coordinatorSparkDebts } from './lib/shop-spark-debts';
 import { InMemorySparkInvoiceStore } from './lib/spark-invoice-store';
+import {
+  InMemorySparkTransferClaims,
+  PostgresSparkTransferClaims,
+} from './lib/spark-transfer-claim';
 import { startMemberSparkInvoicePrune, startSparkInvoiceWorker } from './lib/spark-worker';
 import { startPosPaidWorker } from './lib/pos-paid-worker';
 import { startFondPaidWorker } from './lib/fond-paid-worker';
@@ -74,12 +86,28 @@ import { createApp, parseBindAddr, resolveBindAddr } from './server';
 
 /* v8 ignore start — Bun runtime boot path; exercised by smoke tests, not unit tests */
 const POSTGRES_REOPEN_MS = 1000;
+/**
+ * Bun closes a connection that sends nothing for this long. Above the longest
+ * held request (25 s, `GET /lnurlp/status/:payment`); Bun's default is 10 s.
+ */
+const HTTP_IDLE_TIMEOUT_SECONDS = 40;
 
 interface BunDatabase {
   client: SqlClient;
   log: SqlClient;
   mergeDb: MergeDb;
+  /** Hand the shop payment changes of every container to this process's signal. */
+  listenShopChanges(signal: ShopSignal): Promise<void>;
   close(): Promise<void>;
+}
+
+/** `SQL.listen` of Bun 1.4, which the pinned `@types/bun` does not declare yet. */
+interface ListeningSql {
+  listen(
+    channel: string,
+    onnotify: (payload: string) => void,
+    onlisten: () => void,
+  ): Promise<unknown>;
 }
 
 /** Keep a rejection handler on the driver query. The caller still sees the rejection. */
@@ -133,6 +161,22 @@ function createBunDatabase(databaseUrl: string): BunDatabase {
           ),
         );
       },
+    },
+    async listenShopChanges(signal: ShopSignal): Promise<void> {
+      // Once it listens, Bun reconnects by itself and calls `onlisten` again.
+      for (;;) {
+        try {
+          await (sql as unknown as ListeningSql).listen(
+            SHOP_CHANGE_CHANNEL,
+            (payload) => signal.receive(payload),
+            () => signal.raiseAll(),
+          );
+          return;
+        } catch (error) {
+          logEvent('shop.signal.listen_failed', errorLogFields(error));
+          await Bun.sleep(POSTGRES_REOPEN_MS);
+        }
+      }
     },
     close(): Promise<void> {
       return Promise.all([sql.close({ timeout: 0 }), logSql.close({ timeout: 0 })]).then(
@@ -266,13 +310,17 @@ if (import.meta.main) {
   const appFundingStore = fundingStore ?? new InMemoryFundingStore();
   const appInvoiceStore = new InMemoryInvoiceStore();
   const shopConfig = resolveShopPaymentConfig(process.env);
+  // One instance for the shop payments and every worker that credits a Spark invoice.
+  const memorySparkClaims = new InMemorySparkTransferClaims();
+  const sparkTransferClaims =
+    bun === undefined ? memorySparkClaims : new PostgresSparkTransferClaims(bun.mergeDb);
   const shopPayments =
     lnurlServer === undefined
       ? undefined
       : new ShopPayments({
           store:
             bun === undefined
-              ? new InMemoryShopPaymentStore(posStore)
+              ? new InMemoryShopPaymentStore(posStore, undefined, memorySparkClaims)
               : new PostgresShopPaymentStore(bun.client, bun.mergeDb),
           posStore,
           auth: authStore,
@@ -291,6 +339,34 @@ if (import.meta.main) {
           fetchImpl: globalThis.fetch,
           now: Date.now,
         });
+  if (bun !== undefined && shopPayments !== undefined) {
+    void bun.listenShopChanges(shopPayments.store.signal);
+  }
+  const shopSpark: ShopSpark =
+    walletTransferStore === undefined || sparkViewer === undefined
+      ? NO_SHOP_SPARK
+      : viewerShopSpark({
+          viewer: sparkViewer,
+          previousWalletViewer: previousWalletSparkViewer,
+          now: Date.now,
+        });
+  // One instance for the routes and the workers: they share its Spark reads.
+  const shopPaymentsV2 =
+    shopPayments === undefined
+      ? undefined
+      : new ShopPaymentsV2(
+          shopPayments,
+          shopSpark,
+          bun === undefined
+            ? claimedSparkDebts
+            : coordinatorSparkDebts({
+                sql: bun.client,
+                // Invoices of a time when free in-app payments were on still count.
+                operatorUrl: freePayments?.operatorUrl ?? DEFAULT_SPARK_OPERATOR_URL,
+                fetchImpl: globalThis.fetch,
+                now: Date.now,
+              }),
+        );
   const welcomeSweep: WelcomeSweepSwitch = { enabled: false };
   const fondPaymentFeed = new FondPaymentFeed();
   // Started before the app serves, so a signed payment notice can read the receiving wallet at once.
@@ -316,26 +392,32 @@ if (import.meta.main) {
             fxSpot: fxSpotStore,
           },
           now: Date.now,
-          ...(payoutSigner === 'fond'
-            ? {
-                onTransfer: (accountId, transferId, isPass) =>
-                  void publishWalletRead(
-                    {
-                      feed: fondPaymentFeed,
-                      authStore,
-                      fondUsername: resolveFondUsername(process.env),
-                      observedPayments: walletTransferStore,
-                    },
-                    accountId,
-                    transferId,
-                    isPass,
-                  ),
-              }
-            : {}),
+          onWalletRead: shopSpark.walletRead,
+          onTransfer: (accountId, transferId, isPass) => {
+            if (payoutSigner === 'fond') {
+              void publishWalletRead(
+                {
+                  feed: fondPaymentFeed,
+                  authStore,
+                  fondUsername: resolveFondUsername(process.env),
+                  observedPayments: walletTransferStore,
+                },
+                accountId,
+                transferId,
+                isPass,
+              );
+            }
+            if (shopPaymentsV2 !== undefined) {
+              shopSparkTransferSeen(shopPaymentsV2, transferId, isPass).catch((error: unknown) => {
+                logEvent('shop.spark.read_failed', errorLogFields(error));
+              });
+            }
+          },
         });
   const app = createApp({
     welcomeSweep,
     ...(shopPayments === undefined ? {} : { shopPayments }),
+    ...(shopPaymentsV2 === undefined ? {} : { shopPaymentsV2 }),
     authStore,
     btcUsdRates,
     fiatRates,
@@ -403,7 +485,12 @@ if (import.meta.main) {
     bannerStore: banners,
     ...(appSparkInvoiceStore === undefined ? {} : { sparkInvoiceStore: appSparkInvoiceStore }),
   });
-  Bun.serve({ fetch: app.fetch, hostname: host, port });
+  Bun.serve({
+    fetch: app.fetch,
+    hostname: host,
+    port,
+    idleTimeout: HTTP_IDLE_TIMEOUT_SECONDS,
+  });
   console.warn(`21gifts-api listening on ${host}:${port}`);
   const welcomeCatchUp = (): void => {
     void syncWelcomePing({
@@ -479,6 +566,7 @@ if (import.meta.main) {
       publisher: publisher ?? new WebsocketNostrPublisher(relayPool),
       ingest: zapReceiptIngest(ingestDeps),
       claims: forumMessages,
+      transferClaims: sparkTransferClaims,
       notifyPayment: (payment) =>
         notifyPaymentReceived(
           {
@@ -509,12 +597,14 @@ if (import.meta.main) {
       fetchImpl: globalThis.fetch,
       now: Date.now,
       ...(shopPayments === undefined ? {} : { shop: shopPayments }),
+      ...(shopPaymentsV2 === undefined ? {} : { shopV2: shopPaymentsV2 }),
     });
     if (payoutSigner === 'fond') {
       startFondPaidWorker({
         store: fondPayoutStore,
         lnurlServer,
         ...(freePayments === null ? {} : { operatorUrl: freePayments.operatorUrl }),
+        transferClaims: sparkTransferClaims,
         fetchImpl: globalThis.fetch,
         now: Date.now,
         fondUsername: resolveFondUsername(process.env),
@@ -539,12 +629,14 @@ if (import.meta.main) {
       });
     }
   }
+  const shopEvmEvents = shopPayments === undefined ? undefined : startShopEvmEvents(shopPayments);
   // On stop: end the Nostr worker and close the relay sockets, then let the
   // signal terminate the process as it would without this handler.
   for (const signal of ['SIGTERM', 'SIGINT'] as const) {
     process.once(signal, () => {
       nostrWorker?.stop();
       walletTransferWorker?.stop();
+      shopEvmEvents?.stop();
       relayPool.close();
       process.kill(process.pid, signal);
     });

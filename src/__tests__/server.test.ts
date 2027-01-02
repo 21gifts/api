@@ -1913,6 +1913,7 @@ describe('createApp shop payments in USDT and USDC', () => {
     'GET /lnurlp/cb/:username',
     'GET /lnurlp/tx/:username',
     'GET /lnurlp/wait/:payment',
+    'GET /lnurlp/events/:username',
     'POST /debug/shop-proofs/:id/retry',
   ];
   let warn: ReturnType<typeof vi.spyOn>;
@@ -1942,6 +1943,24 @@ describe('createApp shop payments in USDT and USDC', () => {
     const keys = routeKeys(app);
     for (const path of SHOP_PATHS) {
       expect(keys).not.toContain(path);
+    }
+  });
+
+  it('answers UNKNOWN_LINK to a v2 request without a route, only with the LNURL server', async () => {
+    const shop = createApp({
+      env: { LNURL_SERVER_URL: LNURL_SERVER.baseUrl, PUBLIC_BASE_URL: LNURL_SERVER.publicBaseUrl },
+    });
+    const v2 = await shop.request('/no-payment-link?version=2');
+    expect(v2.status).toBe(404);
+    expect(await v2.json()).toMatchObject({ version: 2, status: 'ERROR', code: 'UNKNOWN_LINK' });
+    for (const [app, path] of [
+      [shop, '/no-payment-link'],
+      [shop, '/no-payment-link?version=2&version=2'],
+      [createApp({ env: {} }), '/no-payment-link?version=2'],
+    ] as const) {
+      const other = await app.request(path);
+      expect(other.status).toBe(404);
+      expect(await other.text()).toBe('404 Not Found');
     }
   });
 
@@ -2003,6 +2022,28 @@ describe('createApp shop payments in USDT and USDC', () => {
     const id = '00000000-0000-4000-8000-000000000002';
     expect((await app.request(`/lnurlp/wait/${id}`)).status).toBe(404);
     expect(wait).toHaveBeenCalledWith(id, null, expect.any(Number));
+  });
+
+  it('hands the payment hash of a signed notice to the shop service', async () => {
+    const settleNotice = vi.fn(async () => true);
+    const app = createApp({
+      env: { ...SHOP_ENV, LNURL_WEBHOOK_SECRET: 'secret' },
+      shopPayments: { settleNotice } as unknown as ShopPayments,
+    });
+    const body = JSON.stringify({
+      template: 'spark_payment_received',
+      data: { payment_hash: 'ab'.repeat(32), user_pubkey: `02${'1'.repeat(64)}`, amount_sat: 21 },
+    });
+    const res = await app.request('/webhooks/lnurl', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-breez-signature': createHmac('sha256', 'secret').update(body).digest('hex'),
+      },
+      body,
+    });
+    expect(res.status).toBe(200);
+    expect(settleNotice).toHaveBeenCalledWith('ab'.repeat(32));
   });
 
   it('ignores an injected service while the LNURL server is off', async () => {

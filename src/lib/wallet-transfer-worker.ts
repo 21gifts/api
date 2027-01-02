@@ -62,9 +62,17 @@ export interface WalletTransferWorkerDeps {
   /**
    * Hears of every transfer of an account a read inserted or updated, as soon
    * as it is stored and before the read goes on; `isPass` is `true` for the
-   * periodic pass and `false` for a requested read.
+   * periodic pass and `false` for a requested read. It must not throw, and
+   * the read does not wait for it.
    */
   onTransfer?: (accountId: string, transferId: string, isPass: boolean) => void;
+  /**
+   * Hears after a read of a current wallet whether the read returned any
+   * data. A read asks for the newest stored transfer again, so a wallet that
+   * had one and now returns nothing no longer grants the viewer access. A
+   * failed read is not reported. It must not throw.
+   */
+  onWalletRead?: (accountId: string, walletPubkey: string, hasData: boolean) => void;
 }
 
 /** What one wallet read changed. */
@@ -156,7 +164,16 @@ function safeSum(values: readonly number[]): number | null {
   return sum;
 }
 
-function normalizedTransfer(
+/**
+ * The stored facts of one viewer transfer, seen from `wallet`.
+ *
+ * @param wallet - The wallet that was read.
+ * @param transfer - The transfer the viewer returned.
+ * @param seenAt - Read time.
+ * @returns The record, or `null` when the wallet has no part in the transfer
+ *   or its amount or counterparty cannot be read.
+ */
+export function normalizedTransfer(
   wallet: WalletTransferWallet,
   transfer: SparkViewerTransfer,
   seenAt: Date,
@@ -393,6 +410,7 @@ async function viewerOf(
       // No viewer returned data: the 0 and empty pages are true for every viewer.
       return { viewer: deps.viewer, reader: undefined };
     }
+    if (!previous) deps.onWalletRead?.(wallet.accountId, wallet.sparkPubkey, false);
     throw walletUnreadable(wallet);
   }
   return { viewer, reader: candidate };
@@ -556,6 +574,9 @@ async function syncWallet(
 
   const balance = await timed(viewer.balance(wallet.sparkAddress));
   if (balance > 0) sawData = true;
+  if (wallet.previous !== true) {
+    deps.onWalletRead?.(wallet.accountId, wallet.sparkPubkey, sawData);
+  }
   // With retired viewers, a read that returned nothing through a viewer the
   // wallet may not (or no longer) grant never stores a 0 balance nor
   // completes a full scan: a previous wallet read through any viewer, or a

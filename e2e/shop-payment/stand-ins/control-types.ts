@@ -29,6 +29,14 @@ export interface ShopBehaviour {
    * first broadcast; `null` mines it at once.
    */
   mineAfterMs: number | null;
+  /**
+   * The events of this shop's deposits and orders get lost: neither the chain
+   * nor the event stream of an order tells of them, so only requests and the
+   * watcher's reads find them.
+   */
+  silent: boolean;
+  /** The LNURL server answers 503 when it is asked whether an invoice of this shop settled. */
+  verifyDown: boolean;
 }
 
 /** Body of `POST /__control/transfer`: one ERC-20 transfer through the payer's bundler. */
@@ -58,6 +66,34 @@ export interface TransferResult {
   receipt: { transactionHash?: string };
   /** Order Orchestra created by detection, when any. */
   orderId: string | null;
+}
+
+/** Body of `POST /__control/spark`: one Spark transfer to a wallet. */
+export interface SparkTransferRequest {
+  /** Receiving Spark address. */
+  sparkAddress: string;
+  amountSats: number;
+  /** `TransferStatus` of the Spark SDK; default 2 (`SENDER_KEY_TWEAKED`). */
+  status?: number;
+  /**
+   * The api stored this transfer earlier, which proves that its viewer can
+   * read the wallet.
+   */
+  stored?: boolean;
+  /** The wallet's event stream does not tell of this transfer. */
+  silent?: boolean;
+}
+
+/** One Spark transfer as `GET /__control/spark/:sparkAddress` lists it. */
+export interface SparkTransferRow {
+  /** Transfer ID. */
+  id: string;
+  amountSats: number;
+  status: number;
+  stored: boolean;
+  silent: boolean;
+  /** ISO time. */
+  createdAt: string;
 }
 
 /** Answer of `POST /__control/orders/:id/replace`. */
@@ -98,6 +134,8 @@ export interface ShopState {
   submits: Array<{ quoteId: string; txHash: string; status: number }>;
   statusReads: Record<string, number>;
   historyReads: number;
+  /** Requests for the shop's pay request or an invoice at the LNURL server. */
+  lnurlRequests: number;
   invoices: Array<{ paymentHash: string; amountMsat: number; settled: boolean }>;
   /** Receipt reads (`eth_getTransactionReceipt` and `eth_getUserOperationReceipt`) per hash. */
   receiptReads: Record<string, number>;

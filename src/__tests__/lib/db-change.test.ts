@@ -60,7 +60,7 @@ describe('DB_CHANGE_SCHEMA_SQL', () => {
     expect(joined).toMatch(/delivered_endpoints/);
     expect(joined).toMatch(/skip_endpoints/);
     expect(joined).toMatch(
-      /'skip_endpoints', 'session_token', 'recovery_share_ciphertext', 'ciphertext'\]/,
+      /'skip_endpoints', 'session_token', 'recovery_share_ciphertext', 'ciphertext', 'v2_quote_key'\]/,
     );
     const guardBlock = joined.slice(joined.indexOf('$guard$'));
     const dropAt = guardBlock.indexOf('DROP TRIGGER IF EXISTS db_change_immutable');
@@ -178,6 +178,7 @@ describe('secret column lists', () => {
     expect(names).toEqual([...DEBUG_DB_SECRET_COLUMNS]);
     expect(names).toContain('recovery_share_ciphertext');
     expect(names).toContain('ciphertext');
+    expect(names).toContain('v2_quote_key');
   });
 });
 

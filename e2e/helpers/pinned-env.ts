@@ -50,5 +50,6 @@ export const DEFAULT_BOOT_ENV = {
   ORCHESTRA_BASE_URL: '',
   ORCHESTRA_API_KEY: '',
   SHOP_EVM_RPC: '',
+  SHOP_EVM_WS: '',
   SHOP_REFUND_ADDRESS: '',
 } as const;
