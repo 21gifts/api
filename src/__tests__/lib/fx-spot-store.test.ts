@@ -17,13 +17,13 @@ const QUOTE: FxSpotQuote = {
 function recordingClient(rows: unknown[] = []): {
   client: SqlClient;
   executes: { text: string; params: readonly unknown[] }[];
-  queries: string[];
+  queries: { text: string; params: readonly unknown[] }[];
 } {
   const executes: { text: string; params: readonly unknown[] }[] = [];
-  const queries: string[] = [];
+  const queries: { text: string; params: readonly unknown[] }[] = [];
   const client: SqlClient = {
-    async query<T>(text: string): Promise<T[]> {
-      queries.push(text);
+    async query<T>(text: string, params: readonly unknown[] = []): Promise<T[]> {
+      queries.push({ text, params });
       return rows as T[];
     },
     async execute(text: string, params: readonly unknown[] = []): Promise<void> {
@@ -52,14 +52,14 @@ describe('InMemoryFxSpotStore', () => {
     const store = new InMemoryFxSpotStore(QUOTE);
     await expect(store.latest()).resolves.toEqual(QUOTE);
     const next: FxSpotQuote = { ...QUOTE, asOf: '2026-10-07T12:05:00.000Z', rates: { USD: '1' } };
-    await store.save(next);
+    await expect(store.save(next)).resolves.toBe(true);
     await expect(store.latest()).resolves.toEqual(next);
   });
 
   it('keeps a newer quote when an older one is saved later', async () => {
     const newer: FxSpotQuote = { ...QUOTE, asOf: '2026-10-07T12:05:00.000Z', rates: { USD: '2' } };
     const store = new InMemoryFxSpotStore(newer);
-    await store.save({ ...QUOTE, rates: { USD: '1' } });
+    await expect(store.save({ ...QUOTE, rates: { USD: '1' } })).resolves.toBe(false);
     await expect(store.latest()).resolves.toEqual(newer);
   });
 
@@ -78,16 +78,16 @@ describe('InMemoryFxSpotStore', () => {
 
 describe('PostgresFxSpotStore', () => {
   it('upserts the one row with every currency, missing ones as null', async () => {
-    const { client, executes } = recordingClient();
+    const { client, queries } = recordingClient([{ id: 1 }]);
     const store = new PostgresFxSpotStore(client);
-    await store.save(QUOTE);
+    await expect(store.save(QUOTE)).resolves.toBe(true);
     await store.save({ ...QUOTE, rates: { USD: '62000' } });
     await store.save({ ...QUOTE, rates: { PHP: '3500000' } });
-    expect(executes[0]?.text).toContain('ON CONFLICT (id) DO UPDATE');
-    expect(executes[0]?.text).toContain(
+    expect(queries[0]?.text).toContain('ON CONFLICT (id) DO UPDATE');
+    expect(queries[0]?.text).toContain(
       'WHERE btc_fiat_spot.as_of <= EXCLUDED.as_of OR btc_fiat_spot.as_of > now()',
     );
-    expect(executes[0]?.params).toEqual([
+    expect(queries[0]?.params).toEqual([
       '62345.12',
       '55000.5',
       '57000',
@@ -95,7 +95,7 @@ describe('PostgresFxSpotStore', () => {
       'coinbase-exchange-rates',
       '2026-10-07T12:00:00.000Z',
     ]);
-    expect(executes[1]?.params).toEqual([
+    expect(queries[1]?.params).toEqual([
       '62000',
       null,
       null,
@@ -103,13 +103,18 @@ describe('PostgresFxSpotStore', () => {
       'coinbase-exchange-rates',
       '2026-10-07T12:00:00.000Z',
     ]);
-    expect(executes[2]?.params.slice(0, 4)).toEqual([null, null, null, '3500000']);
+    expect(queries[2]?.params.slice(0, 4)).toEqual([null, null, null, '3500000']);
+  });
+
+  it('says that a quote the row did not take was skipped', async () => {
+    const { client } = recordingClient([]);
+    await expect(new PostgresFxSpotStore(client).save(QUOTE)).resolves.toBe(false);
   });
 
   it('returns null when the row does not exist', async () => {
     const { client, queries } = recordingClient([]);
     await expect(new PostgresFxSpotStore(client).latest()).resolves.toBeNull();
-    expect(queries[0]).toContain('FROM btc_fiat_spot');
+    expect(queries[0]?.text).toContain('FROM btc_fiat_spot');
   });
 
   it('returns null when the row holds no rate', async () => {

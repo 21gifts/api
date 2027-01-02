@@ -944,7 +944,7 @@ describe('POST /pos typed fiat', () => {
         }
         return { asOf: '2026-10-20T00:00:00.000Z', source: 'coinbase-exchange-rates', rates };
       },
-      save: async () => undefined,
+      save: async () => true,
     };
   }
 

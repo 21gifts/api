@@ -3259,6 +3259,54 @@ describe('GET /fond/payments with payments the wallet has not reported', () => {
     expect(second.next).toBeNull();
   });
 
+  it.each([
+    ['before', false],
+    ['after', true],
+  ])(
+    'lists a payment once when its report is stored right %s the observed ones are read',
+    async (_name, readFirst) => {
+      const { app, transfers, walletStore } = await withWallet();
+      await walletStore.upsertPayments(
+        Array.from({ length: 51 }, (_, i) =>
+          walletPayment({ paymentId: `p${i}`, amountSats: 100 + i, paidAt: at(i + 1) }),
+        ),
+      );
+      await transfers.upsertTransfer(transferRow({ transferId: 'racing', amountSats: 7 }));
+      const read = transfers.listObservedPayments.bind(transfers);
+      vi.spyOn(transfers, 'listObservedPayments').mockImplementationOnce(async (...args) => {
+        const early = readFirst ? await read(...args) : undefined;
+        await walletStore.upsertPayments([
+          walletPayment({ paymentId: 'racing', amountSats: 7, paidAt: at(0) }),
+        ]);
+        return early ?? (await read(...args));
+      });
+      const first = await page(app);
+      const second = await page(app, first.next);
+      expect([...first.payments, ...second.payments].map((row) => row.amountSats)).toEqual([
+        7,
+        ...Array.from({ length: 51 }, (_, i) => 100 + i),
+      ]);
+    },
+  );
+
+  it('accepts the cursor of a payment whose report is stored while the cursor is looked up', async () => {
+    const { app, transfers, walletStore } = await withWallet();
+    for (let i = 0; i < 51; i += 1) {
+      await transfers.upsertTransfer(
+        transferRow({ transferId: `p${i}`, amountSats: i + 1, transferCreatedAt: at(i) }),
+      );
+    }
+    const first = await page(app);
+    const read = transfers.listObservedPayments.bind(transfers);
+    vi.spyOn(transfers, 'listObservedPayments').mockImplementationOnce(async (...args) => {
+      await walletStore.upsertPayments([
+        walletPayment({ paymentId: 'p49', amountSats: 50, paidAt: at(49) }),
+      ]);
+      return read(...args);
+    });
+    expect((await page(app, first.next)).payments.map((row) => row.amountSats)).toEqual([51]);
+  });
+
   it('reads no observed payment older than a full page of reported ones', async () => {
     const { app, transfers, walletStore } = await withWallet();
     await walletStore.upsertPayments(

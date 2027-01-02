@@ -295,31 +295,39 @@ async function completedPayments(
   limit: number,
   window: { after?: { paidAt: Date; paymentId: string } | undefined; paidAt?: Date },
 ): Promise<ListedPayment[]> {
-  const reported = await deps.walletStore.listPayments(account.id, limit, window.after, {
-    status: 'completed',
-    ...(window.paidAt === undefined ? {} : { paidAt: window.paidAt }),
-  });
+  const readReported = (): Promise<ListedPayment[]> =>
+    deps.walletStore.listPayments(account.id, limit, window.after, {
+      status: 'completed',
+      ...(window.paidAt === undefined ? {} : { paidAt: window.paidAt }),
+    });
+  const before = await readReported();
   const wallet = comparableWallet(account);
   if (wallet === null) {
-    return reported;
+    return before;
   }
   const observed = await deps.observedPayments.listObservedPayments(account.id, wallet, limit, {
     ...window,
     // A full page needs no row older than its last one.
-    since: reported.length < limit ? undefined : reported[reported.length - 1]?.paidAt,
+    since: before.length < limit ? undefined : before[before.length - 1]?.paidAt,
   });
+  // A report stored after the first read is in neither list above: it was not there
+  // yet, and its transfer is no longer observed. Reading the reports last finds it.
+  const reported = await readReported();
+  const reportedIds = new Set(reported.map((row) => row.paymentId));
   const rows: ListedPayment[] = [
     ...reported,
-    ...observed.map((payment) => ({
-      paymentId: payment.id,
-      direction: payment.direction,
-      amountSats: payment.amountSats,
-      paidAt: payment.paidAt,
-      category: 'unknown' as const,
-      counterpartyAccountId: null,
-      paymentHash: null,
-      invoice: payment.sparkInvoice,
-    })),
+    ...observed
+      .filter((payment) => !reportedIds.has(payment.id))
+      .map((payment) => ({
+        paymentId: payment.id,
+        direction: payment.direction,
+        amountSats: payment.amountSats,
+        paidAt: payment.paidAt,
+        category: 'unknown' as const,
+        counterpartyAccountId: null,
+        paymentHash: null,
+        invoice: payment.sparkInvoice,
+      })),
   ];
   return rows
     .sort((left, right) =>

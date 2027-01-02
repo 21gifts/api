@@ -222,6 +222,26 @@ describe('runFxSpotTick', () => {
     expect(onQuote).toHaveBeenCalledTimes(1);
   });
 
+  it('hands on no quote the store skips because a newer one is stored', async () => {
+    const newer = {
+      asOf: '2026-10-07T12:00:01.000Z',
+      source: FX_SPOT_SOURCE_COINBASE,
+      rates: { USD: '63000' },
+    };
+    const store = new InMemoryFxSpotStore();
+    const onQuote = vi.fn();
+    const fetchImpl = vi.fn(async () => {
+      // Another process stores its later quote while this answer is on its way.
+      await store.save(newer);
+      return response(coinbase({ USD: '62000' }));
+    });
+    await expect(
+      runFxSpotTick({ store, fetchImpl, url: URL, now: () => NOW, onQuote }),
+    ).resolves.toBe(true);
+    await expect(store.latest()).resolves.toEqual(newer);
+    expect(onQuote).not.toHaveBeenCalled();
+  });
+
   it('keeps the last good quote when the fetch fails', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const kept = {

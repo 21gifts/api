@@ -406,7 +406,7 @@
 ## Function: runFxSpotTick
 
 - **Purpose:** One refresh of the stored BTC spot quote.
-- **Inputs:** `FxSpotWorkerDeps` (`store`, `fetchImpl`, `url`, `now`, optional `onQuote`). `onQuote` gets each quote after `store.save`; the boot passes `FondPaymentFeed.publishPrice`.
+- **Inputs:** `FxSpotWorkerDeps` (`store`, `fetchImpl`, `url`, `now`, optional `onQuote`). `onQuote` gets each quote `store.save` stored, and none it skipped for a newer one; the boot passes `FondPaymentFeed.publishPrice`.
 - **Returns / side effects:** `true` once a fetched quote was handed to `store.save`, which may keep a newer stored quote instead (see `PostgresFxSpotStore` for a stored `as_of` in the future). When `fetchFxSpot` returns `null` it logs `fx.spot.fetch_failed`, keeps the stored quote, and returns `false`. A store write failure throws.
 - **Used by:** `startFxSpotWorker`.
 
@@ -579,14 +579,14 @@
 
 - **Purpose:** In-memory `FxSpotStore` for memory boots and tests; the quote is lost on restart.
 - **Inputs:** Optional seed `FxSpotQuote`.
-- **Returns / side effects:** `latest()` returns a copy of the saved quote or `null`; `save(quote)` replaces it unless the stored quote has a later `asOf`. Only `USD`, `CHF`, `EUR`, and `PHP` are kept. No HTTP.
+- **Returns / side effects:** `latest()` returns a copy of the saved quote or `null`; `save(quote)` replaces it unless the stored quote has a later `asOf`, and returns whether it did. Only `USD`, `CHF`, `EUR`, and `PHP` are kept. No HTTP.
 - **Used by:** `createApp` default, `openBootStores` when `DATABASE_URL` is unset, tests.
 
 ## Function: PostgresFxSpotStore
 
 - **Purpose:** Durable `FxSpotStore` on the single `btc_fiat_spot` row, so a restart or a provider outage still serves the last good quote with its `asOf`.
 - **Inputs:** `SqlClient`.
-- **Returns / side effects:** `save(quote)` upserts row `id = 1` with every currency (a missing one becomes `NULL`), `source`, and `as_of`, only when the stored `as_of` is not later (a delayed write from another replica never replaces a newer quote) or lies in the future of the database clock (a replica with a fast clock cannot block newer quotes). `trg_db_change` logs an INSERT for the first quote and an UPDATE for each later refresh. `latest()` reads `numeric::text`, so the provider's decimal value comes back with its fractional digits; a missing row or a row without any rate is `null`.
+- **Returns / side effects:** `save(quote)` upserts row `id = 1` with every currency (a missing one becomes `NULL`), `source`, and `as_of`, only when the stored `as_of` is not later (a delayed write from another replica never replaces a newer quote) or lies in the future of the database clock (a replica with a fast clock cannot block newer quotes); it returns whether it wrote the row. `trg_db_change` logs an INSERT for the first quote and an UPDATE for each later refresh. `latest()` reads `numeric::text`, so the provider's decimal value comes back with its fractional digits; a missing row or a row without any rate is `null`.
 - **Used by:** `openBootStores` when `DATABASE_URL` is set.
 
 ## Function: InMemoryFiatStore

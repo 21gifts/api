@@ -3773,7 +3773,7 @@ describe('PostgresFxSpotStore', () => {
         EUR: '57000',
         PHP: '5218637.18388173333610621',
       };
-      await store.save({ asOf: iso(startMs), source: stamp, rates: digits });
+      expect(await store.save({ asOf: iso(startMs), source: stamp, rates: digits })).toBe(true);
       expect(await store.latest()).toEqual({ asOf: iso(startMs), source: stamp, rates: digits });
       await store.save({ asOf: iso(startMs + 2_000), source: stamp, rates: { USD: '62400' } });
       expect(await store.latest()).toEqual({
@@ -3781,10 +3781,12 @@ describe('PostgresFxSpotStore', () => {
         source: stamp,
         rates: { USD: '62400' },
       });
-      await store.save({ asOf: iso(startMs + 1_000), source: stamp, rates: { USD: '1' } });
+      const late = { asOf: iso(startMs + 1_000), source: stamp, rates: { USD: '1' } };
+      expect(await store.save(late)).toBe(false);
       expect((await store.latest())?.rates).toEqual({ USD: '62400' });
       await store.save({ asOf: iso(Date.now() + 3_600_000), source: stamp, rates: { USD: '2' } });
-      await store.save({ asOf: iso(startMs + 3_000), source: stamp, rates: { USD: '62500' } });
+      const next = { asOf: iso(startMs + 3_000), source: stamp, rates: { USD: '62500' } };
+      expect(await store.save(next)).toBe(true);
       expect(await store.latest()).toEqual({
         asOf: iso(startMs + 3_000),
         source: stamp,
