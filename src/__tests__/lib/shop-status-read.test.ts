@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import { SHOP_HISTORY_INTERVAL_MS } from '@/lib/shop-payment';
 import {
-  SHOP_STATUS_ORDER_PAYMENTS,
+  SHOP_STATUS_ORDER_READS,
   SHOP_STATUS_REST_MS,
   compareShopPayment,
+  confirmShopPayment,
+  untilRead,
 } from '@/lib/shop-status-read';
 import {
   OFFER_USDT,
@@ -78,6 +80,239 @@ function ordered(id: number, orderId: string, over: Parameters<typeof proofRow>[
     ...over,
   });
 }
+
+/** More pending payments beside the seeded one; by default an order can come for each. */
+async function others(
+  h: Harness,
+  count: number,
+  over: Parameters<typeof paymentRow>[0] = WATCHED,
+): Promise<string[]> {
+  const ids = Array.from({ length: count }, (_, i) => uid(0x21 + i));
+  await h.store.transaction(async (tx) => {
+    for (const [i, id] of ids.entries()) {
+      await tx.insertPayment(
+        paymentRow({
+          ...over,
+          id,
+          accountId: uid(0xb1 + i),
+          paymentHash: `c${i}`.repeat(32),
+          bolt11: `lnbc${i}`,
+        }),
+      );
+    }
+  });
+  return ids;
+}
+
+/** Let time pass for the timers and the clock of the service, second by second. */
+async function pass(h: Harness, ms: number): Promise<void> {
+  for (let left = ms; left > 0; left -= 1_000) {
+    h.clock.now += 1_000;
+    await vi.advanceTimersByTimeAsync(1_000);
+  }
+}
+
+/** An open page that compares a payment. */
+function page(h: Harness, id: string = PAYMENT_ID): { isOver: () => boolean; leave: () => void } {
+  const left = new AbortController();
+  let over = false;
+  void confirmShopPayment(h.shop, id, left.signal).then(() => {
+    over = true;
+  });
+  return { isOver: () => over, leave: () => left.abort() };
+}
+
+describe('untilRead', () => {
+  it('asks no more when the page left while the source failed', async () => {
+    const left = new AbortController();
+    const read = vi.fn(async () => {
+      left.abort();
+      return false;
+    });
+    let over = false;
+    void untilRead(left.signal, read).then(() => {
+      over = true;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(over).toBe(true);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe('confirmShopPayment', () => {
+  const EMPTY = { ok: true, orders: [], full: false } as const;
+
+  it('is over once the settlement and the order were read', async () => {
+    const h = await seeded();
+    h.orchestra.history.mockResolvedValue({ ok: true, orders: [ORDER], full: false });
+    const { isOver } = page(h);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(isOver()).toBe(true);
+    expect(await proofsOf(h)).toMatchObject([{ providerOrder: 'o1' }]);
+    expect(h.verifyReads.calls).toBe(1);
+    // The history brought the order with its status: it is not asked for again.
+    expect(h.orchestra.status).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('waits for its turn while others took both places, and reads the order then', async () => {
+    const h = await seeded();
+    h.orchestra.history.mockResolvedValue({ ok: true, orders: [], full: true });
+    for (const id of await others(h, SHOP_STATUS_ORDER_READS)) {
+      await compareShopPayment(h.shop, id, WAIT_MS);
+    }
+    h.orchestra.history.mockClear();
+    const { isOver } = page(h);
+    await pass(h, SHOP_HISTORY_INTERVAL_MS - 1_000);
+    expect(h.verifyReads.calls).toBe(SHOP_STATUS_ORDER_READS + 1);
+    expect(h.orchestra.history).not.toHaveBeenCalled();
+    expect(isOver()).toBe(false);
+    await pass(h, 1_000);
+    expect(h.orchestra.history).toHaveBeenCalledTimes(1);
+    expect(isOver()).toBe(true);
+  });
+
+  it('is not held up by payments without details, which take no place', async () => {
+    const h = await seeded();
+    h.orchestra.history.mockResolvedValue(EMPTY);
+    for (const id of await others(h, 3, { nextSettleAt: WATCHED.nextSettleAt })) {
+      expect(page(h, id).isOver()).toBe(false);
+      await compareShopPayment(h.shop, id, WAIT_MS);
+    }
+    const { isOver } = page(h);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.orchestra.history).toHaveBeenCalledTimes(1);
+    expect(isOver()).toBe(true);
+  });
+
+  it('gives every waiting page its turn, before any status request', async () => {
+    const h = await seeded();
+    h.orchestra.history.mockResolvedValue({ ok: true, orders: [], full: true });
+    const ids = [PAYMENT_ID, ...(await others(h, 4))];
+    const pages = ids.slice(0, 4).map((id) => page(h, id));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pages.map(({ isOver }) => isOver())).toEqual([true, true, false, false]);
+    for (let second = 0; second < SHOP_HISTORY_INTERVAL_MS; second += 1_000) {
+      await compareShopPayment(h.shop, ids[4]!, WAIT_MS);
+      await pass(h, 1_000);
+    }
+    expect(pages.every(({ isOver }) => isOver())).toBe(true);
+    const asked = h.orchestra.history.mock.calls.map(([bolt11]) => bolt11 as unknown);
+    expect(asked).toEqual(['lnbc21u1test', 'lnbc0', 'lnbc1', 'lnbc2']);
+  });
+
+  it('asks a source that failed again, after growing pauses, until it answers', async () => {
+    const h = await seeded();
+    h.verify.set(PAYMENT_HASH, 'failed');
+    h.orchestra.history.mockResolvedValue({ ok: false, reason: 'error' });
+    const { isOver } = page(h);
+    await vi.advanceTimersByTimeAsync(0);
+    expect([h.verifyReads.calls, h.orchestra.history.mock.calls.length]).toEqual([1, 1]);
+    await pass(h, 2_000);
+    expect(h.verifyReads.calls).toBe(2);
+    await pass(h, 4_000);
+    expect(h.verifyReads.calls).toBe(3);
+    h.verify.set(PAYMENT_HASH, 'open');
+    await pass(h, 30_000);
+    expect(h.verifyReads.calls).toBe(4);
+    expect(isOver()).toBe(false);
+    h.orchestra.history.mockRejectedValueOnce(new Error('down'));
+    h.orchestra.history.mockResolvedValue(EMPTY);
+    await pass(h, 30_000);
+    expect(isOver()).toBe(true);
+    expect(events()).toContain('shop.status.read_failed');
+    const calls = h.orchestra.history.mock.calls.length;
+    await pass(h, 60_000);
+    expect([h.verifyReads.calls, h.orchestra.history.mock.calls.length]).toEqual([4, calls]);
+  });
+
+  it('logs a failing store and asks again', async () => {
+    const h = await seeded();
+    h.orchestra.history.mockResolvedValue(EMPTY);
+    vi.spyOn(h.store, 'transaction').mockRejectedValueOnce(new Error('down'));
+    const { isOver } = page(h);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(isOver()).toBe(false);
+    expect(events()).toContain('shop.status.read_failed');
+    await pass(h, 4_000);
+    expect(isOver()).toBe(true);
+  });
+
+  it('takes no result from before it opened, but one that is under way', async () => {
+    const h = await seeded();
+    h.orchestra.history.mockResolvedValue({ ok: true, orders: [], full: true });
+    await compareShopPayment(h.shop, PAYMENT_ID, WAIT_MS);
+    await vi.advanceTimersByTimeAsync(0);
+    h.verify.set(PAYMENT_HASH, 'settled');
+    const first = page(h);
+    const second = page(h);
+    await pass(h, SHOP_STATUS_REST_MS - 1_000);
+    expect(first.isOver()).toBe(false);
+    expect(h.verifyReads.calls).toBe(1);
+    await pass(h, 1_000);
+    expect(first.isOver() && second.isOver()).toBe(true);
+    expect(h.verifyReads.calls).toBe(2);
+    expect(await getPayment(h)).toMatchObject({ status: 'paid' });
+  });
+
+  it('asks for every order that is followed, each once', async () => {
+    const h = await seeded();
+    await insertProofs(
+      h,
+      ordered(0x411, 'late', { nextStatusAt: new Date(T0 + 3_600_000) }),
+      ordered(0x412, 'due'),
+    );
+    h.orchestra.status.mockImplementation((async (id: string) => ({
+      ok: true,
+      order: { ...ORDER, id, status: 'processing' },
+    })) as never);
+    const { isOver } = page(h);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(isOver()).toBe(false);
+    await pass(h, SHOP_STATUS_REST_MS);
+    expect(isOver()).toBe(true);
+    expect(h.orchestra.status.mock.calls.map(([id]) => id as unknown)).toEqual(['due', 'late']);
+  });
+
+  it('is over when the payment was paid while it waited for its turn', async () => {
+    const h = await seeded();
+    h.orchestra.history.mockResolvedValue({ ok: true, orders: [], full: true });
+    for (const id of await others(h, SHOP_STATUS_ORDER_READS)) {
+      await compareShopPayment(h.shop, id, WAIT_MS);
+    }
+    h.orchestra.history.mockClear();
+    const { isOver } = page(h);
+    await pass(h, 1_000);
+    await h.shop.settleNotice(PAYMENT_HASH);
+    await pass(h, SHOP_HISTORY_INTERVAL_MS);
+    expect(isOver()).toBe(true);
+    expect(h.orchestra.history).not.toHaveBeenCalled();
+  });
+
+  it('asks nobody any more once the page left', async () => {
+    const h = await seeded();
+    h.verify.set(PAYMENT_HASH, 'failed');
+    h.orchestra.history.mockResolvedValue({ ok: false, reason: 'error' });
+    const failing = page(h);
+    await vi.advanceTimersByTimeAsync(0);
+    failing.leave();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(failing.isOver()).toBe(true);
+    // In the rest after the last read, too.
+    const resting = page(h);
+    await vi.advanceTimersByTimeAsync(0);
+    resting.leave();
+    await pass(h, 30_000);
+    expect(resting.isOver()).toBe(true);
+    expect(h.verifyReads.calls).toBe(1);
+    // A page that left before it asked.
+    const gone = new AbortController();
+    gone.abort();
+    await confirmShopPayment(h.shop, PAYMENT_ID, gone.signal);
+    expect(h.verifyReads.calls).toBe(1);
+  });
+});
 
 describe('compareShopPayment', () => {
   it('pays a payment whose notice was lost, and one waits for nothing but the read', async () => {
@@ -210,31 +445,6 @@ describe('compareShopPayment', () => {
     expect(h.orchestra.history).not.toHaveBeenCalled();
   });
 
-  it('waits for the order too when asked, also for one another request started, and no longer than it may', async () => {
-    const h = await seeded();
-    let answer: (value: unknown) => void = () => undefined;
-    h.orchestra.history.mockReturnValue(
-      new Promise((resolve) => {
-        answer = resolve;
-      }) as never,
-    );
-    await compareShopPayment(h.shop, PAYMENT_ID, WAIT_MS);
-    let isOver = false;
-    const asked = compareShopPayment(h.shop, PAYMENT_ID, WAIT_MS, true).then(() => {
-      isOver = true;
-    });
-    await vi.advanceTimersByTimeAsync(WAIT_MS - 1);
-    expect(isOver).toBe(false);
-    await vi.advanceTimersByTimeAsync(1);
-    await asked;
-    const again = compareShopPayment(h.shop, PAYMENT_ID, WAIT_MS, true);
-    answer({ ok: true, orders: [ORDER], full: false });
-    await again;
-    expect(await proofsOf(h)).toMatchObject([{ providerOrder: 'o1' }]);
-    expect(h.orchestra.history).toHaveBeenCalledTimes(1);
-    expect(vi.getTimerCount()).toBe(0);
-  });
-
   it('answers while Orchestra is still silent', async () => {
     const h = await seeded();
     h.orchestra.history.mockReturnValue(new Promise(() => undefined));
@@ -247,20 +457,7 @@ describe('compareShopPayment', () => {
     const h = await seeded();
     // A full page is read on, so every payment keeps its next history read.
     h.orchestra.history.mockResolvedValue({ ok: true, orders: [], full: true });
-    const ids = Array.from({ length: SHOP_STATUS_ORDER_PAYMENTS }, (_, i) => uid(0x21 + i));
-    await h.store.transaction(async (tx) => {
-      for (const [i, id] of ids.entries()) {
-        await tx.insertPayment(
-          paymentRow({
-            ...WATCHED,
-            id,
-            accountId: uid(0xb1 + i),
-            paymentHash: `c${i}`.repeat(32),
-            bolt11: `lnbc${i}`,
-          }),
-        );
-      }
-    });
+    const ids = await others(h, SHOP_STATUS_ORDER_READS);
     const askAll = async (): Promise<void> => {
       for (const id of [PAYMENT_ID, ...ids]) {
         await compareShopPayment(h.shop, id, WAIT_MS);
@@ -268,15 +465,15 @@ describe('compareShopPayment', () => {
       await vi.advanceTimersByTimeAsync(0);
     };
     await askAll();
-    expect(h.orchestra.history).toHaveBeenCalledTimes(SHOP_STATUS_ORDER_PAYMENTS);
+    expect(h.orchestra.history).toHaveBeenCalledTimes(SHOP_STATUS_ORDER_READS);
     h.clock.now += SHOP_HISTORY_INTERVAL_MS - 1;
     await askAll();
-    expect(h.orchestra.history).toHaveBeenCalledTimes(SHOP_STATUS_ORDER_PAYMENTS);
+    expect(h.orchestra.history).toHaveBeenCalledTimes(SHOP_STATUS_ORDER_READS);
     // The settlement is read for each of them all the same.
     expect(h.verifyReads.calls).toBe(2 * (ids.length + 1));
     h.clock.now += 1 + SHOP_STATUS_REST_MS;
     await askAll();
-    expect(h.orchestra.history).toHaveBeenCalledTimes(2 * SHOP_STATUS_ORDER_PAYMENTS);
+    expect(h.orchestra.history).toHaveBeenCalledTimes(2 * SHOP_STATUS_ORDER_READS);
   });
 
   it('reads no order without issued details or without Orchestra', async () => {

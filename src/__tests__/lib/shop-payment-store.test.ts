@@ -187,7 +187,6 @@ function sparkProof(partial: Partial<ShopSparkProof> = {}): ShopSparkProof {
     resolvedAt: null,
     createdAt: new Date(T0),
     clientRef: 'client-1',
-    transferExpiresAt: null,
     ...partial,
   };
 }
@@ -2185,7 +2184,6 @@ describe('PostgresShopPaymentStore', () => {
       resolved_at: null,
       created_at: ISO(0),
       client_ref: 'client-1',
-      transfer_expires_at: null,
     };
     tx.respond = (text) => (text.includes('SAVEPOINT') ? [] : [row]);
     await store.transaction(async (t) => {
@@ -2203,7 +2201,7 @@ describe('PostgresShopPaymentStore', () => {
       };
       expect(await t.updateSparkProof(uid(0x801), { status: 'accepted' })).toBe('conflict');
     });
-    expect(tx.calls[0]?.text).toMatch(/\$12\)\nON CONFLICT DO NOTHING\nRETURNING id$/);
+    expect(tx.calls[0]?.text).toMatch(/\$11\)\nON CONFLICT DO NOTHING\nRETURNING id$/);
     expect(tx.calls[0]?.params).toEqual([
       uid(0x801),
       uid(1),
@@ -2216,7 +2214,6 @@ describe('PostgresShopPaymentStore', () => {
       null,
       ISO(0),
       'client-1',
-      null,
     ]);
     expect(tx.calls[1]?.text).toMatch(/WHERE payment_id = \$1 ORDER BY created_at, id$/);
     expect(tx.calls[2]?.text).toMatch(/WHERE transfer_id = \$1 ORDER BY created_at, id$/);
@@ -2229,7 +2226,7 @@ describe('PostgresShopPaymentStore', () => {
     expect(tx.calls[6]?.params).toEqual([ISO(0), 4]);
   });
 
-  it('Spark proofs: store the expiry of the transfer, and tell of a decision only', async () => {
+  it('Spark proofs: store the next read, and tell of a decision only', async () => {
     const { tx, store } = postgresStore();
     const row = {
       id: uid(0x801),
@@ -2243,18 +2240,17 @@ describe('PostgresShopPaymentStore', () => {
       resolved_at: null as string | null,
       created_at: ISO(0),
       client_ref: 'client-1',
-      transfer_expires_at: ISO(90_000),
     };
     tx.respond = (text) => (text.startsWith('UPDATE') ? [row] : []);
     const changes = store.signal.subscribe(uid(1));
-    const transferExpiresAt = new Date(T0 + 90_000);
+    const nextTryAt = new Date(T0 + 60_000);
     await store.transaction(async (t) => {
-      expect(await t.updateSparkProof(uid(0x801), { transferExpiresAt })).toEqual(
-        sparkProof({ status: 'settling', transferExpiresAt }),
+      expect(await t.updateSparkProof(uid(0x801), { nextTryAt })).toEqual(
+        sparkProof({ status: 'settling', nextTryAt }),
       );
     });
-    expect(tx.calls[1]).toMatchObject({ params: [uid(0x801), ISO(90_000)] });
-    expect(tx.calls[1]?.text).toMatch(/SET transfer_expires_at = \$2 WHERE id = \$1/);
+    expect(tx.calls[1]).toMatchObject({ params: [uid(0x801), ISO(60_000)] });
+    expect(tx.calls[1]?.text).toMatch(/SET next_try_at = \$2 WHERE id = \$1/);
     expect(await changes.wait(0)).toBe(false);
     row.resolved_at = ISO(1);
     await store.transaction((t) => t.updateSparkProof(uid(0x801), { resolvedAt: new Date(T0) }));

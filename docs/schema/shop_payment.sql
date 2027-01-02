@@ -200,9 +200,6 @@ CREATE INDEX IF NOT EXISTS shop_spark_proof_transfer_lookup_idx
 -- The client that got the details, as the same keyed hash.
 ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS client_ref text;
 
--- The expiry a settling Spark transfer names; the api reads the transfer then.
-ALTER TABLE shop_spark_proof ADD COLUMN IF NOT EXISTS transfer_expires_at timestamptz;
-
 -- When the signed bytes of a transaction arrived in time; a reported hash
 -- alone leaves it null.
 ALTER TABLE shop_proof_lookup ADD COLUMN IF NOT EXISTS hex_received_at timestamptz;

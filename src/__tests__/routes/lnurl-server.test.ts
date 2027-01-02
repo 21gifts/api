@@ -2255,6 +2255,38 @@ describe('shop payment routes', () => {
       expect(compared).toContain('"status":"Completed","paymentStatus":"paid","comparing":false');
     });
 
+    it('says that it compares until every source answered, not when one failed', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const h = harness();
+      await seed(h, { nextSettleAt: new Date(h.clock.now) });
+      h.verify.set(PAYMENT_HASH, 'failed');
+      const { app } = await shopApp(h.shop);
+      const reader = (await app.request(PATH)).body!.getReader();
+      let text = '';
+      void (async () => {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) {
+            return;
+          }
+          text += new TextDecoder().decode(value);
+        }
+      })();
+      for (let second = 0; second < 30; second += 1) {
+        h.clock.now += 1_000;
+        await vi.advanceTimersByTimeAsync(1_000);
+      }
+      expect(h.verifyReads.calls).toBeGreaterThan(2);
+      expect(text).toContain('"comparing":true');
+      expect(text).not.toContain('"comparing":false');
+      h.verify.set(PAYMENT_HASH, 'open');
+      h.clock.now += 10_000;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(text).toContain('"status":"Pending","paymentStatus":"open","comparing":false');
+      await reader.cancel();
+      vi.useRealTimers();
+    });
+
     it('follows a charge by its id', async () => {
       const { app } = await shopApp(harness().shop);
       const [, event] = await texts(await app.request(`/lnurlp/events/ada?charge=${QUOTE_ID}`), 2);

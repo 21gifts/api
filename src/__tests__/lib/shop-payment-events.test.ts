@@ -53,7 +53,7 @@ function charge(): PosCharge {
 function open(
   h: Harness,
   subject: ShopEventSubject,
-  compare: (paymentId: string) => Promise<unknown> = () => Promise.resolve(),
+  compare: (paymentId: string, left: AbortSignal) => Promise<void> = () => Promise.resolve(),
 ) {
   const onEnd = vi.fn();
   const reader = shopPaymentEventStream(
@@ -146,27 +146,53 @@ describe('shopPaymentEventStream', () => {
     expect(compare).not.toHaveBeenCalled();
   });
 
+  it('says that a charge without a payment is gone at the instant it runs out', async () => {
+    const h = harness();
+    await h.store.transaction((tx) => tx.insertCharge(charge()));
+    const { next } = open(h, { kind: 'charge', id: CHARGE_ID });
+    await next();
+    h.clock.now = T0 + 300_000 - 2_000;
+    const gone = next();
+    await vi.advanceTimersByTimeAsync(0);
+    const reads = vi.spyOn(h.store, 'transaction');
+    h.clock.now += 1_999;
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(reads).not.toHaveBeenCalled();
+    h.clock.now += 1;
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await gone).toBe(GONE);
+    expect(reads).toHaveBeenCalledTimes(1);
+    // It is over: only comment lines follow.
+    const idle = next();
+    await vi.advanceTimersByTimeAsync(FOND_EVENTS_KEEPALIVE_MS);
+    expect(await idle).toBe(':\n\n');
+    expect(reads).toHaveBeenCalledTimes(1);
+  });
+
   it('compares a pending payment with its sources on every new connection, beside the first event', async () => {
     const h = harness();
     await h.store.transaction((tx) => tx.insertPayment(paymentRow()));
     let finish = (): void => undefined;
-    const compare = vi.fn(
-      () =>
-        new Promise<void>((resolve) => {
-          finish = resolve;
-        }),
-    );
+    const signals: AbortSignal[] = [];
+    const compare = vi.fn((_paymentId: string, left: AbortSignal) => {
+      signals.push(left);
+      return new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+    });
     for (let connection = 1; connection <= 2; connection += 1) {
       const { next, reader } = open(h, { kind: 'payment', id: PAYMENT_ID }, compare);
       await next();
       expect(await next()).toBe(payment('Pending', 'open', null, true));
       expect(compare).toHaveBeenCalledTimes(connection);
-      expect(compare).toHaveBeenLastCalledWith(PAYMENT_ID);
+      expect(compare).toHaveBeenLastCalledWith(PAYMENT_ID, expect.any(AbortSignal));
       const compared = next();
       await vi.advanceTimersByTimeAsync(1_000);
       finish();
       expect(await compared).toBe(payment('Pending', 'open'));
+      expect(signals.at(-1)?.aborted).toBe(false);
       await reader.cancel();
+      expect(signals.at(-1)?.aborted).toBe(true);
     }
   });
 

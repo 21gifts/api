@@ -27,7 +27,6 @@ function query(sparkInvoice: string | null = null): ShopSparkDebtQuery {
       amountSats: 2100,
       createdAt: new Date(NOW),
       state: 'final',
-      expiresAt: null,
     },
   };
 }

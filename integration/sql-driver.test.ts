@@ -10388,7 +10388,6 @@ describe('PostgresShopPaymentStore', () => {
       amountSats,
       createdAt,
       state: 'final',
-      expiresAt: null,
     };
   }
 
@@ -10590,7 +10589,6 @@ describe('PostgresShopPaymentStore', () => {
           resolvedAt: null,
           createdAt: new Date(now),
           clientRef: 'c'.repeat(32),
-          transferExpiresAt: new Date(now + 60_000),
         };
         const foreign = {
           ...proof,
@@ -10614,7 +10612,6 @@ describe('PostgresShopPaymentStore', () => {
           status: 'accepted' as const,
           nextTryAt: null,
           resolvedAt: new Date(now),
-          transferExpiresAt: null,
         };
         expect(await tx.updateSparkProof(proof.id, accepted)).toEqual({ ...proof, ...accepted });
         // The transfer pays one payment only; the transaction goes on after the conflict.
@@ -10843,7 +10840,6 @@ describe('PostgresShopPaymentStore', () => {
         amountSats: 2100,
         createdAt: new Date(),
         state: 'final',
-        expiresAt: null,
       };
       const answers = await Promise.all(
         sides.map((side) =>
@@ -10906,7 +10902,6 @@ describe('PostgresShopPaymentStore', () => {
           amountSats: 2100,
           createdAt: new Date(),
           state: 'final',
-          expiresAt: null,
         });
         const watching = v2Container(client, mergeDb, pos);
         const watch = async (): Promise<string | undefined> =>
@@ -10990,7 +10985,6 @@ describe('PostgresShopPaymentStore', () => {
         amountSats: 2100,
         createdAt: new Date(),
         state: 'final',
-        expiresAt: null,
       });
       const notified = v2Container(client, mergeDb, pos);
       const [answer, ...settled] = await Promise.all([
@@ -11405,7 +11399,6 @@ describe('PostgresShopPaymentStore', () => {
           resolvedAt: new Date(now),
           createdAt: new Date(now),
           clientRef: null,
-          transferExpiresAt: null,
         });
         await tx.insertSecondReceipt({
           id: crypto.randomUUID(),

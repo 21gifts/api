@@ -121,7 +121,6 @@ function sparkProof(over: Partial<ShopSparkProof> = {}): ShopSparkProof {
     resolvedAt: null,
     createdAt: new Date(T0),
     clientRef: null,
-    transferExpiresAt: null,
     ...over,
   };
 }

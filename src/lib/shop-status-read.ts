@@ -1,9 +1,9 @@
 /**
- * What a status request of OpenCryptoPay v2 asks the sources themselves
- * (`docs/shop-stablecoin-payment.md`, v2 status). The LNURL server's notice
- * and Orchestra's event stream are the events of a payment, and each can be
- * lost; the request that waits for the result is then the next event, so it
- * does not answer from the store alone.
+ * What a status request of OpenCryptoPay v2 and a new connection of the payment
+ * page ask the sources themselves (`docs/shop-stablecoin-payment.md`, v2 status
+ * and Payment events). The LNURL server's notice and Orchestra's event stream
+ * are the events of a payment, and each can be lost; the request that waits for
+ * the result is then the next event, so it does not answer from the store alone.
  *
  * The requests of one container share one read per payment. Every call has the
  * time limit of the watcher's calls.
@@ -19,25 +19,50 @@ import {
   readPaymentOrders,
 } from '@/lib/shop-payment-worker';
 
-/** Pause after a settlement read of a payment; a request in it gets the result of that read. */
+/** Pause after a settlement read of a payment; a status request in it gets the result of that read. */
 export const SHOP_STATUS_REST_MS = 2_000;
 /**
- * Payments whose orders requests may have read within
- * {@link SHOP_HISTORY_INTERVAL_MS}: at most 12 of the 50 Orchestra reads per
- * minute. The watcher's duties take up to 30, and the rest is for the events.
+ * Order reads requests may cause within {@link SHOP_HISTORY_INTERVAL_MS}: at
+ * most 12 of the 50 Orchestra reads per minute. The watcher's duties take up to
+ * 30, and the rest is for the events.
  */
-export const SHOP_STATUS_ORDER_PAYMENTS = 2;
+export const SHOP_STATUS_ORDER_READS = 2;
+/** Longest pause before a read that failed is repeated for an open page (the first one is 2 s). */
+const RETRY_MAX_PAUSE_MS = 10_000;
 
-/** What this process keeps per service about the reads of status requests. */
+/** The source of an order that is not known yet: Orchestra's history of the payment. */
+const HISTORY = 'history';
+/** A queued order read found nothing to ask any more. */
+const NOTHING = '';
+
+/** A pending payment and its proofs. */
+interface PendingPayment {
+  payment: ShopPayment;
+  proofs: readonly ShopProof[];
+}
+
+/** What this process keeps per service about the reads requests cause. */
 interface StatusReads {
-  /** The settlement read of a payment that requests share. */
-  running: Map<string, Promise<void>>;
-  /** When the last settlement read of a payment ended, by payment. */
-  settled: Map<string, number>;
+  /** The settlement read of a payment that requests share; `false` when it failed. */
+  running: Map<string, Promise<boolean>>;
+  /**
+   * The last settlement read of a payment: when it ended, and when it began if
+   * the LNURL server answered it (`null` otherwise).
+   */
+  settled: Map<string, { endedMs: number; answeredFromMs: number | null }>;
   /** When the last order read of a payment began, by payment. */
   orders: Map<string, number>;
-  /** The order read of a payment that runs. */
-  orderRuns: Map<string, Promise<void>>;
+  /**
+   * The order read of a payment that runs or waits for its turn: the source it
+   * read, or `null` when that did not answer.
+   */
+  orderRuns: Map<string, Promise<string | null>>;
+  /** When the last order reads of all payments began, oldest first. */
+  places: number[];
+  /** The order reads that wait for a place, one after the other. */
+  queue: Promise<void>;
+  /** How many of them wait. */
+  waiting: number;
 }
 
 const statusReads = new WeakMap<ShopPayments, StatusReads>();
@@ -51,7 +76,15 @@ const statusReads = new WeakMap<ShopPayments, StatusReads>();
 function statusReadsOf(shop: ShopPayments): StatusReads {
   let reads = statusReads.get(shop);
   if (reads === undefined) {
-    reads = { running: new Map(), settled: new Map(), orders: new Map(), orderRuns: new Map() };
+    reads = {
+      running: new Map(),
+      settled: new Map(),
+      orders: new Map(),
+      orderRuns: new Map(),
+      places: [],
+      queue: Promise.resolve(),
+      waiting: 0,
+    };
     statusReads.set(shop, reads);
   }
   return reads;
@@ -60,30 +93,83 @@ function statusReadsOf(shop: ShopPayments): StatusReads {
 /**
  * Forget every read that is older than its pause.
  *
- * @param times - Read times by payment.
+ * @param kept - Reads by payment.
+ * @param atMs - When such a read was.
  * @param beforeMs - The pause of a read before this instant is over.
  */
-function forget(times: Map<string, number>, beforeMs: number): void {
-  for (const [paymentId, atMs] of times) {
-    if (atMs <= beforeMs) {
-      times.delete(paymentId);
+function forget<T>(kept: Map<string, T>, atMs: (read: T) => number, beforeMs: number): void {
+  for (const [paymentId, read] of kept) {
+    if (atMs(read) <= beforeMs) {
+      kept.delete(paymentId);
     }
   }
 }
 
 /**
- * A failed read is logged; the request then answers from the store.
+ * Forget every settlement read whose rest is over.
+ *
+ * @param reads - State of the service.
+ * @param nowMs - Clock.
+ */
+function forgetSettled(reads: StatusReads, nowMs: number): void {
+  forget(reads.settled, ({ endedMs }) => endedMs, nowMs - SHOP_STATUS_REST_MS);
+}
+
+/**
+ * A failed read is logged; a status request then answers from the store.
  *
  * @param paymentId - The payment.
  * @param read - The read.
- * @returns Resolves when the read ended, also when it failed.
+ * @param failed - The result of a read that failed.
+ * @returns The result of the read.
  */
-async function logged(paymentId: string, read: Promise<unknown>): Promise<void> {
+async function logged<T>(paymentId: string, read: Promise<T>, failed: T): Promise<T> {
   try {
-    await read;
+    return await read;
   } catch (error) {
     logEvent('shop.status.read_failed', { paymentId, ...errorLogFields(error) });
+    return failed;
   }
+}
+
+/**
+ * Take part in the read of a payment that runs, or start one.
+ *
+ * @param runs - Running reads by payment.
+ * @param paymentId - The payment.
+ * @param start - Starts the read; it never rejects.
+ * @returns The shared read.
+ */
+function shared<T>(
+  runs: Map<string, Promise<T>>,
+  paymentId: string,
+  start: () => Promise<T>,
+): Promise<T> {
+  const known = runs.get(paymentId);
+  if (known !== undefined) {
+    return known;
+  }
+  const started = start().finally(() => runs.delete(paymentId));
+  runs.set(paymentId, started);
+  return started;
+}
+
+/**
+ * The payment while a source can still change it.
+ *
+ * @param shop - Service.
+ * @param paymentId - The payment.
+ * @returns The payment and its proofs, or `null` when it is final or unknown.
+ */
+async function pendingPayment(
+  shop: ShopPayments,
+  paymentId: string,
+): Promise<PendingPayment | null> {
+  const { payment, proofs } = await shop.store.transaction(async (tx) => ({
+    payment: await tx.getPayment(paymentId),
+    proofs: await tx.proofsOf(paymentId),
+  }));
+  return payment === null || dfxPaymentStatus(payment) !== 'Pending' ? null : { payment, proofs };
 }
 
 /**
@@ -93,8 +179,9 @@ async function logged(paymentId: string, read: Promise<unknown>): Promise<void> 
  *
  * @param shop - Service.
  * @param payment - The payment.
+ * @returns `false` when the LNURL server did not answer.
  */
-async function readSettlement(shop: ShopPayments, payment: ShopPayment): Promise<void> {
+async function readSettlement(shop: ShopPayments, payment: ShopPayment): Promise<boolean> {
   const { lnurlServer, fetchImpl, now } = shop.deps;
   const outcome = await verifyLightningPayment(
     lnurlServer,
@@ -102,93 +189,217 @@ async function readSettlement(shop: ShopPayments, payment: ShopPayment): Promise
     payment.paymentHash,
     SHOP_WORKER_CALL_TIMEOUT_MS,
   );
-  if (outcome !== 'failed') {
-    await shop.applySettlement(payment.id, outcome === 'settled', now());
+  if (outcome === 'failed') {
+    return false;
+  }
+  await shop.applySettlement(payment.id, outcome === 'settled', now());
+  return true;
+}
+
+/**
+ * Where Orchestra can tell something about a payment: each order that is
+ * followed, the one whose next read is due first in front, or the history of a
+ * payment whose order is not known.
+ *
+ * @param shop - Service.
+ * @param pending - The payment; its `next_history_at` is set while an order can come.
+ * @param owesHistory - The history is asked for anyway: a read that failed
+ *   after the order watch ended clears `next_history_at`, but brought no answer.
+ * @returns Order ids or {@link HISTORY}; none when no order can come.
+ */
+function orderSources(
+  shop: ShopPayments,
+  { payment, proofs }: PendingPayment,
+  owesHistory = false,
+): string[] {
+  if (shop.deps.orchestra === null) {
+    return [];
+  }
+  const followed = proofs
+    .filter(followsOrderStatus)
+    .sort((a, b) => a.nextStatusAt!.getTime() - b.nextStatusAt!.getTime())
+    .map((proof) => proof.providerOrder!);
+  return followed.length === 0 && (owesHistory || payment.nextHistoryAt !== null)
+    ? [HISTORY]
+    : followed;
+}
+
+/**
+ * Take a place and ask Orchestra.
+ *
+ * @param shop - Service.
+ * @param reads - State of the service.
+ * @param pending - The payment and its proofs.
+ * @param source - One of its {@link orderSources}.
+ * @returns The source, or `null` when it did not answer.
+ */
+async function readOrder(
+  shop: ShopPayments,
+  reads: StatusReads,
+  { payment, proofs }: PendingPayment,
+  source: string,
+): Promise<string | null> {
+  const nowMs = shop.deps.now();
+  reads.places.push(nowMs);
+  reads.orders.set(payment.id, nowMs);
+  const proof = proofs.find((row) => row.providerOrder === source);
+  const isRead =
+    proof === undefined
+      ? await readPaymentOrders(shop, payment.id, 'event')
+      : await readOrderStatus(shop, proof, source, 'event');
+  return isRead ? source : null;
+}
+
+/**
+ * From when on a place for an order read is free.
+ *
+ * @param reads - State of the service.
+ * @param nowMs - Clock.
+ * @returns The instant in epoch milliseconds.
+ */
+function nextPlaceAt(reads: StatusReads, nowMs: number): number {
+  reads.places = reads.places.filter((atMs) => atMs > nowMs - SHOP_HISTORY_INTERVAL_MS);
+  return reads.places.length < SHOP_STATUS_ORDER_READS
+    ? nowMs
+    : reads.places[0]! + SHOP_HISTORY_INTERVAL_MS;
+}
+
+/**
+ * Wait for an instant that can move meanwhile.
+ *
+ * @param now - Clock.
+ * @param at - The instant, from the clock.
+ * @returns Resolves once the instant has come.
+ */
+async function until(now: () => number, at: (nowMs: number) => number): Promise<void> {
+  for (;;) {
+    const nowMs = now();
+    const leftMs = at(nowMs) - nowMs;
+    if (leftMs <= 0) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, leftMs));
   }
 }
 
 /**
- * Ask Orchestra about the payment's order: the status of the one that is
- * followed (of several the one whose next read is due first, so they take
- * turns), or the history of a payment whose order is not known.
+ * Ask Orchestra as soon as it is this payment's turn: after the rest of its
+ * last order read, and behind the payments that came before. Nothing takes the
+ * place of a read that waits, so each of them gets its turn.
  *
  * @param shop - Service.
- * @param payment - The payment; its `next_history_at` is set while an order can come.
- * @param proofs - Its proofs.
+ * @param reads - State of the service.
+ * @param paymentId - The payment.
+ * @param source - What to ask.
+ * @returns The source, `null` when it did not answer, or {@link NOTHING} when
+ *   there is nothing to ask there any more.
  */
-async function readOrder(
+async function queuedOrderRead(
   shop: ShopPayments,
-  payment: ShopPayment,
-  proofs: readonly ShopProof[],
-): Promise<void> {
-  const [proof] = proofs
-    .filter(followsOrderStatus)
-    .sort((a, b) => a.nextStatusAt!.getTime() - b.nextStatusAt!.getTime());
-  if (proof !== undefined) {
-    await readOrderStatus(shop, proof, proof.providerOrder!, 'event');
-  } else if (payment.nextHistoryAt !== null) {
-    await readPaymentOrders(shop, payment.id, 'event');
-  }
+  reads: StatusReads,
+  paymentId: string,
+  source: string,
+): Promise<string | null> {
+  const { now } = shop.deps;
+  await until(now, () => (reads.orders.get(paymentId) ?? -Infinity) + SHOP_STATUS_REST_MS);
+  reads.waiting += 1;
+  const turn = reads.queue.then(async () => {
+    try {
+      await until(now, (nowMs) => nextPlaceAt(reads, nowMs));
+      const pending = await pendingPayment(shop, paymentId);
+      const isOpen =
+        pending !== null && orderSources(shop, pending, source === HISTORY).includes(source);
+      // The next one in the queue waits for the place, not for the answer.
+      return { read: isOpen ? readOrder(shop, reads, pending, source) : NOTHING };
+    } finally {
+      reads.waiting -= 1;
+    }
+  });
+  reads.queue = turn.then(
+    () => undefined,
+    () => undefined,
+  );
+  return (await turn).read;
 }
 
 /**
  * Read the sources of a payment that is still `Pending`. The order read runs
  * on by itself: an order moves a payment to `accepted`, which a wallet is told
- * as `Pending` too, so no answer to a wallet waits for it. The payment page
- * shows `accepted`, so its connection does.
+ * as `Pending` too, so no answer to a wallet waits for it. It is left out while
+ * no place is free or an open page waits for one.
  *
  * @param shop - Service.
  * @param reads - State of the service.
  * @param paymentId - The payment.
- * @returns Resolves when the settlement was read.
+ * @param withOrder - `false` for an open page, which asks for the order itself.
+ * @returns Resolves when the settlement was read; `false` when that failed.
  */
 async function readSources(
   shop: ShopPayments,
   reads: StatusReads,
   paymentId: string,
-): Promise<void> {
-  const { now, orchestra } = shop.deps;
-  const { payment, proofs } = await shop.store.transaction(async (tx) => ({
-    payment: await tx.getPayment(paymentId),
-    proofs: await tx.proofsOf(paymentId),
-  }));
-  if (payment === null || dfxPaymentStatus(payment) !== 'Pending') {
-    return;
+  withOrder: boolean,
+): Promise<boolean> {
+  const { now } = shop.deps;
+  const pending = await pendingPayment(shop, paymentId);
+  if (pending === null) {
+    return true;
   }
   const nowMs = now();
-  forget(reads.orders, nowMs - SHOP_HISTORY_INTERVAL_MS);
+  forget(reads.orders, (atMs) => atMs, nowMs - SHOP_HISTORY_INTERVAL_MS);
+  const [source] = orderSources(shop, pending);
   if (
-    orchestra !== null &&
+    withOrder &&
+    source !== undefined &&
     !reads.orders.has(paymentId) &&
-    reads.orders.size < SHOP_STATUS_ORDER_PAYMENTS
+    reads.waiting === 0 &&
+    nextPlaceAt(reads, nowMs) <= nowMs
   ) {
-    reads.orders.set(paymentId, nowMs);
-    const order = logged(paymentId, readOrder(shop, payment, proofs)).finally(() =>
-      reads.orderRuns.delete(paymentId),
+    void shared(reads.orderRuns, paymentId, () =>
+      logged(paymentId, readOrder(shop, reads, pending, source), null),
     );
-    reads.orderRuns.set(paymentId, order);
   }
+  let isAnswered = false;
   try {
-    await readSettlement(shop, payment);
+    isAnswered = await readSettlement(shop, pending.payment);
   } finally {
-    reads.settled.set(paymentId, now());
+    reads.settled.set(paymentId, { endedMs: now(), answeredFromMs: isAnswered ? nowMs : null });
   }
+  return isAnswered;
 }
 
 /**
- * A status request or a new connection of the payment page met this payment:
- * while it is `Pending`, read its settlement at the LNURL server and its order
- * at Orchestra, so that a lost event does not hold the answer back. Requests that come meanwhile share the
- * read, and one within {@link SHOP_STATUS_REST_MS} after it gets its result.
- * Orders are read at most every {@link SHOP_HISTORY_INTERVAL_MS} per payment
- * and for {@link SHOP_STATUS_ORDER_PAYMENTS} payments in that time.
+ * The settlement read of a payment that requests share.
+ *
+ * @param shop - Service.
+ * @param reads - State of the service.
+ * @param paymentId - The payment.
+ * @param withOrder - Whether a read that starts now reads the order too.
+ * @returns The read; `false` when it failed.
+ */
+function sharedSources(
+  shop: ShopPayments,
+  reads: StatusReads,
+  paymentId: string,
+  withOrder: boolean,
+): Promise<boolean> {
+  return shared(reads.running, paymentId, () =>
+    logged(paymentId, readSources(shop, reads, paymentId, withOrder), false),
+  );
+}
+
+/**
+ * A status request met this payment: while it is `Pending`, read its settlement
+ * at the LNURL server and its order at Orchestra, so that a lost event does not
+ * hold the answer back. Requests that come meanwhile share the read, and one
+ * within {@link SHOP_STATUS_REST_MS} after it gets its result. Orders are read
+ * in the background, at most every {@link SHOP_HISTORY_INTERVAL_MS} per payment
+ * and {@link SHOP_STATUS_ORDER_READS} times in that time over all.
  *
  * @param shop - Service.
  * @param paymentId - The payment.
  * @param waitMs - How long the request waits for the settlement read. The
  *   reads run on after it, and what they change raises the payment's signal.
- * @param withOrder - Whether the request waits within `waitMs` for a running
- *   order read too.
  * @returns Resolves with the settlement read or after `waitMs`. A source that
  *   does not answer changes nothing, and a failing store is logged as
  *   `shop.status.read_failed`; the request then answers from the store.
@@ -197,23 +408,118 @@ export async function compareShopPayment(
   shop: ShopPayments,
   paymentId: string,
   waitMs: number,
-  withOrder = false,
 ): Promise<void> {
   const reads = statusReadsOf(shop);
-  forget(reads.settled, shop.deps.now() - SHOP_STATUS_REST_MS);
-  let read = reads.running.get(paymentId);
-  if (read === undefined && !reads.settled.has(paymentId)) {
-    read = logged(paymentId, readSources(shop, reads, paymentId)).finally(() =>
-      reads.running.delete(paymentId),
-    );
-    reads.running.set(paymentId, read);
+  forgetSettled(reads, shop.deps.now());
+  if (reads.settled.has(paymentId) && !reads.running.has(paymentId)) {
+    return;
   }
   let timer: ReturnType<typeof setTimeout> | undefined;
   await Promise.race([
-    withOrder ? Promise.resolve(read).then(() => reads.orderRuns.get(paymentId)) : read,
+    sharedSources(shop, reads, paymentId, true),
     new Promise<void>((resolve) => {
       timer = setTimeout(resolve, waitMs);
     }),
   ]);
   clearTimeout(timer);
+}
+
+/**
+ * Wait until a time has passed or nobody needs the result any more.
+ *
+ * @param ms - The time.
+ * @param signal - Aborted when the result is no longer needed.
+ * @returns Resolves then.
+ */
+function pause(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const done = (): void => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, signal.aborted ? 0 : ms);
+    signal.addEventListener('abort', done);
+  });
+}
+
+/**
+ * Repeat the api's own question to a source, after growing pauses, until the
+ * source answers once. It carries no event: once answered, nothing is asked.
+ *
+ * @param signal - Aborted when nobody needs the answer any more.
+ * @param read - Asks once; `false` when the source did not answer. It never rejects.
+ * @returns Resolves with the first answer, or soon after the abort.
+ */
+export async function untilRead(signal: AbortSignal, read: () => Promise<boolean>): Promise<void> {
+  let pauseMs = SHOP_STATUS_REST_MS;
+  while (!signal.aborted && !(await read())) {
+    await pause(pauseMs, signal);
+    pauseMs = Math.min(2 * pauseMs, RETRY_MAX_PAUSE_MS);
+  }
+}
+
+/**
+ * A new connection of the payment page met this payment: read its settlement
+ * and every order it has until each source has answered after the page asked.
+ * Only a read that runs then or starts later counts, a source that fails is asked
+ * again, and a read without a free place waits for its turn, so the page never
+ * takes a state for compared that is not. What a read changes raises the payment's signal.
+ *
+ * @param shop - Service.
+ * @param paymentId - The payment.
+ * @param signal - Aborted when the connection ended.
+ * @returns Resolves once every source answered or the payment is final; also
+ *   soon after the abort. Never rejects.
+ */
+export async function confirmShopPayment(
+  shop: ShopPayments,
+  paymentId: string,
+  signal: AbortSignal,
+): Promise<void> {
+  const reads = statusReadsOf(shop);
+  const openedMs = shop.deps.now();
+  forgetSettled(reads, openedMs);
+  const settlement = async (): Promise<boolean> => {
+    while (!reads.running.has(paymentId)) {
+      const last = reads.settled.get(paymentId);
+      if ((last?.answeredFromMs ?? -Infinity) > openedMs) {
+        // Another page asked in the meantime, and its answer is as good.
+        return true;
+      }
+      const restEndMs = (last?.endedMs ?? -Infinity) + SHOP_STATUS_REST_MS;
+      const leftMs = restEndMs - shop.deps.now();
+      if (leftMs <= 0 || signal.aborted) {
+        break;
+      }
+      await pause(leftMs, signal);
+    }
+    return signal.aborted || sharedSources(shop, reads, paymentId, false);
+  };
+  const answered = new Set<string>();
+  let wanted: string[] | null = null;
+  const orders = async (): Promise<boolean> => {
+    for (;;) {
+      const pending = await pendingPayment(shop, paymentId);
+      const owesHistory = wanted?.includes(HISTORY) === true;
+      const sources = pending === null ? [] : orderSources(shop, pending, owesHistory);
+      // An order that appears later came with an event or with one of these reads.
+      wanted ??= sources;
+      const source = wanted.find((name) => sources.includes(name) && !answered.has(name));
+      if (source === undefined || signal.aborted) {
+        return true;
+      }
+      const read = await shared(reads.orderRuns, paymentId, () =>
+        logged(paymentId, queuedOrderRead(shop, reads, paymentId, source), null),
+      );
+      if (read === null) {
+        return false;
+      }
+      answered.add(read);
+    }
+  };
+  await Promise.all([
+    untilRead(signal, settlement),
+    untilRead(signal, () => logged(paymentId, orders(), false)),
+  ]);
 }

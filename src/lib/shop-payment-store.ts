@@ -192,11 +192,6 @@ export interface ShopSparkProof {
    * `null` for a row an earlier version stored.
    */
   clientRef: string | null;
-  /**
-   * When the operator may end a `settling` transfer, as the transfer itself
-   * says, or `null` when it names no such time.
-   */
-  transferExpiresAt: Date | null;
 }
 
 /** One row of `shop_second_receipt`: sats that reached the shop for a payment that did not need them. */
@@ -403,7 +398,7 @@ export type ShopPaymentPatch = Partial<
 
 /** Columns a Spark proof update may change. */
 export type ShopSparkProofPatch = Partial<
-  Pick<ShopSparkProof, 'status' | 'reason' | 'nextTryAt' | 'resolvedAt' | 'transferExpiresAt'>
+  Pick<ShopSparkProof, 'status' | 'reason' | 'nextTryAt' | 'resolvedAt'>
 >;
 
 /** Conditions of a conditional proof update. */
@@ -892,7 +887,6 @@ export const SHOP_PAYMENT_SCHEMA_SQL: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS shop_spark_proof_transfer_lookup_idx
   ON shop_spark_proof (transfer_id)`,
   `ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS client_ref text`,
-  `ALTER TABLE shop_spark_proof ADD COLUMN IF NOT EXISTS transfer_expires_at timestamptz`,
   `ALTER TABLE shop_proof_lookup ADD COLUMN IF NOT EXISTS hex_received_at timestamptz`,
 ];
 
@@ -1891,7 +1885,6 @@ interface SparkProofSqlRow {
   resolved_at: SqlTime | null;
   created_at: SqlTime;
   client_ref: string | null;
-  transfer_expires_at: SqlTime | null;
 }
 
 /** Row shape selected from `shop_second_receipt`. */
@@ -1992,7 +1985,7 @@ const DETAILS_COLUMNS =
 /** Columns of `shop_spark_proof`. */
 const SPARK_PROOF_COLUMNS =
   'id, payment_id, quote_id, transfer_id, status, reason, next_try_at, give_up_at, ' +
-  'resolved_at, created_at, client_ref, transfer_expires_at';
+  'resolved_at, created_at, client_ref';
 /** Columns of `shop_second_receipt`. */
 const SECOND_RECEIPT_COLUMNS = 'id, payment_id, kind, ref, amount_sats, created_at';
 /** Columns of `shop_quote`. */
@@ -2036,7 +2029,6 @@ const SPARK_PROOF_PATCH_COLUMNS: Readonly<Record<keyof ShopSparkProofPatch, stri
   reason: 'reason',
   nextTryAt: 'next_try_at',
   resolvedAt: 'resolved_at',
-  transferExpiresAt: 'transfer_expires_at',
 };
 
 /** Patch key to column of `shop_proof`. */
@@ -2194,7 +2186,6 @@ function mapSparkProof(row: SparkProofSqlRow): ShopSparkProof {
     resolvedAt: asMaybeDate(row.resolved_at),
     createdAt: asDate(row.created_at),
     clientRef: row.client_ref,
-    transferExpiresAt: asMaybeDate(row.transfer_expires_at),
   };
 }
 
@@ -3108,7 +3099,6 @@ ORDER BY created_at, id`,
       row.resolvedAt,
       row.createdAt,
       row.clientRef,
-      row.transferExpiresAt,
     ];
     const rows = await this.#tx.query<{ id: string }>(
       `INSERT INTO shop_spark_proof (${SPARK_PROOF_COLUMNS})

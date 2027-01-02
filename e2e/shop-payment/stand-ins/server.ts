@@ -151,6 +151,7 @@ const DEFAULT_BEHAVIOUR: ShopBehaviour = {
   refusePairs: [],
   mineAfterMs: null,
   silent: false,
+  verifyDown: false,
 };
 
 // ---------------------------------------------------------------------------
@@ -1208,6 +1209,9 @@ async function lnurl(req: Request): Promise<Response> {
     const invoice = invoicesByHash.get(parts[1] ?? '');
     if (invoice === undefined) {
       return lnurlError(404, 'Not found');
+    }
+    if (behaviourOf(invoice.username).verifyDown) {
+      return lnurlError(503, 'Unavailable');
     }
     return json({
       status: 'OK',

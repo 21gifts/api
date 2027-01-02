@@ -34,10 +34,10 @@ import {
   type ShopPayments,
 } from '@/lib/shop-payment';
 import type { ShopDetails, ShopOffer, ShopPayment, ShopTx } from '@/lib/shop-payment-store';
-import { compareSettlingSpark } from '@/lib/shop-proof-v2';
+import { compareSettlingSpark, confirmSparkTransfers } from '@/lib/shop-proof-v2';
 import type { ShopSpark } from '@/lib/shop-spark';
 import type { ShopSparkDebts } from '@/lib/shop-spark-debts';
-import { compareShopPayment } from '@/lib/shop-status-read';
+import { compareShopPayment, confirmShopPayment } from '@/lib/shop-status-read';
 import { encodeSparkAddress } from '@/lib/spark-address';
 import { normalizeUuid } from '@/lib/uuid';
 
@@ -490,20 +490,20 @@ export class ShopPaymentsV2 {
   }
 
   /**
-   * Compare a pending payment with its sources, because an event can be lost:
-   * the LNURL server for the settlement, Orchestra for the order, and the Spark
-   * network for a settling transfer. What a read changes raises the payment's
-   * signal. Never rejects.
+   * Compare a pending payment with its sources for an open page, because an
+   * event can be lost: the LNURL server for the settlement, Orchestra for its
+   * orders, and the Spark network for its undecided transfers. What a read
+   * changes raises the payment's signal. Never rejects.
    *
    * @param paymentId - The payment.
-   * @param waitMs - How long the caller waits; the reads run on after it.
-   * @param withOrder - Whether the caller waits for the order too.
-   * @returns Resolves with the reads or after `waitMs`.
+   * @param signal - Aborted when the page left.
+   * @returns Resolves once every source answered, however long that takes, or
+   *   soon after the abort.
    */
-  async compareSources(paymentId: string, waitMs: number, withOrder = false): Promise<void> {
+  async confirmSources(paymentId: string, signal: AbortSignal): Promise<void> {
     await Promise.all([
-      compareShopPayment(this.shop, paymentId, waitMs, withOrder),
-      compareSettlingSpark(this, paymentId, waitMs),
+      confirmShopPayment(this.shop, paymentId, signal),
+      confirmSparkTransfers(this, paymentId, signal),
     ]);
   }
 
@@ -532,7 +532,10 @@ export class ShopPaymentsV2 {
     }
     const waitMs = Math.min(Number(wait), SHOP_V2_MAX_WAIT_SECONDS) * 1000;
     const compareMs = waitMs === 0 ? SHOP_V2_COMPARE_WAIT_MS : 0;
-    const compared = this.compareSources(paymentId, compareMs);
+    const compared = Promise.all([
+      compareShopPayment(this.shop, paymentId, compareMs),
+      compareSettlingSpark(this, paymentId, compareMs),
+    ]);
     if (waitMs === 0) {
       await compared;
     }

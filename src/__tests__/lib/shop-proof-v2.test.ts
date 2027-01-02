@@ -21,6 +21,7 @@ import {
   SHOP_V2_PROOF_WINDOW_MS,
   SHOP_V2_SPARK_REREAD_MS,
   SHOP_V2_SPARK_REST_MS,
+  confirmSparkTransfers,
   handleShopProofV2,
   rereadShopSparkProofs,
   shopSparkTransferSeen,
@@ -1242,12 +1243,10 @@ describe('a Spark transfer whose invoice the viewer does not return', () => {
     async (answer, status) => {
       fakeTimers();
       const { h, quote } = await ready('Spark', 'BTC');
-      sendSpark(h, { expiresAt: new Date(T0 + 60_000) });
+      sendSpark(h);
       h.debts.mockResolvedValueOnce('undecided');
       expect(await prove(h, spark(quote))).toMatchObject(PENDING);
-      expect(await sparkProofs(h)).toMatchObject([
-        { status: 'settling', resolvedAt: null, transferExpiresAt: null },
-      ]);
+      expect(await sparkProofs(h)).toMatchObject([{ status: 'settling', resolvedAt: null }]);
       h.debts.mockResolvedValueOnce(answer);
       await vi.advanceTimersByTimeAsync(SHOP_V2_DEBT_RETRY_MS - 1);
       expect(h.debts).toHaveBeenCalledTimes(1);
@@ -1568,10 +1567,10 @@ describe('a settling transfer that another request meets', () => {
   const CONFIRMING = { status: 503, body: { code: 'TEMPORARILY_UNAVAILABLE', retryAfter: 5 } };
 
   /** A payment whose other details a settling transfer holds back; no event tells of its end. */
-  async function settling(expiresAt: Date | null = null): Promise<{ h: V2Harness; quote: string }> {
+  async function settling(): Promise<{ h: V2Harness; quote: string }> {
     fakeTimers();
     const { h, quote } = await ready('Spark', 'BTC');
-    sendSpark(h, { state: 'settling', expiresAt });
+    sendSpark(h, { state: 'settling' });
     expect(await prove(h, spark(quote))).toMatchObject(PENDING);
     expect(h.find).toHaveBeenCalledTimes(1);
     return { h, quote };
@@ -1711,42 +1710,118 @@ describe('a settling transfer that another request meets', () => {
     expect(await afterRest(otherPayer(failed.h))).toMatchObject({ status: 200 });
   });
 
-  it('is read at its expiry and after the job of the operator, also after a restart', async () => {
-    const expiresAt = new Date(T0 + 70_000);
-    const { h } = await settling(expiresAt);
-    // The safety net comes after the planned read, not before it.
-    expect(await sparkProofs(h)).toMatchObject([
-      { transferExpiresAt: expiresAt, nextTryAt: new Date(T0 + 130_000) },
-    ]);
-    // The process ends and takes its timers along; the next one has the store only.
-    vi.clearAllTimers();
-    await rereadShopSparkProofs(new ShopPaymentsV2(h.shop, h.v2.spark, h.debts));
-    expect(h.find).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(59_999);
-    expect(h.find).toHaveBeenCalledTimes(1);
-    h.clock.now = expiresAt.getTime();
-    await vi.advanceTimersByTimeAsync(1);
-    expect(h.find).toHaveBeenCalledTimes(2);
-    // Expired is not returned: only the operator ends the transfer.
-    expect(await sparkProofs(h)).toMatchObject([{ status: 'settling' }]);
-    sendSpark(h, { state: 'returned', expiresAt });
-    h.clock.now += 75_000;
-    await vi.advanceTimersByTimeAsync(75_000);
-    expect(h.find).toHaveBeenCalledTimes(3);
-    expect(await sparkProofs(h)).toMatchObject([{ status: 'rejected', reason: 'returned' }]);
-    expect(events()).not.toContain('shop.defect.spark_proof_missed');
+  it('causes no read by itself: no timer waits for its end', async () => {
+    const { h } = await settling();
     expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    expect(h.find).toHaveBeenCalledTimes(1);
+    expect(h.findAll).not.toHaveBeenCalled();
   });
 
-  it('plans no read for a transfer without an expiry, a past one, or one beyond a day', async () => {
-    for (const expiresAt of [null, new Date(T0 - 100_000), new Date(T0 + 2 * 86_400_000)]) {
-      const { h } = await settling(expiresAt);
-      expect(vi.getTimerCount()).toBe(0);
-      expect(await sparkProofs(h)).toMatchObject([
-        { transferExpiresAt: expiresAt, nextTryAt: new Date(T0 + 70_000) },
-      ]);
-      vi.useRealTimers();
-    }
+  it('is compared before v1 judges a signed transaction, not for a hash or over the limit', async () => {
+    const { h } = await settling();
+    await h.store.transaction((tx) => tx.insertQuote(quoteRow({ id: uid(0x7a1) })));
+    sendSpark(h, { state: 'returned' });
+    const v1 = { quote: uid(0x7a1), method: 'Polygon', asset: 'USDT' };
+    expect(await prove(h, { ...v1, tx: HASH })).toBeNull();
+    expect(await prove(h, { ...v1, hex: '0x00' }, true)).toBeNull();
+    const stranger = { ...SHOP, id: OTHER_ACCOUNT_ID };
+    expect(
+      await handleShopProofV2(h.v2, stranger, query({ ...v1, hex: '0x00' }), false, CLIENT),
+    ).toBeNull();
+    expect(h.findAll).not.toHaveBeenCalled();
+    expect(await prove(h, { ...v1, hex: '0x00' })).toBeNull();
+    expect(await sparkProofs(h)).toMatchObject([{ status: 'rejected', reason: 'returned' }]);
+  });
+});
+
+describe('confirmSparkTransfers', () => {
+  /** An open page that compares the payment; `isOver` says whether every source answered. */
+  function page(h: V2Harness): { isOver: () => boolean; leave: () => void } {
+    const left = new AbortController();
+    let over = false;
+    void confirmSparkTransfers(h.v2, PAYMENT_ID, left.signal).then(() => {
+      over = true;
+    });
+    return { isOver: () => over, leave: () => left.abort() };
+  }
+
+  it('reads the store only while no transfer is undecided', async () => {
+    const { h } = await ready('Spark', 'BTC');
+    await confirmSparkTransfers(h.v2, PAYMENT_ID, new AbortController().signal);
+    expect(h.findAll).not.toHaveBeenCalled();
+  });
+
+  it('finds a reported transfer that became final without its event', async () => {
+    fakeTimers();
+    const { h, quote } = await ready('Spark', 'BTC');
+    expect(await prove(h, spark(quote))).toMatchObject(PENDING);
+    sendSpark(h);
+    await confirmSparkTransfers(h.v2, PAYMENT_ID, new AbortController().signal);
+    expect(await stored(h)).toMatchObject({ status: 'paid', paidBy: 'spark' });
+  });
+
+  it('asks again until the network and the coordinator answered', async () => {
+    fakeTimers();
+    const { h, quote } = await ready('Spark', 'BTC');
+    expect(await prove(h, spark(quote))).toMatchObject(PENDING);
+    sendSpark(h);
+    h.findAll.mockRejectedValueOnce(new Error('down'));
+    h.findAll.mockResolvedValueOnce(new Map([[TRANSFER, { kind: 'unavailable' }]]));
+    h.debts.mockResolvedValueOnce('undecided');
+    const { isOver } = page(h);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(events()).toContain('shop.spark.read_failed');
+    await vi.advanceTimersByTimeAsync(SHOP_V2_SPARK_REST_MS);
+    expect(h.findAll).toHaveBeenCalledTimes(2);
+    expect(isOver()).toBe(false);
+    await vi.advanceTimersByTimeAsync(2 * SHOP_V2_SPARK_REST_MS);
+    expect(h.debts).toHaveBeenCalledTimes(1);
+    expect(isOver()).toBe(false);
+    await vi.advanceTimersByTimeAsync(4 * SHOP_V2_SPARK_REST_MS);
+    expect(isOver()).toBe(true);
+    expect(await stored(h)).toMatchObject({ status: 'paid', paidBy: 'spark' });
+  });
+
+  it('takes one read more when the running one had begun without the reported transfers', async () => {
+    fakeTimers();
+    const { h, quote } = await ready('Spark', 'BTC');
+    sendSpark(h, { id: TRANSFER_2, state: 'settling' });
+    expect(await prove(h, spark(quote, TRANSFER_2))).toMatchObject(PENDING);
+    expect(await prove(h, spark(quote))).toMatchObject(PENDING);
+    let release = (): void => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const inner = h.findAll.getMockImplementation()!;
+    h.findAll.mockImplementationOnce(async (...args) => {
+      await gate;
+      return inner(...args);
+    });
+    void h.v2.status(PAYMENT_ID, query({ wait: '25' }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.findAll.mock.calls.map((call) => call[1])).toEqual([[TRANSFER_2]]);
+    const { isOver } = page(h);
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(isOver()).toBe(false);
+    await vi.advanceTimersByTimeAsync(SHOP_V2_SPARK_REST_MS);
+    expect(h.findAll.mock.calls[1]?.[1]).toHaveLength(2);
+    expect(isOver()).toBe(true);
+  });
+
+  it('stops asking once the page left', async () => {
+    fakeTimers();
+    const { h, quote } = await ready('Spark', 'BTC');
+    expect(await prove(h, spark(quote))).toMatchObject(PENDING);
+    h.findAll.mockRejectedValue(new Error('down'));
+    const { isOver, leave } = page(h);
+    await vi.advanceTimersByTimeAsync(0);
+    leave();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(isOver()).toBe(true);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.findAll).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -1966,7 +2041,6 @@ describe('Spark transfers that arrive without a request', () => {
           resolvedAt: null,
           createdAt: new Date(T0),
           clientRef: null,
-          transferExpiresAt: null,
         }),
       );
     }

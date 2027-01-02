@@ -209,7 +209,38 @@ test('Function: shopPaymentEventStream — an open page hears of the settlement 
   await reader.cancel();
 });
 
-test('a page that is loaded again hears of a settlement whose notice was lost', async ({
+/** An open page of the scene's payment. */
+interface OpenPage {
+  /** Read on until the text of all events holds `part`; returns that text. */
+  until: (part: string) => Promise<string>;
+  leave: () => Promise<void>;
+}
+
+/**
+ * Open the event connection of the scene's payment.
+ *
+ * @param scene - The scene.
+ * @param baseURL - Address of the api.
+ * @returns The page.
+ */
+async function openPage(scene: Scene, baseURL: string | undefined): Promise<OpenPage> {
+  const stream = await fetch(
+    `${baseURL}/lnurlp/events/${scene.shop.username}?payment=${scene.payment}`,
+  );
+  const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
+  let text = '';
+  return {
+    until: async (part) => {
+      while (!text.includes(part)) {
+        text += String((await reader.read()).value);
+      }
+      return text;
+    },
+    leave: () => reader.cancel(),
+  };
+}
+
+test('Function: confirmShopPayment — a page that is loaded again hears of a settlement whose notice was lost', async ({
   request,
   baseURL,
 }) => {
@@ -218,18 +249,51 @@ test('a page that is loaded again hears of a settlement whose notice was lost', 
   const [invoice] = (await scene.control.state(scene.shop.username)).invoices;
   await scene.control.settleInvoice(invoice?.paymentHash ?? '');
   const openedMs = Date.now();
-  const stream = await fetch(
-    `${baseURL}/lnurlp/events/${scene.shop.username}?payment=${scene.payment}`,
-  );
-  const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
-  let text = '';
-  while (!text.includes('"paymentStatus":"paid"')) {
-    text += String((await reader.read()).value);
-  }
+  const page = await openPage(scene, baseURL);
+  const text = await page.until('"paymentStatus":"paid"');
   expect(Date.now() - openedMs).toBeLessThan(1_000);
   expect(text).toContain('"status":"Pending","paymentStatus":"open","comparing":true');
   expect(text).toContain('"status":"Completed","paymentStatus":"paid","comparing":false');
-  await reader.cancel();
+  await page.leave();
+});
+
+test('Function: untilRead — a page says that it compares until a source that failed has answered', async ({
+  request,
+  baseURL,
+}) => {
+  const scene = await scanned(request, 'v2down', 2_114);
+  await detailsOf(scene, 'Lightning', 'BTC');
+  await scene.control.behave(scene.shop.username, { verifyDown: true });
+  const page = await openPage(scene, baseURL);
+  // Two comment lines are ten seconds, longer than one comparison may take.
+  await page.until('"comparing":true');
+  const failing = await page.until(':\n\n:\n\n');
+  expect(failing).not.toContain('"comparing":false');
+  await scene.control.behave(scene.shop.username, { verifyDown: false });
+  await page.until('"status":"Pending","paymentStatus":"open","comparing":false');
+  await page.leave();
+});
+
+test('Function: confirmSparkTransfers — a page that is loaded again finds a reported transfer no event told of', async ({
+  request,
+  baseURL,
+}) => {
+  const scene = await scanned(request, 'v2unheard', 2_117);
+  const details = await detailsOf(scene, 'Spark', 'BTC');
+  const { sparkAddress } = scene;
+  const sent = await scene.control.sparkTransfer({
+    sparkAddress,
+    amountSats: 2_117,
+    status: SPARK_SETTLING,
+    silent: true,
+  });
+  expect((await scene.wallet.prove(details, { tx: sent.id })).status).toBe(503);
+  await scene.control.setSparkStatus(sparkAddress, SPARK_FINAL);
+  const openedMs = Date.now();
+  const page = await openPage(scene, baseURL);
+  await page.until('"status":"Completed","paymentStatus":"paid","comparing":false');
+  expect(Date.now() - openedMs).toBeLessThan(5_000);
+  await page.leave();
 });
 
 test('Function: compareShopPayment — a settled invoice whose notice was lost completes the next status request', async ({

@@ -1321,17 +1321,32 @@ most 1000 open connections per container.
   whose connection broke, therefore learn what they missed.
 - **Comparison:** an event of a source can be lost, so the state on hand can be
   old. Every new connection of a `Pending` payment therefore compares it with
-  the sources at once, with the same reads and limits as a status request
-  ([v2 status](#v2-status)): the settlement at the LNURL server, the order at
-  Orchestra, and a settling Spark transfer. The first event does not wait for
-  it and says `comparing: true`. When the reads have ended, after at most 4 s,
-  the state follows with `comparing: false`. A source that has not answered by
-  then changes nothing, and what it still brings comes as the next event. A
-  paid or closed payment is final and is not compared, nor is one that opens
+  the sources at once (`confirmSources`): the settlement at the LNURL server,
+  every order that is followed at Orchestra (or the payment's history while an
+  order can still come), and every undecided transfer at the Spark network. The
+  first event does not wait for it and says `comparing: true`. The state follows
+  with `comparing: false` only once every source has answered after the page
+  connected, never before:
+  - A source that fails is asked again after 2, 4, 8, and then every 10 s. This
+    repeats the api's own question and stands in for no event: after one answer
+    nothing is asked any more.
+  - An order read takes one of the 2 places per 10 s of [v2 status](#v2-status).
+    A page waits in a queue for one, and no status request takes it first. A
+    payment without an order to ask about takes none.
+  - The reads are shared with the other requests of the container. A result
+    from before the page connected does not count; the next read of a source
+    starts 2 s after its last one.
+  - What the reads bring comes as the next event. All of it ends with the
+    connection.
+
+  A paid or closed payment is final and is not compared, nor is one that opens
   while the page is connected, because its opening is the event.
+
 - **After that** only the payment's own signal (`ShopSignal`, raised by the
   commit in any container) makes it read the payment. Nothing is read at an
-  interval. While the payment of a pending charge opens, it says nothing.
+  interval once it is compared. While the payment of a pending charge opens, it
+  says nothing. A charge that runs out without a payment raises no signal, so
+  the connection says `gone` at the instant the charge itself names as its end.
 - A comment line every 5 s keeps an idle connection open. A failed read ends
   the connection (`shop.events.failed`), and the browser opens a new one 1 s
   later.
@@ -1957,46 +1972,41 @@ Should an operator ever send a `receiverTransfer` for one, the api reads the
 transfer then, as for every event of it. The webhooks of Flashnet do not
 either: they report Orchestra's own orders, quotes, and deposits
 (<https://docs.flashnet.xyz/api/webhook-events>), and a transfer a payer sends
-to the shop's Spark address is none of these. Two other triggers take the place
-of that event for the shop:
+to the shop's Spark address is none of these.
 
-- _A request._ A request that meets a payment with a settling transfer has
-  the transfer compared with the Spark network then (`compareSettlingSpark`),
-  whoever the payer is:
+Nobody is shown a return: the payment is `open` before it and after it, and no
+pay link names the transfer. It matters in one place only, the question whether
+another payment may be let in (`paymentSeen`), and only a request asks that. The
+request is therefore the event: each one that meets a payment with a settling
+transfer has the transfer compared with the Spark network then
+(`compareSettlingSpark`, `confirmSparkTransfers` for a page), whoever the payer
+is. No read is planned at a time for it.
 
-  | Request                                   | Comparison                                                                                                       |
-  | ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-  | v2 callback, simplified flow, `hex` proof | Before the answer, for at most 4 s. The 8 s of a callback count from its start.                                  |
-  | Spark proof repeated                      | Before the answer, within the 13 s of the proof.                                                                 |
-  | Status without `wait`                     | Before the answer, for at most 4 s.                                                                              |
-  | Status with `wait`                        | Once, when the hold begins. The result wakes the request.                                                        |
-  | v2 scan                                   | Outside the request. The scan answers from the database; the result raises the signal and is there for the next. |
+| Request                                   | Comparison                                                                                                                                                                 |
+| ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| v2 callback, simplified flow, `hex` proof | Before the answer, for at most 4 s. The 8 s of a callback count from its start. A v1 `hex` proof is compared the same way, before its own 18 s.                            |
+| Spark proof repeated                      | Before the answer, within the 13 s of the proof.                                                                                                                           |
+| Status without `wait`                     | Before the answer, for at most 4 s.                                                                                                                                        |
+| Status with `wait`                        | Once, when the hold begins. The result wakes the request.                                                                                                                  |
+| New connection of the payment page        | Beside the first event, until the network answered ([Payment events](#payment-events)). It also covers transfers that were only reported, because their event can be lost. |
+| v2 scan                                   | Outside the request. The scan answers from the database; the result raises the signal and is there for the next.                                                           |
 
-  The requests one container answers share one read per payment, and the next
-  read starts 2 s after the last one ended, so nobody can flood the operator
-  through the api. While two containers overlap during a deployment, each has
-  its own shared read, so at most two run at once. One
-  read covers every settling transfer of the payment, and one transfer
-  settles for one payment only (`shop_spark_proof_transfer_idx`). A request
-  that arrives in the pause waits for the next read within its time.
+The requests one container answers share one read per payment, and the next
+read starts 2 s after the last one ended, so nobody can flood the operator
+through the api. While two containers overlap during a deployment, each has
+its own shared read, so at most two run at once. One
+read covers every settling transfer of the payment, and one transfer
+settles for one payment only (`shop_spark_proof_transfer_idx`). A request
+that arrives in the pause waits for the next read within its time.
 
-- _The expiry._ A transfer may name its expiry (`Transfer.expiry_time`). It is
-  stored in `transfer_expires_at`, and the transfer is read at that instant
-  and 75 s later. The second read is there because the operator returns expired
-  transfers with a job that runs every minute (`cancel_expired_transfers` in
-  `spark/so/task/task.go`), so at the expiry itself most still read as
-  settling. The first run of the watcher after a start plans these reads
-  again from the stored time.
-
-A passed expiry alone never counts as returned. The operator also completes
+A passed expiry (`Transfer.expiry_time`) alone never counts as returned. The operator also completes
 transfers whose sender coordinator had already begun, whatever their expiry
-(`resume_send_transfer`, same file). Only the status it reports ends a
+(`resume_send_transfer` in `spark/so/task/task.go`). Only the status it reports ends a
 transfer; otherwise a second payment could be let in beside one that still
 arrives.
 
 **The safety net.** An undecided transfer is read every 60 s until the end of
-its proof window, and one that was seen settling for 24 h more; near a planned
-read it comes a minute after that one. Nobody's answer waits for it. When it,
+its proof window, and one that was seen settling for 24 h more. Nobody's answer waits for it. When it,
 or the periodic pass of the wallet transfer worker, decides a transfer, it
 logs `shop.defect.spark_proof_missed`. One read of the wallet decides every due
 report of a payment, so invented IDs do not delay a real one there either.
@@ -2005,7 +2015,8 @@ report of a payment, so invented IDs do not delay a real one there either.
 while a transfer settles gets `TEMPORARILY_UNAVAILABLE` with `retryAfter` 5:
 
 - For as long as the operator itself reports the transfer as settling. After
-  its expiry that is up to about a minute, until the operator's job has run.
+  its expiry that is up to about a minute, until the operator's job has run
+  (`cancel_expired_transfers`, every minute).
   A plain wallet transfer names no expiry (the SDK sends none in
   `start_transfer_v2`, and the operator stores the epoch, which its job skips);
   only a transfer to several receivers names one, 24 h (`start_transfer_v3`).
@@ -2048,6 +2059,10 @@ transfer that still arrives would be the worse fault.
   repeats are still verified and accepted, and the chain's event finds the
   deposit without its hash ([EVM events](#evm-events)).
 - Clients behind one IP address share their places for details and reports.
+- While a source of a payment does not answer, or many pages wait for an order
+  read (12 per minute), a page that was just opened says that it checks the
+  payment for that long. It offers nothing to pay then, rather than a state
+  that may be old.
 
 ### v2 status
 
@@ -2075,13 +2090,14 @@ each be lost, so a status request of a `Pending` payment does not answer from
 the store alone. It asks the sources (`compareShopPayment`), as it has a
 settling Spark transfer compared ([Spark](#spark)):
 
-| Source                                          | Read                                                                                                                                                                                                                             | Limits                                                                                                                                                                    |
-| ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Settlement (`/verify` of the LNURL server)      | Applied like a read of duty 2. Without `wait` the answer waits for it, at most 4 s; with `wait` it runs once when the hold begins.                                                                                               | One read per payment for all requests of a container, 5 s per call. A request within 2 s of the last read gets its result.                                                |
-| Order (Orchestra: its status, else the history) | Applied like a read of duties 3 and 8. No status answer waits for it, because an order moves the payment to `accepted`, which is `Pending` too. The [payment events](#payment-events) show `accepted`, so their comparison does. | Once per 10 s and payment, and for at most 2 payments in 10 s: 12 of the 50 reads per minute, beside the 30 of the duties. A payment without issued details has no order. |
+| Source                                          | Read                                                                                                                                                                                                                             | Limits                                                                                                                                                                                                                                                         |
+| ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Settlement (`/verify` of the LNURL server)      | Applied like a read of duty 2. Without `wait` the answer waits for it, at most 4 s; with `wait` it runs once when the hold begins.                                                                                               | One read per payment for all requests of a container, 5 s per call. A status request within 2 s of the last read gets its result.                                                                                                                              |
+| Order (Orchestra: its status, else the history) | Applied like a read of duties 3 and 8. No status answer waits for it, because an order moves the payment to `accepted`, which is `Pending` too. The [payment events](#payment-events) show `accepted`, so their comparison does. | Once per 10 s and payment, and 2 reads in 10 s over all payments: 12 of the 50 reads per minute, beside the 30 of the duties. Left out while no place is free or an open page waits for one. A payment without issued details has no order and takes no place. |
 
 The read runs on when the request stops waiting, and what it changes wakes
-every held request. A source that does not answer changes nothing. A failing
+every held request. For a wallet's request, a source that does not answer changes
+nothing: it gets the stored status and asks again. A failing
 store is logged as `shop.status.read_failed`, and the request answers from the
 store. A payment such a read paid still logs `shop.defect.notice_missed` when no
 notice follows.
@@ -2522,9 +2538,6 @@ CREATE INDEX IF NOT EXISTS shop_spark_proof_transfer_lookup_idx
 -- The client that got the details, as the same keyed hash.
 ALTER TABLE shop_quote ADD COLUMN IF NOT EXISTS client_ref text;
 
--- The expiry a settling Spark transfer names; the api reads the transfer then.
-ALTER TABLE shop_spark_proof ADD COLUMN IF NOT EXISTS transfer_expires_at timestamptz;
-
 -- When the signed bytes of a transaction arrived in time; a reported hash
 -- alone leaves it null.
 ALTER TABLE shop_proof_lookup ADD COLUMN IF NOT EXISTS hex_received_at timestamptz;
@@ -2596,8 +2609,9 @@ page.
   of `POST /pay/:username/invoice`. On **409** `payment_open` it reloads
   and shows the till charge. When the first call answers
   **503** `stablecoin_unavailable` or another 4xx, it mints with
-  `POST /pay/:username/invoice`, and shows that invoice only when no till
-  charge is pending right after.
+  `POST /pay/:username/invoice`, and shows that invoice only when the answer
+  says `charge: null` (the mint involved no till charge, also none that was
+  paid or cancelled meanwhile) and no till charge is pending right after.
   When the first call ends in a timeout, a transport error, or another
   5xx, the page does not know whether a payment was opened. It repeats the
   same call once. A new payer amount replaces any payment the lost answer
@@ -2785,8 +2799,8 @@ api never logs a key, an RPC URL, raw `hex`, or a BOLT11.
   `shop.spark.watch_failed` (the event stream of a wallet broke; `denied`
   when the operator refused the viewer), `shop.spark.debt_query_failed` (the
   coordinator did not answer which transfer paid an invoice; the proof waits)
-- `shop.status.read_failed` (the store failed while a status request had the
-  settlement or the order read)
+- `shop.status.read_failed` (the store failed while a status request or an open
+  page had the settlement or the order read)
 - `shop.evm.stream_failed` (the event socket of a chain broke; with `chainId`
   and `reason`) and `shop.evm.event_failed` (the work after an event failed
   and is tried again)

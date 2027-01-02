@@ -350,7 +350,7 @@ if (import.meta.main) {
           previousWalletViewer: previousWalletSparkViewer,
           now: Date.now,
         });
-  // One instance for the routes and the workers: they share its Spark reads and planned reads.
+  // One instance for the routes and the workers: they share its Spark reads.
   const shopPaymentsV2 =
     shopPayments === undefined
       ? undefined

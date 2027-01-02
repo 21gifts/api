@@ -20,10 +20,11 @@ export interface ShopPaymentEventDeps {
   /** Shop payment rows and their signal. */
   store: Pick<ShopPaymentStore, 'transaction' | 'signal'>;
   /**
-   * Compares a payment with its sources, within a time limit of its own. It
-   * never rejects: a source that does not answer changes nothing.
+   * Compares a payment with its sources. It resolves only once every source
+   * answered, or after the signal, which says that the page left. It never
+   * rejects.
    */
-  compare: (paymentId: string) => Promise<unknown>;
+  compare: (paymentId: string, left: AbortSignal) => Promise<void>;
   /** Clock in epoch milliseconds. */
   now: () => number;
 }
@@ -54,13 +55,15 @@ const GONE_EVENT = 'event: gone\ndata: {}\n\n';
  *
  * It sends the state on hand when the connection opens and, while the payment
  * is pending, starts a comparison with its sources at the same time. The state
- * is marked `comparing` until that comparison ended, and then sent once more,
+ * is marked `comparing` until every source answered, and then sent once more,
  * so a lost notice does not leave a page that is loaded again with an old
- * state. After that every other state follows as soon as its commit raises the
- * signal. Nothing is read between two signals. A pending charge without a
+ * state, and a source that failed does not make it look compared. After that
+ * every other state follows as soon as its commit raises the signal. Nothing
+ * is read between two signals. A pending charge without a
  * payment sends nothing until its payment opens, which is an event itself and
- * needs no comparison. A failed read ends the connection, and the browser
- * opens a new one.
+ * needs no comparison, or until the charge runs out at the instant its row
+ * names, which no commit tells: then the page hears that it is gone. A failed
+ * read ends the connection, and the browser opens a new one.
  *
  * @param deps - Store, comparison, and clock.
  * @param accountId - Account of the shop.
@@ -81,6 +84,7 @@ export function shopPaymentEventStream(
   let key = subject.kind === 'payment' ? subject.id : accountId;
   let changes = store.signal.subscribe(key);
   let ended = false;
+  const left = new AbortController();
   let changed = true;
   let told = '';
   let isFirst = true;
@@ -88,10 +92,13 @@ export function shopPaymentEventStream(
   let comparison: Promise<void> | null = null;
   /** The wait for the signal while it runs. */
   let signalled: Promise<void> | null = null;
+  /** When the pending charge runs out while it has no payment. */
+  let chargeEndsMs = Infinity;
 
   const end = (): void => {
     if (!ended) {
       ended = true;
+      left.abort();
       changes.close();
       onEnd();
     }
@@ -99,6 +106,7 @@ export function shopPaymentEventStream(
 
   /** The event of the state on hand, or `''` while a pending charge has no payment. */
   const read = async (): Promise<string> => {
+    chargeEndsMs = Infinity;
     const found = await store.transaction(async (tx) => {
       if (subject.kind === 'payment') {
         return (await tx.getPayment(subject.id)) ?? 'gone';
@@ -108,7 +116,11 @@ export function shopPaymentEventStream(
         return payment;
       }
       const pending = await tx.pendingCharge(accountId, now());
-      return pending?.id === subject.id ? 'opening' : 'gone';
+      if (pending?.id !== subject.id) {
+        return 'gone';
+      }
+      chargeEndsMs = pending.expiresAt.getTime();
+      return 'opening';
     });
     const isOnHand = isFirst;
     isFirst = false;
@@ -126,7 +138,7 @@ export function shopPaymentEventStream(
       changed = true;
     }
     if (isOnHand && !ended && dfxPaymentStatus(found) === 'Pending') {
-      comparison = compare(found.id).then(() => {
+      comparison = compare(found.id, left.signal).then(() => {
         comparison = null;
         changed = true;
       });
@@ -134,12 +146,13 @@ export function shopPaymentEventStream(
     return paymentEvent(found, comparison !== null);
   };
 
-  /** Waits for the next change, the end of the comparison, or the next comment line. */
+  /** Waits for the next change, the end of the comparison or the charge, or the next comment line. */
   const wait = async (): Promise<void> => {
+    const waitMs = Math.min(FOND_EVENTS_KEEPALIVE_MS, chargeEndsMs - now());
     // A subscription carries one wait at a time, so one the comparison overtook is waited on further.
-    signalled ??= changes.wait(FOND_EVENTS_KEEPALIVE_MS).then((raised) => {
+    signalled ??= changes.wait(waitMs).then((raised) => {
       signalled = null;
-      changed ||= raised;
+      changed ||= raised || now() >= chargeEndsMs;
     });
     await (comparison === null ? signalled : Promise.race([signalled, comparison]));
   };

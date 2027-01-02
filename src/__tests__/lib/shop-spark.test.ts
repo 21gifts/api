@@ -419,7 +419,6 @@ describe('viewerShopSpark', () => {
         amountSats: 2100,
         createdAt: new Date(NOW - 1_000),
         state: 'final',
-        expiresAt: null,
       },
     });
     expect(transfers).toHaveBeenCalledWith({
@@ -467,17 +466,6 @@ describe('viewerShopSpark', () => {
   it('keeps a missing creation time as null', async () => {
     expect(await find(page(transfer({ createdTime: undefined })))).toMatchObject({
       transfer: { createdAt: null },
-    });
-  });
-
-  it('passes on the expiry a transfer names, and takes the epoch for none', async () => {
-    const expiryTime = new Date(NOW + 60_000);
-    expect(await find(page(transfer({ expiryTime })))).toMatchObject({
-      transfer: { expiresAt: expiryTime },
-    });
-    // The operator stores the epoch for a transfer that was sent without one.
-    expect(await find(page(transfer({ expiryTime: new Date(0) })))).toMatchObject({
-      transfer: { expiresAt: null },
     });
   });
 

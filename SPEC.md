@@ -1718,8 +1718,8 @@ With `wait` (a larger one counts as 25) it is held while the status is
 each request of a `Pending` payment also has the sources read: the LNURL
 server's `/verify` (without `wait` before the answer, at most 4 s; one read per
 payment for all requests, then a pause of 2 s) and Orchestra's order in the
-background (once per 10 s and payment, for at most 2 payments in 10 s).
-See [v2 status](docs/shop-stablecoin-payment.md#v2-status).
+background (once per 10 s and payment, at most 2 reads in 10 s over all
+payments, and none while an open page waits for one). See [v2 status](docs/shop-stablecoin-payment.md#v2-status).
 
 **Errors** carry `version` 2, `code`, the five fields of the v1 error body,
 `field` where one parameter is meant, and `retryAfter` (seconds) with a 503:
@@ -2071,15 +2071,19 @@ data: {"payment":"<id>","charge":"<id or null>","amountSats":21,"status":"Pendin
 `status` and `paymentStatus` are those of `GET /lnurlp/wait/:payment`. The
 state on hand comes when the connection opens, so a new connection brings what
 was missed. While the payment is `Pending`, the connection compares it with its
-sources at the same time, as `GET /lnurlp/status/:payment` does
-(`ShopPaymentsV2.compareSources`): that state says `comparing: true`, and it
-follows with `comparing: false` when the reads have ended, after at most 4 s. A
-source that does not answer changes nothing. Then every other state comes as
-soon as its commit raises the signal of the payment, in any container. Nothing is read between two signals; a
+sources at the same time (`ShopPaymentsV2.confirmSources`): the LNURL server,
+Orchestra for every order, and the Spark network for every undecided transfer.
+That state says `comparing: true`, and it follows with `comparing: false` only
+once each of them has answered. A source that fails is asked again after 2, 4,
+8, and then every 10 s, and an order read without a free place waits for its
+turn; until then every event says `comparing: true`. All of it ends with the
+connection. Every other state comes as
+soon as its commit raises the signal of the payment, in any container. Once compared, nothing is read between two signals; a
 comment line every 5 seconds keeps an idle connection open. A pending charge
 whose payment has not opened yet sends nothing until it opens. `event: gone`
 (`data: {}`) says that the api does not know the payment, or that the charge has
-no payment and is not pending.
+no payment and is not pending; an open connection hears it at the instant such
+a charge runs out.
 
 A `HEAD` request is answered 404. Errors have the shop payment error body:
 `400` `Name one charge or one payment`, `404` `Not found` for a username without
@@ -2283,7 +2287,7 @@ After these duties a tick logs the missing settlement notices and reads at
 undecided Spark proofs that are due, of at most 4 payments, each every 60 s
 until the end of its proof window (one seen settling for 24 h more). This is
 a safety net: one decided this way logs `shop.defect.spark_proof_missed`,
-because an event, a request, or a planned read should have decided it. When
+because an event or a request should have decided it. When
 the time of a transfer nobody has seen ends, `shop.spark.unseen` is logged, or
 `shop.alert.spark_unread` when the last read failed, because its sats can then
 be in the shop's wallet.
@@ -2293,15 +2297,15 @@ stream of the shop's wallet tells when it became final. That it was returned
 the operator tells the sender only, and that it expired nobody
 (`spark/so/stream/event_handler.go` of `buildonspark/spark` at `b06c4056`; SDK
 0.15.0 has no such event for the receiver, `src/proto/spark.ts` 957-968), so
-every v2 callback, `hex` or repeated
-Spark proof, status request, and scan that meets the payment compares the
-transfer with the Spark network: the scan outside its request, a held status
-once at its start, the others before they answer (at most 4 s, a Spark proof
-within its 13 s). The requests of one container share one read per payment, and
-the next starts 2 s after the last ended; while two containers overlap, each
-has its own. A transfer that names its expiry is read at
-that instant and 75 s later (`shop_spark_proof.transfer_expires_at`, planned
-again after a start); the passed expiry itself decides nothing.
+every v2 callback, `hex` (also v1) or repeated
+Spark proof, status request, page connection, and scan that meets the payment
+compares the transfer with the Spark network: the scan outside its request, a
+held status once at its start, a page until it is answered, the others before
+they answer (at most 4 s, a Spark proof within its 13 s). The requests of one
+container share one read per payment, and the next starts 2 s after the last
+ended; while two containers overlap, each has its own. A return matters to
+nobody else: the payment's state stays the same. No read is timed for it, and
+a passed expiry decides nothing.
 
 A payer can therefore still get `TEMPORARILY_UNAVAILABLE` (`retryAfter` 5)
 while the operator itself reports the transfer as settling, or while the
@@ -2628,11 +2632,18 @@ invoice without a charge (below). No bearer token.
 **Response** `200`:
 
 ```json
-{ "pr": "lnbc...", "amountSats": 21, "sparkInvoice": null }
+{ "pr": "lnbc...", "amountSats": 21, "sparkInvoice": null, "charge": null }
 ```
 
 The `pr` is returned only when it decodes to exactly `amountSats * 1000`
 millisatoshis.
+
+`charge` is the id of the point-of-sale charge the mint involved: the one
+that was pending before it, or one that was stored while the request ran (the
+account's newest charge after the mint is another one than before it).
+It is named also when that charge was paid or cancelled before the answer.
+`null` proves that the invoice belongs to no charge and was not minted beside
+one; the payment page shows only such an invoice for an entered amount.
 
 While a point-of-sale charge is pending, the payment hash of `pr` is
 recorded against that charge, under the payment hash claim (see
@@ -2672,8 +2683,8 @@ wallet with the LNURL server configured) → **Response** `404`
 amount outside the window → **Response** `400`
 `{ "error": "Enter a whole number of sats" }`. A resolve failure, a failed
 account or charge lookup, an empty or non-safe-integer window, a failed
-invoice fetch, or a BOLT11 that is missing, not a safe integer amount, or not
-the requested amount → **Response** `502`
+invoice fetch, a BOLT11 that is missing, not a safe integer amount, or not
+the requested amount, or a failed charge read for `charge` → **Response** `502`
 `{ "error": "Lightning Address could not be resolved" }`. A failed store of
 the member Spark invoice is not a 502 (see above).
 

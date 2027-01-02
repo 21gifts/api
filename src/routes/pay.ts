@@ -4,7 +4,8 @@
  * `POST /pay/:username/invoice` — one BOLT11 invoice via `requestGiftInvoice`,
  * plus a fee-free Spark invoice when free in-app payments are on: the open
  * till's invoice while a charge is pending, otherwise one for the posted amount,
- * stored so the Spark invoice worker can push when it is paid.
+ * stored so the Spark invoice worker can push when it is paid, and `charge`,
+ * the id of a till charge the mint involved.
  *
  * Settlement goes to the member's receiving address (`receivingAddress`):
  * their verified wallet, resolved internally against the LNURL server. A
@@ -347,6 +348,50 @@ async function memberSparkInvoice(
 }
 
 /**
+ * The newest till charge of an account, whatever its status.
+ *
+ * @param deps - Route collaborators.
+ * @param lookup - The account.
+ * @returns The charge (`null` when there is none), or `failed` after a store
+ *   failure, which is logged as `pay.failed`.
+ */
+async function newestCharge(
+  deps: PayRouteDeps,
+  lookup: Extract<PayLookup, { ok: true }>,
+): Promise<PosCharge | null | 'failed'> {
+  try {
+    return (await deps.posStore.listForAccount(lookup.account.id, 1))[0] ?? null;
+  } catch (error) {
+    logEvent('pay.failed', { username: lookup.username, ...errorLogFields(error) });
+    return 'failed';
+  }
+}
+
+/**
+ * The till charge a mint involved: the one that was open before it and owns the
+ * invoice, or one the till opened while the request ran. It is named also when
+ * it was paid or cancelled meanwhile, which a later read of the pending charge
+ * cannot tell, so `null` proves that the invoice stands beside no charge.
+ *
+ * @param pending - The charge found pending before the mint.
+ * @param before - Without one, the account's newest charge before the mint.
+ * @param after - The account's newest charge after the mint.
+ * @returns The charge id, or `null` when no charge was involved.
+ */
+function chargeOfMint(
+  pending: PosCharge | null,
+  before: PosCharge | null,
+  after: PosCharge | null,
+): string | null {
+  if (pending !== null) {
+    return pending.id;
+  }
+  // Compared by id: a till notes `createdAt` some time before it stores the charge.
+  const isNew = after !== null && (after.id !== before?.id || after.status === 'pending');
+  return isNew ? after.id : null;
+}
+
+/**
  * Read the `{ amountSats, comment? }` body both payment routes take.
  *
  * @param request - Incoming request.
@@ -446,6 +491,10 @@ export function payRoutes(deps: PayRouteDeps): Hono {
       if (!withinPayRange(lookup, amountSats)) {
         return c.json({ error: 'Enter a whole number of sats' }, 400);
       }
+      const before = lookup.pending === null ? await newestCharge(deps, lookup) : null;
+      if (before === 'failed') {
+        return c.json({ error: 'Lightning Address could not be resolved' }, 502);
+      }
       const issuedAtMs = deps.now();
       const invoice = await requestGiftInvoice({
         address,
@@ -486,8 +535,13 @@ export function payRoutes(deps: PayRouteDeps): Hono {
         }
         sparkInvoice = attached.sparkInvoice;
       }
+      const after = lookup.pending === null ? await newestCharge(deps, lookup) : null;
+      if (after === 'failed') {
+        return c.json({ error: 'Lightning Address could not be resolved' }, 502);
+      }
+      const charge = chargeOfMint(lookup.pending, before, after);
       logEvent('pay.invoice', { username, amountSats });
-      return c.json({ pr: invoice.pr, amountSats, sparkInvoice });
+      return c.json({ pr: invoice.pr, amountSats, sparkInvoice, charge });
     })
     .post('/:username/payment', async (c) => {
       // The request's arrival: step 5 of the creation writes nothing 16 s after it.

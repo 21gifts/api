@@ -423,7 +423,6 @@ export async function openWorld(
       amountSats,
       createdAt: new Date(now()),
       state,
-      expiresAt: null,
     });
     return id;
   }
