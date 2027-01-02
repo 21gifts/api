@@ -557,6 +557,14 @@ async function payments(
 /** Pays the open amount of a shop with a stablecoin of the chain stand-in and proves it. */
 async function proof(story: Story, username: string): Promise<void> {
   const { send } = story;
+  // No event tells of the transfers, so the proof request itself verifies and
+  // submits them: with an event the api is already at it, and the request only
+  // answers 503 until that is done.
+  await fetch(`${CONTROL_URL}/__control/shops/${username}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ silent: true }),
+  });
   let offered = await send('GET /.well-known/lnurlp/:username', { params: { username } });
   for (let tries = 20; tries > 0 && !hasStablecoin(offered); tries -= 1) {
     await Bun.sleep(250);
