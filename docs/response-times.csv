@@ -117,7 +117,7 @@ POST /lnurl/pay-request,0,0,2027-01-25T08:00:00Z
 GET /lnurlp/:username/invoice,1.0,2026-12-31T06:58:18.738Z,
 GET /lnurlp/cb/:username,5.0,2027-01-01T13:13:49.322Z,
 GET /lnurlp/events/:username,2.8,2027-01-02T07:19:31.115Z,
-GET /lnurlp/status/:payment,9.7,2027-01-02T03:16:08.072Z,
+GET /lnurlp/status/:payment,5.3,2027-01-02T07:39:59.735Z,
 GET /lnurlp/tx/:username,9.8,2027-01-01T13:13:49.329Z,
 GET /lnurlp/wait/:payment,1.1,2026-12-31T06:58:18.467Z,
 POST /lnurlpay/:pubkey,3.0,2026-12-31T06:58:08.953Z,
