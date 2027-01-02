@@ -742,6 +742,9 @@ export function createApp(deps: AppDeps = {}): Hono {
   const fondPayoutStore = deps.fondPayoutStore ?? new InMemoryFondPayoutStore();
   const payoutSigner = deps.payoutSigner ?? resolvePayoutSigner(env);
   const fondUsername = deps.fondUsername ?? resolveFondUsername(env);
+  // The public payment list of the Fond names accounts.
+  const nameDeps =
+    payoutSigner === 'fond' ? { onNameChange: (): void => fondPaymentFeed.publish() } : {};
   const spendPing =
     deps.spendPing ??
     resolveSpendPing(env, {
@@ -964,6 +967,7 @@ export function createApp(deps: AppDeps = {}): Hono {
       walletViewerPublicKey: deps.walletViewerPublicKey ?? null,
       recoveryShareRequiredFrom,
       fetchImpl,
+      ...nameDeps,
       ...receivingDeps,
       shopIdentities: shopIdentityStore,
       ...(nostrKek === undefined ? {} : { nostrKek }),
@@ -1027,6 +1031,7 @@ export function createApp(deps: AppDeps = {}): Hono {
       pushStore,
       notificationStore,
       now,
+      ...nameDeps,
       ...(deps.mergeDb === undefined ? {} : { mergeDb: deps.mergeDb }),
     }),
   );

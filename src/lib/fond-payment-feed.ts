@@ -109,7 +109,8 @@ async function publicFond(deps: FondPaymentEventDeps): Promise<Account | undefin
 /**
  * Publish a payment row a wallet report changed when it is a row of the Fond:
  * the public list shows no other rows. A member's report changes one when
- * pairing names the member on it. Never throws.
+ * pairing names the member on it. The row is stored already, so a failed
+ * account lookup publishes too: nobody else would tell the page. Never throws.
  *
  * @param deps - Feed, account lookup, and username.
  * @param accountId - Account of the changed row.
@@ -120,19 +121,21 @@ export async function publishWalletReport(
 ): Promise<void> {
   try {
     const fond = await publicFond(deps);
-    if (accountId === fond?.id) {
-      deps.feed.publish();
+    if (accountId !== fond?.id) {
+      return;
     }
   } catch {
     logEvent('fond.payments.event_failed');
   }
+  deps.feed.publish();
 }
 
 /**
  * Publish one transfer a read of the Fond's wallet at the source changed. A
  * periodic pass is only a safety net: every completed payment it finds first,
  * before a report brought it, is a defect of the event path and logs
- * `fond.payments.event_missed`. Never throws.
+ * `fond.payments.event_missed`. A failed account lookup publishes too, because
+ * the transfer is stored already. Never throws.
  *
  * @param deps - Feed, account lookup, username, and transfer read.
  * @param accountId - Account of the wallet that was read.
@@ -145,12 +148,19 @@ export async function publishWalletRead(
   transferId: string,
   isPass: boolean,
 ): Promise<void> {
+  let fond: Account | undefined;
   try {
-    const fond = await publicFond(deps);
-    if (fond === undefined || accountId !== fond.id) {
-      return;
-    }
+    fond = await publicFond(deps);
+  } catch {
+    logEvent('fond.payments.event_failed');
     deps.feed.publish();
+    return;
+  }
+  if (fond === undefined || accountId !== fond.id) {
+    return;
+  }
+  deps.feed.publish();
+  try {
     const wallet = comparableWallet(fond);
     if (!isPass || wallet === null) {
       return;
@@ -174,7 +184,8 @@ export async function publishWalletRead(
  * ended and the list can be read again; `false` when it could not be made.
  * `price` carries the price of 1 BTC: the stored one when the connection opens,
  * so a new connection brings what was missed, and each new one after that. A
- * connection that no longer reads is closed, and the app opens a new one.
+ * stored price that is not newer than one this connection already sent is not
+ * sent. A connection that no longer reads is closed, and the app opens a new one.
  *
  * @param feed - Source of the changes.
  * @param compare - Compares the Fond's wallet with the source now.
@@ -199,9 +210,16 @@ export function fondPaymentEventStream(
       end();
     }
   };
-  const unsubscribe = feed.subscribe((quote) =>
-    send(quote === null ? 'event: payments\ndata: {}\n\n' : priceEvent(quote)),
-  );
+  /** `asOf` of the newest price a change brought, in epoch ms. */
+  let pricedAt = Number.NEGATIVE_INFINITY;
+  const unsubscribe = feed.subscribe((quote) => {
+    if (quote === null) {
+      send('event: payments\ndata: {}\n\n');
+      return;
+    }
+    pricedAt = Math.max(pricedAt, Date.parse(quote.asOf));
+    send(priceEvent(quote));
+  });
   const keepalive = setInterval(() => send(':\n\n'), FOND_EVENTS_KEEPALIVE_MS);
   function end(): void {
     connection = undefined;
@@ -214,7 +232,8 @@ export function fondPaymentEventStream(
       send('retry: 1000\n\n');
       void latestPrice().then(
         (quote) => {
-          if (quote !== null) {
+          // A change may have brought a newer price while this one was read.
+          if (quote !== null && Date.parse(quote.asOf) > pricedAt) {
             send(priceEvent(quote));
           }
         },

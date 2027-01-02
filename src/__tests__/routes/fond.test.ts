@@ -3235,6 +3235,15 @@ describe('GET /fond/payments with payments the wallet has not reported', () => {
     expect((await page(app)).payments).toHaveLength(2);
   });
 
+  it('lists a payment once, as reported, when report and source differ in direction', async () => {
+    const { app, transfers, walletStore } = await withWallet();
+    await transfers.upsertTransfer(transferRow({ transferId: 'same', direction: 'in' }));
+    await walletStore.upsertPayments([
+      walletPayment({ paymentId: 'same', direction: 'out', amountSats: 7, paidAt: at(1) }),
+    ]);
+    expect((await page(app)).payments).toMatchObject([{ direction: 'out', amountSats: 7 }]);
+  });
+
   it('pages over reported and observed payments in one order', async () => {
     const { app, transfers, walletStore } = await withWallet();
     for (let i = 0; i < 60; i += 1) {

@@ -156,6 +156,11 @@ export interface MeRouteDeps {
   shopKek?: Uint8Array;
   /** Custodial nsec KEK; the default for `shopKek`. Omitted with `shopKek` → no shop keys. */
   nostrKek?: Uint8Array;
+  /**
+   * Called once a new display name or username is stored: public lists show both.
+   * Saving the same one again calls nothing, or every open page would read its list again.
+   */
+  onNameChange?: () => void;
 }
 
 /**
@@ -928,7 +933,11 @@ export function meRoutes(deps: MeRouteDeps): Hono {
       if (live === null || live === undefined) {
         return c.json({ error: 'Unauthorized' }, 401);
       }
+      const nameChanges = live.name !== name;
       await deps.store.updateAccount({ ...live, name });
+      if (nameChanges) {
+        deps.onNameChange?.();
+      }
       const named = await storedAccount(deps, current.id);
       /* v8 ignore next 3 -- the account row cannot vanish mid-request after auth */
       if (named === null) {
@@ -952,6 +961,7 @@ export function meRoutes(deps: MeRouteDeps): Hono {
               latest.username.trim() === '';
             if (latestBlank) {
               await deps.store.updateAccount({ ...latest, username: derived });
+              deps.onNameChange?.();
             }
           }
         }
@@ -994,6 +1004,7 @@ export function meRoutes(deps: MeRouteDeps): Hono {
       if (owner !== undefined && owner.id !== current.id) {
         return c.json({ error: 'Username is already in use' }, 409);
       }
+      const usernameChanges = current.username !== username;
       const result = await deps.store.setUsername(current.id, username);
       if (!result.ok) {
         if (result.reason === 'taken') {
@@ -1003,6 +1014,9 @@ export function meRoutes(deps: MeRouteDeps): Hono {
           return c.json({ error: 'Username is fixed once the wallet is connected' }, 409);
         }
         return c.json({ error: 'Unauthorized' }, 401);
+      }
+      if (usernameChanges) {
+        deps.onNameChange?.();
       }
       const stored = await storedAccount(deps, current.id);
       /* v8 ignore next 3 -- the account row cannot vanish mid-request after auth */
