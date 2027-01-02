@@ -1311,17 +1311,48 @@ describe('LNURL server wiring', () => {
   });
 
   it.each([
-    ['a changed name', 'POST', '/me/name', { name: 'Ada L' }],
-    ['a changed username', 'POST', '/me/username', { username: 'ada2' }],
+    ['tells', 'a changed name', 'POST', '/me/name', { name: 'Ada L' }],
+    ['does not tell', 'the same name', 'POST', '/me/name', { name: ' Ada ' }],
+    ['tells', 'a changed username', 'POST', '/me/username', { username: 'ada2' }],
+    ['does not tell', 'the same username', 'POST', '/me/username', { username: 'ada' }],
     [
+      'tells',
       'a provisioned name',
       'POST',
       '/debug/accounts',
       { accounts: [{ name: 'A', username: 'ada' }] },
     ],
-    ['a username an operator changed', 'PATCH', '/debug/accounts/ada', { username: 'ada3' }],
-    ['a platform flag', 'PATCH', '/debug/accounts/ada', { platform: true }],
-  ])('tells the open payment stream of the Fond about %s', async (_name, method, path, body) => {
+    [
+      'does not tell',
+      'the same provisioned name',
+      'POST',
+      '/debug/accounts',
+      { accounts: [{ name: 'Ada', username: 'ada' }] },
+    ],
+    [
+      'tells',
+      'a username an operator changed',
+      'PATCH',
+      '/debug/accounts/ada',
+      { username: 'ada3' },
+    ],
+    [
+      'does not tell',
+      'the same username from an operator',
+      'PATCH',
+      '/debug/accounts/ada',
+      { username: 'ada' },
+    ],
+    ['tells', 'a platform flag', 'PATCH', '/debug/accounts/ada', { platform: true }],
+    ['tells', 'a changed role', 'PATCH', '/debug/accounts/ada', { role: 'verified' }],
+    [
+      'does not tell',
+      'the same role and platform flag',
+      'PATCH',
+      '/debug/accounts/ada',
+      { role: 'basis', platform: false },
+    ],
+  ])('%s the open payment stream of the Fond about %s', async (verb, _name, method, path, body) => {
     const told = vi.fn();
     const fondPaymentFeed = new FondPaymentFeed();
     fondPaymentFeed.subscribe(told);
@@ -1358,7 +1389,7 @@ describe('LNURL server wiring', () => {
     expect(await send('')).toBe(200);
     expect(told).not.toHaveBeenCalled();
     expect(await send('fond')).toBe(200);
-    expect(told.mock.calls).toEqual([[null]]);
+    expect(told.mock.calls).toEqual(verb === 'tells' ? [[null]] : []);
   });
 
   it('tells the open payment stream of the Fond about a first name and the username made from it', async () => {

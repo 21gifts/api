@@ -323,8 +323,11 @@ export function debugRoutes(deps: DebugRouteDeps): Hono {
           row.username === null ? undefined : await deps.store.getAccountByUsername(row.username);
         if (existing !== undefined) {
           const named: Account = { ...existing, name: row.name };
+          const nameChanges = existing.name !== row.name;
           await deps.store.updateAccount(named);
-          deps.onNameChange?.();
+          if (nameChanges) {
+            deps.onNameChange?.();
+          }
           if (deps.messageStore !== undefined) {
             await ensureProfileMessage(
               profileEnsureArgs({ ...deps, messageStore: deps.messageStore }, named, clock),
@@ -432,13 +435,16 @@ export function debugRoutes(deps: DebugRouteDeps): Hono {
       const updated = { ...existing };
       let renamedTo: string | undefined;
       if (username !== undefined) {
+        const usernameChanges = existing.username !== username;
         const renamed = await deps.store.renameUsername(existing.id, username);
         if (!renamed.ok) {
           return renamed.reason === 'taken'
             ? c.json({ error: 'Username is already in use' }, 409)
             : c.json({ error: 'Not found' }, 404);
         }
-        deps.onNameChange?.();
+        if (usernameChanges) {
+          deps.onNameChange?.();
+        }
         updated.username = username;
         renamedTo = username;
       }
@@ -451,9 +457,13 @@ export function debugRoutes(deps: DebugRouteDeps): Hono {
       const shouldUpdateAccount =
         parsed.data.role !== undefined || parsed.data.platform !== undefined;
       if (shouldUpdateAccount) {
+        const shownChanges =
+          roleAfter !== existing.role || platformAfter !== (existing.isPlatform === true);
         await deps.store.updateAccount(updated);
         // The platform account is never named, and the role decides whether the Fond is shown.
-        deps.onNameChange?.();
+        if (shownChanges) {
+          deps.onNameChange?.();
+        }
       }
       if (parsed.data.sessionRefused !== undefined) {
         const flagged = await deps.store.setSessionRefused(updated.id, parsed.data.sessionRefused);
