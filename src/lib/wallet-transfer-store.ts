@@ -827,18 +827,16 @@ export class InMemoryWalletTransferStore
     ]);
     const observed = payments
       .filter((payment) => !reportedIds.has(payment.id))
-      .map(
-        (payment): CompletedPayment => ({
-          paymentId: payment.id,
-          direction: payment.direction,
-          amountSats: payment.amountSats,
-          paidAt: payment.paidAt,
-          category: 'unknown',
-          counterpartyAccountId: null,
-          paymentHash: null,
-          invoice: payment.sparkInvoice,
-        }),
-      );
+      .map((payment): CompletedPayment => ({
+        paymentId: payment.id,
+        direction: payment.direction,
+        amountSats: payment.amountSats,
+        paidAt: payment.paidAt,
+        category: 'unknown',
+        counterpartyAccountId: null,
+        paymentHash: null,
+        invoice: payment.sparkInvoice,
+      }));
     return [...reports, ...observed]
       .sort((left, right) =>
         newestFirst(

@@ -5203,9 +5203,12 @@ describe('GET /pos received without a till charge in Postgres', () => {
         'ln-out-report',
         'ln-expired',
       ]);
-      expect(
-        await completed(4, { after: { paidAt: time, paymentId: id('ln-pending') } }),
-      ).toEqual(['ln-out-report', 'ln-expired', 'self', 'from-previous']);
+      expect(await completed(4, { after: { paidAt: time, paymentId: id('ln-pending') } })).toEqual([
+        'ln-out-report',
+        'ln-expired',
+        'self',
+        'from-previous',
+      ]);
       expect(await completed(9, { paidAt: time })).toEqual([
         'ln-pending',
         'ln-out-report',

@@ -1455,15 +1455,7 @@ describe('listObservedPayments', () => {
       },
     ]);
     const [text, params] = query.mock.calls[0] as unknown as [string, unknown[]];
-    expect(params).toEqual([
-      'account',
-      OWNER,
-      5,
-      at('11:00:00.000'),
-      'z',
-      at('10:00:00.000'),
-      'b',
-    ]);
+    expect(params).toEqual(['account', OWNER, 5, at('11:00:00.000'), 'z', at('10:00:00.000'), 'b']);
     expect(text).toContain('AND t.transfer_id = $7');
     expect(text).toContain('t.transfer_id COLLATE "C" < $5');
     expect(text).toContain("date_trunc('second', t.transfer_created_at) = $6");
