@@ -1344,6 +1344,7 @@ export function createApp(deps: AppDeps = {}): Hono {
       walletStore,
       observedPayments,
       paymentFeed: fondPaymentFeed,
+      fxSpotStore,
       ...(deps.walletCompareNow === undefined ? {} : { compareWallet: deps.walletCompareNow }),
       payoutSigner,
       fondUsername,

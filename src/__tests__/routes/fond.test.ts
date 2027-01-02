@@ -13,6 +13,7 @@ import {
 import { FOND_EVENTS_MAX_CONNECTIONS, FondPaymentFeed } from '@/lib/fond-payment-feed';
 import { InMemoryFundingStore } from '@/lib/funding-store';
 import { InMemoryDailyRosterStore } from '@/lib/daily-roster-store';
+import type { FxSpotQuote } from '@/lib/fx-spot';
 import { InMemoryFxSpotStore } from '@/lib/fx-spot-store';
 import { InMemoryInvoiceStore, type GiftInvoice } from '@/lib/invoice-store';
 import type { FetchFn } from '@/lib/lnurlp';
@@ -208,6 +209,7 @@ interface AppOptions {
   randomBytes?: (length: number) => Uint8Array;
   spendApiToken?: string | null;
   paymentFeed?: FondPaymentFeed;
+  spot?: FxSpotQuote;
   compareWallet?: (walletPubkey: string) => Promise<boolean>;
 }
 
@@ -260,6 +262,7 @@ async function makeApp(options: AppOptions = {}): Promise<{
       walletStore,
       observedPayments: transfers,
       paymentFeed: options.paymentFeed ?? new FondPaymentFeed(),
+      fxSpotStore: new InMemoryFxSpotStore(options.spot),
       ...(options.compareWallet === undefined ? {} : { compareWallet: options.compareWallet }),
       payoutSigner: options.signer ?? 'fond',
       fondUsername: FOND,
@@ -490,6 +493,7 @@ describe('fondRoutes switch and auth', () => {
         walletStore: new InMemoryWalletStore(),
         observedPayments: new InMemoryWalletTransferStore(),
         paymentFeed: new FondPaymentFeed(),
+        fxSpotStore: new InMemoryFxSpotStore(),
         payoutSigner: 'fond',
         fondUsername: FOND,
         spendApiToken: SPEND_API_TOKEN,
@@ -3327,6 +3331,14 @@ describe('GET /fond/payments/events', () => {
     expect(await stream.next()).toBe('event: payments\ndata: {}\n\n');
     await stream.end();
     expect(paymentFeed.size).toBe(0);
+  });
+
+  it('starts with the stored price, as GET /fx/spot answers it', async () => {
+    const spot = { asOf: '2026-11-09T00:00:00.000Z', source: 'test', rates: { USD: '100000' } };
+    const { app } = await makeApp({ spot });
+    const stream = await opened(await app.request('/fond/payments/events'));
+    expect(await stream.next()).toBe(`event: price\ndata: ${JSON.stringify(spot)}\n\n`);
+    await stream.end();
   });
 
   it('answers HEAD without a connection or a comparison', async () => {

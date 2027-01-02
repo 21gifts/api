@@ -7532,7 +7532,10 @@ payouts. A cursor that is malformed or matches no payment is **400**
 (`data: {}`) says that the list changed. Every connection starts a comparison
 of the Fond's wallet with its source; `event: compared`
 (`data: { "ok": boolean }`) says that it ended, with `false` when it could not
-be made. The client reads the list again after both. `HEAD` opens no stream.
+be made. The client reads the list again after both. `event: price` carries
+the price of 1 BTC as the `200` body of `GET /fx/spot` with a quote: the stored
+one when the connection opens, and each quote the background worker stores
+after that. Without a stored quote none is sent. `HEAD` opens no stream.
 At most 1000 connections are open at a time; one more is **503**.
 
 Both answer **503** `{ "error": "Fond payments are unavailable" }` without a

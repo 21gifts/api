@@ -13,6 +13,11 @@ import type { ObservedPayment } from '@/lib/wallet-transfer-store';
 
 const FOND = 'tondo-fond';
 const WALLET = `02${'a'.repeat(64)}`;
+const QUOTE = { asOf: '2026-10-07T12:00:00.000Z', source: 'test', rates: { USD: '62345.12' } };
+const PRICE_EVENT = `event: price\ndata: ${JSON.stringify(QUOTE)}\n\n`;
+
+/** A store that has no price yet. */
+const noPrice = async (): Promise<null> => null;
 
 let events: string[];
 
@@ -96,8 +101,9 @@ describe('FondPaymentFeed', () => {
     endFirst();
     feed.publish();
     expect(feed.size).toBe(1);
-    expect(first).toHaveBeenCalledTimes(1);
-    expect(second).toHaveBeenCalledTimes(2);
+    feed.publishPrice(QUOTE);
+    expect(first.mock.calls).toEqual([[null]]);
+    expect(second.mock.calls).toEqual([[null], [null], [QUOTE]]);
   });
 });
 
@@ -205,6 +211,7 @@ describe('fondPaymentEventStream', () => {
     const reader = fondPaymentEventStream(
       feed,
       () => new Promise<boolean>((resolve) => (finish = resolve)),
+      noPrice,
     ).getReader();
     feed.publish();
     expect(await chunks(reader, 2)).toEqual(['retry: 1000\n\n', 'event: payments\ndata: {}\n\n']);
@@ -213,9 +220,38 @@ describe('fondPaymentEventStream', () => {
     await reader.cancel();
   });
 
+  it('starts with the stored price and sends each new one', async () => {
+    const feed = new FondPaymentFeed();
+    const reader = fondPaymentEventStream(
+      feed,
+      () => new Promise(() => undefined),
+      async () => QUOTE,
+    ).getReader();
+    expect(await chunks(reader, 2)).toEqual(['retry: 1000\n\n', PRICE_EVENT]);
+    feed.publishPrice({ ...QUOTE, rates: { USD: '63000' } });
+    expect(await chunks(reader, 1)).toEqual([PRICE_EVENT.replace('62345.12', '63000')]);
+    await reader.cancel();
+  });
+
+  it('logs a stored price it cannot read and goes on', async () => {
+    const reader = fondPaymentEventStream(
+      new FondPaymentFeed(),
+      async () => true,
+      () => Promise.reject(new Error('down')),
+    ).getReader();
+    expect(await chunks(reader, 2)).toEqual([
+      'retry: 1000\n\n',
+      'event: compared\ndata: {"ok":true}\n\n',
+    ]);
+    expect(events).toEqual(['fx.spot.read_failed']);
+    await reader.cancel();
+  });
+
   it('says that a comparison failed when it throws', async () => {
-    const reader = fondPaymentEventStream(new FondPaymentFeed(), () =>
-      Promise.reject(new Error('down')),
+    const reader = fondPaymentEventStream(
+      new FondPaymentFeed(),
+      () => Promise.reject(new Error('down')),
+      noPrice,
     ).getReader();
     expect((await chunks(reader, 2))[1]).toBe('event: compared\ndata: {"ok":false}\n\n');
     await reader.cancel();
@@ -224,7 +260,11 @@ describe('fondPaymentEventStream', () => {
   it('keeps an idle connection open and stops when it is cancelled', async () => {
     vi.useFakeTimers();
     const feed = new FondPaymentFeed();
-    const reader = fondPaymentEventStream(feed, () => new Promise(() => undefined)).getReader();
+    const reader = fondPaymentEventStream(
+      feed,
+      () => new Promise(() => undefined),
+      noPrice,
+    ).getReader();
     await vi.advanceTimersByTimeAsync(FOND_EVENTS_KEEPALIVE_MS);
     expect((await chunks(reader, 2))[1]).toBe(':\n\n');
     await reader.cancel();
@@ -236,7 +276,7 @@ describe('fondPaymentEventStream', () => {
     const feed = new FondPaymentFeed();
     let finish: (ok: boolean) => void = () => undefined;
     const compared = new Promise<boolean>((resolve) => (finish = resolve));
-    const stream = fondPaymentEventStream(feed, () => compared);
+    const stream = fondPaymentEventStream(feed, () => compared, noPrice);
     await stream.cancel();
     finish(true);
     await compared;
@@ -246,7 +286,11 @@ describe('fondPaymentEventStream', () => {
 
   it('closes a connection that no longer reads', async () => {
     const feed = new FondPaymentFeed();
-    const reader = fondPaymentEventStream(feed, () => new Promise(() => undefined)).getReader();
+    const reader = fondPaymentEventStream(
+      feed,
+      () => new Promise(() => undefined),
+      noPrice,
+    ).getReader();
     for (let i = 0; i < 200; i += 1) {
       feed.publish();
     }

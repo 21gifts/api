@@ -7,7 +7,7 @@
  * account's completed wallet totals, latest balance snapshot, and paid
  * payouts. `GET /payments` is public and lists the account's completed
  * payments. `GET /payments/events` is public and tells an open connection when
- * that list changes. The other routes are the member session of the single `fond`
+ * that list or the price of 1 BTC changes. The other routes are the member session of the single `fond`
  * account that pays the queued instructions from its own in-app wallet. The
  * API decides every payout in the ping path. Those routes only request the
  * recipient invoice and convert the stored USD amount at the current spot.
@@ -41,6 +41,7 @@ import {
   fondPaymentEventStream,
   type FondPaymentFeed,
 } from '@/lib/fond-payment-feed';
+import type { FxSpotStore } from '@/lib/fx-spot-store';
 import type { FetchFn } from '@/lib/lnurlp';
 import { logEvent } from '@/lib/log';
 import { addUtcDays } from '@/lib/member-habit';
@@ -67,8 +68,10 @@ export interface FondRouteDeps {
   walletStore: WalletStore;
   /** Completed payments the server saw at the source and the wallet has not reported yet. */
   observedPayments: ObservedPaymentStore;
-  /** Tells open connections that the payment list changed. */
+  /** Tells open connections that the payment list or the price changed. */
   paymentFeed: FondPaymentFeed;
+  /** Stored price of 1 BTC a new connection starts with. */
+  fxSpotStore: Pick<FxSpotStore, 'latest'>;
   /** Compares one wallet with the source now; omitted when the server cannot read wallets. */
   compareWallet?: (walletPubkey: string) => Promise<boolean>;
   /** `PAYOUT_SIGNER`; only `fond` mounts the surface. */
@@ -807,7 +810,11 @@ export function fondRoutes(deps: FondRouteDeps): Hono {
             : null;
         return wallet !== null && (await deps.compareWallet?.(wallet)) === true;
       };
-      return c.body(fondPaymentEventStream(deps.paymentFeed, compare), 200, EVENT_STREAM_HEADERS);
+      return c.body(
+        fondPaymentEventStream(deps.paymentFeed, compare, () => deps.fxSpotStore.latest()),
+        200,
+        EVENT_STREAM_HEADERS,
+      );
     })
     .get('/payouts', async (c) => {
       if (deps.payoutSigner !== 'fond') {
