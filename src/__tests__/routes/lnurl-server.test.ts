@@ -13,6 +13,7 @@ import { decodeBolt11 } from '@/lib/bolt11';
 import type { PosCharge } from '@/lib/pos-charge';
 import { InMemoryPosStore, type PosStore } from '@/lib/pos-store';
 import { shopError, shopErrorBody, waitBody, type ShopPayments } from '@/lib/shop-payment';
+import { SHOP_EVENTS_MAX_CONNECTIONS } from '@/lib/shop-payment-events';
 import * as shopProof from '@/lib/shop-proof';
 import { lnurlServerRoutes } from '@/routes/lnurl-server';
 import { WAIT_SATS_TIMEOUT_MS } from '@/lib/message';
@@ -1907,6 +1908,7 @@ describe('shop payment routes', () => {
       '/lnurlp/tx/ada',
       `/lnurlp/wait/${PAYMENT_ID}`,
       `/lnurlp/status/${PAYMENT_ID}`,
+      `/lnurlp/events/ada?payment=${PAYMENT_ID}`,
     ]) {
       const res = await app.request(path);
       expect(res.status).toBe(404);
@@ -2208,6 +2210,106 @@ describe('shop payment routes', () => {
       const { app } = await v2App();
       expect((await app.request(`/lnurlp/status/${PAYMENT_ID}`, { method: 'HEAD' })).status).toBe(
         404,
+      );
+    });
+  });
+
+  describe('GET /lnurlp/events/:username', () => {
+    const PATH = `/lnurlp/events/ada?payment=${PAYMENT_ID}`;
+
+    /** The first texts of a stream. */
+    async function texts(res: Response, count: number): Promise<string[]> {
+      const reader = res.body!.getReader();
+      const read: string[] = [];
+      while (read.length < count) {
+        read.push(new TextDecoder().decode((await reader.read()).value));
+      }
+      await reader.cancel();
+      return read;
+    }
+
+    it('opens an event stream that starts with the state of the payment', async () => {
+      const h = harness();
+      await seed(h);
+      const { app } = await shopApp(h.shop);
+      const res = await app.request(`/lnurlp/events/Ada?payment=${PAYMENT_ID.toUpperCase()}`);
+      expect(res.status).toBe(200);
+      expect(Object.fromEntries(res.headers)).toMatchObject({
+        'cache-control': 'no-store',
+        'content-type': 'text/event-stream; charset=utf-8',
+        'x-accel-buffering': 'no',
+      });
+      const [retry, event] = await texts(res, 2);
+      expect(retry).toBe('retry: 1000\n\n');
+      expect(event).toContain(`event: payment\ndata: {"payment":"${PAYMENT_ID}"`);
+    });
+
+    it('follows a charge by its id', async () => {
+      const { app } = await shopApp(harness().shop);
+      const [, event] = await texts(await app.request(`/lnurlp/events/ada?charge=${QUOTE_ID}`), 2);
+      expect(event).toBe('event: gone\ndata: {}\n\n');
+    });
+
+    it.each([
+      ['nothing', ''],
+      ['two payments', `?payment=${PAYMENT_ID}&payment=${PAYMENT_ID}`],
+      ['a charge and a payment', `?payment=${PAYMENT_ID}&charge=${PAYMENT_ID}`],
+      ['no id', '?charge=x'],
+    ])('answers 400 for %s', async (_name, query) => {
+      const { app } = await shopApp(harness().shop);
+      const res = await app.request(`/lnurlp/events/ada${query}`);
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual(shopErrorBody(400, 'Name one charge or one payment'));
+    });
+
+    it('answers 404 for an unknown username and for HEAD', async () => {
+      const { app } = await shopApp(harness().shop);
+      const res = await app.request(`/lnurlp/events/missing?payment=${PAYMENT_ID}`);
+      expect(res.status).toBe(404);
+      expect(await res.json()).toEqual(shopErrorBody(404, 'Not found'));
+      expect((await app.request(PATH, { method: 'HEAD' })).status).toBe(404);
+    });
+
+    it('answers 429 over 120 requests per minute per client address', async () => {
+      const { app } = await shopApp(harness().shop);
+      const headers = { 'cf-connecting-ip': '203.0.113.96' };
+      for (let i = 0; i < 120; i += 1) {
+        expect((await app.request('/lnurlp/events/missing', { headers })).status).toBe(404);
+      }
+      expect((await app.request('/lnurlp/events/missing', { headers })).status).toBe(429);
+    });
+
+    it('answers 503 while every connection is taken, and serves again once one ended', async () => {
+      const { app } = await shopApp(harness().shop);
+      const ask = (i: number): Promise<Response> =>
+        Promise.resolve(
+          app.request(
+            PATH,
+            { headers: { 'cf-connecting-ip': `10.0.${i >> 8}.${i & 255}` } },
+            BEHIND_PROXY,
+          ),
+        );
+      const taken: Response[] = [];
+      for (let i = 0; i < SHOP_EVENTS_MAX_CONNECTIONS; i += 1) {
+        taken.push(await ask(i));
+      }
+      const refused = await ask(1);
+      expect(refused.status).toBe(503);
+      expect(parsedEvents(warn)).toContainEqual(
+        expect.objectContaining({ event: 'shop.events.unavailable' }),
+      );
+      await taken[0]!.body!.cancel();
+      expect((await ask(2)).status).toBe(200);
+    });
+
+    it('answers 503 with the shared body and logs when the account cannot be read', async () => {
+      const { app, store } = await shopApp(harness().shop);
+      vi.spyOn(store, 'getAccountByUsername').mockRejectedValue(storeError());
+      await expectStoreFailure(
+        await app.request(PATH),
+        warn,
+        'events',
+        'Lightning address service is unavailable',
       );
     });
   });

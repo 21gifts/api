@@ -179,6 +179,36 @@ test('Function: ShopSignal — a held status request answers within a second of 
   expect(answeredMs - noticedMs).toBeLessThan(1_000);
 });
 
+test('Function: shopPaymentEventStream — an open page hears of the settlement within a second of the signed notice', async ({
+  request,
+  baseURL,
+}) => {
+  const scene = await scanned(request, 'v2events', 2_111);
+  // The bytes of a stream without an end: Playwright's own request would wait for all of them.
+  const stream = await fetch(
+    `${baseURL}/lnurlp/events/${scene.shop.username}?payment=${scene.payment}`,
+  );
+  expect(stream.status).toBe(200);
+  const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
+  const until = async (status: string): Promise<Record<string, unknown>> => {
+    let text = '';
+    for (;;) {
+      text += String((await reader.read()).value);
+      const data = text.split('\n').find((line) => line.includes(`"paymentStatus":"${status}"`));
+      if (data !== undefined) {
+        return JSON.parse(data.slice('data: '.length)) as Record<string, unknown>;
+      }
+    }
+  };
+  const state = { payment: scene.payment, charge: null, amountSats: 2_111 };
+  expect(await until('open')).toMatchObject({ ...state, status: 'Pending' });
+  await payInvoice(scene, request);
+  const noticedMs = Date.now();
+  expect(await until('paid')).toMatchObject({ ...state, status: 'Completed' });
+  expect(Date.now() - noticedMs).toBeLessThan(1_000);
+  await reader.cancel();
+});
+
 test('Function: compareShopPayment — a settled invoice whose notice was lost completes the next status request', async ({
   request,
 }) => {

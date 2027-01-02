@@ -235,6 +235,7 @@
       "src/lib/orchestra.ts",
       "src/lib/proof.ts",
       "src/lib/shop-evm-events.ts",
+      "src/lib/shop-payment-events.ts",
       "src/lib/shop-payment-store.ts",
       "src/lib/shop-payment-v2.ts",
       "src/lib/shop-payment-worker.ts",

@@ -39,9 +39,10 @@ self-custodial wallet in the app may keep the connections of its own SDK.
 
 **Today the api does not meet this.** Timers and polling passes do most of this work: of the sources named above, only
 the LNURL server reports to the api by event, with its signed payment notices, and even they do not reach every path
-that needs them. The only event stream the api offers the app is `GET /fond/payments/events`, for the public payment
-list of the Fond: it pushes every change, and every new connection starts a real comparison with the source. For
-everything else there is no connection that reconnects and catches up (point 5), and no route lets the user
+that needs them. The api offers the app two event streams. `GET /fond/payments/events` is for the public payment list of
+the Fond: it pushes every change, and every new connection starts a real comparison with the source.
+`GET /lnurlp/events/:username` is for the payment page: it pushes every change of the shown shop payment, and every new
+connection starts with its state on hand. For everything else there is no connection that reconnects and catches up (point 5), and no route lets the user
 start a real comparison with the source (point 4). The shop payment already learns its changes by event
 ([docs/shop-stablecoin-payment.md](docs/shop-stablecoin-payment.md#evm-events)), but the routes of its version 1 still
 read the store at intervals while they hold a request. All of these are defects under point 8. Where a document of this
@@ -277,7 +278,7 @@ default boot): `ShopPayments`, `InMemoryShopPaymentStore`, `endPayment`, `lockAc
 `readProofReceipt`, `handleShopProof`, `retryStuckProof`, `runShopPaymentTick`,
 `startShopPaymentWorker`, `verifyLightningPayment`, `debugShopProofsRoutes`, `normalizeUuid`,
 `lockPaymentAndCharge`, `recordSecondReceipt`, `parseProofForm`, `findRepeat`, `bringForward`, `newEvmProof`,
-`ShopSignal`, `ShopPaymentsV2`, `shopV2Error`, `shopNotFound`, `isShopV2`, `repeatedShopV2Key`, `paymentSeen`,
+`ShopSignal`, `shopPaymentEventStream`, `ShopPaymentsV2`, `shopV2Error`, `shopNotFound`, `isShopV2`, `repeatedShopV2Key`, `paymentSeen`,
 `startShopEvmEvents`, `EvmStream`, `parseEvmLog`, `closeLookup`, `readPaymentOrders`, `lookUp`, `readOrderStatus`, `applyOrderStatus`,
 `handleShopProofV2`, `rereadShopSparkProofs`, `viewerShopSpark`, `shopSparkTransferSeen`,
 `sparkTransferUuid`, `InMemorySparkTransferClaims`, `claimedSparkDebts`, and `normalizedTransfer`

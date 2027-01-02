@@ -503,6 +503,11 @@ async function payments(
     json: { amountSats: 50_000 },
   });
   await send('GET /lnurlp/wait/:payment', { params: { payment: text(opened.json, 'payment') } });
+  await send('GET /lnurlp/events/:username', {
+    params: { username },
+    query: `payment=${text(opened.json, 'payment')}`,
+    stream: true,
+  });
   await proof(story, username);
 
   const invoice = await send('GET /lnurlp/:username/invoice', {

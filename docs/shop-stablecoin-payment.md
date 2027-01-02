@@ -1268,7 +1268,8 @@ pay-link poll with `timeout` is therefore the 404 above.
 
 ## Wait
 
-`GET /lnurlp/wait/:payment` serves the payment page. No session. CORS
+`GET /lnurlp/wait/:payment` tells the status of a payment to a client that asks;
+the payment page listens to the [payment events](#payment-events) instead. No session. CORS
 `*`, `Cache-Control: no-store`, 120 requests per minute per client
 address; over that limit it answers **429** with the body in
 [Error bodies](#error-bodies) and the text `Too many requests`, the
@@ -1298,9 +1299,35 @@ As at DFX, every status except `Pending` is final: only a paid or a
 closed payment leaves `Pending`, and neither changes again. A client that
 shows "on its way" reads `paymentStatus`.
 
+## Payment events
+
+`GET /lnurlp/events/:username` tells the payment page the state of one shop
+payment over a connection that stays open (server-sent events). No session,
+`Cache-Control: no-store`, 120 requests per minute per client address, and at
+most 1000 open connections per container.
+
+- **What it follows:** `?charge=<id>`, the payment of a till charge, or
+  `?payment=<id>`, a payment the payer opened. Exactly one of them, once.
+- **`event: payment`** carries `payment`, `charge` (the till charge, or `null`),
+  `amountSats`, and `status` and `paymentStatus` as the [Wait](#wait) route
+  names them. Identity, sats, and state come in one message, so a page that
+  shows a charge and its sats can tell that a state belongs to exactly these.
+- **`event: gone`** says that the api does not know the payment, or that the
+  charge has no payment and is not pending, for example because the till opened
+  another charge in its place.
+- **On opening** it sends the state on hand, also of a payment that is accepted
+  and no longer named by the pay link. A page that is loaded again, and one
+  whose connection broke, therefore learn what they missed.
+- **After that** only the payment's own signal (`ShopSignal`, raised by the
+  commit in any container) makes it read the payment. Nothing is read at an
+  interval. While the payment of a pending charge opens, it says nothing.
+- A comment line every 5 s keeps an idle connection open. A failed read ends
+  the connection (`shop.events.failed`), and the browser opens a new one 1 s
+  later.
+
 ## Error bodies
 
-Every error on the callback, the proof, and the wait route, and every
+Every error on the callback, the proof, the wait, and the event route, and every
 new error on the pay link, uses one body that LUD-06 wallets, DFX-built
 wallets, Tether 1.11.0, and this repository's own clients can all read:
 
@@ -2549,11 +2576,11 @@ page.
 - With a charge, it fetches the pay link with `timeout=10`, uses its
   `quote.payment` as the payment id, and shows that payment's BOLT11 from
   the callback with `method=Lightning`. The price must be that of the
-  charge: its sats, or the currency and figure typed at the till. It never
-  mints an invoice for a charge. When the pay link names no payment, the
-  page follows the payment this browser tab already showed for the charge,
-  for example an accepted one; without one it shows an error and
-  "Try again".
+  charge: the payment must be the one the [payment events](#payment-events)
+  name for that charge, for its sats. It never mints an invoice for a charge.
+  When the pay link names no payment, it shows an error and "Try again", and
+  keeps listening: an accepted payment shows as "on its way", and a payment
+  that opens later is shown with its invoice, both without a press.
 - With an entered amount it calls `POST /pay/:username/payment` instead
   of `POST /pay/:username/invoice`. On **409** `payment_open` it reloads
   and shows the till charge. When the first call answers
@@ -2583,15 +2610,15 @@ page.
   are today and use the BOLT11 the page shows.
 - It tells the payer to scan the sticker with a wallet that supports
   OpenCryptoPay version 2. It shows no `lightning:` stablecoin deeplink.
-- It polls `GET /lnurlp/wait/:payment` with its payment id, the first
-  time without `since` and then with the last `paymentStatus` it saw, and follows
-  `paymentStatus`: "waiting" (`open`), "on its way" (`accepted`),
-  "paid", or "ended" (`ended`). On `accepted` and on `ended` it hides
-  the invoice and the Wallet of Satoshi button at once, so the invoice is
-  not paid a second time by Lightning, and it keeps polling, because a transfer made in time can still move the
-  payment to `accepted` or `paid` until `status` is final. That the page
-  learns of a new status by polling is a defect against the
-  [hard rule](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
+- It keeps `GET /lnurlp/events/:username` open, with the charge's id or the id
+  of the payment it opened, and follows `paymentStatus`: "waiting" (`open`),
+  "on its way" (`accepted`), "paid", or "ended" (`ended`). It shows a status only
+  from an event that names its charge or payment and the sats it shows. On
+  `accepted` and on `ended` it hides the invoice and the Wallet of Satoshi
+  button at once, so the invoice is not paid a second time by Lightning, and it
+  keeps listening, because a transfer made in time can still move the payment to
+  `accepted` or `paid` until `status` is final. The browser reconnects by itself,
+  and a new connection starts with the state on hand.
 - The app adds a proxy route for `POST /pay/[username]/payment`, like the
   existing `POST /pay/[username]/invoice` route. `/lnurlp/*` reaches the
   api without an app route.
@@ -2843,7 +2870,8 @@ OpenCryptoPay v2 adds:
   `src/lib/shop-spark-debts.ts` (the coordinator check), and
   `src/lib/shop-evm-events.ts` with `src/lib/evm-stream.ts` (the
   [EVM events](#evm-events));
-- the route `GET /lnurlp/status/:payment`, and the v2 cases of
+- the routes `GET /lnurlp/status/:payment` and `GET /lnurlp/events/:username`
+  (`src/lib/shop-payment-events.ts`), and the v2 cases of
   `GET /.well-known/lnurlp/:username`, `GET /lnurlp/cb/:username`, and
   `GET /lnurlp/tx/:username`;
 - the tables `shop_spark_proof`, `shop_second_receipt`,

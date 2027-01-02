@@ -5843,6 +5843,13 @@ The change is one conditional update on `result = 'stuck'` under the payment row
 - **Returns / side effects:** `true` when the proof held another status before. Under the payment row and its proof rows it records the status (`recordProofOrder`) only while the proof still holds that order and is followed (`followsOrderStatus`); a replaced order stores its successor's id and ends its own reads.
 - **Used by:** `readOrderStatus` and `startShopEvmEvents`.
 
+## Function: shopPaymentEventStream
+
+- **Purpose:** The body of one `GET /lnurlp/events/:username` answer: `retry: 1000`, the state of one shop payment on opening, every other state as soon as its commit raises the signal, and a comment line every `FOND_EVENTS_KEEPALIVE_MS` (5 seconds, well below the 40-second idle limit of the server).
+- **Inputs:** The shop payment store and a clock; the shop's account id; `{ kind: 'charge' | 'payment', id }`; and `onEnd`, which runs once when the connection ends.
+- **Returns / side effects:** A `ReadableStream`. It waits on `ShopSignal` under the payment's id, or under the account's id while a charge has no payment, and reads the store only after a signal. A state that equals the last one is not sent again. Cancelling it ends the subscription. A failed read logs `shop.events.failed` and ends the connection.
+- **Used by:** `lnurlServerRoutes`.
+
 ## Function: ShopSignal
 
 - **Purpose:** Signal of shop payment changes, so that a held request wakes at once and never re-reads the store at intervals.

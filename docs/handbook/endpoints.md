@@ -1614,12 +1614,25 @@ otherwise.
 - **Used by:** OpenCryptoPay v2 wallets after the payer paid.
 - **Auth:** none.
 
+## Endpoint: GET /lnurlp/events/:username
+
+The open connection of the payment page. It is how a payment that opened, is on its way, was paid, or ended reaches the open page within a second (CONTRIBUTING.md, hard rule on events).
+
+- **Purpose:** Server-sent events about one shop payment (`shopPaymentEventStream`). Mounted only when `LNURL_SERVER_URL` and `PUBLIC_BASE_URL` resolve. `event: payment` carries `{ payment, charge, amountSats, status, paymentStatus }`: the payment's id, its till charge or `null`, its sats, and the two statuses of `waitBody`. `event: gone` (`data: {}`) says that the api does not know the payment, or that the charge has no payment and is not pending.
+- **Inputs:** Path `username`; exactly one of the query parameters `charge` (a till charge id) and `payment` (a shop payment id), once, a UUID in any letter case.
+- **Path of an event:** The commit that opens or changes a payment raises `ShopSignal`, in the other container of a deploy through the Postgres notification `shop_payment_changed`. The connection reads the payment then, and only then, and sends its state when it is another one.
+- **Reconnect:** The first line is `retry: 1000`. Every new connection starts with the state on hand, also of an accepted payment the pay link no longer names, so nothing that happened in between is lost. A comment line every 5 seconds keeps an idle connection open.
+- **Returns / side effects:** 200 `text/event-stream; charset=utf-8` with `Cache-Control: no-store` and `X-Accel-Buffering: no`. It changes nothing and asks no third party. While the payment of a pending charge opens, it sends only comment lines. A failed read ends the connection and logs `shop.events.failed`. A `HEAD` request is answered 404.
+- **Errors:** Bodies are `shopErrorBody`, except that an unmounted route answers the default plain-text `404 Not Found`. 400 `Name one charge or one payment`; 404 `Not found` for a username without a verified wallet; 429 `Too many requests` over 120 per minute and client; 503 `Lightning address service is unavailable` while 1000 connections are open (logs `shop.events.unavailable`) or when a store throws (logs `lnurl_server.failed`).
+- **Used by:** The app's payment page `/pl`.
+- **Auth:** none.
+
 ## Endpoint: GET /lnurlp/wait/:payment
 
 - **Purpose:** Shop payment status for the payment page (`ShopPayments.wait`). Mounted only when `LNURL_SERVER_URL` and `PUBLIC_BASE_URL` resolve. `:payment` must be a UUID (`normalizeUuid`, looked up in lowercase). 200 `waitBody`: `{ status, paymentStatus, invoiceExpiresAt }`, where `paymentStatus` is `open`, `accepted`, `paid`, or `ended`, `status` is DFX's `Pending`, `Completed` (paid), `Cancelled` (closed with `superseded`, `replaced`, or `cancelled`), or `Expired` (other closed), and `invoiceExpiresAt` is the BOLT11 expiry. With `since=<paymentStatus>` it holds while the stored status equals `since` and `status` is `Pending`, re-reading every `WAIT_SATS_POLL_MS` (250 ms) up to `WAIT_SATS_TIMEOUT_MS` (25 s). Rate limit 120/min/client. CORS `*`, `Cache-Control: no-store`. A `HEAD` request is answered 404.
 - **Errors:** All bodies are `shopErrorBody`, except that an unmounted route answers the default plain-text `404 Not Found`. 429 `Too many requests` over the limit; 404 `Not found` for a malformed or unknown id; 503 `Lightning address service is unavailable` when the store throws (logs `lnurl_server.failed`).
-- **Used by:** The app's payment page, polling after it opened or showed a shop payment.
-- **Defect:** The page polls and the wait re-reads the store in a loop; both break the [hard rule](../../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
+- **Used by:** The staging payment check (`scripts/shop-staging-e2e`) and app versions before the payment page listened to `GET /lnurlp/events/:username`.
+- **Defect:** The wait re-reads the store in a loop, which breaks the [hard rule](../../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
 - **Auth:** none.
 
 ## Endpoint: GET /verify/:paymentHash

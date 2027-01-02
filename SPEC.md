@@ -212,6 +212,7 @@ Public base URLs used in examples:
 | GET    | `/lnurlp/cb/:username`                               | none                                                              | Shop payment callback: the BOLT11 of the open amount, or the detail of one offered method and asset (mounted only when `LNURL_SERVER_URL` and `PUBLIC_BASE_URL` resolve)                                                                                                                                                                                                                                                                                                                                                                                  |
 | GET    | `/lnurlp/tx/:username`                               | none                                                              | Shop payment proof: `tx` or `hex` of a stablecoin transfer, checked on chain and submitted to Orchestra (mounted only when `LNURL_SERVER_URL` and `PUBLIC_BASE_URL` resolve)                                                                                                                                                                                                                                                                                                                                                                              |
 | GET    | `/lnurlp/wait/:payment`                              | none                                                              | Shop payment status for the payment page, held up to 25 s with `since` (mounted only when `LNURL_SERVER_URL` and `PUBLIC_BASE_URL` resolve)                                                                                                                                                                                                                                                                                                                                                                                                               |
+| GET    | `/lnurlp/events/:username`                           | none                                                              | Event stream of one shop payment for the payment page: its state on opening and every change (mounted only when `LNURL_SERVER_URL` and `PUBLIC_BASE_URL` resolve)                                                                                                                                                                                                                                                                                                                                                                                         |
 | GET    | `/pay/:username`                                     | none                                                              | Public pay-link card: display name, satoshi bounds, and the open charge (`id`, `amountSats`, `expiresAt`, and the six fiat fields) or `charge: null`                                                                                                                                                                                                                                                                                                                                                                                                      |
 | POST   | `/pay/:username/invoice`                             | none                                                              | One BOLT11 invoice for an exact satoshi amount on the member's receiving address, plus `sparkInvoice` (or `null`) when free in-app payments are on: the open till's, or one for the posted amount                                                                                                                                                                                                                                                                                                                                                         |
 | POST   | `/pay/:username/payment`                             | none                                                              | Open a shop payment for an amount the payer entered (USDT and USDC through Orchestra, or its BOLT11); 404 unless `LNURL_SERVER_URL` and `PUBLIC_BASE_URL` resolve                                                                                                                                                                                                                                                                                                                                                                                         |
@@ -1373,8 +1374,8 @@ never holds USDT or USDC.
 
 The routes `POST /pay/:username/payment` (answers 404 otherwise),
 `GET /lnurlp/cb/:username`, `GET /lnurlp/tx/:username`,
-`GET /lnurlp/wait/:payment`, `GET /lnurlp/status/:payment`, and
-`POST /debug/shop-proofs/:id/retry` are
+`GET /lnurlp/wait/:payment`, `GET /lnurlp/status/:payment`,
+`GET /lnurlp/events/:username`, and `POST /debug/shop-proofs/:id/retry` are
 mounted, and the shop payment cases of `GET /.well-known/lnurlp/:username`
 and `/pos` apply, only when `LNURL_SERVER_URL` and `PUBLIC_BASE_URL`
 resolve. Stablecoin rows are offered only when `resolveShopPaymentConfig`
@@ -2051,6 +2052,38 @@ throws, whether `POST /pos` or a pay-link fetch started or joined it, with
 `accountId`, `chargeId`, and the error's `name`, `code`, and `errno`, and
 once by a quote replacement that throws, with `accountId` and
 `paymentId`; the fetch is answered from the state.
+
+### `GET /lnurlp/events/:username`
+
+The open connection over which the payment page hears of a shop payment. No
+auth. Mounted only when `LNURL_SERVER_URL` and `PUBLIC_BASE_URL` resolve. The
+query names exactly one of `charge=<till charge id>` and
+`payment=<shop payment id>` (`normalizeUuid`).
+
+**Response** `200` `text/event-stream; charset=utf-8`, `Cache-Control:
+no-store`, `X-Accel-Buffering: no`. The first line is `retry: 1000`.
+
+```text
+event: payment
+data: {"payment":"<id>","charge":"<id or null>","amountSats":21,"status":"Pending","paymentStatus":"accepted"}
+```
+
+`status` and `paymentStatus` are those of `GET /lnurlp/wait/:payment`. The
+state on hand comes when the connection opens, so a new connection brings what
+was missed, and then every other state as soon as its commit raises the signal
+of the payment, in any container. Nothing is read between two signals; a
+comment line every 5 seconds keeps an idle connection open. A pending charge
+whose payment has not opened yet sends nothing until it opens. `event: gone`
+(`data: {}`) says that the api does not know the payment, or that the charge has
+no payment and is not pending.
+
+A `HEAD` request is answered 404. Errors have the shop payment error body:
+`400` `Name one charge or one payment`, `404` `Not found` for a username without
+a verified wallet, `429` `Too many requests` over 120 per minute and client, and
+`503` `Lightning address service is unavailable` while 1000 connections are open
+(logs `shop.events.unavailable`) or when a store throws (logs
+`lnurl_server.failed` with `route` `events`). A store that fails later ends the
+connection and logs `shop.events.failed`.
 
 ### `GET /lnurlp/wait/:payment`
 

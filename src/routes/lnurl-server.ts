@@ -17,6 +17,7 @@ import { readCappedText } from '@/lib/capped-body';
 import { decodeBolt11 } from '@/lib/bolt11';
 import { clientRateLimitKey, type TrustedProxies } from '@/lib/client-address';
 import type { LnurlServerConfig } from '@/lib/config';
+import { EVENT_STREAM_HEADERS } from '@/lib/fond-payment-feed';
 import { IpRateLimiter } from '@/lib/ip-rate-limit';
 import { errorLogFields, logEvent } from '@/lib/log';
 import type { FetchFn } from '@/lib/lnurlp';
@@ -37,6 +38,11 @@ import {
   verifyLnurlDerSignature,
 } from '@/lib/recovery-signature';
 import { shopError, shopResponse, type ShopPayments } from '@/lib/shop-payment';
+import {
+  SHOP_EVENTS_MAX_CONNECTIONS,
+  shopPaymentEventStream,
+  type ShopEventSubject,
+} from '@/lib/shop-payment-events';
 import {
   SHOP_V2_RETRY_SECONDS,
   ShopPaymentsV2,
@@ -120,7 +126,7 @@ interface TransferClaim {
 }
 
 /** Shop route name for diagnostic logs (never a path or query). */
-type ShopRouteName = 'callback' | 'proof' | 'wait' | 'status';
+type ShopRouteName = 'callback' | 'proof' | 'wait' | 'status' | 'events';
 
 /**
  * Log a store or service failure on a shop route and answer it with the
@@ -390,8 +396,25 @@ async function shopAccount(
 }
 
 /**
+ * What `GET /lnurlp/events/:username` follows: exactly one of `charge` and
+ * `payment`, once, with a UUID.
+ *
+ * @param query - All values per key.
+ * @returns The subject with its id in lowercase, or `null`.
+ */
+function eventSubject(query: Record<string, string[]>): ShopEventSubject | null {
+  const named = (['charge', 'payment'] as const).flatMap((kind) =>
+    (query[kind] ?? []).map((raw) => ({ kind, id: normalizeUuid(raw) })),
+  );
+  const [subject] = named;
+  return subject === undefined || named.length > 1 || subject.id === null
+    ? null
+    : { kind: subject.kind, id: subject.id };
+}
+
+/**
  * Build the forwarded LNURL route group, plus the shop payment callback,
- * proof, and wait routes when {@link LnurlServerRouteDeps.shopPayments} is set.
+ * proof, status, wait, and event routes when {@link LnurlServerRouteDeps.shopPayments} is set.
  *
  * The address transfer forwards a claim only for a pending social recovery it
  * admits (`markRecoveryForwarded`) and commits that recovery on the upstream
@@ -412,6 +435,8 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
   const callbackLimiter = new IpRateLimiter(120);
   const proofLimiter = new IpRateLimiter(120);
   const waitLimiter = new IpRateLimiter(120);
+  const eventsLimiter = new IpRateLimiter(120);
+  let openEvents = 0;
 
   const app = new Hono()
     .post('/lnurlpay/:pubkey', async (c) => {
@@ -817,6 +842,41 @@ export function lnurlServerRoutes(deps: LnurlServerRouteDeps): Hono {
         return body === null ? shopError(404, 'Not found') : shopResponse(body, 200);
       } catch (error) {
         return shopRouteFailed('wait', error, UNAVAILABLE.error);
+      }
+    })
+    .get('/lnurlp/events/:username', async (c) => {
+      if (c.req.method !== 'GET') {
+        return c.notFound();
+      }
+      try {
+        const clientKey = clientRateLimitKey(c, deps.trustedProxies);
+        if (!eventsLimiter.allow(clientKey, deps.now())) {
+          return shopError(429, 'Too many requests');
+        }
+        const found = await shopAccount(deps, c.req.param('username'));
+        if (found === null) {
+          return shopError(404, 'Not found');
+        }
+        const subject = eventSubject(c.req.queries());
+        if (subject === null) {
+          return shopError(400, 'Name one charge or one payment');
+        }
+        if (openEvents >= SHOP_EVENTS_MAX_CONNECTIONS) {
+          logEvent('shop.events.unavailable');
+          return shopError(503, UNAVAILABLE.error);
+        }
+        openEvents += 1;
+        const stream = shopPaymentEventStream(
+          { store: shop.store, now: deps.now },
+          found.account.id,
+          subject,
+          () => {
+            openEvents -= 1;
+          },
+        );
+        return c.body(stream, 200, EVENT_STREAM_HEADERS);
+      } catch (error) {
+        return shopRouteFailed('events', error, UNAVAILABLE.error);
       }
     });
 }

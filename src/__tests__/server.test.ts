@@ -1913,6 +1913,7 @@ describe('createApp shop payments in USDT and USDC', () => {
     'GET /lnurlp/cb/:username',
     'GET /lnurlp/tx/:username',
     'GET /lnurlp/wait/:payment',
+    'GET /lnurlp/events/:username',
     'POST /debug/shop-proofs/:id/retry',
   ];
   let warn: ReturnType<typeof vi.spyOn>;

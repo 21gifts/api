@@ -1,0 +1,146 @@
+/**
+ * Event path of the payment page: one open connection of server-sent events
+ * that tells the state of one shop payment, and each change of it, as
+ * `docs/shop-stablecoin-payment.md`, Payment events, describes.
+ */
+
+import { FOND_EVENTS_KEEPALIVE_MS } from '@/lib/fond-payment-feed';
+import { errorLogFields, logEvent } from '@/lib/log';
+import { dfxPaymentStatus } from '@/lib/shop-payment';
+import type { ShopPayment, ShopPaymentStore } from '@/lib/shop-payment-store';
+
+/** Payment event connections one process serves at the same time. */
+export const SHOP_EVENTS_MAX_CONNECTIONS = 1_000;
+
+/** What a page follows: the payment of a till charge, or a payment by its id. */
+export type ShopEventSubject = { kind: 'charge' | 'payment'; id: string };
+
+/** What {@link shopPaymentEventStream} reads. */
+export interface ShopPaymentEventDeps {
+  /** Shop payment rows and their signal. */
+  store: Pick<ShopPaymentStore, 'transaction' | 'signal'>;
+  /** Clock in epoch milliseconds. */
+  now: () => number;
+}
+
+/** The event that names a payment: its identity, its sats, and its state in one message. */
+function paymentEvent(payment: ShopPayment): string {
+  const data = {
+    payment: payment.id,
+    charge: payment.posChargeId,
+    amountSats: payment.amountSats,
+    status: dfxPaymentStatus(payment),
+    paymentStatus: payment.status,
+  };
+  return `event: payment\ndata: ${JSON.stringify(data)}\n\n`;
+}
+
+/** The event that says that there is no such payment and that none will follow. */
+const GONE_EVENT = 'event: gone\ndata: {}\n\n';
+
+/**
+ * The body of one `GET /lnurlp/events/:username` answer.
+ *
+ * It sends the state on hand when the connection opens, so a new connection
+ * brings what was missed, and then every other state as soon as its commit
+ * raises the signal. Nothing is read between two signals. A pending charge
+ * without a payment sends nothing until its payment opens. A failed read ends
+ * the connection, and the browser opens a new one.
+ *
+ * @param deps - Store and clock.
+ * @param accountId - Account of the shop.
+ * @param subject - The charge or the payment to follow.
+ * @param onEnd - Called once when the connection ends.
+ * @returns The body; cancelling it ends the subscription.
+ */
+export function shopPaymentEventStream(
+  deps: ShopPaymentEventDeps,
+  accountId: string,
+  subject: ShopEventSubject,
+  onEnd: () => void,
+): ReadableStream<Uint8Array> {
+  const { store, now } = deps;
+  const encoder = new TextEncoder();
+  // A charge without a payment hears of its payment by the account's id. Once the payment is known
+  // its own id counts, which an account merge never changes.
+  let key = subject.kind === 'payment' ? subject.id : accountId;
+  let changes = store.signal.subscribe(key);
+  let ended = false;
+  let changed = true;
+  let told = '';
+
+  const end = (): void => {
+    if (!ended) {
+      ended = true;
+      changes.close();
+      onEnd();
+    }
+  };
+
+  /** The event of the state on hand, or `''` while a pending charge has no payment. */
+  const read = async (): Promise<string> => {
+    const found = await store.transaction(async (tx) => {
+      if (subject.kind === 'payment') {
+        return (await tx.getPayment(subject.id)) ?? 'gone';
+      }
+      const payment = await tx.paymentForCharge(subject.id);
+      if (payment !== null) {
+        return payment;
+      }
+      const pending = await tx.pendingCharge(accountId, now());
+      return pending?.id === subject.id ? 'opening' : 'gone';
+    });
+    if (found === 'gone') {
+      return GONE_EVENT;
+    }
+    if (found === 'opening') {
+      return '';
+    }
+    if (!ended && key !== found.id) {
+      key = found.id;
+      changes.close();
+      changes = store.signal.subscribe(key);
+      // A change between the read and this subscription is read again.
+      changed = true;
+    }
+    return paymentEvent(found);
+  };
+
+  /** The next text to send; the end of the connection ends the wait for it too. */
+  const next = async (): Promise<string> => {
+    for (;;) {
+      if (changed) {
+        changed = false;
+        const text = await read();
+        if (text !== told) {
+          told = text;
+          return text;
+        }
+      } else {
+        changed = await changes.wait(FOND_EVENTS_KEEPALIVE_MS);
+        if (!changed) {
+          return ':\n\n';
+        }
+      }
+    }
+  };
+
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(encoder.encode('retry: 1000\n\n'));
+    },
+    async pull(controller) {
+      try {
+        const text = await next();
+        if (!ended) {
+          controller.enqueue(encoder.encode(text));
+        }
+      } catch (error) {
+        logEvent('shop.events.failed', errorLogFields(error));
+        end();
+        controller.error(error);
+      }
+    },
+    cancel: end,
+  });
+}
