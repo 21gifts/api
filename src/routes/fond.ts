@@ -49,8 +49,8 @@ import { usdToMsat } from '@/lib/money';
 import { accountByReceivingAddress } from '@/lib/receiving-address';
 import { encodeSparkInvoice, uuidV7 } from '@/lib/spark-invoice';
 import { normalizeUuid } from '@/lib/uuid';
-import type { WalletPaymentRecord, WalletStore } from '@/lib/wallet-store';
-import { newestFirst, type ObservedPaymentStore } from '@/lib/wallet-transfer-store';
+import type { WalletStore } from '@/lib/wallet-store';
+import type { CompletedPayment, ObservedPaymentStore } from '@/lib/wallet-transfer-store';
 import { bearerToken } from '@/routes/me';
 import {
   issueGiftInvoice,
@@ -66,7 +66,7 @@ export interface FondRouteDeps {
   fondPayoutStore: FondPayoutStore;
   /** Wallet snapshots and payments of the Fond account. */
   walletStore: WalletStore;
-  /** Completed payments the server saw at the source and the wallet has not reported yet. */
+  /** Completed payments the server saw at the source, alone or together with the reported ones. */
   observedPayments: ObservedPaymentStore;
   /** Tells open connections that the payment list or the price changed. */
   paymentFeed: FondPaymentFeed;
@@ -144,17 +144,7 @@ const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
 const PUBLIC_PAYMENT_ID_RE = /^[0-9a-f]{16}$/;
 
 /** What the list needs of a payment, reported by the wallet or only observed at the source. */
-type ListedPayment = Pick<
-  WalletPaymentRecord,
-  | 'paymentId'
-  | 'direction'
-  | 'amountSats'
-  | 'paidAt'
-  | 'category'
-  | 'counterpartyAccountId'
-  | 'paymentHash'
-  | 'invoice'
->;
+type ListedPayment = CompletedPayment;
 
 /** Exclusive `(paidAt, public id)` position of a `GET /fond/payments` page. */
 interface FondPaymentsCursor {
@@ -287,7 +277,7 @@ function cursorPayment(
  * @param account - Fond account.
  * @param limit - Maximum rows.
  * @param window - Exclusive keyset position, or the exact time to look at.
- * @returns At most `limit` rows, each payment once.
+ * @returns At most `limit` rows, all from one state of the store.
  */
 async function completedPayments(
   deps: FondRouteDeps,
@@ -295,40 +285,14 @@ async function completedPayments(
   limit: number,
   window: { after?: { paidAt: Date; paymentId: string } | undefined; paidAt?: Date },
 ): Promise<ListedPayment[]> {
-  const reported = await deps.walletStore.listPayments(account.id, limit, window.after, {
+  const wallet = comparableWallet(account);
+  if (wallet !== null) {
+    return deps.observedPayments.listCompletedPayments(account.id, wallet, limit, window);
+  }
+  return deps.walletStore.listPayments(account.id, limit, window.after, {
     status: 'completed',
     ...(window.paidAt === undefined ? {} : { paidAt: window.paidAt }),
   });
-  const wallet = comparableWallet(account);
-  if (wallet === null) {
-    return reported;
-  }
-  const observed = await deps.observedPayments.listObservedPayments(account.id, wallet, limit, {
-    ...window,
-    // A full page needs no row older than its last one.
-    since: reported.length < limit ? undefined : reported[reported.length - 1]?.paidAt,
-  });
-  const rows: ListedPayment[] = [
-    ...reported,
-    ...observed.map((payment) => ({
-      paymentId: payment.id,
-      direction: payment.direction,
-      amountSats: payment.amountSats,
-      paidAt: payment.paidAt,
-      category: 'unknown' as const,
-      counterpartyAccountId: null,
-      paymentHash: null,
-      invoice: payment.sparkInvoice,
-    })),
-  ];
-  return rows
-    .sort((left, right) =>
-      newestFirst(
-        { paidAt: left.paidAt, id: left.paymentId },
-        { paidAt: right.paidAt, id: right.paymentId },
-      ),
-    )
-    .slice(0, limit);
 }
 
 /**

@@ -248,6 +248,7 @@ async function makeApp(options: AppOptions = {}): Promise<{
   const walletStore: WalletStore = options.walletStore ?? new InMemoryWalletStore();
   const transfers = new InMemoryWalletTransferStore({
     completedReports: (accountId, keys) => walletStore.findCompletedPayments(accountId, keys),
+    reportedPayments: (...args) => walletStore.listPayments(...args),
   });
   const invoices = options.actionsStore ?? new InMemoryInvoiceStore();
   const messages = options.messageStore ?? new InMemoryMessageStore();
@@ -3259,18 +3260,86 @@ describe('GET /fond/payments with payments the wallet has not reported', () => {
     expect(second.next).toBeNull();
   });
 
-  it('reads no observed payment older than a full page of reported ones', async () => {
-    const { app, transfers, walletStore } = await withWallet();
-    await walletStore.upsertPayments(
-      Array.from({ length: 51 }, (_, i) => walletPayment({ paymentId: `p${i}`, paidAt: at(i) })),
-    );
-    const list = vi.spyOn(transfers, 'listObservedPayments');
-    await page(app);
-    expect(list).toHaveBeenCalledWith('fond-account', WALLET, 51, {
-      after: undefined,
-      since: at(50),
-    });
-  });
+  describe.each(['findCompletedPayments', 'listPayments'] as const)(
+    'when a report changes right after %s has read the reports',
+    (read) => {
+      /** Stores `report` between that read and everything the page reads later. */
+      function storeAfterRead(walletStore: WalletStore, report: WalletPaymentRecord): void {
+        if (read === 'listPayments') {
+          const list = walletStore.listPayments.bind(walletStore);
+          vi.spyOn(walletStore, 'listPayments').mockImplementationOnce(async (...args) => {
+            const rows = await list(...args);
+            await walletStore.upsertPayments([report]);
+            return rows;
+          });
+          return;
+        }
+        const find = walletStore.findCompletedPayments.bind(walletStore);
+        vi.spyOn(walletStore, 'findCompletedPayments').mockImplementationOnce(async (...args) => {
+          const found = await find(...args);
+          await walletStore.upsertPayments([report]);
+          return found;
+        });
+      }
+
+      /** Reports `p0`, `p1`, … with the amounts 100, 101, …, one second apart. */
+      const reports = (count: number): WalletPaymentRecord[] =>
+        Array.from({ length: count }, (_, i) =>
+          walletPayment({ paymentId: `p${i}`, amountSats: 100 + i, paidAt: at(i + 1) }),
+        );
+      const amounts = (from: Page): number[] => from.payments.map((row) => row.amountSats);
+
+      it('lists an observed payment once, then its report', async () => {
+        const { app, transfers, walletStore } = await withWallet();
+        await walletStore.upsertPayments(reports(51));
+        await transfers.upsertTransfer(transferRow({ transferId: 'racing', amountSats: 7 }));
+        storeAfterRead(
+          walletStore,
+          walletPayment({ paymentId: 'racing', amountSats: 8, paidAt: at(0) }),
+        );
+        const first = await page(app);
+        const second = await page(app, first.next);
+        const older = Array.from({ length: 51 }, (_, i) => 100 + i);
+        expect([...amounts(first), ...amounts(second)]).toEqual([7, ...older]);
+        expect(amounts(await page(app))).toEqual([8, ...older.slice(0, 49)]);
+      });
+
+      it('accepts the cursor of a payment whose report is no longer completed', async () => {
+        const { app, transfers, walletStore } = await withWallet();
+        await walletStore.upsertPayments(reports(51));
+        await transfers.upsertTransfer(
+          transferRow({ transferId: 'p49', amountSats: 7, transferCreatedAt: at(50) }),
+        );
+        const first = await page(app);
+        expect(amounts(first).at(-1)).toBe(149);
+        const pending = walletPayment({
+          paymentId: 'p49',
+          amountSats: 149,
+          status: 'pending',
+          paidAt: at(50),
+        });
+        storeAfterRead(walletStore, pending);
+        expect(amounts(await page(app, first.next))).toEqual([150]);
+        expect(amounts(await page(app)).at(-1)).toBe(7);
+      });
+
+      it('keeps the next page when a report of a full page fails', async () => {
+        const { app, transfers, walletStore } = await withWallet();
+        await walletStore.upsertPayments(reports(51));
+        await transfers.upsertTransfer(
+          transferRow({ transferId: 'older', amountSats: 7, transferCreatedAt: at(90) }),
+        );
+        storeAfterRead(
+          walletStore,
+          walletPayment({ paymentId: 'p0', amountSats: 100, status: 'failed', paidAt: at(1) }),
+        );
+        const first = await page(app);
+        expect(amounts(first)).toEqual(Array.from({ length: 50 }, (_, i) => 100 + i));
+        expect(first.next).not.toBeNull();
+        expect(amounts(await page(app, first.next))).toEqual([150, 7]);
+      });
+    },
+  );
 });
 
 describe('GET /fond/payments/events', () => {

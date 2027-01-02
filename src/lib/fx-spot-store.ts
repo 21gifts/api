@@ -36,8 +36,9 @@ export interface FxSpotStore {
    * stored `asOf` in the future). Currencies missing from `quote` are cleared.
    *
    * @param quote - Quote to keep.
+   * @returns `true` once `quote` is stored, `false` when the stored one was kept.
    */
-  save(quote: FxSpotQuote): Promise<void>;
+  save(quote: FxSpotQuote): Promise<boolean>;
 }
 
 /** Row shape selected from `btc_fiat_spot`. */
@@ -106,14 +107,14 @@ export class InMemoryFxSpotStore implements FxSpotStore {
    * Replace the stored quote unless the stored one has a later `asOf`.
    *
    * @param quote - Quote to keep.
-   * @returns Resolves once stored or skipped.
+   * @returns `true` once stored, `false` when skipped as older.
    */
-  save(quote: FxSpotQuote): Promise<void> {
+  save(quote: FxSpotQuote): Promise<boolean> {
     if (this.#quote !== null && Date.parse(this.#quote.asOf) > Date.parse(quote.asOf)) {
-      return Promise.resolve();
+      return Promise.resolve(false);
     }
     this.#quote = { ...quote, rates: copyRates(quote.rates) };
-    return Promise.resolve();
+    return Promise.resolve(true);
   }
 }
 
@@ -175,10 +176,10 @@ export class PostgresFxSpotStore implements FxSpotStore {
    * replaced, so it cannot block newer quotes.
    *
    * @param quote - Quote to keep.
-   * @returns Resolves once the quote is written or skipped as older.
+   * @returns `true` once the quote is written, `false` when skipped as older.
    */
-  async save(quote: FxSpotQuote): Promise<void> {
-    await this.#sql.execute(
+  async save(quote: FxSpotQuote): Promise<boolean> {
+    const written = await this.#sql.query<{ id: number }>(
       `INSERT INTO btc_fiat_spot (id, usd, chf, eur, php, source, as_of)
        VALUES (1, $1::numeric, $2::numeric, $3::numeric, $4::numeric, $5, $6::timestamptz)
        ON CONFLICT (id) DO UPDATE SET
@@ -188,7 +189,8 @@ export class PostgresFxSpotStore implements FxSpotStore {
          php = EXCLUDED.php,
          source = EXCLUDED.source,
          as_of = EXCLUDED.as_of
-       WHERE btc_fiat_spot.as_of <= EXCLUDED.as_of OR btc_fiat_spot.as_of > now()`,
+       WHERE btc_fiat_spot.as_of <= EXCLUDED.as_of OR btc_fiat_spot.as_of > now()
+       RETURNING id`,
       [
         quote.rates.USD ?? null,
         quote.rates.CHF ?? null,
@@ -198,5 +200,6 @@ export class PostgresFxSpotStore implements FxSpotStore {
         quote.asOf,
       ],
     );
+    return written.length > 0;
   }
 }

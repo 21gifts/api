@@ -3,7 +3,7 @@
 import type { SqlClient } from '@/lib/auth/sql';
 import { utcDayKey } from '@/lib/funding';
 import { postgresTextArrayLiteral } from '@/lib/postgres-text-array';
-import type { WalletStore } from '@/lib/wallet-store';
+import type { WalletPaymentRecord, WalletStore } from '@/lib/wallet-store';
 
 /** Direction as seen from the wallet that granted the viewer key. */
 export type WalletTransferDirection = 'in' | 'out';
@@ -197,12 +197,23 @@ export interface ObservedPayment {
   sparkInvoice: string | null;
 }
 
-/** Part of the observed payments to read, newest first. */
+/** One completed payment of a wallet: a reported one, or an observed one that names nobody. */
+export type CompletedPayment = Pick<
+  WalletPaymentRecord,
+  | 'paymentId'
+  | 'direction'
+  | 'amountSats'
+  | 'paidAt'
+  | 'category'
+  | 'counterpartyAccountId'
+  | 'paymentHash'
+  | 'invoice'
+>;
+
+/** Part of the payments to read, newest first. */
 export interface ObservedPaymentWindow {
   /** Only rows strictly after this keyset position. */
   after?: { paidAt: Date; paymentId: string } | undefined;
-  /** Only rows created at or after this time. */
-  since?: Date | undefined;
   /** Only rows created at exactly this time. */
   paidAt?: Date | undefined;
   /** Only the row of this payment. */
@@ -232,6 +243,25 @@ export interface ObservedPaymentStore {
     limit: number,
     window?: ObservedPaymentWindow,
   ): Promise<ObservedPayment[]>;
+  /**
+   * List the completed payments of one wallet, newest first: every completed
+   * report of the account, and the rows of `listObservedPayments`. Both come
+   * from one state of the store, so a report stored or changed meanwhile
+   * neither hides a payment nor shortens the page.
+   *
+   * @param accountId - Account of the wallet.
+   * @param walletPubkey - Wallet identity key.
+   * @param limit - Maximum rows of both kinds together.
+   * @param window - Optional bounds.
+   * @returns Caller-owned rows; an observed one has the category `unknown`, no counterparty and no hash.
+   * @throws Propagates storage failures.
+   */
+  listCompletedPayments(
+    accountId: string,
+    walletPubkey: string,
+    limit: number,
+    window?: Omit<ObservedPaymentWindow, 'paymentId'>,
+  ): Promise<CompletedPayment[]>;
 }
 
 /** How a till receipt reached the wallet: over Lightning through the SSP, or as a plain Spark transfer. */
@@ -525,13 +555,14 @@ export class InMemoryWalletTransferStore
   readonly #isShop: (accountId: string) => Promise<boolean>;
   readonly #tillContext: (accountId: string) => Promise<TillReceiptContext>;
   readonly #completedReports: WalletStore['findCompletedPayments'];
+  readonly #reportedPayments: WalletStore['listPayments'];
 
   /**
    * Create an in-memory transfer store.
    *
    * @param options - Optional wallets, verified-current and previous-key resolvers,
    *   shop predicate, till receipt context (default: no own keys, charges, or reports), and
-   *   the lookup of completed wallet reports (default: none).
+   *   the lookup and the list of completed wallet reports (default: none).
    */
   constructor(
     options: {
@@ -541,6 +572,7 @@ export class InMemoryWalletTransferStore
       isShop?: (accountId: string) => Promise<boolean>;
       tillContext?: (accountId: string) => Promise<TillReceiptContext>;
       completedReports?: WalletStore['findCompletedPayments'];
+      reportedPayments?: WalletStore['listPayments'];
     } = {},
   ) {
     this.#wallets = (options.wallets ?? []).map((wallet) => ({ ...wallet }));
@@ -551,6 +583,7 @@ export class InMemoryWalletTransferStore
     this.#isShop = options.isShop ?? (() => Promise.resolve(false));
     this.#tillContext = options.tillContext ?? (() => Promise.resolve(NO_TILL_CONTEXT));
     this.#completedReports = options.completedReports ?? (() => Promise.resolve(new Set()));
+    this.#reportedPayments = options.reportedPayments ?? (() => Promise.resolve([]));
   }
 
   listWallets(): Promise<WalletTransferWallet[]> {
@@ -769,7 +802,57 @@ export class InMemoryWalletTransferStore
     limit: number,
     window: ObservedPaymentWindow = {},
   ): Promise<ObservedPayment[]> {
-    const { after, since, paidAt, paymentId } = window;
+    const payments = this.#completedTransfers(accountId, walletPubkey, window);
+    const reported = await this.#completedReports(accountId, payments);
+    return payments
+      .filter((payment) => !reported.has(payment.id))
+      .sort(newestFirst)
+      .slice(0, limit);
+  }
+
+  async listCompletedPayments(
+    accountId: string,
+    walletPubkey: string,
+    limit: number,
+    window: Omit<ObservedPaymentWindow, 'paymentId'> = {},
+  ): Promise<CompletedPayment[]> {
+    const payments = this.#completedTransfers(accountId, walletPubkey, window);
+    // Both reads start in the same tick as the one above, so all three see one state.
+    const [reportedIds, reports] = await Promise.all([
+      this.#completedReports(accountId, payments),
+      this.#reportedPayments(accountId, limit, window.after, {
+        status: 'completed',
+        ...(window.paidAt === undefined ? {} : { paidAt: window.paidAt }),
+      }),
+    ]);
+    const observed = payments
+      .filter((payment) => !reportedIds.has(payment.id))
+      .map((payment): CompletedPayment => ({
+        paymentId: payment.id,
+        direction: payment.direction,
+        amountSats: payment.amountSats,
+        paidAt: payment.paidAt,
+        category: 'unknown',
+        counterpartyAccountId: null,
+        paymentHash: null,
+        invoice: payment.sparkInvoice,
+      }));
+    return [...reports, ...observed]
+      .sort((left, right) =>
+        newestFirst(
+          { paidAt: left.paidAt, id: left.paymentId },
+          { paidAt: right.paidAt, id: right.paymentId },
+        ),
+      )
+      .slice(0, limit);
+  }
+
+  /** Completed payments among the stored transfers of one wallet, reported or not, in no order. */
+  #completedTransfers(
+    accountId: string,
+    walletPubkey: string,
+    { after, paidAt, paymentId }: ObservedPaymentWindow,
+  ): ObservedPayment[] {
     const payments: ObservedPayment[] = [];
     for (const row of this.#rows.values()) {
       if (
@@ -784,7 +867,6 @@ export class InMemoryWalletTransferStore
       const at = Math.floor(row.transferCreatedAt.getTime() / 1000) * 1000;
       if (
         (paymentId !== undefined && row.transferId !== paymentId) ||
-        (since !== undefined && at < since.getTime()) ||
         (paidAt !== undefined && at !== paidAt.getTime()) ||
         (after !== undefined &&
           newestFirst(
@@ -802,11 +884,7 @@ export class InMemoryWalletTransferStore
         sparkInvoice: row.sparkInvoice,
       });
     }
-    const reported = await this.#completedReports(accountId, payments);
-    return payments
-      .filter((payment) => !reported.has(payment.id))
-      .sort(newestFirst)
-      .slice(0, limit);
+    return payments;
   }
 
   async listTillReceipts(query: TillReceiptQuery): Promise<TillReceipt[]> {
@@ -996,6 +1074,48 @@ function recordFromSql(
     transferUpdatedAt: sqlDate(row.transfer_updated_at),
     seenAt: new Date(0),
   };
+}
+
+/** Time of an observed payment, cut to whole seconds like a wallet report. */
+const OBSERVED_PAID_AT = `date_trunc('second', t.transfer_created_at)`;
+
+/** SQL of a payment window over one time and one id expression; appends its values to `params`. */
+function windowSql(
+  window: ObservedPaymentWindow,
+  params: unknown[],
+  paidAt: string,
+  paymentId: string,
+): string {
+  let sql = '';
+  if (window.after !== undefined) {
+    const time = `$${params.push(window.after.paidAt)}`;
+    const id = `$${params.push(window.after.paymentId)}`;
+    sql += ` AND (${paidAt} < ${time} OR (${paidAt} = ${time} AND ${paymentId} COLLATE "C" < ${id}))`;
+  }
+  if (window.paidAt !== undefined) {
+    sql += ` AND ${paidAt} = $${params.push(window.paidAt)}`;
+  }
+  if (window.paymentId !== undefined) {
+    sql += ` AND ${paymentId} = $${params.push(window.paymentId)}`;
+  }
+  return sql;
+}
+
+/** Unordered SELECT of the observed payments of account `$1` and wallet `$2` without a completed report. */
+function observedPaymentsSql(window: ObservedPaymentWindow, params: unknown[]): string {
+  return `SELECT t.transfer_id, t.direction, t.amount_sats,
+              ${OBSERVED_PAID_AT} AS paid_at, t.spark_invoice
+       FROM wallet_transfer AS t
+       WHERE t.account_id = $1
+         AND t.wallet_pubkey = $2
+         AND t.status = 'completed'
+         AND (t.type = 'transfer' OR (t.type = 'preimage_swap' AND t.direction = 'in'))
+         AND t.transfer_created_at IS NOT NULL${windowSql(window, params, OBSERVED_PAID_AT, 't.transfer_id')}
+         AND NOT EXISTS (
+           SELECT 1 FROM wallet_payment AS p
+           WHERE p.account_id = t.account_id AND p.payment_id = t.transfer_id
+             AND p.direction = t.direction AND p.status = 'completed'
+         )`;
 }
 
 /** Durable Postgres adapter for viewer-sourced wallet transfers. */
@@ -1325,23 +1445,6 @@ export class PostgresWalletTransferStore
     window: ObservedPaymentWindow = {},
   ): Promise<ObservedPayment[]> {
     const params: unknown[] = [accountId, walletPubkey, limit];
-    let bounds = '';
-    if (window.after !== undefined) {
-      params.push(window.after.paidAt, window.after.paymentId);
-      bounds += ` AND (date_trunc('second', t.transfer_created_at) < $4 OR (date_trunc('second', t.transfer_created_at) = $4 AND t.transfer_id COLLATE "C" < $5))`;
-    }
-    if (window.since !== undefined) {
-      params.push(window.since);
-      bounds += ` AND date_trunc('second', t.transfer_created_at) >= $${params.length}`;
-    }
-    if (window.paidAt !== undefined) {
-      params.push(window.paidAt);
-      bounds += ` AND date_trunc('second', t.transfer_created_at) = $${params.length}`;
-    }
-    if (window.paymentId !== undefined) {
-      params.push(window.paymentId);
-      bounds += ` AND t.transfer_id = $${params.length}`;
-    }
     const rows = await this.sql.query<{
       transfer_id: string;
       direction: WalletTransferDirection;
@@ -1349,19 +1452,7 @@ export class PostgresWalletTransferStore
       paid_at: Date | string;
       spark_invoice: string | null;
     }>(
-      `SELECT t.transfer_id, t.direction, t.amount_sats,
-              date_trunc('second', t.transfer_created_at) AS paid_at, t.spark_invoice
-       FROM wallet_transfer AS t
-       WHERE t.account_id = $1
-         AND t.wallet_pubkey = $2
-         AND t.status = 'completed'
-         AND (t.type = 'transfer' OR (t.type = 'preimage_swap' AND t.direction = 'in'))
-         AND t.transfer_created_at IS NOT NULL${bounds}
-         AND NOT EXISTS (
-           SELECT 1 FROM wallet_payment AS p
-           WHERE p.account_id = t.account_id AND p.payment_id = t.transfer_id
-             AND p.direction = t.direction AND p.status = 'completed'
-         )
+      `${observedPaymentsSql(window, params)}
        ORDER BY paid_at DESC, t.transfer_id COLLATE "C" DESC
        LIMIT $3`,
       params,
@@ -1372,6 +1463,62 @@ export class PostgresWalletTransferStore
       amountSats: Number(row.amount_sats),
       paidAt: new Date(row.paid_at),
       sparkInvoice: row.spark_invoice,
+    }));
+  }
+
+  async listCompletedPayments(
+    accountId: string,
+    walletPubkey: string,
+    limit: number,
+    window: Omit<ObservedPaymentWindow, 'paymentId'> = {},
+  ): Promise<CompletedPayment[]> {
+    const params: unknown[] = [accountId, walletPubkey, limit];
+    const reportedWindow = windowSql(window, params, 'p.paid_at', 'p.payment_id');
+    // One statement reads one snapshot. A full page of reports needs no older observed row.
+    const rows = await this.sql.query<{
+      payment_id: string;
+      direction: WalletTransferDirection;
+      amount_sats: number | string | bigint;
+      paid_at: Date | string;
+      category: CompletedPayment['category'];
+      counterparty_account_id: string | null;
+      payment_hash: string | null;
+      invoice: string | null;
+    }>(
+      `WITH reported AS (
+         SELECT p.payment_id, p.direction, p.amount_sats, p.paid_at, p.category,
+                p.counterparty_account_id, p.payment_hash, p.invoice
+         FROM wallet_payment AS p
+         WHERE p.account_id = $1 AND p.status = 'completed'${reportedWindow}
+         ORDER BY p.paid_at DESC, p.payment_id COLLATE "C" DESC
+         LIMIT $3
+       ), observed AS (
+         ${observedPaymentsSql(window, params)}
+         AND ((SELECT count(*) FROM reported) < $3
+              OR ${OBSERVED_PAID_AT} >= (SELECT min(paid_at) FROM reported))
+         ORDER BY paid_at DESC, t.transfer_id COLLATE "C" DESC
+         LIMIT $3
+       )
+       SELECT * FROM (
+         SELECT * FROM reported
+         UNION ALL
+         SELECT transfer_id, direction, amount_sats, paid_at, 'unknown', NULL::uuid, NULL::text,
+                spark_invoice
+         FROM observed
+       ) AS payment
+       ORDER BY paid_at DESC, payment_id COLLATE "C" DESC
+       LIMIT $3`,
+      params,
+    );
+    return rows.map((row) => ({
+      paymentId: row.payment_id,
+      direction: row.direction,
+      amountSats: Number(row.amount_sats),
+      paidAt: new Date(row.paid_at),
+      category: row.category,
+      counterpartyAccountId: row.counterparty_account_id,
+      paymentHash: row.payment_hash,
+      invoice: row.invoice,
     }));
   }
 

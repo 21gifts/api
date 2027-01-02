@@ -140,7 +140,9 @@ export async function publishWalletReport(
  * @param isPass - `true` for the periodic pass, `false` for a read an event or a visitor asked for.
  */
 export async function publishWalletRead(
-  deps: FondPaymentEventDeps & { observedPayments: ObservedPaymentStore },
+  deps: FondPaymentEventDeps & {
+    observedPayments: Pick<ObservedPaymentStore, 'listObservedPayments'>;
+  },
   accountId: string,
   transferId: string,
   isPass: boolean,

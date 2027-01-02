@@ -1409,7 +1409,6 @@ describe('listObservedPayments', () => {
     ): Promise<string[]> =>
       (await store.listObservedPayments('account', OWNER, limit, window)).map((entry) => entry.id);
     expect(await ids(2)).toEqual(['b', 'a']);
-    expect(await ids(9, { since: at('08:00:00.000') })).toEqual(['b', 'a']);
     expect(await ids(9, { paidAt: at('07:00:00.000') })).toEqual(['swap-in']);
     expect(await ids(9, { paymentId: 'a' })).toEqual(['a']);
     // A reported payment and one that is not completed.
@@ -1443,7 +1442,6 @@ describe('listObservedPayments', () => {
     } as unknown as SqlClient);
     const found = await store.listObservedPayments('account', OWNER, 5, {
       after: { paidAt: at('11:00:00.000'), paymentId: 'z' },
-      since: at('01:00:00.000'),
       paidAt: at('10:00:00.000'),
       paymentId: 'b',
     });
@@ -1457,20 +1455,10 @@ describe('listObservedPayments', () => {
       },
     ]);
     const [text, params] = query.mock.calls[0] as unknown as [string, unknown[]];
-    expect(params).toEqual([
-      'account',
-      OWNER,
-      5,
-      at('11:00:00.000'),
-      'z',
-      at('01:00:00.000'),
-      at('10:00:00.000'),
-      'b',
-    ]);
-    expect(text).toContain('AND t.transfer_id = $8');
+    expect(params).toEqual(['account', OWNER, 5, at('11:00:00.000'), 'z', at('10:00:00.000'), 'b']);
+    expect(text).toContain('AND t.transfer_id = $7');
     expect(text).toContain('t.transfer_id COLLATE "C" < $5');
-    expect(text).toContain("date_trunc('second', t.transfer_created_at) >= $6");
-    expect(text).toContain("date_trunc('second', t.transfer_created_at) = $7");
+    expect(text).toContain("date_trunc('second', t.transfer_created_at) = $6");
     expect(text).toContain('LIMIT $3');
     await store.listObservedPayments('account', OWNER, 1);
     expect((query.mock.calls[1] as unknown as [string, unknown[]])[1]).toEqual([
@@ -1478,5 +1466,78 @@ describe('listObservedPayments', () => {
       OWNER,
       1,
     ]);
+  });
+});
+
+describe('listCompletedPayments', () => {
+  const at = (time: string): Date => new Date(`2026-11-12T${time}Z`);
+
+  it('lists the observed payments alone without a list of reports', async () => {
+    const store = new InMemoryWalletTransferStore();
+    await store.upsertTransfer(
+      row({
+        status: 'completed',
+        transferId: 'a',
+        transferCreatedAt: at('08:00:00.900'),
+        sparkInvoice: 'spark1a',
+      }),
+    );
+    await expect(store.listCompletedPayments('account', OWNER, 5)).resolves.toEqual([
+      {
+        paymentId: 'a',
+        direction: 'out',
+        amountSats: 21,
+        paidAt: at('08:00:00.000'),
+        category: 'unknown',
+        counterpartyAccountId: null,
+        paymentHash: null,
+        invoice: 'spark1a',
+      },
+    ]);
+  });
+
+  it('reads reports and observed payments in one Postgres statement and maps rows', async () => {
+    const query = vi.fn(async (): Promise<unknown[]> => [
+      {
+        payment_id: 'b',
+        direction: 'in',
+        amount_sats: '2100',
+        paid_at: '2026-11-12T10:00:00.000Z',
+        category: 'member',
+        counterparty_account_id: 'member',
+        payment_hash: 'hash',
+        invoice: 'invoice',
+      },
+    ]);
+    const store = new PostgresWalletTransferStore({
+      query,
+      execute: vi.fn(async () => undefined),
+    } as unknown as SqlClient);
+    await expect(
+      store.listCompletedPayments('account', OWNER, 5, {
+        after: { paidAt: at('11:00:00.000'), paymentId: 'z' },
+        paidAt: at('10:00:00.000'),
+      }),
+    ).resolves.toEqual([
+      {
+        paymentId: 'b',
+        direction: 'in',
+        amountSats: 2100,
+        paidAt: at('10:00:00.000'),
+        category: 'member',
+        counterpartyAccountId: 'member',
+        paymentHash: 'hash',
+        invoice: 'invoice',
+      },
+    ]);
+    const bounds = [at('11:00:00.000'), 'z', at('10:00:00.000')];
+    const [text, params] = query.mock.calls[0] as unknown as [string, unknown[]];
+    expect(params).toEqual(['account', OWNER, 5, ...bounds, ...bounds]);
+    expect(text).toContain('p.payment_id COLLATE "C" < $5');
+    expect(text).toContain('p.paid_at = $6');
+    expect(text).toContain('t.transfer_id COLLATE "C" < $8');
+    expect(text).toContain("date_trunc('second', t.transfer_created_at) = $9");
+    await store.listCompletedPayments('account', OWNER, 1);
+    expect(query).toHaveBeenCalledTimes(2);
   });
 });

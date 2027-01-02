@@ -41,7 +41,7 @@ describe('GET /fx/spot', () => {
       latest: async () => {
         throw new Error('db down');
       },
-      save: async () => undefined,
+      save: async () => true,
     };
     const res = await fxRoutes({ store }).request('/spot');
     expect(res.status).toBe(200);

@@ -209,13 +209,14 @@ export interface FxSpotWorkerDeps {
   url: string;
   /** Clock for `asOf`. */
   now: () => number;
-  /** Hears of each quote once it was handed to the store. */
+  /** Hears of each quote once it is stored; not of one the store skipped. */
   onQuote?: (quote: FxSpotQuote) => void;
 }
 
 /**
  * Fetch one quote, store it, and hand it to `onQuote`. A failed fetch keeps the
- * stored quote.
+ * stored quote. A quote the store skips, because another process stored a newer
+ * one, is not handed on: a page that shows the newer price would go back to it.
  *
  * @param deps - Store, fetch, URL, clock, and who hears of the quote.
  * @returns `true` when a fetched quote was handed to `store.save` (which may keep
@@ -228,8 +229,9 @@ export async function runFxSpotTick(deps: FxSpotWorkerDeps): Promise<boolean> {
     logEvent('fx.spot.fetch_failed');
     return false;
   }
-  await deps.store.save(quote);
-  deps.onQuote?.(quote);
+  if (await deps.store.save(quote)) {
+    deps.onQuote?.(quote);
+  }
   return true;
 }
 

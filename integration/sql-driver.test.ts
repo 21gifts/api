@@ -3773,7 +3773,7 @@ describe('PostgresFxSpotStore', () => {
         EUR: '57000',
         PHP: '5218637.18388173333610621',
       };
-      await store.save({ asOf: iso(startMs), source: stamp, rates: digits });
+      expect(await store.save({ asOf: iso(startMs), source: stamp, rates: digits })).toBe(true);
       expect(await store.latest()).toEqual({ asOf: iso(startMs), source: stamp, rates: digits });
       await store.save({ asOf: iso(startMs + 2_000), source: stamp, rates: { USD: '62400' } });
       expect(await store.latest()).toEqual({
@@ -3781,10 +3781,12 @@ describe('PostgresFxSpotStore', () => {
         source: stamp,
         rates: { USD: '62400' },
       });
-      await store.save({ asOf: iso(startMs + 1_000), source: stamp, rates: { USD: '1' } });
+      const late = { asOf: iso(startMs + 1_000), source: stamp, rates: { USD: '1' } };
+      expect(await store.save(late)).toBe(false);
       expect((await store.latest())?.rates).toEqual({ USD: '62400' });
       await store.save({ asOf: iso(Date.now() + 3_600_000), source: stamp, rates: { USD: '2' } });
-      await store.save({ asOf: iso(startMs + 3_000), source: stamp, rates: { USD: '62500' } });
+      const next = { asOf: iso(startMs + 3_000), source: stamp, rates: { USD: '62500' } };
+      expect(await store.save(next)).toBe(true);
       expect(await store.latest()).toEqual({
         asOf: iso(startMs + 3_000),
         source: stamp,
@@ -5167,7 +5169,6 @@ describe('GET /pos received without a till charge in Postgres', () => {
       expect(
         await observed(2, {
           after: { paidAt: second(at(-5)), paymentId: id('future-edge') },
-          since: second(at(5)),
         }),
       ).toEqual(['self', 'from-previous']);
       expect(await observed(9, { paidAt: second(at(13)) })).toEqual([]);
@@ -5183,6 +5184,62 @@ describe('GET /pos received without a till charge in Postgres', () => {
           amountSats: 2100,
           paidAt: second(at(10)),
           sparkInvoice: null,
+        },
+      ]);
+
+      // The same payments together with the completed reports, in one order and one statement.
+      const completed = async (
+        limit: number,
+        window?: Parameters<PostgresWalletTransferStore['listCompletedPayments']>[3],
+      ): Promise<string[]> =>
+        (await transfers.listCompletedPayments(shopId, shopKey, limit, window)).map((entry) =>
+          entry.paymentId.slice(prefix.length + 1),
+        );
+      expect(await completed(3)).toEqual(['future', 'future-edge', 'ln-pending']);
+      const afterEdge = { paidAt: second(at(-5)), paymentId: id('future-edge') };
+      // A full page of reports leaves out every older observed payment.
+      expect(await completed(3, { after: afterEdge })).toEqual([
+        'ln-pending',
+        'ln-out-report',
+        'ln-expired',
+      ]);
+      expect(await completed(4, { after: { paidAt: time, paymentId: id('ln-pending') } })).toEqual([
+        'ln-out-report',
+        'ln-expired',
+        'self',
+        'from-previous',
+      ]);
+      expect(await completed(9, { paidAt: time })).toEqual([
+        'ln-pending',
+        'ln-out-report',
+        'ln-expired',
+      ]);
+      expect(
+        await transfers.listCompletedPayments(shopId, shopKey, 1, { paidAt: second(at(10)) }),
+      ).toEqual([
+        {
+          paymentId: id('ln'),
+          direction: 'in',
+          amountSats: 2100,
+          paidAt: second(at(10)),
+          category: 'unknown',
+          counterpartyAccountId: null,
+          paymentHash: null,
+          invoice: null,
+        },
+      ]);
+      expect(
+        await transfers.listCompletedPayments(shopId, shopKey, 1, { after: afterEdge }),
+      ).toEqual([
+        {
+          paymentId: id('ln-pending'),
+          direction: 'in',
+          amountSats: 21,
+          paidAt: time,
+          category: 'unknown',
+          counterpartyAccountId: null,
+          paymentHash: hashA.toUpperCase(),
+          invoice: null,
         },
       ]);
       const both = (
