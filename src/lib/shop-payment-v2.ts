@@ -37,6 +37,7 @@ import type { ShopDetails, ShopOffer, ShopPayment, ShopTx } from '@/lib/shop-pay
 import { compareSettlingSpark } from '@/lib/shop-proof-v2';
 import type { ShopSpark } from '@/lib/shop-spark';
 import type { ShopSparkDebts } from '@/lib/shop-spark-debts';
+import { compareShopPayment } from '@/lib/shop-status-read';
 import { encodeSparkAddress } from '@/lib/spark-address';
 import { normalizeUuid } from '@/lib/uuid';
 
@@ -46,8 +47,9 @@ export const SHOP_V2_MAX_WAIT_SECONDS = 25;
 export const SHOP_V2_CALLBACK_BUDGET_MS = 8_000;
 /**
  * How long a callback, a `hex` proof, or a status request without `wait`
- * waits for the comparison of a settling Spark transfer; within the budget of
- * the callback, which leaves the rest for its quote.
+ * waits for the comparison of a settling Spark transfer, and that status
+ * request for the settlement read; within the budget of the callback, which
+ * leaves the rest for its quote.
  */
 export const SHOP_V2_COMPARE_WAIT_MS = 4_000;
 /** New details are valid for at least this long. */
@@ -491,9 +493,10 @@ export class ShopPaymentsV2 {
    * `GET /lnurlp/status/:payment`: the payment's status, held up to `wait`
    * seconds (at most 25) while it is `Pending`. A committed change of any container wakes
    * the request; the read at the end of the wait covers a lost notification.
-   * Once per request, a settling Spark transfer is compared with the Spark
-   * network: before the answer without `wait`, else during the hold, which its
-   * result wakes.
+   * Once per request the sources of a pending payment are asked, because an
+   * event can be lost: the LNURL server for the settlement, Orchestra for the
+   * order, and the Spark network for a settling transfer. Without `wait` that
+   * is before the answer, else during the hold, which a result wakes.
    *
    * @param rawPayment - Path parameter.
    * @param query - All query values.
@@ -510,10 +513,13 @@ export class ShopPaymentsV2 {
       return shopV2Error('UNKNOWN_LINK');
     }
     const waitMs = Math.min(Number(wait), SHOP_V2_MAX_WAIT_SECONDS) * 1000;
+    const compareMs = waitMs === 0 ? SHOP_V2_COMPARE_WAIT_MS : 0;
+    const compared = Promise.all([
+      compareShopPayment(this.shop, paymentId, compareMs),
+      compareSettlingSpark(this, paymentId, compareMs),
+    ]);
     if (waitMs === 0) {
-      await compareSettlingSpark(this, paymentId, SHOP_V2_COMPARE_WAIT_MS);
-    } else {
-      void compareSettlingSpark(this, paymentId, 0);
+      await compared;
     }
     const status = await this.#held(
       paymentId,

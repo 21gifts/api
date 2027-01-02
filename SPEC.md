@@ -1713,7 +1713,12 @@ its hash was reported as `tx` before. Only a v1 quote is answered by v1.
 **Status** `GET /lnurlp/status/:payment?wait=0..25`. **Response** `200`
 `{ "version": 2, "status": "Pending" | "Completed" | "Cancelled" | "Expired" }`.
 With `wait` (a larger one counts as 25) it is held while the status is
-`Pending` and woken by the commit of a change.
+`Pending` and woken by the commit of a change. Because an event can be lost,
+each request of a `Pending` payment also has the sources read: the LNURL
+server's `/verify` (without `wait` before the answer, at most 4 s; one read per
+payment for all requests, then a pause of 2 s) and Orchestra's order in the
+background (once per 10 s and payment, for at most 2 payments in 10 s).
+See [v2 status](docs/shop-stablecoin-payment.md#v2-status).
 
 **Errors** carry `version` 2, `code`, the five fields of the v1 error body,
 `field` where one parameter is meant, and `retryAfter` (seconds) with a 503:
@@ -2249,7 +2254,8 @@ be in the shop's wallet.
 A settling Spark transfer is read without that net as follows. The event
 stream of the shop's wallet tells when it became final. That it was returned
 the operator tells the sender only, and that it expired nobody
-(`spark/so/stream/event_handler.go` of `buildonspark/spark` at `b06c4056`), so
+(`spark/so/stream/event_handler.go` of `buildonspark/spark` at `b06c4056`; SDK
+0.15.0 has no such event for the receiver, `src/proto/spark.ts` 957-968), so
 every v2 callback, `hex` or repeated
 Spark proof, status request, and scan that meets the payment compares the
 transfer with the Spark network: the scan outside its request, a held status

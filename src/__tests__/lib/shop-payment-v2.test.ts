@@ -6,6 +6,7 @@ import {
   SHOP_HISTORY_INTERVAL_MS,
   SHOP_MAX_WAITING_REQUESTS,
   SHOP_METHODS,
+  SHOP_NOTICE_GRACE_MS,
   markPaymentPaid,
   paymentSeen,
 } from '@/lib/shop-payment';
@@ -23,6 +24,7 @@ import {
   ACCOUNT_ID,
   OFFER_USDT,
   OTHER_ACCOUNT_ID,
+  PAYMENT_HASH,
   PAYMENT_ID,
   QUOTE_ID,
   T0,
@@ -1131,10 +1133,27 @@ describe('status', () => {
     const reads = vi.spyOn(h.store, 'transaction');
     const answer = status(h, { wait });
     await vi.advanceTimersByTimeAsync(24_999);
-    // The payment and its Spark proofs, once each.
-    expect(reads).toHaveBeenCalledTimes(2);
+    // The payment, its Spark proofs, and the one settlement read with its result.
+    expect(reads).toHaveBeenCalledTimes(4);
+    expect(h.verifyReads.calls).toBe(1);
     await vi.advanceTimersByTimeAsync(1);
     expect(await answer).toEqual({ status: 200, body: { version: 2, status: 'Pending' } });
-    expect(reads).toHaveBeenCalledTimes(3);
+    expect(reads).toHaveBeenCalledTimes(5);
   });
+
+  it.each(['0', '25'])(
+    'completes at once for wait=%s when the notice of the settled invoice was lost',
+    async (wait) => {
+      vi.useFakeTimers();
+      const h = v2Harness();
+      await open(h);
+      h.verify.set(PAYMENT_HASH, 'settled');
+      // No timer moves here: neither the duty nor the end of the hold is needed.
+      expect(await status(h, { wait })).toMatchObject({ body: { status: 'Completed' } });
+      expect(await stored(h)).toMatchObject({ status: 'paid', paidBy: 'lightning' });
+      // The lost notice is still reported as a defect.
+      h.shop.reportMissedNotices(h.clock.now + SHOP_NOTICE_GRACE_MS);
+      expect(events()).toContain('shop.defect.notice_missed');
+    },
+  );
 });

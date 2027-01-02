@@ -244,6 +244,7 @@
       "src/lib/shop-signal.ts",
       "src/lib/shop-spark-debts.ts",
       "src/lib/shop-spark.ts",
+      "src/lib/shop-status-read.ts",
       "src/lib/spark-transfer-claim.ts",
       "src/routes/debug-shop-proofs.ts",
       "e2e/shop-payment"

@@ -2976,7 +2976,7 @@ Reads the country of a map pin from its coordinates with the offline boundary da
 - **Purpose:** Ask the LNURL server whether one payment hash has settled (LUD-21 `GET /verify/<paymentHash>`), the one read the charge watch and the shop payment settlement share.
 - **Inputs:** LNURL server config, fetch, payment hash (64 lowercase hex), optional timeout (default `LNURL_PAY_REQUEST_TIMEOUT_MS`, 5 s).
 - **Returns / side effects:** `settled` when the 200 JSON body says `settled: true`, `open` for any other 200 JSON body, otherwise `failed`. No store writes.
-- **Used by:** `runPosPaidTick`, the settlement duty of `runShopPaymentTick`, and `runFondPaidTick` for Fond payouts without a finalized Spark invoice.
+- **Used by:** `runPosPaidTick`, the settlement duty of `runShopPaymentTick`, `compareShopPayment`, and `runFondPaidTick` for Fond payouts without a finalized Spark invoice.
 
 ## Function: runFondPaidTick
 
@@ -5820,7 +5820,7 @@ The change is one conditional update on `result = 'stuck'` under the payment row
 - **Purpose:** Read one page of Orchestra's history for a payment and store the orders no proof holds (orders duty, and the catch-up of the event path).
 - **Inputs:** `ShopPayments`, the payment id, and the origin (`duty` or `event`).
 - **Returns / side effects:** `false` when Orchestra did not answer, else `true`. New orders become `detected` proofs; the next read is scheduled. A deposit first found by a duty logs `shop.defect.evm_transfer_missed`.
-- **Used by:** `runShopPaymentTick` and `startShopEvmEvents`.
+- **Used by:** `runShopPaymentTick`, `startShopEvmEvents`, and `compareShopPayment`.
 
 ## Function: lookUp
 
@@ -5834,7 +5834,7 @@ The change is one conditional update on `result = 'stuck'` under the payment row
 - **Purpose:** Read one order's status from Orchestra and apply it.
 - **Inputs:** `ShopPayments`, the proof, its order id, and the origin.
 - **Returns / side effects:** `false` when Orchestra did not answer, else `true`. Applies the status with `applyOrderStatus`. A changed status first found by a duty logs `shop.defect.order_event_missed`.
-- **Used by:** `runShopPaymentTick` and `startShopEvmEvents`.
+- **Used by:** `runShopPaymentTick`, `startShopEvmEvents`, and `compareShopPayment`.
 
 ## Function: applyOrderStatus
 
@@ -5860,7 +5860,7 @@ A change made by the other container of a deploy arrives as a Postgres notificat
 - **Inputs:** `ShopPayments`, a `ShopSpark` (`viewerShopSpark`, or `NO_SHOP_SPARK` without a viewer), and the debt check of a Spark proof (`coordinatorSparkDebts`, or `claimedSparkDebts` on a memory boot).
 - **Scan:** `scan(account, username, query, arrivedMs, clientKey)` answers from the store only: no LNURL server, Orchestra, RPC, Spark, or price call. A settling Spark transfer is compared outside the request (`compareSettlingSpark`). It checks `method` and `asset` of the simplified flow before any wait. It answers the pay request with its own `quote.id` (`<payment id>.<random scan id>.<code>`, the code signed with the payment's `v2QuoteKey`; nothing is written) and the methods Lightning, Spark, and the six EVM methods, each with `available` and `proofKinds`; or `NO_PENDING_PAYMENT` with the link's fields, after a `timeout` hold of up to 10 s that an opened payment ends at once. A pending charge without a payment starts or joins its creation in the background. A charge typed in fiat is priced by its stored currency and figure (`requestedAmount` with `typedAmount`), and no method carries an amount then.
 - **Callback:** `callback(account, username, query, clientKey)` checks in the order of section 8.2, refuses a quote whose code is not the payment's with `QUOTE_EXPIRED`, and answers the details of one method and asset for one scan. New EVM details request exactly one Orchestra quote, within 8 s and outside every lock; a repeat returns the stored details until they expire. Two callbacks in one process share one run, and two containers decide under the payment row lock. `SHOP_V2_MAX_DETAILS` limits the details of a payment per client (6 EVM, 30 Lightning and Spark) and in total (30 and 300), checked before the Orchestra quote and again under the lock.
-- **Status:** `status(payment, query)` answers `Pending`, `Completed`, `Cancelled`, or `Expired`, held for up to `wait` seconds (a larger value counts as 25) while the payment is pending. A settling Spark transfer is compared once per request, before the answer without `wait`, else during the hold.
+- **Status:** `status(payment, query)` answers `Pending`, `Completed`, `Cancelled`, or `Expired`, held for up to `wait` seconds (a larger value counts as 25) while the payment is pending. Once per request the settlement, the order (`compareShopPayment`), and a settling Spark transfer (`compareSettlingSpark`) of a pending payment are read at their sources, before the answer without `wait`, else during the hold.
 - **Used by:** `createApp`, `wellKnownRoutes`, `lnurlServerRoutes`, `handleShopProofV2`, `runShopPaymentTick`, and `src/index.ts`.
 
 ## Function: shopV2Error
@@ -5919,6 +5919,13 @@ A change made by the other container of a deploy arrives as a Postgres notificat
 - **Inputs:** `ShopPaymentsV2`, the payment id, and `waitMs`, how long the request waits for the result (0: not at all, the read runs in the background).
 - **Returns / side effects:** Resolves with the read or after `waitMs`. Without a settling transfer it reads the store only. All requests of one process share one read per payment, and the next one starts 2 s after the last ended (`SHOP_V2_SPARK_REST_MS`); a request in that pause waits for it. The read decides the proof as in `handleShopProofV2` and raises the payment's signal. A failure logs `shop.spark.read_failed`, and the request answers from the store.
 - **Used by:** `ShopPaymentsV2` (scan and held status in the background, callback, simplified flow, and status without `wait` for at most `SHOP_V2_COMPARE_WAIT_MS`, 4 s) and `handleShopProofV2` (`hex` for at most 4 s, a repeated Spark proof within its own time).
+
+## Function: compareShopPayment
+
+- **Purpose:** Read the settlement and the order of a shop payment at their sources when an OpenCryptoPay v2 status request meets it, so that a lost notice of the LNURL server or a lost event of Orchestra does not hold the answer back.
+- **Inputs:** `ShopPayments`, the payment id, and `waitMs`, how long the request waits for the settlement read (0: not at all, the reads run in the background).
+- **Returns / side effects:** Resolves with the settlement read or after `waitMs`. A payment that is not `Pending` causes no read. All requests of one process share one settlement read per payment (`verifyLightningPayment`, applied with `applySettlement`), and within 2 s after it (`SHOP_STATUS_REST_MS`) a request gets its result. The order is read in the background, at most every 10 s per payment and for at most two payments in that time (`SHOP_STATUS_ORDER_PAYMENTS`): the status of the followed order whose next read is due first, or the history of a payment with issued details and no followed order. Every call ends after 5 s. What a read changes raises the payment's signal. A source that does not answer changes nothing; a failing store logs `shop.status.read_failed`, and the request answers from the store.
+- **Used by:** `ShopPaymentsV2` (status: without `wait` for at most 4 s before the answer, else in the background).
 
 ## Function: rereadShopSparkProofs
 

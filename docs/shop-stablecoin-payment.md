@@ -1626,7 +1626,8 @@ charge stays `cancelled`; the watcher does not reopen it.
 The api serves the v2 draft pinned in [Requirements](#requirements) as
 written. This section states only what the text leaves to a provider and
 what is particular here. `src/lib/shop-payment-v2.ts` holds the scan, the
-callback, and the status; `src/lib/shop-proof-v2.ts` the proof;
+callback, and the status; `src/lib/shop-status-read.ts` the reads a status
+request causes; `src/lib/shop-proof-v2.ts` the proof;
 `src/lib/shop-spark.ts` the Spark reads.
 
 A request selects v2 with exactly one `version` whose value is `2`. A
@@ -1903,10 +1904,19 @@ the rules above.
   undecided transfers again.
 - A transfer the wallet transfer worker stores is decided then too.
 
-**A returned transfer.** The operator tells only the sender that a transfer
-was returned, and nobody that it expired (`processTransferNotification` in
-`spark/so/stream/event_handler.go` of `buildonspark/spark`, read at
-`b06c4056`, as every file of it named here). The webhooks of Flashnet do not
+**A returned transfer.** SDK 0.15.0, the version in use, has no event for the
+receiver of a returned or expired transfer. `SubscribeToEventsResponse`
+(`src/proto/spark.ts` 957-968) carries `receiverTransfer`, `deposit`,
+`connected`, `senderTransfer`, `heartbeat`, and `tokenTransaction`, and the
+SDK handles `RETURNED` and `EXPIRED` only for a `senderTransfer`
+(`src/services/leaf-manager.ts` 968-986, called from
+`src/spark-wallet/spark-wallet.ts` 696-725); a `receiverTransfer` it treats as
+incoming sats without a look at the status (632-685). The operator decides which status it sends to whom: it tells
+only the sender that a transfer was returned, and nobody that it expired
+(`processTransferNotification` in `spark/so/stream/event_handler.go` of
+`buildonspark/spark`, read at `b06c4056`, as every file of it named here).
+Should an operator ever send a `receiverTransfer` for one, the api reads the
+transfer then, as for every event of it. The webhooks of Flashnet do not
 either: they report Orchestra's own orders, quotes, and deposits
 (<https://docs.flashnet.xyz/api/webhook-events>), and a transfer a payer sends
 to the shop's Spark address is none of these. Two other triggers take the place
@@ -2021,6 +2031,22 @@ the other container made during a deploy wakes the request at once, too.
 Each container keeps one connection that listens. When it listens again
 after a break, every waiting request reads once, because Postgres repeats no
 notification. One read at the end of the hold stays as the safety net.
+
+**A lost event.** The LNURL server's notice and Orchestra's event stream can
+each be lost, so a status request of a `Pending` payment does not answer from
+the store alone. It asks the sources (`compareShopPayment`), as it has a
+settling Spark transfer compared ([Spark](#spark)):
+
+| Source                                          | Read                                                                                                                                     | Limits                                                                                                                                                                    |
+| ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Settlement (`/verify` of the LNURL server)      | Applied like a read of duty 2. Without `wait` the answer waits for it, at most 4 s; with `wait` it runs once when the hold begins.       | One read per payment for all requests of a container, 5 s per call. A request within 2 s of the last read gets its result.                                                |
+| Order (Orchestra: its status, else the history) | Applied like a read of duties 3 and 8. No answer waits for it, because an order moves the payment to `accepted`, which is `Pending` too. | Once per 10 s and payment, and for at most 2 payments in 10 s: 12 of the 50 reads per minute, beside the 30 of the duties. A payment without issued details has no order. |
+
+The read runs on when the request stops waiting, and what it changes wakes
+every held request. A source that does not answer changes nothing. A failing
+store is logged as `shop.status.read_failed`, and the request answers from the
+store. A payment such a read paid still logs `shop.defect.notice_missed` when no
+notice follows.
 
 ### Races
 
@@ -2718,6 +2744,8 @@ api never logs a key, an RPC URL, raw `hex`, or a BOLT11.
   `shop.spark.watch_failed` (the event stream of a wallet broke; `denied`
   when the operator refused the viewer), `shop.spark.debt_query_failed` (the
   coordinator did not answer which transfer paid an invoice; the proof waits)
+- `shop.status.read_failed` (the store failed while a status request had the
+  settlement or the order read)
 - `shop.evm.stream_failed` (the event socket of a chain broke; with `chainId`
   and `reason`) and `shop.evm.event_failed` (the work after an event failed
   and is tried again)
@@ -2808,7 +2836,8 @@ The implementing change adds:
 OpenCryptoPay v2 adds:
 
 - `src/lib/shop-payment-v2.ts` (scan, callback, simplified flow, status, and
-  error body), `src/lib/shop-proof-v2.ts` (proof), `src/lib/shop-spark.ts`
+  error body), `src/lib/shop-status-read.ts` (the reads of a status request),
+  `src/lib/shop-proof-v2.ts` (proof), `src/lib/shop-spark.ts`
   (the Spark transfer read), `src/lib/shop-signal.ts` (the signal of
   changes), `src/lib/spark-transfer-claim.ts` (the claim on a Spark transfer),
   `src/lib/shop-spark-debts.ts` (the coordinator check), and

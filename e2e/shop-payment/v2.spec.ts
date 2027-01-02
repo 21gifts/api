@@ -179,6 +179,18 @@ test('Function: ShopSignal — a held status request answers within a second of 
   expect(answeredMs - noticedMs).toBeLessThan(1_000);
 });
 
+test('Function: compareShopPayment — a settled invoice whose notice was lost completes the next status request', async ({
+  request,
+}) => {
+  const scene = await scanned(request, 'v2lost', 2_112);
+  const details = await detailsOf(scene, 'Lightning', 'BTC');
+  const [invoice] = (await scene.control.state(scene.shop.username)).invoices;
+  await scene.control.settleInvoice(invoice?.paymentHash ?? '');
+  const askedMs = Date.now();
+  expect((await scene.wallet.status(details)).body).toEqual({ version: 2, status: 'Completed' });
+  expect(Date.now() - askedMs).toBeLessThan(1_000);
+});
+
 test('a status request without a change is held for the full 25 seconds and then answered', async ({
   request,
 }) => {
