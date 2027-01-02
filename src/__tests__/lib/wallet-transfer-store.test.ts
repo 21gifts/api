@@ -1427,6 +1427,17 @@ describe('listObservedPayments', () => {
     await expect(store.listObservedPayments('account', OWNER, 1)).resolves.toHaveLength(1);
   });
 
+  it('asks for reports of both directions, because one id is one payment', async () => {
+    const completedReports = vi.fn(async () => new Set(['transfer']));
+    const store = new InMemoryWalletTransferStore({ completedReports });
+    await store.upsertTransfer(row({ transferId: 'transfer', status: 'completed' }));
+    await expect(store.listObservedPayments('account', OWNER, 1)).resolves.toEqual([]);
+    expect(completedReports).toHaveBeenCalledWith('account', [
+      { id: 'transfer', direction: 'in' },
+      { id: 'transfer', direction: 'out' },
+    ]);
+  });
+
   it('runs one bound query in Postgres and maps rows', async () => {
     const query = vi.fn(async (): Promise<unknown[]> => [
       {

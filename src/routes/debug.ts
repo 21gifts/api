@@ -61,6 +61,8 @@ export interface DebugRouteDeps {
   now?: () => number;
   /** Reserved-connection transaction port for `POST /merge`. */
   mergeDb?: MergeDb;
+  /** Called once a name, a username, the platform flag, or a merge is stored: public lists show the names. */
+  onNameChange?: () => void;
 }
 
 /**
@@ -191,6 +193,7 @@ export function debugRoutes(deps: DebugRouteDeps): Hono {
           }
           return c.json({ error: 'Both accounts have a funding grant' }, 409);
         }
+        deps.onNameChange?.();
         logEvent('debug.accounts.merged', { from, into, messages: result.messages });
         return c.json({ into, deleted: from, messages: result.messages }, 200);
       } catch (error) {
@@ -321,6 +324,7 @@ export function debugRoutes(deps: DebugRouteDeps): Hono {
         if (existing !== undefined) {
           const named: Account = { ...existing, name: row.name };
           await deps.store.updateAccount(named);
+          deps.onNameChange?.();
           if (deps.messageStore !== undefined) {
             await ensureProfileMessage(
               profileEnsureArgs({ ...deps, messageStore: deps.messageStore }, named, clock),
@@ -434,6 +438,7 @@ export function debugRoutes(deps: DebugRouteDeps): Hono {
             ? c.json({ error: 'Username is already in use' }, 409)
             : c.json({ error: 'Not found' }, 404);
         }
+        deps.onNameChange?.();
         updated.username = username;
         renamedTo = username;
       }
@@ -447,6 +452,8 @@ export function debugRoutes(deps: DebugRouteDeps): Hono {
         parsed.data.role !== undefined || parsed.data.platform !== undefined;
       if (shouldUpdateAccount) {
         await deps.store.updateAccount(updated);
+        // The platform account is never named, and the role decides whether the Fond is shown.
+        deps.onNameChange?.();
       }
       if (parsed.data.sessionRefused !== undefined) {
         const flagged = await deps.store.setSessionRefused(updated.id, parsed.data.sessionRefused);

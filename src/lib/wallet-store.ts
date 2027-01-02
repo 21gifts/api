@@ -728,12 +728,29 @@ const UPSERT_CONCURRENCY = 8;
 /** A later row with only a fallback category keeps the stored resolved category and counterparty. */
 const KEEP_RESOLVED_CATEGORY = `(EXCLUDED.category IN ('outside_lightning', 'onchain', 'unknown') AND wallet_payment.category NOT IN ('outside_lightning', 'onchain', 'unknown'))`;
 
+/** Mutable values of a payment row read from `source`. */
+function paymentValues(source: string): string {
+  return [
+    'direction',
+    'status',
+    'amount_sats',
+    'fee_sats',
+    'paid_at',
+    'method',
+    'payment_hash',
+    'invoice',
+    'destination',
+    'description',
+    'lnurl_comment',
+    'category',
+    'counterparty_account_id',
+  ]
+    .map((column) => `${source}.${column}`)
+    .join(', ');
+}
+
 /** Whether the incoming row changes a mutable value after detail and category preservation. */
-const PAYMENT_VALUES_CHANGE = `(wallet_payment.direction, wallet_payment.status, wallet_payment.amount_sats,
-       wallet_payment.fee_sats, wallet_payment.paid_at, wallet_payment.method,
-       wallet_payment.payment_hash, wallet_payment.invoice, wallet_payment.destination,
-       wallet_payment.description, wallet_payment.lnurl_comment, wallet_payment.category,
-       wallet_payment.counterparty_account_id)
+const PAYMENT_VALUES_CHANGE = `(${paymentValues('wallet_payment')})
 IS DISTINCT FROM
       (EXCLUDED.direction, EXCLUDED.status, EXCLUDED.amount_sats,
        EXCLUDED.fee_sats, EXCLUDED.paid_at, EXCLUDED.method,
@@ -916,12 +933,18 @@ VALUES ($1,$2,$3,$4,$5,$6)`,
 
   /**
    * Upsert one payment row with the guarded conflict update; `true` when a value changed. An
-   * older observation returns no row, a repeated one keeps its older `updated_at`.
+   * older observation returns no row, a repeated one keeps its older `updated_at`. That time can
+   * equal the time of an unchanged report when pairing wrote it, so the stored values are compared
+   * with the ones before; counting `prior` locks and reads that row before the write.
    */
   private async upsertPayment(row: WalletPaymentRecord): Promise<boolean> {
     const stored = await this.sql.query<{ changed: boolean }>(
-      `INSERT INTO wallet_payment (${PAYMENT_COLUMNS}, last_observed_at)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$17)
+      `WITH prior AS MATERIALIZED (
+  SELECT * FROM wallet_payment WHERE account_id = $1 AND payment_id = $2 FOR UPDATE
+)
+INSERT INTO wallet_payment (${PAYMENT_COLUMNS}, last_observed_at)
+SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$17
+FROM (SELECT count(*) FROM prior) AS locked
 ON CONFLICT (account_id, payment_id) DO UPDATE SET
 direction = EXCLUDED.direction,
 status = EXCLUDED.status,
@@ -940,7 +963,10 @@ updated_at = CASE WHEN ${PAYMENT_VALUES_CHANGE} THEN EXCLUDED.updated_at ELSE wa
 last_observed_at = EXCLUDED.last_observed_at
 WHERE EXCLUDED.last_observed_at >= ${OBSERVED_WATERMARK}
   AND (${PAYMENT_VALUES_CHANGE} OR EXCLUDED.last_observed_at > ${OBSERVED_WATERMARK})
-RETURNING updated_at = $17 AS changed`,
+RETURNING updated_at = $17 AND NOT EXISTS (
+  SELECT 1 FROM prior
+  WHERE (${paymentValues('prior')}) IS NOT DISTINCT FROM (${paymentValues('wallet_payment')})
+) AS changed`,
       [
         row.accountId,
         row.paymentId,

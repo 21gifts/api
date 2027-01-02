@@ -777,7 +777,7 @@ describe('PostgresWalletStore', () => {
     expect(sql.queries).toHaveLength(40);
     expect(
       sql.queries
-        .filter((entry) => entry.text.startsWith('INSERT INTO wallet_payment'))
+        .filter((entry) => entry.text.includes('INSERT INTO wallet_payment'))
         .map((entry) => entry.params[1]),
     ).toEqual(Array.from({ length: 20 }, (_, index) => `p${index}`));
   });
@@ -809,7 +809,8 @@ describe('PostgresWalletStore', () => {
       'WHERE EXCLUDED.last_observed_at >= COALESCE(wallet_payment.last_observed_at, wallet_payment.updated_at)',
     );
     expect(sql.queries[0]?.text).toContain('last_observed_at = EXCLUDED.last_observed_at');
-    expect(sql.queries[0]?.text).toContain('$17,$17)');
+    expect(sql.queries[0]?.text).toContain('$17,$17\nFROM (SELECT count(*) FROM prior)');
+    expect(sql.queries[0]?.text).toContain('payment_id = $2 FOR UPDATE');
     expect(sql.queries[0]?.text).toContain(
       "category = CASE WHEN (EXCLUDED.category IN ('outside_lightning', 'onchain', 'unknown') AND wallet_payment.category NOT IN ('outside_lightning', 'onchain', 'unknown')) THEN wallet_payment.category ELSE EXCLUDED.category END",
     );
@@ -849,7 +850,7 @@ describe('PostgresWalletStore', () => {
     };
     const sql: SqlClient = {
       query: <T>(text: string, params: readonly unknown[] = []): Promise<T[]> => {
-        const answer = text.startsWith('INSERT')
+        const answer = text.includes('INSERT INTO wallet_payment')
           ? stored[`INSERT ${String(params[1])}`]
           : stored[`UPDATE ${String(params[1])}`];
         return answer instanceof Error
